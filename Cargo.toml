@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Vulkan
+ash = { version = "0.38", features = ["loaded"] }
+ash-window = "0.13"
+raw-window-handle = "0.6"
+
+# Windowing / UI
+winit = "0.30"
+
+# Shaders: WGSL -> SPIR-V, 100% Rust
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
+
+# Utilidades
+glam = "0.34"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Internal crates
+gn-log = { path = "crates/gn-log" }
+gn-math = { path = "crates/gn-math" }
+gn-platform = { path = "crates/gn-platform" }
+gn-rhi = { path = "crates/gn-rhi" }

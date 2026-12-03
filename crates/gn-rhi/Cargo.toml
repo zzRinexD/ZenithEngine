@@ -1,0 +1,12 @@
+[package]
+name = "gn-rhi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+ash-window.workspace = true
+raw-window-handle.workspace = true
+naga.workspace = true
