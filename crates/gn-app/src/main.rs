@@ -1,0 +1,74 @@
+//! Punto de entrada del motor. Por ahora: logging + ventana (subhito 0a).
+
+mod cli;
+
+use gn_log::{debug, error, info, log_file_path, trace, warn};
+use gn_platform::{App, WindowDesc};
+use winit::{event::WindowEvent, window::Window};
+
+struct DemoApp {
+    frames: u32,
+    log_timer: f32,
+}
+
+impl App for DemoApp {
+    fn on_start(&mut self, window: &Window) {
+        let size = window.inner_size();
+        info!("ventana creada: {}x{}", size.width, size.height);
+    }
+
+    fn on_event(&mut self, event: &WindowEvent, _window: &Window) {
+        trace!("evento: {event:?}");
+    }
+
+    fn on_update(&mut self, dt: f32) {
+        self.frames += 1;
+        self.log_timer += dt;
+        if self.log_timer >= 5.0 {
+            self.log_timer = 0.0;
+            debug!("frames: {} (últimos 5 s)", self.frames);
+        }
+    }
+
+    fn on_render(&mut self, _window: &Window) {
+        // 0b: limpiar la pantalla a un color con Vulkan.
+        // 0c: dibujar el triángulo.
+    }
+
+    fn on_resize(&mut self, width: u32, height: u32) {
+        info!("resize: {width}x{height}");
+    }
+
+    fn on_exit(&mut self) {
+        info!("saliendo después de {} frames", self.frames);
+    }
+}
+
+fn main() {
+    let args = cli::parse();
+    gn_log::init();
+
+    info!("GameNgine {}", env!("CARGO_PKG_VERSION"));
+    info!("log: {}", log_file_path().display());
+
+    if args.screenshot.is_some() {
+        warn!("el modo --screenshot se habilita en el subhito 0b (aún no hay render)");
+    }
+    if let Some(frames) = args.frames {
+        info!("objetivo de frames: {frames}");
+    }
+
+    let desc = WindowDesc {
+        title: "GameNgine — 0a: ventana".into(),
+        ..WindowDesc::default()
+    };
+    let app = DemoApp {
+        frames: 0,
+        log_timer: 0.0,
+    };
+
+    if let Err(err) = gn_platform::run(desc, app) {
+        error!("error en el bucle principal: {err}");
+        std::process::exit(1);
+    }
+}

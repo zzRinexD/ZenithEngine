@@ -1,0 +1,39 @@
+# Decisiones técnicas
+
+Cada decisión lleva su motivo. Si una decisión cambia, se añade una entrada nueva
+indicando qué la reemplaza; no se borra el histórico.
+
+| # | Decisión | Motivo | Alternativa descartada |
+|---|---|---|---|
+| D01 | Rust, edition 2024 | Seguridad de memoria y rendimiento sin GC; el usuario eligió Rust. | C++ (complejidad de CMake), C# (dependencia de Microsoft), Zig (poco conocido por el equipo). |
+| D02 | Workspace Cargo con crates `gn-*` | Permite crecer por módulos y mantener `unsafe` aislado. | Crate único: se vuelve ingobernable al añadir editor, física, etc. |
+| D03 | Matemáticas con `glam`, reexportadas por `gn-math` | Petición del director. `glam` está probado, es rápido y usa SIMD; evita bugs sutiles en matrices/cuaterniones. | Escribir vectores/matrices propios. |
+| D04 | ECS **pospuesto** a la fase de escena | Decidir el modelo de ECS sin saber cómo se estructuran renderer y editor es prematuro. | Elegir archetype/ECS bitmap ahora. |
+| D05 | Vulkan 1.3 mediante `ash` | API explícita, multiplataforma real (Windows/Linux/macOS vía MoltenVK), y control total del render graph. | OpenGL (menos control), wgpu (abstracción que queremos construir nosotros), DirectX 12 (solo Windows). |
+| D06 | `ash` con carga dinámica (`loaded`) | No hace falta instalar el Vulkan SDK para compilar; se usa el loader del sistema en runtime. Reduce fricción en PC del director y en CI. | Enlazar contra `vulkan-1.lib` del SDK. |
+| D07 | Validation layers obligatorias en debug | Un error de validación es un bug del motor, no un aviso. `gn-log::assert_clean` hace fallar el proceso si aparece uno. | Ignorar mensajes del validation layer. |
+| D08 | Shaders en WGSL compilados a SPIR-V con `naga` | `naga` es Rust puro: no depende de compiladores nativos en build time y mantiene un solo lenguaje de shaders. WGSL es el mismo lenguaje que WebGPU, útil si luego exportamos a web. | GLSL + glslangShaderC (nativo), HLSL + DXC (nativo), SPIR-V a mano. |
+| D09 | `winit` 0.30 para ventana/input | Estándar de facto y suficiente para ventanas multiplataforma; expone `raw-window-handle` para Vulkan. | SDL2 / GLFW (nativos). |
+| D10 | Editor con `egui` + backend Vulkan propio | `egui` es Rust puro y encaja con nuestro renderer. Un backend propio evita mezclar wgpu con Vulkan y evita dependencias C++ de dear-imgui. | dear-imgui-sys (requiere compilador C++), egui-wgpu (segunda API gráfica). |
+| D11 | Logging con `tracing` envuelto en `gn-log` | Un único punto para filtros (`RUST_LOG`), archivo de log y contador de errores de validación. | `println!` / `dbg!`. |
+| D12 | Hitos 0a / 0b / 0c y commit por subhito | Cada subhito se verifica y se reporta antes de seguir; el director mantiene el control. | Un único commit grande al final. |
+| D13 | Modo captura `--screenshot out.png --frames N` | Necesario para que el director revise el resultado sin depender de una ventana interactiva. | Revisión visual manual. |
+| D14 | Sin `vk_mem_alloc` (por ahora) | En 0b/0c bastan asignaciones dedicadas; se revisará al llegar a recursos y render graph. | Introducir VMA desde el primer día. |
+| D15 | Exportación: Windows → Linux/macOS → móvil | Orden definido por el director; el editor corre siempre en PC. | Multihilo simultáneo desde el inicio. |
+| D16 | **Resuelto: toolchain MSVC** | El director cambió a `x86_64-pc-windows-msvc` e instaló Visual Studio 2026 con las herramientas C++. Se eliminaron `tools/bin/`, `.cargo/config.toml` y `docs/BINARIOS.md`, y se reescribió el commit del 0a para que ningún binario GPL quede en el historial. | Solución temporal anterior: `as.exe`/`dlltool.exe` de MinGW + `-C dlltool=` (descartada). |
+| D17 | Requisitos de selección de dispositivo en 0b | El director los pidió explícitamente: GPU dedicada > integrada, detectar memoria unificada, verificar features antes de usarlas y registrar GPU/driver en el log. Evita elegir la GPU integrada en portátiles. | Elegir el primer dispositivo que tenga cola de gráficos. |
+| D18 | Bucle limitado en 0b | `ControlFlow::Poll` + `request_redraw()` en cada iteración quema CPU y produce cientos de miles de frames. En 0b se cambia a `ControlFlow::Wait` con redraw bajo demanda, o a un ritmo FIFO/vsync. | Bucle libre actual del 0a (solo válido mientras no hay render). |
+
+## Estado de las validation layers
+
+Instaladas el 2026-12-03 tras instalar el Vulkan SDK 1.4.363.1 en
+`C:\VulkanSDK\1.4.363.1`. `vulkaninfo --summary` lista
+`VK_LAYER_KHRONOS_validation` 1.4.363 (junto a profiles, shader_object,
+synchronization2 y las layers de LunarG). No hace falta `VK_ADD_LAYER_PATH`:
+el instalador registra las layers en el registro de Windows. D07 ya es aplicable.
+
+## Pendiente de decisión
+
+- Modelo de ECS (D04) — fase de escena.
+- Backend de audio y física — fase 6.
+- Formato de empaquetado de assets — fase 3.

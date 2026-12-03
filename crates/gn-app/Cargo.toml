@@ -1,0 +1,13 @@
+[package]
+name = "gn-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gn-log.workspace = true
+gn-platform.workspace = true
+gn-rhi.workspace = true
+winit.workspace = true
+ash.workspace = true
