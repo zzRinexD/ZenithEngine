@@ -12,19 +12,21 @@ use std::{
     },
 };
 
-use gn_core::Time;
+use gn_core::{Camera, CameraInput, Time};
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
-use gn_platform::{App, WindowDesc};
+use gn_math::Vec3;
+use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{CapturedImage, Context, Renderer};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
-use winit::{event::WindowEvent, window::Window};
+use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
 
 static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Ángulo fijo para captura determinista (radianes).
+/// Velocidad de la órbita automática (rad/s).
+const ROTATION_SPEED: f32 = 0.8;
+/// Ángulo fijo de órbita en captura (goldens 2c).
 const DETERMINISTIC_ANGLE: f32 = 0.6;
-const ROTATION_SPEED: f32 = 0.8; // rad/s
 
 struct DemoApp {
     // El renderer se declara antes que el contexto para que se destruya primero.
@@ -32,14 +34,14 @@ struct DemoApp {
     context: Option<Arc<Context>>,
     screenshot: Option<std::path::PathBuf>,
     target_frames: Option<u32>,
-    fixed_time: Option<f32>,
     flip_winding: bool,
     two_cubes: bool,
     reverse_order: bool,
-    camera_fixed: bool,
-    face_on: bool,
+    no_helpers: bool,
+    orbit: bool,
+    fixed_camera: bool,
+    camera: Camera,
     time: Time,
-    angle: f32,
     rendered_frames: u32,
     captured: bool,
     exit_requested: bool,
@@ -70,8 +72,7 @@ impl App for DemoApp {
             self.flip_winding,
             self.two_cubes,
             self.reverse_order,
-            self.camera_fixed,
-            self.face_on,
+            self.no_helpers,
         ) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -88,9 +89,34 @@ impl App for DemoApp {
         trace!("evento: {event:?}");
     }
 
-    fn on_update(&mut self, _dt: f32) {
+    fn on_update(&mut self, _dt: f32, input: &InputState) {
         let dt = self.time.tick();
-        self.angle += dt * ROTATION_SPEED;
+        if self.orbit {
+            // Órbita automática. En captura usamos un ángulo fijo (goldens 2c).
+            let a = if self.screenshot.is_some() {
+                DETERMINISTIC_ANGLE
+            } else {
+                self.time.elapsed() * ROTATION_SPEED
+            };
+            self.camera.position = Vec3::new(a.sin() * 3.0, 1.5, a.cos() * 3.0);
+            let dir = (Vec3::ZERO - self.camera.position).normalize();
+            self.camera.yaw = dir.x.atan2(-dir.z);
+            self.camera.pitch = dir.y.asin();
+        } else if !self.fixed_camera {
+            let camera_input = CameraInput {
+                forward: input.is_down(KeyCode::KeyW),
+                back: input.is_down(KeyCode::KeyS),
+                left: input.is_down(KeyCode::KeyA),
+                right: input.is_down(KeyCode::KeyD),
+                up: input.is_down(KeyCode::Space),
+                down: input.is_down(KeyCode::ControlLeft) || input.is_down(KeyCode::KeyC),
+                boost: input.is_down(KeyCode::ShiftLeft),
+                mouse_delta: (input.mouse_delta.0, input.mouse_delta.1),
+                wheel: input.wheel,
+            };
+            self.camera.update(camera_input, dt);
+        }
+
         self.frames_since_log += 1;
         self.fps_timer += dt;
         if self.fps_timer >= 2.0 {
@@ -106,23 +132,16 @@ impl App for DemoApp {
 
     fn on_render(&mut self, window: &Window) {
         let (width, height) = self.current_size;
-        if self.minimized || width == 0 || height == 0 {
+        if self.minimized || window.is_minimized().unwrap_or(false) || width == 0 || height == 0 {
             return;
         }
 
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
-        // En captura el ángulo es determinista (fijo o --time).
-        let angle = if self.screenshot.is_some() {
-            self.fixed_time.unwrap_or(DETERMINISTIC_ANGLE)
-        } else {
-            self.angle
-        };
-
         let mut captured_image = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            match renderer.render(width, height, capture_now, angle) {
+            match renderer.render(width, height, capture_now, &self.camera) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
             }
@@ -131,6 +150,14 @@ impl App for DemoApp {
 
         if let Some(image) = captured_image {
             self.handle_captured(image);
+        }
+
+        // FPS/frame time en el título, ~cada 30 frames.
+        if self.rendered_frames.is_multiple_of(30) {
+            let elapsed = self.time.elapsed().max(0.001);
+            let fps = self.rendered_frames as f32 / elapsed;
+            let frame_ms = 1000.0 / fps.max(0.001);
+            window.set_title(&format!("GameNgine — {:.1} FPS ({:.2} ms)", fps, frame_ms));
         }
 
         if !self.exit_requested {
@@ -159,7 +186,8 @@ impl App for DemoApp {
             }
             return;
         }
-        self.minimized = false;
+        // No limpiamos `minimized` aquí: solo `on_occlusion(false)` lo hace,
+        // para que un Resized espurio no reactive el render (D19).
         if (width, height) == self.current_size {
             trace!("resize ignorado (mismo tamaño): {width}x{height}");
             return;
@@ -277,24 +305,57 @@ fn main() {
 
     let (width, height) = args.size.unwrap_or((1280, 720));
     let desc = WindowDesc {
-        title: "GameNgine — 2a: cubo".into(),
+        title: "GameNgine — 2d: cámara libre".into(),
         width,
         height,
         ..WindowDesc::default()
     };
+
+    // Cámara inicial: mirando al origen desde (3,3,3), salvo overrides.
+    let mut camera = Camera::new(Vec3::new(3.0, 3.0, 3.0), 0.0, 0.0);
+    let dir = (Vec3::ZERO - camera.position).normalize();
+    camera.yaw = dir.x.atan2(-dir.z);
+    camera.pitch = dir.y.asin();
+    if let Some((x, y, z)) = args.cam_pos {
+        camera.position = Vec3::new(x, y, z);
+        let dir = (Vec3::ZERO - camera.position).normalize();
+        camera.yaw = dir.x.atan2(-dir.z);
+        camera.pitch = dir.y.asin();
+    }
+    if let Some(yaw) = args.cam_yaw {
+        camera.yaw = yaw;
+    }
+    if let Some(pitch) = args.cam_pitch {
+        camera.pitch = pitch.clamp(-89.0_f32.to_radians(), 89.0_f32.to_radians());
+    }
+    if let Some(face) = args.face_on {
+        let (position, yaw, pitch) = match face {
+            0 => (Vec3::new(0.0, 0.0, 3.0), 0.0, 0.0),
+            1 => (Vec3::new(0.0, 0.0, -3.0), std::f32::consts::PI, 0.0),
+            2 => (Vec3::new(3.0, 0.0, 0.0), -std::f32::consts::FRAC_PI_2, 0.0),
+            3 => (Vec3::new(-3.0, 0.0, 0.0), std::f32::consts::FRAC_PI_2, 0.0),
+            4 => (Vec3::new(0.0, 3.0, 0.0), 0.0, -89.0_f32.to_radians()),
+            _ => (Vec3::new(0.0, -3.0, 0.0), 0.0, 89.0_f32.to_radians()),
+        };
+        camera.position = position;
+        camera.yaw = yaw;
+        camera.pitch = pitch;
+    }
+    let fixed_camera = args.screenshot.is_some() || args.face_on.is_some();
+
     let app = DemoApp {
         renderer: None,
         context: None,
         screenshot: args.screenshot,
         target_frames: args.frames,
-        fixed_time: args.time,
         flip_winding: args.flip_winding,
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
-        camera_fixed: args.camera_fixed,
-        face_on: args.face_on,
+        no_helpers: args.no_helpers,
+        orbit: args.orbit || (args.no_helpers && args.cam_pos.is_none() && args.face_on.is_none()),
+        fixed_camera,
+        camera,
         time: Time::new(),
-        angle: 0.0,
         rendered_frames: 0,
         captured: false,
         exit_requested: false,

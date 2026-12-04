@@ -3,14 +3,16 @@
 use std::{slice, sync::Arc};
 
 use ash::{khr::swapchain, vk};
+use gn_core::Camera;
 use gn_log::info;
 use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
 use crate::{
-    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, PushConstants,
-    Result, RhiError, Texture, Vertex, choose_depth_format, create_depth, create_sampler,
-    create_texture, cube_indices, cube_vertices, destroy_depth, destroy_texture, procedural_pixels,
+    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, LinePipeline,
+    LineVertex, PushConstants, Result, RhiError, Texture, Vertex, choose_depth_format,
+    create_depth, create_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
+    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, procedural_pixels,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -52,12 +54,15 @@ pub struct Renderer {
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
     pipeline: CubePipeline,
+    line_pipeline: LinePipeline,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     material_set: vk::DescriptorSet,
     uniform_buffers: Vec<GpuBuffer>,
     texture: Option<Texture>,
     sampler: vk::Sampler,
+    line_vertex_buffer: Option<GpuBuffer>,
+    line_vertex_count: usize,
     vertex_buffer: Option<GpuBuffer>,
     index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
@@ -69,8 +74,7 @@ pub struct Renderer {
     old_retired: bool,
     two_cubes: bool,
     reverse_order: bool,
-    camera_fixed: bool,
-    face_on: bool,
+    no_helpers: bool,
 }
 
 impl Renderer {
@@ -82,8 +86,7 @@ impl Renderer {
         flip_winding: bool,
         two_cubes: bool,
         reverse_order: bool,
-        camera_fixed: bool,
-        face_on: bool,
+        no_helpers: bool,
     ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -124,9 +127,14 @@ impl Renderer {
         let extent = bundle.extent;
         let mut allocator = GpuAllocator::new(&ctx)?;
         let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
+        let line_pipeline =
+            LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
+        let line_vertices = grid_and_gizmo_vertices();
+        let line_vertex_count = line_vertices.len();
+        let line_vertex_buffer = upload_line_vertices(&ctx, &mut allocator, &line_vertices)?;
 
         // Descriptor pool + sets + UBO por frame en vuelo + material.
         let pool_sizes = [
@@ -249,12 +257,15 @@ impl Renderer {
             command_pool,
             command_buffers,
             pipeline,
+            line_pipeline,
             descriptor_pool,
             descriptor_sets,
             material_set,
             uniform_buffers,
             texture: Some(texture),
             sampler,
+            line_vertex_buffer: Some(line_vertex_buffer),
+            line_vertex_count,
             vertex_buffer: Some(vertex_buffer),
             index_buffer: Some(index_buffer),
             depths,
@@ -266,8 +277,7 @@ impl Renderer {
             old_retired: false,
             two_cubes,
             reverse_order,
-            camera_fixed,
-            face_on,
+            no_helpers,
         })
     }
 
@@ -361,7 +371,7 @@ impl Renderer {
         width: u32,
         height: u32,
         capture: bool,
-        angle: f32,
+        camera: &Camera,
     ) -> Result<Option<CapturedImage>> {
         if width == 0 || height == 0 {
             return Ok(None);
@@ -373,22 +383,16 @@ impl Renderer {
 
         let frame = self.frame_index;
 
-        // Cámara en órbita (el cubo ya no rota). UBO por frame en vuelo.
-        let eye = if self.camera_fixed || self.face_on {
-            Vec3::new(0.0, 0.0, 3.0)
-        } else {
-            Vec3::new(angle.sin() * 3.0, 1.5, angle.cos() * 3.0)
-        };
-        let view_matrix = gn_math::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
+        let view_matrix = camera.view();
         let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let proj =
-            gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(FOV_Y, aspect, NEAR);
+        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR);
         let view_proj = proj * view_matrix;
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
             proj: proj.to_cols_array(),
             view_proj: view_proj.to_cols_array(),
-            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
         };
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
@@ -439,7 +443,7 @@ impl Renderer {
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
-            self.record(frame, image_index, readback.as_ref(), row_pitch, angle)?;
+            self.record(frame, image_index, readback.as_ref(), row_pitch)?;
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -502,7 +506,6 @@ impl Renderer {
         image_index: u32,
         readback: Option<&GpuBuffer>,
         row_pitch: u32,
-        angle: f32,
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -529,9 +532,6 @@ impl Renderer {
         if self.two_cubes {
             models.push(Mat4::from_translation(Vec3::new(-0.3, 0.0, 0.4)));
             models.push(Mat4::from_translation(Vec3::new(0.3, 0.0, -0.6)));
-        } else if self.camera_fixed {
-            // Modo regresión 2a: cubo girando, cámara fija.
-            models.push(Mat4::from_euler(gn_math::EulerRot::YXZ, angle, 0.4, 0.0));
         } else {
             models.push(Mat4::IDENTITY);
         }
@@ -673,6 +673,10 @@ impl Renderer {
                 device.cmd_draw_indexed(command_buffer, cube_indices().len() as u32, 1, 0, 0, 0);
             }
 
+            if !self.no_helpers {
+                self.draw_lines(command_buffer);
+            }
+
             device.cmd_end_rendering(command_buffer);
 
             let (source_stage, source_access, source_layout) = if let Some(buffer) = readback {
@@ -748,6 +752,45 @@ impl Renderer {
         Ok(())
     }
 
+    /// Dibuja rejilla + gizmo con el pipeline de líneas.
+    fn draw_lines(&self, command_buffer: vk::CommandBuffer) {
+        let device = &self.ctx.device;
+        let model = Mat4::IDENTITY;
+        let bytes: &[u8] = unsafe {
+            slice::from_raw_parts(
+                &model as *const Mat4 as *const u8,
+                std::mem::size_of::<Mat4>(),
+            )
+        };
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.line_pipeline.pipeline,
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                self.line_pipeline.layout,
+                vk::ShaderStageFlags::VERTEX,
+                0,
+                bytes,
+            );
+            device.cmd_bind_vertex_buffers(
+                command_buffer,
+                0,
+                slice::from_ref(
+                    &self
+                        .line_vertex_buffer
+                        .as_ref()
+                        .expect("line vertex buffer")
+                        .buffer,
+                ),
+                &[0],
+            );
+            device.cmd_draw(command_buffer, self.line_vertex_count as u32, 1, 0, 0);
+        }
+    }
+
     /// BGR→RGB y quita padding. Los bytes ya están en sRGB.
     fn convert_capture(&self, raw: Vec<u8>, row_pitch: u32) -> CapturedImage {
         let width = self.extent.width;
@@ -808,6 +851,12 @@ impl Drop for Renderer {
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el UBO");
             }
+            if let Some(buffer) = self.line_vertex_buffer.take() {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el line vertex buffer");
+            }
+            self.line_pipeline.destroy(device);
             if let Some(buffer) = self.index_buffer.take() {
                 self.allocator
                     .destroy_buffer(buffer)
@@ -861,6 +910,16 @@ fn upload_vertices(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
+    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
+}
+
+/// Sube vértices de líneas (rejilla + gizmo) con staging.
+fn upload_line_vertices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    vertices: &[LineVertex],
+) -> Result<GpuBuffer> {
+    let bytes = line_vertices_bytes(vertices);
     upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
 }
 

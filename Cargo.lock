@@ -533,6 +533,7 @@ dependencies = [
  "ash",
  "gn-core",
  "gn-log",
+ "gn-math",
  "gn-platform",
  "gn-rhi",
  "png",
@@ -542,6 +543,9 @@ dependencies = [
 [[package]]
 name = "gn-core"
 version = "0.1.0"
+dependencies = [
+ "gn-math",
+]
 
 [[package]]
 name = "gn-log"
@@ -562,6 +566,7 @@ dependencies = [
 name = "gn-platform"
 version = "0.1.0"
 dependencies = [
+ "gn-log",
  "winit",
 ]
 
@@ -572,6 +577,7 @@ dependencies = [
  "ash",
  "ash-window",
  "bytemuck",
+ "gn-core",
  "gn-log",
  "gn-math",
  "gpu-allocator",

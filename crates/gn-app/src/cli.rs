@@ -21,7 +21,17 @@ pub struct Args {
     /// Cámara fija en (0,0,3) y cubo girando (regresión 2a).
     pub camera_fixed: bool,
     /// Cámara frontal y cubo sin rotar (prueba de textura).
-    pub face_on: bool,
+    pub face_on: Option<u32>,
+    /// Desactiva rejilla y gizmo (goldens anteriores).
+    pub no_helpers: bool,
+    /// Órbita automática (goldens antiguos).
+    pub orbit: bool,
+    /// Posición inicial de la cámara.
+    pub cam_pos: Option<(f32, f32, f32)>,
+    /// Yaw inicial (radianes).
+    pub cam_yaw: Option<f32>,
+    /// Pitch inicial (radianes).
+    pub cam_pitch: Option<f32>,
 }
 
 const HELP: &str = "\
@@ -39,7 +49,12 @@ Opciones:
   --two-cubes                  Dibuja dos cubos (test de depth).
   --reverse-order              Invierte el orden de dibujo (test de depth).
   --camera-fixed               Cámara fija y cubo girando (regresión 2a).
-  --face-on                    Cámara frontal y cubo sin rotar (prueba de textura).
+  --face-on [0..5]             Mira una cara de frente (0..5).
+  --no-helpers                 Desactiva rejilla y gizmo.
+  --orbit                      Órbita automática de la cámara.
+  --cam-pos <x,y,z>            Posición inicial de la cámara.
+  --cam-yaw <rad>              Yaw inicial.
+  --cam-pitch <rad>            Pitch inicial.
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -111,7 +126,52 @@ pub fn parse() -> Args {
             "--two-cubes" => args.two_cubes = true,
             "--reverse-order" => args.reverse_order = true,
             "--camera-fixed" => args.camera_fixed = true,
-            "--face-on" => args.face_on = true,
+            "--face-on" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--face-on necesita 0..5"));
+                args.face_on = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| die("--face-on debe ser 0..5")),
+                );
+            }
+            other if other.starts_with("--face-on=") => {
+                args.face_on = Some(
+                    other["--face-on=".len()..]
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| die("--face-on debe ser 0..5")),
+                );
+            }
+            "--no-helpers" => args.no_helpers = true,
+            "--orbit" => args.orbit = true,
+            "--cam-pos" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--cam-pos necesita x,y,z"));
+                args.cam_pos = Some(parse_vec3(&value.to_string_lossy()));
+            }
+            "--cam-yaw" => {
+                let value = iter.next().unwrap_or_else(|| die("--cam-yaw necesita rad"));
+                args.cam_yaw = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<f32>()
+                        .unwrap_or_else(|_| die("--cam-yaw inválido")),
+                );
+            }
+            "--cam-pitch" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--cam-pitch necesita rad"));
+                args.cam_pitch = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<f32>()
+                        .unwrap_or_else(|_| die("--cam-pitch inválido")),
+                );
+            }
             other => die(&format!("argumento desconocido: {other}")),
         }
     }
@@ -130,6 +190,19 @@ fn parse_size(text: &str) -> (u32, u32) {
         .parse::<u32>()
         .unwrap_or_else(|_| die("--size: alto inválido"));
     (width, height)
+}
+
+fn parse_vec3(text: &str) -> (f32, f32, f32) {
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 3 {
+        die("--cam-pos debe tener el formato x,y,z");
+    }
+    let parse = |s: &str| {
+        s.trim()
+            .parse::<f32>()
+            .unwrap_or_else(|_| die("--cam-pos inválido"))
+    };
+    (parse(parts[0]), parse(parts[1]), parse(parts[2]))
 }
 
 fn die(message: &str) -> ! {

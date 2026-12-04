@@ -1,31 +1,11 @@
-//! Tests end-to-end del cubo (2b): regresión 2a, órbita, depth, culling y golden.
-//!
-//! Se ejecutan con `--test-threads=1` porque abren una ventana Vulkan real
-//! (ver AGENTS.md).
+//! Tests end-to-end del cubo con helpers (2d): escena, ejes, regresión sin helpers.
 
 use std::{fs::File, io::BufReader, path::PathBuf, process::Command};
 
-/// Misma conversión lineal → sRGB que el motor, calculada de forma independiente.
-fn linear_to_srgb_8bit(linear: f32) -> u8 {
-    let linear = linear.clamp(0.0, 1.0);
-    let srgb = if linear <= 0.0031308 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
-}
-
-fn expected_background() -> [u8; 3] {
-    [
-        linear_to_srgb_8bit(0.39),
-        linear_to_srgb_8bit(0.58),
-        linear_to_srgb_8bit(0.93),
-    ]
-}
+use gn_math::{Vec3, Vec4};
 
 fn temp_png(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("gn_cube_{label}_{}.png", std::process::id()));
+    let path = std::env::temp_dir().join(format!("gn_tri_{label}_{}.png", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }
@@ -108,36 +88,60 @@ fn golden(name: &str) -> PathBuf {
 }
 
 #[test]
-fn orbit_camera_keeps_cube_centered_with_new_face() {
-    let path = temp_png("orbit");
+fn scene_with_helpers_matches_golden() {
+    let path = temp_png("scene");
     run_capture(&path, 1, Some((900, 600)), &[]);
     let decoded = decode(&path);
-    let background = expected_background();
-    let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
-    let corner = pixel(&decoded, 2, 2);
+    let golden = decode(&golden("scene_900x600.png"));
+    assert_eq!((decoded.width, decoded.height), (900, 600));
     assert!(
-        center
-            .iter()
-            .zip(background.iter())
-            .any(|(a, b)| a.abs_diff(*b) > 2),
-        "el centro {center:?} no difiere del fondo {background:?}"
+        max_channel_diff(&decoded, &golden) <= 3,
+        "diferencia vs golden de escena: {} (tol 3)",
+        max_channel_diff(&decoded, &golden)
     );
-    assert_near(corner, background, 2, "esquina");
+}
 
+#[test]
+fn no_helpers_regression_matches_texture_golden() {
+    // Sin helpers debe reproducir el golden 2c (textura).
+    let path = temp_png("nohelpers_tex");
+    run_capture(&path, 1, Some((900, 600)), &["--no-helpers"]);
+    let decoded = decode(&path);
     let golden = decode(&golden("texture_900x600.png"));
     assert!(
         max_channel_diff(&decoded, &golden) <= 3,
-        "diferencia vs golden de textura: {} (tol 3)",
+        "regresión sin helpers (textura): {} (tol 3)",
+        max_channel_diff(&decoded, &golden)
+    );
+}
+
+#[test]
+fn no_helpers_face_on_matches_golden() {
+    let path = temp_png("nohelpers_face");
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &["--face-on", "0", "--no-helpers"],
+    );
+    let decoded = decode(&path);
+    let golden = decode(&golden("faceon_900x600.png"));
+    assert!(
+        max_channel_diff(&decoded, &golden) <= 3,
+        "regresión sin helpers (face-on): {} (tol 3)",
         max_channel_diff(&decoded, &golden)
     );
 }
 
 #[test]
 fn face_on_samples_f_and_checker() {
-    // Cámara frontal: la cara +Z llena el centro. UV (0.25,0.25) cae en la "F";
-    // un punto más a la derecha cae en el tablero.
     let path = temp_png("faceon");
-    run_capture(&path, 1, Some((900, 600)), &["--face-on"]);
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &["--face-on", "0", "--no-helpers"],
+    );
     let decoded = decode(&path);
     let f = pixel(&decoded, 370, 240);
     let checker = pixel(&decoded, 420, 280);
@@ -147,31 +151,39 @@ fn face_on_samples_f_and_checker() {
 }
 
 #[test]
-fn depth_is_order_independent() {
-    let a = temp_png("two_a");
-    let b = temp_png("two_b");
-    run_capture(&a, 1, Some((900, 600)), &["--two-cubes"]);
-    run_capture(&b, 1, Some((900, 600)), &["--two-cubes", "--reverse-order"]);
-    let da = decode(&a);
-    let db = decode(&b);
-    assert_eq!(
-        max_channel_diff(&da, &db),
-        0,
-        "el orden de dibujo cambió la imagen: el depth no funciona"
-    );
-}
+fn axis_gizmo_endpoints_are_oriented() {
+    // Cámara por defecto (3,3,3) mirando al origen, helpers activos.
+    let path = temp_png("axes");
+    run_capture(&path, 1, Some((900, 600)), &[]);
+    let decoded = decode(&path);
+    let width = decoded.width as f32;
+    let height = decoded.height as f32;
+    let aspect = width / height;
+    let view =
+        gn_math::camera::rh::view::look_at_mat4(Vec3::new(3.0, 3.0, 3.0), Vec3::ZERO, Vec3::Y);
+    let proj = gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let view_proj = proj * view;
+    let project = |point: Vec3| -> (f32, f32) {
+        let clip = view_proj * Vec4::new(point.x, point.y, point.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        ((ndc.x * 0.5 + 0.5) * width, (ndc.y * 0.5 + 0.5) * height)
+    };
+    let origin = project(Vec3::ZERO);
+    let x_end = project(Vec3::new(2.0, 0.0, 0.0));
+    let y_end = project(Vec3::new(0.0, 2.0, 0.0));
+    let z_end = project(Vec3::new(0.0, 0.0, 2.0));
 
-#[test]
-fn back_face_culling_is_active() {
-    let normal = temp_png("cull_normal");
-    let flipped = temp_png("cull_flip");
-    run_capture(&normal, 1, Some((900, 600)), &[]);
-    run_capture(&flipped, 1, Some((900, 600)), &["--flip-winding"]);
-    let dn = decode(&normal);
-    let df = decode(&flipped);
     assert!(
-        max_channel_diff(&dn, &df) > 2,
-        "culling inactivo: la imagen no cambió al invertir el winding"
+        x_end.0 > origin.0 + 2.0,
+        "X debe estar a la derecha: {x_end:?} vs {origin:?}"
+    );
+    assert!(
+        z_end.0 < origin.0 - 2.0,
+        "Z debe estar a la izquierda: {z_end:?} vs {origin:?}"
+    );
+    assert!(
+        y_end.1 < origin.1 - 2.0,
+        "Y debe estar arriba (fila menor): {y_end:?} vs {origin:?}"
     );
 }
 

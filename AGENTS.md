@@ -68,6 +68,7 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
   - `cube_900x600.png` es la regresión 2a (cámara fija, `--camera-fixed`).
   - `texture_900x600.png` es la vista orbital texturizada actual.
   - `faceon_900x600.png` es la vista frontal para revisar la "F" (`--face-on`).
+  - `scene_900x600.png` es la escena con rejilla y gizmo (2d).
   Para regenerarlos tras un cambio legítimo del render:
   `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/texture_900x600.png --frames 1 --size 900x600`
   (con `--camera-fixed` / `--face-on` para los otros). Revisar el diff antes de commitearlo.
