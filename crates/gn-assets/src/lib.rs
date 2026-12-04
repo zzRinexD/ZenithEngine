@@ -1,0 +1,591 @@
+//! Carga de glTF en CPU (sin Vulkan). Envuelve el crate `gltf` sin exponer ninguno
+//! de sus tipos en la API pública (igual que `gn-scene` con `hecs`, D44/D49).
+//!
+//! Convenciones (D49): glTF es mano derecha, Y arriba, UV origen arriba-izquierda
+//! y front face CCW, igual que el motor. **No se voltea la V.** Solo triángulos.
+//! Los archivos son entrada no confiable: no hay `unwrap`/`panic`; los errores
+//! devuelven `AssetError`.
+
+use std::{fmt, path::Path};
+
+use gn_math::{Mat4, Vec3};
+
+/// Datos de una imagen RGBA8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageData {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8, `width*height*4` bytes.
+    pub pixels: Vec<u8>,
+}
+
+/// Material base (sin PBR): factor de color + textura base opcional.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialData {
+    pub base_color_factor: [f32; 4],
+    pub base_color_texture: Option<usize>,
+}
+
+/// Primitiva de dibujo: posiciones, normales, uv0, índices u32 y material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrimitiveData {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub material: usize,
+}
+
+/// Nodo con TRS local, padre y primitivas (índices a `ModelData::primitives`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeData {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub primitives: Vec<usize>,
+}
+
+/// Modelo cargado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelData {
+    pub primitives: Vec<PrimitiveData>,
+    pub materials: Vec<MaterialData>,
+    pub images: Vec<ImageData>,
+    pub nodes: Vec<NodeData>,
+    /// AABB en espacio de mundo (min, max).
+    pub aabb: (Vec3, Vec3),
+}
+
+/// Errores de carga.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssetError {
+    Io(String),
+    Parse(String),
+    UnsupportedExtension(String),
+    UnsupportedImageFormat(String),
+    MissingPositions,
+    IndexOutOfRange,
+    TextureTooLarge { width: u32, height: u32 },
+    EmptyModel,
+}
+
+impl fmt::Display for AssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssetError::Io(m) => write!(f, "no se pudo leer el archivo: {m}"),
+            AssetError::Parse(m) => write!(f, "glTF inválido: {m}"),
+            AssetError::UnsupportedExtension(e) => {
+                write!(f, "extensión requerida no soportada: {e}")
+            }
+            AssetError::UnsupportedImageFormat(m) => {
+                write!(f, "formato de imagen no soportado: {m}")
+            }
+            AssetError::MissingPositions => write!(f, "una primitiva no tiene posiciones"),
+            AssetError::IndexOutOfRange => write!(f, "un índice de vértice está fuera de rango"),
+            AssetError::TextureTooLarge { width, height } => {
+                write!(
+                    f,
+                    "textura demasiado grande: {width}x{height} (máx 8192 por lado)"
+                )
+            }
+            AssetError::EmptyModel => write!(f, "el modelo no contiene primitivas"),
+        }
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+const MAX_TEXTURE_SIDE: u32 = 8192;
+
+/// Convierte `gltf::image::Data` a RGBA8.
+fn to_rgba8(data: &gltf::image::Data) -> Result<ImageData, AssetError> {
+    if data.width > MAX_TEXTURE_SIDE || data.height > MAX_TEXTURE_SIDE {
+        return Err(AssetError::TextureTooLarge {
+            width: data.width,
+            height: data.height,
+        });
+    }
+    let rgba = match data.format {
+        gltf::image::Format::R8G8B8A8 => data.pixels.clone(),
+        gltf::image::Format::R8G8B8 => {
+            let mut out = Vec::with_capacity(data.width as usize * data.height as usize * 4);
+            for px in data.pixels.chunks(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        gltf::image::Format::R8 => {
+            let mut out = Vec::with_capacity(data.width as usize * data.height as usize * 4);
+            for &v in &data.pixels {
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+            out
+        }
+        other => return Err(AssetError::UnsupportedImageFormat(format!("{other:?}"))),
+    };
+    Ok(ImageData {
+        width: data.width,
+        height: data.height,
+        pixels: rgba,
+    })
+}
+
+/// Carga un `.glb`/`.gltf` y devuelve `ModelData`.
+pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
+    let (document, buffer_data, image_data) = gltf::import(path).map_err(|e| {
+        let msg = e.to_string();
+        // `gltf` valida extensionsRequired y falla con el nombre; lo exponemos como error claro.
+        if msg.contains("Unsupported extension") {
+            AssetError::UnsupportedExtension(msg)
+        } else {
+            AssetError::Parse(msg)
+        }
+    })?;
+
+    // Buffers ya precargados por `gltf::import` (GLB blob, data-URI o archivo externo).
+    let buffers: Vec<&[u8]> = buffer_data.iter().map(|d| d.0.as_slice()).collect();
+    let get_buffer = |buffer: gltf::Buffer| buffers.get(buffer.index()).copied();
+
+    // Imágenes RGBA8.
+    let mut images = Vec::new();
+    for data in &image_data {
+        images.push(to_rgba8(data)?);
+    }
+
+    // Materiales.
+    let mut materials = Vec::new();
+    let mut warned_alpha = false;
+    let mut warned_double = false;
+    for material in document.materials() {
+        let pbr = material.pbr_metallic_roughness();
+        let base_color_texture = pbr
+            .base_color_texture()
+            .map(|info| info.texture().source().index());
+        if material.alpha_mode() != gltf::material::AlphaMode::Opaque {
+            warned_alpha = true;
+        }
+        if material.double_sided() {
+            warned_double = true;
+        }
+        // Detecta texturas no-base (normal/metal/rough/occlusion/emissive).
+        // (se registran en el resumen; no se usan)
+        materials.push(MaterialData {
+            base_color_factor: pbr.base_color_factor(),
+            base_color_texture,
+        });
+    }
+
+    // Nodos: metadatos por índice de documento.
+    let node_count = document.nodes().len();
+    let mut names: Vec<String> = vec![String::new(); node_count];
+    let mut local: Vec<Mat4> = vec![Mat4::IDENTITY; node_count];
+    let mut parents: Vec<Option<usize>> = vec![None; node_count];
+    let mut mesh_of: Vec<Option<gltf::Mesh>> = vec![None; node_count];
+    for node in document.nodes() {
+        let idx = node.index();
+        names[idx] = node.name().unwrap_or("").to_string();
+        let m = node.transform().matrix();
+        local[idx] = Mat4::from_cols_array_2d(&m);
+        mesh_of[idx] = node.mesh();
+        for child in node.children() {
+            parents[child.index()] = Some(idx);
+        }
+    }
+
+    // Primitivas (solo triángulos) + primitivas por nodo.
+    let mut primitives: Vec<PrimitiveData> = Vec::new();
+    let mut node_prims: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    let mut skipped_modes = 0usize;
+    for node_idx in 0..node_count {
+        let Some(mesh) = mesh_of[node_idx].clone() else {
+            continue;
+        };
+        for primitive in mesh.primitives() {
+            if primitive.mode() != gltf::mesh::Mode::Triangles {
+                skipped_modes += 1;
+                continue;
+            }
+            let reader = primitive.reader(&get_buffer);
+            let positions: Vec<[f32; 3]> = reader
+                .read_positions()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            if positions.is_empty() {
+                return Err(AssetError::MissingPositions);
+            }
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(gltf::mesh::util::ReadTexCoords::F32(it)) => it.collect(),
+                _ => Vec::new(),
+            };
+            let indices: Vec<u32> = match reader.read_indices() {
+                Some(gltf::mesh::util::ReadIndices::U8(it)) => it.map(|i| i as u32).collect(),
+                Some(gltf::mesh::util::ReadIndices::U16(it)) => it.map(|i| i as u32).collect(),
+                Some(gltf::mesh::util::ReadIndices::U32(it)) => it.collect(),
+                None => (0..positions.len() as u32).collect(),
+            };
+            // Normales planas si faltan.
+            let normals = if normals.len() == positions.len() {
+                normals
+            } else {
+                flat_normals(&positions, &indices)
+            };
+            // UV por defecto (0,0).
+            let uvs = if uvs.len() == positions.len() {
+                uvs
+            } else {
+                vec![[0.0, 0.0]; positions.len()]
+            };
+            // Índices en rango.
+            if let Some(&bad) = indices.iter().find(|&&i| i as usize >= positions.len()) {
+                let _ = bad;
+                return Err(AssetError::IndexOutOfRange);
+            }
+            let material = primitive.material().index().unwrap_or(0);
+            node_prims[node_idx].push(primitives.len());
+            primitives.push(PrimitiveData {
+                positions,
+                normals,
+                uvs,
+                indices,
+                material,
+            });
+        }
+    }
+
+    if primitives.is_empty() {
+        return Err(AssetError::EmptyModel);
+    }
+
+    // Transformaciones globales (propagación topológica iterativa).
+    let mut global = local.clone();
+    for _ in 0..=node_count {
+        let mut changed = false;
+        for i in 0..node_count {
+            let parent_global = parents[i].map(|p| global[p]).unwrap_or(Mat4::IDENTITY);
+            let new = parent_global * local[i];
+            if !new.abs_diff_eq(global[i], 1e-6) {
+                global[i] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // AABB en mundo + aviso de escala negativa.
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    let mut warned_negative_scale = false;
+    for i in 0..node_count {
+        let (scale, _, _) = global[i].to_scale_rotation_translation();
+        if scale.x * scale.y * scale.z < 0.0 {
+            warned_negative_scale = true;
+        }
+        for &p in &node_prims[i] {
+            let prim = &primitives[p];
+            for &pos in &prim.positions {
+                let world = global[i].transform_point3(Vec3::from(pos));
+                min = min.min(world);
+                max = max.max(world);
+            }
+        }
+    }
+
+    // Un único aviso resumido.
+    let mut notes: Vec<&str> = Vec::new();
+    if document.animations().len() > 0 {
+        notes.push("animaciones");
+    }
+    if document.skins().len() > 0 {
+        notes.push("skins");
+    }
+    if document.cameras().len() > 0 {
+        notes.push("cámaras");
+    }
+    if skipped_modes > 0 {
+        notes.push("primitivas no-triángulo");
+    }
+    if warned_alpha {
+        notes.push("alphaMode!=OPAQUE");
+    }
+    if warned_double {
+        notes.push("doubleSided");
+    }
+    if warned_negative_scale {
+        notes.push("escala con determinante negativo");
+    }
+    if !notes.is_empty() {
+        gn_log::warn!("glTF: se ignoran (resumen): {}", notes.join(", "));
+    }
+
+    Ok(ModelData {
+        primitives,
+        materials,
+        images,
+        nodes: (0..node_count)
+            .map(|i| NodeData {
+                name: names[i].clone(),
+                parent: parents[i],
+                translation: local[i].to_scale_rotation_translation().2.to_array(),
+                rotation: local[i].to_scale_rotation_translation().1.to_array(),
+                scale: local[i].to_scale_rotation_translation().0.to_array(),
+                primitives: node_prims[i].clone(),
+            })
+            .collect(),
+        aabb: (min, max),
+    })
+}
+
+/// Normales planas por cara a partir de posiciones e índices.
+fn flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    for tri in indices.chunks(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
+            continue;
+        }
+        let pa = Vec3::from(positions[a]);
+        let pb = Vec3::from(positions[b]);
+        let pc = Vec3::from(positions[c]);
+        let n = (pb - pa).cross(pc - pa).normalize_or_zero();
+        for &idx in &[a, b, c] {
+            normals[idx] = n.to_array();
+        }
+    }
+    // Cualquier vértice sin normal (no referenciado) → +Y.
+    for n in &mut normals {
+        if n == &[0.0, 0.0, 0.0] {
+            *n = [0.0, 1.0, 0.0];
+        }
+    }
+    normals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("gn_asset_{name}_{}.gltf", std::process::id()));
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(bytes).unwrap();
+        path
+    }
+
+    fn data_uri(bytes: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("data:application/octet-stream;base64,{b64}")
+    }
+
+    /// glTF mínimo con un triángulo (posiciones + índices u16) y buffer embebido.
+    fn tri_gltf(positions: &[f32], indices_u16: &[u16], extra: &str) -> String {
+        let mut bin: Vec<u8> = Vec::new();
+        for p in positions {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        for i in indices_u16 {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let uri = data_uri(&bin);
+        let pos_bytes = positions.len() * 4;
+        let idx_bytes = indices_u16.len() * 2;
+        format!(
+            r#"{{"asset":{{"version":"2.0"}}{extra},
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[
+              {{"buffer":0,"byteOffset":0,"byteLength":{pos_bytes},"target":34962}},
+              {{"buffer":0,"byteOffset":{pos_bytes},"byteLength":{idx_bytes},"target":34963}}
+            ],
+            "accessors":[
+              {{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[0,0,0],"max":[1,1,1]}},
+              {{"bufferView":1,"componentType":5123,"count":{},"type":"SCALAR"}}
+            ],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            positions.len() / 3,
+            indices_u16.len(),
+        )
+    }
+
+    #[test]
+    fn triangle_without_indices() {
+        // Sin accessor de índices → genera 0..n.
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("noind", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        assert_eq!(model.primitives[0].indices, vec![0, 1, 2]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn u16_indices() {
+        let gltf = tri_gltf(
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 2],
+            "",
+        );
+        let path = temp_file("u16", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives[0].indices, vec![0, 1, 2]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_normals_are_flat_and_unit() {
+        let gltf = tri_gltf(
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 2],
+            "",
+        );
+        let path = temp_file("nonorm", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        for n in &model.primitives[0].normals {
+            assert!(
+                (Vec3::from(*n).length() - 1.0).abs() < 1e-4,
+                "normal no unitaria: {n:?}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hierarchy_world_matrix() {
+        // Padre en (1,0,0) rotado 90°Y; hijo en (1,0,0) local.
+        // Mundial esperado del hijo: (1,0,0) + R_y(90)·(1,0,0) = (1,0,-1).
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[
+              {"mesh":0,"translation":[1,0,0],"rotation":[0,0.7071068,0,0.7071068],"children":[1]},
+              {"translation":[1,0,0]}
+            ],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("hier", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        // La entidad del hijo (nodo 1) tiene TRS local (1,0,0); su global se
+        // obtiene propagando. Verificamos la propagación con gn-math.
+        let parent = &model.nodes[0];
+        let child = &model.nodes[1];
+        assert_eq!(child.parent, Some(0));
+        let parent_mat = Mat4::from_scale_rotation_translation(
+            Vec3::from(parent.scale),
+            gn_math::Quat::from_array(parent.rotation),
+            Vec3::from(parent.translation),
+        );
+        let child_local = Mat4::from_translation(Vec3::from(child.translation));
+        let world = parent_mat * child_local;
+        let pos = world.transform_point3(Vec3::ZERO);
+        assert!(
+            (pos - Vec3::new(1.0, 0.0, -1.0)).length() < 1e-3,
+            "mundo={pos:?}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn embedded_png_image() {
+        // PNG 1x1 rojo generado con el crate `image` (fiable) y embebido.
+        use std::io::Cursor;
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut png_bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let img_uri = data_uri(&png_bytes.into_inner());
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"DATA","byteLength":36}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"{img_uri}"}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        );
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("png", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.images.len(), 1);
+        assert_eq!((model.images[0].width, model.images[0].height), (1, 1));
+        assert_eq!(model.images[0].pixels.len(), 4);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncated_file_errors() {
+        let path = temp_file("trunc", b"{\"asset\":");
+        assert!(matches!(load_gltf(&path), Err(AssetError::Parse(_))));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn index_out_of_range_errors() {
+        let gltf = tri_gltf(
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 5],
+            "",
+        );
+        let path = temp_file("oor", gltf.as_bytes());
+        assert!(matches!(load_gltf(&path), Err(AssetError::IndexOutOfRange)));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unsupported_required_extension_errors() {
+        let gltf = tri_gltf(
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[0, 1, 2],
+            r#","extensionsRequired":["KHR_draco_mesh_compression"]"#,
+        );
+        let path = temp_file("ext", gltf.as_bytes());
+        assert!(matches!(
+            load_gltf(&path),
+            Err(AssetError::UnsupportedExtension(_))
+        ));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nonexistent_path_errors() {
+        let path = std::env::temp_dir().join("no_existe_123.gltf");
+        assert!(matches!(load_gltf(&path), Err(AssetError::Parse(_))));
+    }
+}

@@ -12,6 +12,7 @@ gn-platform.workspace = true
 gn-core.workspace = true
 gn-rhi.workspace = true
 gn-scene.workspace = true
+gn-assets.workspace = true
 png.workspace = true
 winit.workspace = true
 ash.workspace = true

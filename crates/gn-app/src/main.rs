@@ -16,7 +16,7 @@ use gn_core::{Camera, CameraInput, Time};
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
-use gn_rhi::{CapturedImage, Context, Renderer};
+use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, MeshHandle, Renderer};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
 use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
@@ -46,6 +46,7 @@ struct DemoApp {
     scene: Option<gn_scene::World>,
     scene_parent: Option<gn_scene::Entity>,
     scene_mode: bool,
+    pending_model: Option<std::path::PathBuf>,
     time: Time,
     rendered_frames: u32,
     captured: bool,
@@ -91,6 +92,75 @@ impl App for DemoApp {
         self.renderer = Some(renderer);
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
+
+        // Carga de modelo (--model): parseo + subida a GPU + escena.
+        if let Some(path) = self.pending_model.take() {
+            let t0 = std::time::Instant::now();
+            let model = match gn_assets::load_gltf(&path) {
+                Ok(model) => model,
+                Err(err) => {
+                    error!("no se pudo cargar el modelo {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let t_parse = t0.elapsed();
+            let mut prim_handles = Vec::with_capacity(model.primitives.len());
+            let renderer = self.renderer.as_mut().expect("renderer");
+            for prim in &model.primitives {
+                let mesh = match renderer.upload_mesh(
+                    &prim.positions,
+                    &prim.normals,
+                    &prim.uvs,
+                    &prim.indices,
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        error!("no se pudo subir la malla: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                let material = &model.materials[prim.material];
+                let image = material.base_color_texture.map(|i| {
+                    let img = &model.images[i];
+                    (img.pixels.as_slice(), img.width, img.height)
+                });
+                let mat = match renderer.upload_material(material.base_color_factor, image) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        error!("no se pudo subir el material: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                prim_handles.push((mesh, mat));
+            }
+            let t_gpu = t0.elapsed() - t_parse;
+            let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
+            let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
+            info!(
+                "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms subida_GPU={:.1}ms",
+                path.display(),
+                model.primitives.len(),
+                verts,
+                tris,
+                model.materials.len(),
+                model.images.len(),
+                t_parse.as_secs_f32() * 1000.0,
+                t_gpu.as_secs_f32() * 1000.0,
+            );
+            let mut world = gn_scene::World::new();
+            spawn_model(&mut world, &model, &prim_handles);
+            self.scene = Some(world);
+            self.scene_mode = true;
+            // Encuadre automático y near proporcional al radio.
+            let aspect = size.width as f32 / size.height as f32;
+            let (position, yaw, pitch, near) = frame_model(model.aabb, 1.2, aspect);
+            self.camera.position = position;
+            self.camera.yaw = yaw;
+            self.camera.pitch = pitch;
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_near(near);
+            }
+        }
     }
 
     fn on_event(&mut self, event: &WindowEvent, _window: &Window) {
@@ -165,10 +235,10 @@ impl App for DemoApp {
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
-        let models = self.models();
+        let draw_items = self.draw_items();
         let mut captured_image = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            match renderer.render(width, height, capture_now, &self.camera, &models) {
+            match renderer.render(width, height, capture_now, &self.camera, &draw_items) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
             }
@@ -261,12 +331,25 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
-    /// Lista de matrices de modelo a dibujar. En modo escena, las matrices
-    /// globales de las entidades con `MeshRenderer`; si no, la demo de siempre
-    /// (un cubo, o dos cubos / orden invertido para los tests de depth).
-    fn models(&self) -> Vec<Mat4> {
+    /// Lista de ítems de dibujo. En modo escena, las instancias (global, malla,
+    /// material) de `gn-scene`; si no, la demo de siempre (uno/dos cubos).
+    fn draw_items(&self) -> Vec<DrawItem> {
         if let Some(scene) = self.scene.as_ref() {
-            return scene.models();
+            return scene
+                .instances()
+                .into_iter()
+                .map(|(model, mesh, material)| DrawItem {
+                    mesh: MeshHandle {
+                        index: mesh,
+                        generation: 0,
+                    },
+                    material: MaterialHandle {
+                        index: material,
+                        generation: 0,
+                    },
+                    model,
+                })
+                .collect();
         }
         let mut models = Vec::new();
         if self.two_cubes {
@@ -279,6 +362,19 @@ impl DemoApp {
             models.reverse();
         }
         models
+            .into_iter()
+            .map(|model| DrawItem {
+                mesh: MeshHandle {
+                    index: 0,
+                    generation: 0,
+                },
+                material: MaterialHandle {
+                    index: 0,
+                    generation: 0,
+                },
+                model,
+            })
+            .collect()
     }
 
     /// Escribe el PNG y verifica centro (cubo) y esquina (fondo).
@@ -434,6 +530,71 @@ fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
     (world, parent)
 }
 
+/// Auto-encuadre puro: coloca la cámara mirando al centro del AABB a una
+/// distancia calculada desde el radio y el FOV. Devuelve (posición, yaw, pitch, near).
+pub fn frame_model(aabb: (Vec3, Vec3), fov_y: f32, aspect: f32) -> (Vec3, f32, f32, f32) {
+    let center = (aabb.0 + aabb.1) * 0.5;
+    let radius = (aabb.1 - aabb.0).length() * 0.5;
+    let radius = radius.max(1e-3);
+    // Distancia para que la esfera del modelo quepa en el frustum vertical/horizontal.
+    let vfit = radius / (0.5 * fov_y).sin();
+    let hfov = 2.0 * (0.5 * fov_y).tan().max(1e-4) * aspect;
+    let hfit = radius / (0.5 * hfov).sin();
+    let distance = vfit.max(hfit);
+    let position = center + Vec3::new(0.0, 0.0, distance);
+    let near = (radius * 0.01).max(1e-4);
+    (position, 0.0, 0.0, near)
+}
+
+/// Crea una entidad por nodo (Transform local + jerarquía) y una entidad hija
+/// con MeshRenderer por primitiva. `prim_handles[i]` = (mesh, material) de la
+/// primitiva `i` del modelo.
+pub fn spawn_model(
+    world: &mut gn_scene::World,
+    model: &gn_assets::ModelData,
+    prim_handles: &[(MeshHandle, MaterialHandle)],
+) {
+    use gn_scene::{MeshRenderer, Transform};
+    let mut node_entities = Vec::with_capacity(model.nodes.len());
+    for node in &model.nodes {
+        let e = world.spawn();
+        world
+            .insert(
+                e,
+                Transform {
+                    translation: Vec3::from(node.translation),
+                    rotation: gn_math::Quat::from_array(node.rotation),
+                    scale: Vec3::from(node.scale),
+                },
+            )
+            .ok();
+        world.insert(e, gn_scene::Name(node.name.clone())).ok();
+        node_entities.push(e);
+    }
+    for (i, node) in model.nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            world
+                .set_parent(node_entities[i], node_entities[parent])
+                .ok();
+        }
+        for &p in &node.primitives {
+            let (mesh, material) = prim_handles[p];
+            let child = world.spawn();
+            world
+                .insert(
+                    child,
+                    MeshRenderer {
+                        mesh: mesh.index as usize,
+                        material: material.index as usize,
+                    },
+                )
+                .ok();
+            world.set_parent(child, node_entities[i]).ok();
+        }
+    }
+    world.propagate();
+}
+
 fn main() {
     let args = cli::parse();
     gn_log::init();
@@ -516,6 +677,7 @@ fn main() {
         scene,
         scene_parent,
         scene_mode,
+        pending_model: args.model.clone(),
         time: Time::new(),
         rendered_frames: 0,
         captured: false,
@@ -540,4 +702,46 @@ fn main() {
         std::process::exit(1);
     }
     info!("ejecución terminada correctamente");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gn_math::Vec4;
+
+    #[test]
+    fn frame_model_fits_aabb_in_frustum() {
+        // Caja de 2×2×2 centrada en el origen; la cámara debe encuadrarla.
+        let aabb = (Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0));
+        let fov = 1.2_f32;
+        let aspect = 1.5_f32;
+        let (position, yaw, pitch, near) = frame_model(aabb, fov, aspect);
+        assert!(near > 0.0 && near < 1.0, "near={near}");
+        let view = gn_math::camera::rh::view::look_at_mat4(
+            position,
+            position + Camera::new(position, yaw, pitch).forward(),
+            Vec3::Y,
+        );
+        let proj = gn_core::reverse_z_perspective(fov, aspect, near);
+        let vp = proj * view;
+        for x in [-1.0f32, 1.0] {
+            for y in [-1.0f32, 1.0] {
+                for z in [-1.0f32, 1.0] {
+                    let clip = vp * Vec4::new(x, y, z, 1.0);
+                    let ndc = clip.truncate() / clip.w;
+                    assert!(
+                        ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0,
+                        "vértice ({x},{y},{z}) fuera: {ndc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_model_empty_aabb_is_safe() {
+        let (position, _, _, near) = frame_model((Vec3::ZERO, Vec3::ZERO), 1.2, 1.5);
+        assert!(near.is_finite() && near > 0.0);
+        assert!(position.is_finite());
+    }
 }

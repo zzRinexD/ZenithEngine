@@ -88,6 +88,14 @@ fn golden(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Escribe y fuerza `sync_all` (coherencia entre procesos: el hijo lee los archivos).
+fn write_synced(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut f = File::create(path).expect("crear archivo de test");
+    f.write_all(bytes).expect("escribir archivo de test");
+    f.sync_all().expect("sync_all de test");
+}
+
 #[test]
 fn scene_with_helpers_matches_golden() {
     let path = temp_png("scene");
@@ -474,6 +482,124 @@ fn hierarchy_scene_matches_golden() {
         "golden de jerarquía: diferencia {} (tol 3)",
         max_channel_diff(&decoded, &golden)
     );
+}
+
+#[test]
+fn gltf_quad_with_f_texture_is_upright() {
+    // Quad .gltf con la textura "F" procedural embebida (archivos externos).
+    // Demuestra que la V no está volteada (mejor coincidencia = rotación 0).
+    let dir = std::env::temp_dir().join(format!("gn_quad_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let positions = [
+        [-0.5f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ];
+    let normals = [[0.0f32, 0.0, 1.0]; 4];
+    let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for t in uvs {
+        for v in t {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    write_synced(&dir.join("buf.bin"), &bin);
+
+    let tex = gn_rhi::procedural_pixels(256);
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 256, 256);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&tex).unwrap();
+    }
+    write_synced(&dir.join("tex.png"), &png_bytes);
+
+    let gltf = r#"{"asset":{"version":"2.0"},
+      "buffers":[{"uri":"buf.bin","byteLength":140}],
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":48,"target":34962},
+        {"buffer":0,"byteOffset":48,"byteLength":48,"target":34962},
+        {"buffer":0,"byteOffset":96,"byteLength":32,"target":34962},
+        {"buffer":0,"byteOffset":128,"byteLength":12,"target":34963}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0],"max":[0.5,0.5,0]},
+        {"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},
+        {"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"},
+        {"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}
+      ],
+      "images":[{"uri":"tex.png"}],
+      "textures":[{"source":0}],
+      "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+      "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+    write_synced(&dir.join("model.gltf"), gltf.as_bytes());
+
+    let model_path = dir.join("model.gltf").to_string_lossy().to_string();
+    let shot = temp_png("gltf_quad");
+    run_capture(&shot, 1, Some((900, 600)), &["--model", &model_path]);
+    let decoded = decode(&shot);
+
+    // La "F" roja está en la esquina SUPERIOR-IZQUIERDA de la textura. Si la V
+    // estuviera volteada, saldría abajo. Buscamos el centroide rojo del quad.
+    let (mut x0, mut x1, mut y0, mut y1) = (decoded.width, 0, decoded.height, 0);
+    for y in 0..decoded.height {
+        for x in 0..decoded.width {
+            if pixel(&decoded, x, y) != [167, 200, 247] {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    let (mut rs, mut rn, mut rsy) = (0u64, 0u64, 0u64);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if is_red(pixel(&decoded, x, y)) {
+                rs += x as u64;
+                rsy += y as u64;
+                rn += 1;
+            }
+        }
+    }
+    assert!(
+        rn > 20,
+        "debe haber píxeles rojos de la F (encontrados {rn})"
+    );
+    let cx = (x0 + x1) / 2;
+    let cy = (y0 + y1) / 2;
+    let red_x = (rs / rn) as u32;
+    let red_y = (rsy / rn) as u32;
+    assert!(
+        red_x < cx,
+        "la F debe estar a la IZQUIERDA (centroide x={red_x} vs centro {cx})"
+    );
+    assert!(
+        red_y < cy,
+        "la F debe estar ARRIBA, no volteada (centroide y={red_y} vs centro {cy})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Diferencia máxima del cubo (recorte superior-derecho, evitando el gizmo)

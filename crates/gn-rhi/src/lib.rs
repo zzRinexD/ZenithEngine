@@ -24,7 +24,7 @@ pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices};
-pub use renderer::{CapturedImage, Renderer};
+pub use renderer::{CapturedImage, DrawItem, MaterialHandle, MeshHandle, Renderer};
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_level_count, procedural_pixels,
     supports_linear_blit,

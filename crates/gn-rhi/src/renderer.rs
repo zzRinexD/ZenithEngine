@@ -44,6 +44,42 @@ pub struct CapturedImage {
     pub center: [u8; 4],
 }
 
+/// Handle de malla (índice + generación). El gestor definitivo llega en 3c.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshHandle {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// Handle de material (índice + generación).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MaterialHandle {
+    pub index: u32,
+    pub generation: u32,
+}
+
+/// Ítem de dibujo: malla + material + matriz de modelo.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawItem {
+    pub mesh: MeshHandle,
+    pub material: MaterialHandle,
+    pub model: Mat4,
+}
+
+struct MeshRecord {
+    vertex: GpuBuffer,
+    index: GpuBuffer,
+    index_count: u32,
+    generation: u32,
+}
+
+struct MaterialRecord {
+    set: vk::DescriptorSet,
+    color: [f32; 4],
+    texture: Option<Texture>,
+    generation: u32,
+}
+
 /// Renderer del cubo con depth reverse-Z.
 pub struct Renderer {
     ctx: Arc<Context>,
@@ -59,16 +95,15 @@ pub struct Renderer {
     line_pipeline: LinePipeline,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
-    material_set: vk::DescriptorSet,
     uniform_buffers: Vec<GpuBuffer>,
-    texture: Option<Texture>,
+    meshes: Vec<MeshRecord>,
+    materials: Vec<MaterialRecord>,
     sampler: vk::Sampler,
+    white_texture: Option<Texture>,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
     grid_vertex_buffer: Option<GpuBuffer>,
     grid_index_buffer: Option<GpuBuffer>,
-    vertex_buffer: Option<GpuBuffer>,
-    index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
@@ -79,6 +114,7 @@ pub struct Renderer {
     no_helpers: bool,
     no_grid: bool,
     no_vsync: bool,
+    near: f32,
 }
 
 impl Renderer {
@@ -137,7 +173,8 @@ impl Renderer {
             LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
-        let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
+        let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
+        let index_buffer = upload_u32_indices(&ctx, &mut allocator, &cube_indices_u32)?;
         let grid_vertices_data = grid_vertices();
         let grid_vertex_buffer = upload_grid_vertices(&ctx, &mut allocator, &grid_vertices_data)?;
         let grid_index_buffer = upload_grid_indices(&ctx, &mut allocator, &grid_indices())?;
@@ -145,20 +182,21 @@ impl Renderer {
         let line_vertex_count = line_vertices.len();
         let line_vertex_buffer = upload_line_vertices(&ctx, &mut allocator, &line_vertices)?;
 
-        // Descriptor pool + sets + UBO por frame en vuelo + material.
+        // Descriptor pool + sets + UBO por frame en vuelo + materiales.
+        const MAX_MATERIALS: u32 = 256;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(MAX_MATERIALS),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
-                .descriptor_count(1),
+                .descriptor_count(MAX_MATERIALS),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets((FRAMES_IN_FLIGHT + 1) as u32)
+            .max_sets((FRAMES_IN_FLIGHT as u32) + MAX_MATERIALS)
             .pool_sizes(&pool_sizes);
         // SAFETY: estructura válida; el pool se destruye antes que el device.
         let descriptor_pool = unsafe { ctx.device.create_descriptor_pool(&pool_info, None)? };
@@ -270,16 +308,25 @@ impl Renderer {
             line_pipeline,
             descriptor_pool,
             descriptor_sets,
-            material_set,
             uniform_buffers,
-            texture: Some(texture),
+            meshes: vec![MeshRecord {
+                vertex: vertex_buffer,
+                index: index_buffer,
+                index_count: cube_indices().len() as u32,
+                generation: 0,
+            }],
+            materials: vec![MaterialRecord {
+                set: material_set,
+                color: [1.0, 1.0, 1.0, 1.0],
+                texture: Some(texture),
+                generation: 0,
+            }],
             sampler,
+            white_texture: None,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
             grid_vertex_buffer: Some(grid_vertex_buffer),
             grid_index_buffer: Some(grid_index_buffer),
-            vertex_buffer: Some(vertex_buffer),
-            index_buffer: Some(index_buffer),
             depths,
             fences,
             acquire_semaphores,
@@ -290,11 +337,123 @@ impl Renderer {
             no_helpers,
             no_grid,
             no_vsync,
+            near: NEAR,
         })
     }
 
     pub fn format(&self) -> vk::Format {
         self.format
+    }
+
+    /// Ajusta el plano near (p. ej. proporcional al radio del modelo).
+    pub fn set_near(&mut self, near: f32) {
+        self.near = near.max(1e-4);
+    }
+
+    /// Sube una malla (pos+normal+uv, índices u32) y devuelve su handle.
+    pub fn upload_mesh(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+    ) -> Result<MeshHandle> {
+        let mut bytes = Vec::with_capacity(positions.len() * 32);
+        for i in 0..positions.len() {
+            for v in positions[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in normals[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in uvs[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let vertex = upload_mesh_vertices(&self.ctx, &mut self.allocator, &bytes)?;
+        let index = upload_u32_indices(&self.ctx, &mut self.allocator, indices)?;
+        let index = MeshRecord {
+            vertex,
+            index,
+            index_count: indices.len() as u32,
+            generation: 0,
+        };
+        self.meshes.push(index);
+        Ok(MeshHandle {
+            index: (self.meshes.len() - 1) as u32,
+            generation: 0,
+        })
+    }
+
+    /// Sube un material (factor de color + textura base opcional RGBA8) y devuelve su handle.
+    /// Sin textura usa una textura blanca 1x1 compartida.
+    pub fn upload_material(
+        &mut self,
+        color: [f32; 4],
+        image: Option<(&[u8], u32, u32)>,
+    ) -> Result<MaterialHandle> {
+        let texture = if let Some((rgba, w, h)) = image {
+            Some(create_texture(
+                &self.ctx,
+                &mut self.allocator,
+                w,
+                h,
+                rgba,
+                vk::Format::R8G8B8A8_SRGB,
+            )?)
+        } else {
+            if self.white_texture.is_none() {
+                self.white_texture = Some(create_texture(
+                    &self.ctx,
+                    &mut self.allocator,
+                    1,
+                    1,
+                    &[255, 255, 255, 255],
+                    vk::Format::R8G8B8A8_SRGB,
+                )?);
+            }
+            None
+        };
+        let view = texture
+            .as_ref()
+            .map(|t| t.view)
+            .unwrap_or_else(|| self.white_texture.as_ref().expect("white texture").view);
+        let set_layouts = [self.pipeline.material_layout];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&set_layouts);
+        // SAFETY: pool y layout vivos; hay capacidad para MAX_MATERIALS sets.
+        let set = unsafe { self.ctx.device.allocate_descriptor_sets(&allocate)?[0] };
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(self.sampler);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
+        // SAFETY: set, imagen y sampler vivos; actualización síncrona.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        self.materials.push(MaterialRecord {
+            set,
+            color,
+            texture,
+            generation: 0,
+        });
+        Ok(MaterialHandle {
+            index: (self.materials.len() - 1) as u32,
+            generation: 0,
+        })
     }
 
     pub fn extent(&self) -> vk::Extent2D {
@@ -385,7 +544,7 @@ impl Renderer {
         height: u32,
         capture: bool,
         camera: &Camera,
-        models: &[Mat4],
+        draw_items: &[DrawItem],
     ) -> Result<Option<CapturedImage>> {
         if width == 0 || height == 0 {
             return Ok(None);
@@ -403,7 +562,7 @@ impl Renderer {
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
         // + front_face CCW. `--no-helpers` NO cambia la proyección; solo apaga
         // rejilla y gizmo.
-        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR);
+        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, self.near);
         let view_proj = proj * view_matrix;
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
@@ -466,7 +625,7 @@ impl Renderer {
                 readback.as_ref(),
                 row_pitch,
                 camera,
-                models,
+                draw_items,
             )?;
         }
 
@@ -531,7 +690,7 @@ impl Renderer {
         readback: Option<&GpuBuffer>,
         row_pitch: u32,
         camera: &Camera,
-        models: &[Mat4],
+        draw_items: &[DrawItem],
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -650,16 +809,15 @@ impl Renderer {
                 slice::from_ref(&self.descriptor_sets[frame]),
                 &[],
             );
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.layout,
-                1,
-                slice::from_ref(&self.material_set),
-                &[],
-            );
-            for model in models {
-                let push = PushConstants { model: *model };
+            for item in draw_items {
+                let mesh = &self.meshes[item.mesh.index as usize];
+                let material = &self.materials[item.material.index as usize];
+                debug_assert_eq!(item.mesh.generation, mesh.generation);
+                debug_assert_eq!(item.material.generation, material.generation);
+                let push = PushConstants {
+                    model: item.model,
+                    color: material.color,
+                };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
                     std::mem::size_of::<PushConstants>(),
@@ -667,30 +825,38 @@ impl Renderer {
                 device.cmd_push_constants(
                     command_buffer,
                     self.pipeline.layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytes,
+                );
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.layout,
+                    1,
+                    slice::from_ref(&material.set),
+                    &[],
                 );
                 device.cmd_bind_vertex_buffers(
                     command_buffer,
                     0,
-                    slice::from_ref(&self.vertex_buffer.as_ref().expect("vertex buffer").buffer),
+                    slice::from_ref(&mesh.vertex.buffer),
                     &[0],
                 );
                 device.cmd_bind_index_buffer(
                     command_buffer,
-                    self.index_buffer.as_ref().expect("index buffer").buffer,
+                    mesh.index.buffer,
                     0,
-                    vk::IndexType::UINT16,
+                    vk::IndexType::UINT32,
                 );
-                device.cmd_draw_indexed(command_buffer, cube_indices().len() as u32, 1, 0, 0, 0);
+                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
             }
 
             if !self.no_helpers {
                 if !self.no_grid {
-                    self.draw_grid(command_buffer, camera);
+                    self.draw_grid(command_buffer, camera, self.descriptor_sets[frame]);
                 }
-                self.draw_lines(command_buffer);
+                self.draw_lines(command_buffer, self.descriptor_sets[frame]);
             }
 
             device.cmd_end_rendering(command_buffer);
@@ -769,7 +935,12 @@ impl Renderer {
     }
 
     /// Dibuja la rejilla por shader (quad en Y=0, snap a 10).
-    fn draw_grid(&self, command_buffer: vk::CommandBuffer, camera: &Camera) {
+    fn draw_grid(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        camera: &Camera,
+        descriptor_set: vk::DescriptorSet,
+    ) {
         let device = &self.ctx.device;
         let snap = 10.0;
         let model = Mat4::from_translation(Vec3::new(
@@ -788,6 +959,14 @@ impl Renderer {
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.grid_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.grid_pipeline.layout,
+                0,
+                slice::from_ref(&descriptor_set),
+                &[],
             );
             device.cmd_push_constants(
                 command_buffer,
@@ -822,7 +1001,7 @@ impl Renderer {
     }
 
     /// Dibuja rejilla + gizmo con el pipeline de líneas.
-    fn draw_lines(&self, command_buffer: vk::CommandBuffer) {
+    fn draw_lines(&self, command_buffer: vk::CommandBuffer, descriptor_set: vk::DescriptorSet) {
         let device = &self.ctx.device;
         let model = Mat4::IDENTITY;
         let bytes: &[u8] = unsafe {
@@ -836,6 +1015,14 @@ impl Renderer {
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.line_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.line_pipeline.layout,
+                0,
+                slice::from_ref(&descriptor_set),
+                &[],
             );
             device.cmd_push_constants(
                 command_buffer,
@@ -905,11 +1092,17 @@ impl Drop for Renderer {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
-            // Orden: sampler → textura → depth → buffers → descriptor pool → pipeline → allocator → device.
+            // Orden: sampler → texturas → depth → buffers → descriptor pool → pipeline → allocator → device.
             device.destroy_sampler(self.sampler, None);
-            if let Some(texture) = self.texture.take() {
+            for material in self.materials.drain(..) {
+                if let Some(texture) = material.texture {
+                    destroy_texture(&self.ctx, &mut self.allocator, texture)
+                        .expect("no se pudo liberar la textura de material");
+                }
+            }
+            if let Some(texture) = self.white_texture.take() {
                 destroy_texture(&self.ctx, &mut self.allocator, texture)
-                    .expect("no se pudo liberar la textura");
+                    .expect("no se pudo liberar la textura blanca");
             }
             for depth in self.depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
@@ -933,14 +1126,12 @@ impl Drop for Renderer {
                     .expect("no se pudo liberar el line vertex buffer");
             }
             self.line_pipeline.destroy(device);
-            if let Some(buffer) = self.index_buffer.take() {
+            for mesh in self.meshes.drain(..) {
                 self.allocator
-                    .destroy_buffer(buffer)
+                    .destroy_buffer(mesh.index)
                     .expect("no se pudo liberar el index buffer");
-            }
-            if let Some(buffer) = self.vertex_buffer.take() {
                 self.allocator
-                    .destroy_buffer(buffer)
+                    .destroy_buffer(mesh.vertex)
                     .expect("no se pudo liberar el vertex buffer");
             }
             device.destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1024,13 +1215,23 @@ fn upload_grid_indices(
 }
 
 /// Sube índices u16: staging → buffer INDEX_BUFFER en GpuOnly.
-fn upload_indices(
+/// Sube índices u32 (formato del renderer).
+fn upload_u32_indices(
     ctx: &Context,
     allocator: &mut GpuAllocator,
-    indices: &[u16],
+    indices: &[u32],
 ) -> Result<GpuBuffer> {
     let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     upload(ctx, allocator, &bytes, vk::BufferUsageFlags::INDEX_BUFFER)
+}
+
+/// Sube vértices del renderer (pos+normal+uv, 32 B) desde bytes ya empaquetados.
+fn upload_mesh_vertices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    bytes: &[u8],
+) -> Result<GpuBuffer> {
+    upload(ctx, allocator, bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
 }
 
 /// Copia genérica staging → buffer GpuOnly con barrera.
