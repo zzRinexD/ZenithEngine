@@ -49,7 +49,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
   - [x] Bucle limitado con `ControlFlow::Wait` (D18).
 - [x] **0b-2** — Superficie, swapchain, 2 frames en vuelo, dynamic rendering y clear a cornflower blue.
 - [x] **0b-3** — Allocator `gpu-allocator`, captura PNG del último frame y verificación del píxel central.
-- [ ] **0c** — Triángulo: shaders WGSL, pipeline, vertex buffer.
+- [x] **0c** — Triángulo: shaders WGSL→SPIR-V (build.rs), pipeline con dynamic rendering, vertex buffer con staging y `vkCmdDraw`.
 
 ### Hitos posteriores
 - [ ] **1** — Cámara + UBO + cubo 3D.

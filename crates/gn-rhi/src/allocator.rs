@@ -48,10 +48,25 @@ impl GpuAllocator {
     }
 
     /// Crea un buffer de readback HOST_VISIBLE.
-    pub fn create_buffer(&mut self, size: u64) -> Result<GpuBuffer> {
+    pub fn create_readback_buffer(&mut self, size: u64) -> Result<GpuBuffer> {
+        self.create_buffer(
+            size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuToCpu,
+        )
+    }
+
+    /// Crea un buffer con el usage y la ubicación pedidos. No asumimos que
+    /// existe memoria unificada: el driver elige el memory type.
+    pub fn create_buffer(
+        &mut self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<GpuBuffer> {
         let info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
         // SAFETY: la estructura es válida, el dispositivo está activo y el
@@ -62,9 +77,9 @@ impl GpuAllocator {
         let allocation = self
             .allocator
             .allocate(&AllocationCreateDesc {
-                name: "capture-readback",
+                name: "gn-buffer",
                 requirements,
-                location: MemoryLocation::GpuToCpu,
+                location,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })
@@ -116,6 +131,33 @@ impl GpuAllocator {
             RhiError::MissingRequirement("el buffer de readback no está mapeado".into())
         })?;
         Ok(bytes.to_vec())
+    }
+
+    /// Escribe en un buffer mapeado (staging). Solo se usa si el memory type
+    /// es HOST_VISIBLE; si no es HOST_COHERENT se hace flush explícito.
+    pub fn write_bytes(&self, buffer: &mut GpuBuffer, bytes: &[u8]) -> Result<()> {
+        assert!(bytes.len() as u64 <= buffer.size);
+        let allocation = &mut buffer.allocation;
+        let mapped = allocation.mapped_slice_mut().ok_or_else(|| {
+            RhiError::MissingRequirement("el buffer de staging no es HOST_VISIBLE".into())
+        })?;
+        mapped[..bytes.len()].copy_from_slice(bytes);
+
+        if !allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            // SAFETY: rango mapeado y sin submits que lo lean todavía.
+            let range = vk::MappedMemoryRange::default()
+                .memory(unsafe { allocation.memory() })
+                .offset(allocation.offset())
+                .size(allocation.size());
+            unsafe {
+                self.device
+                    .flush_mapped_memory_ranges(slice::from_ref(&range))?
+            };
+        }
+        Ok(())
     }
 }
 
