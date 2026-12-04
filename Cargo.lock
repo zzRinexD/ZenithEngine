@@ -516,6 +516,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "ash-window",
+ "gn-log",
  "naga",
  "raw-window-handle",
 ]

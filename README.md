@@ -40,13 +40,14 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 
 ### Hito 0 — Cimientos
 - [x] **0a** — Workspace + logging + ventana.
-- [ ] **0b** — Vulkan: instancia, dispositivo, swapchain, limpiar a un color.
-  - [ ] Validation layers activas en debug; cualquier error de validación = fallo.
-  - [ ] Selección de GPU: **dedicada > integrada**.
-  - [ ] Detectar memoria unificada (tipos `DEVICE_LOCAL | HOST_VISIBLE`).
-  - [ ] Comprobar las features antes de usarlas; fallo claro si falta alguna.
-  - [ ] Registrar en el log: nombre de la GPU, tipo, versión del driver y versión de la API.
-  - [ ] Bucle limitado: `ControlFlow::Wait` o ritmo FIFO/vsync (D18).
+- [x] **0b-1** — Instancia Vulkan, validation layers, messenger, selección de GPU y log de hardware. Sin swapchain.
+  - [x] Validation layers activas en debug; cualquier error de validación = fallo.
+  - [x] Selección de GPU: **dedicada > integrada**.
+  - [x] Detectar memoria unificada (tipos `DEVICE_LOCAL | HOST_VISIBLE`).
+  - [x] Comprobar las features antes de usarlas; fallo claro si falta alguna.
+  - [x] Registrar en el log: nombre de la GPU, tipo, versión del driver y versión de la API.
+  - [x] Bucle limitado con `ControlFlow::Wait` (D18).
+- [ ] **0b-2** — Superficie, swapchain y limpiar a un color. Requisitos previos en D19.
 - [ ] **0c** — Triángulo: shaders WGSL, pipeline, vertex buffer.
 
 ### Hitos posteriores
