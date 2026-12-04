@@ -1,8 +1,9 @@
-// Triángulo de colores. Los colores de vértice se interpretan como LINEALES;
+// Cubo de colores. Los colores de vértice se interpretan como lineales;
 // el attachment es SRGB, así que Vulkan los codifica al escribir.
+// Reverse-Z: depth clear 0.0 y compare GREATER.
 
 struct VertexInput {
-    @location(0) position: vec2f,
+    @location(0) position: vec3f,
     @location(1) color: vec3f,
 }
 
@@ -11,10 +12,18 @@ struct VertexOutput {
     @location(0) color: vec3f,
 }
 
+// Push constants (128 bytes): model_view + proj.
+struct Push {
+    model_view: mat4x4f,
+    proj: mat4x4f,
+}
+
+var<immediate> push: Push;
+
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
-    output.position = vec4f(input.position, 0.0, 1.0);
+    output.position = push.proj * (push.model_view * vec4f(input.position, 1.0));
     output.color = input.color;
     return output;
 }

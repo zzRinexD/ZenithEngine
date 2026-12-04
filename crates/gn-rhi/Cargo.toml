@@ -10,6 +10,7 @@ naga.workspace = true
 
 [dependencies]
 gn-log.workspace = true
+gn-math.workspace = true
 gpu-allocator.workspace = true
 ash.workspace = true
 ash-window.workspace = true

@@ -29,6 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internal crates
 gn-log = { path = "crates/gn-log" }
+gn-core = { path = "crates/gn-core" }
 gn-math = { path = "crates/gn-math" }
 gn-platform = { path = "crates/gn-platform" }
 gn-rhi = { path = "crates/gn-rhi" }
