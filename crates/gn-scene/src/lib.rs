@@ -14,9 +14,13 @@ use std::{collections::HashMap, fmt};
 use gn_math::{Mat4, Quat, Vec3};
 use hecs::Entity as HecsEntity;
 
-/// Identificador de entidad propio (no expone `hecs`).
+/// Identificador de entidad propio (no expone `hecs`): índice + generación.
+/// Un handle viejo (generación distinta) es inválido tras reutilizar su índice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Entity(u32);
+pub struct Entity {
+    index: u32,
+    generation: u32,
+}
 
 /// Transformación local (traducción, rotación, escala).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +60,14 @@ pub struct Parent(pub Entity);
 pub struct Children(pub Vec<Entity>);
 
 /// Renderizador de malla: índices a la malla y al material.
+///
+/// NOTA (2f): el renderer actual **no** consume estos índices todavía. Solo
+/// existen una malla (el cubo) y un material (la textura procedural), y
+/// `World::models()` devuelve únicamente la `GlobalTransform` de cada entidad
+/// con `MeshRenderer`. Los índices son marcadores para la fase de assets
+/// (glTF/mallas/materiales reales); cuando exista un gestor de recursos, el
+/// renderer recibirá `(modelo, malla, material)` por objeto. Se documenta en
+/// D48 en lugar de pasarlos ahora para no inventar un registro de mallas vacío.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshRenderer {
     pub mesh: usize,
@@ -73,6 +85,8 @@ pub enum SceneError {
     Cycle,
     /// La entidad no existe.
     MissingEntity,
+    /// El handle pertenece a una generación anterior (índice reutilizado).
+    StaleEntity,
 }
 
 impl fmt::Display for SceneError {
@@ -85,6 +99,10 @@ impl fmt::Display for SceneError {
                 )
             }
             SceneError::MissingEntity => write!(f, "la entidad no existe en el mundo"),
+            SceneError::StaleEntity => write!(
+                f,
+                "el handle de entidad es de una generación anterior (su índice fue reutilizado)"
+            ),
         }
     }
 }
@@ -96,6 +114,10 @@ pub struct World {
     inner: hecs::World,
     to_hecs: HashMap<u32, HecsEntity>,
     to_id: HashMap<HecsEntity, u32>,
+    /// Generación actual por índice (se incrementa al liberar el índice).
+    generations: Vec<u32>,
+    /// Índices libres para reutilizar.
+    free: Vec<u32>,
     next: u32,
 }
 
@@ -111,30 +133,48 @@ impl World {
             inner: hecs::World::new(),
             to_hecs: HashMap::new(),
             to_id: HashMap::new(),
+            generations: Vec::new(),
+            free: Vec::new(),
             next: 0,
         }
     }
 
+    /// Traduce un `Entity` a `hecs::Entity`, validando la generación.
     fn he(&self, e: Entity) -> Result<HecsEntity, SceneError> {
+        let Some(&generation) = self.generations.get(e.index as usize) else {
+            return Err(SceneError::MissingEntity);
+        };
+        if generation != e.generation {
+            return Err(SceneError::StaleEntity);
+        }
         self.to_hecs
-            .get(&e.0)
+            .get(&e.index)
             .copied()
             .ok_or(SceneError::MissingEntity)
     }
 
     /// Crea una entidad vacía (con `Transform` y `GlobalTransform` por defecto).
     pub fn spawn(&mut self) -> Entity {
+        let index = if let Some(index) = self.free.pop() {
+            index
+        } else {
+            let index = self.next;
+            self.next += 1;
+            self.generations.push(0);
+            index
+        };
         let handle = self.inner.spawn((
             Transform::default(),
             GlobalTransform(Mat4::IDENTITY),
             Children(Vec::new()),
             Name(String::new()),
         ));
-        let id = self.next;
-        self.next += 1;
-        self.to_hecs.insert(id, handle);
-        self.to_id.insert(handle, id);
-        Entity(id)
+        self.to_hecs.insert(index, handle);
+        self.to_id.insert(handle, index);
+        Entity {
+            index,
+            generation: self.generations[index as usize],
+        }
     }
 
     /// Inserta o reemplaza un componente.
@@ -156,7 +196,7 @@ impl World {
     }
 
     fn parent_of(&self, e: Entity) -> Option<Entity> {
-        let handle = self.to_hecs.get(&e.0).copied()?;
+        let handle = self.to_hecs.get(&e.index).copied()?;
         self.inner.get::<&Parent>(handle).ok().map(|p| p.0)
     }
 
@@ -171,7 +211,7 @@ impl World {
     }
 
     fn global_of(&self, e: Entity) -> Option<Mat4> {
-        let handle = self.to_hecs.get(&e.0).copied()?;
+        let handle = self.to_hecs.get(&e.index).copied()?;
         self.inner.get::<&GlobalTransform>(handle).ok().map(|g| g.0)
     }
 
@@ -231,9 +271,14 @@ impl World {
     }
 
     fn remove_one(&mut self, e: Entity) {
-        if let Some(handle) = self.to_hecs.remove(&e.0) {
+        if let Some(handle) = self.to_hecs.remove(&e.index) {
             self.to_id.remove(&handle);
             let _ = self.inner.despawn(handle);
+            // Invalida el handle: incrementa la generación y libera el índice.
+            if let Some(generation) = self.generations.get_mut(e.index as usize) {
+                *generation += 1;
+            }
+            self.free.push(e.index);
         }
     }
 
@@ -323,6 +368,25 @@ mod tests {
         assert_eq!(world.len(), 1);
         world.despawn(e);
         assert!(world.is_empty());
+    }
+
+    #[test]
+    fn stale_handle_after_index_reuse_is_rejected() {
+        let mut world = World::new();
+        let old = world.spawn();
+        world.despawn(old);
+        // Se reutiliza el índice (mundo vacío → free tiene ese índice).
+        let new = world.spawn();
+        assert_eq!(old.index, new.index, "debe reutilizar el índice liberado");
+        assert_ne!(old.generation, new.generation, "la generación debe cambiar");
+        // Operaciones con el handle viejo → error claro, no afectan al nuevo.
+        let err = world
+            .insert(old, Name("viejo".into()))
+            .expect_err("el handle viejo debe fallar");
+        assert_eq!(err, SceneError::StaleEntity);
+        // El nuevo sigue vivo y operable.
+        world.insert(new, Name("nuevo".into())).unwrap();
+        assert_eq!(world.len(), 1);
     }
 
     #[test]

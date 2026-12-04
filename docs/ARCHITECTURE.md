@@ -95,3 +95,7 @@ Tests en `tests/capture.rs`.
   matrices de modelo por frame y la pasa a `Renderer::render(..., models)`. El
   renderer ya no tiene lista fija de objetos; dibuja una instancia por modelo con
   push constants. La cámara libre también queda fuera del ECS (D46).
+- **Convención única (D47):** proyección Y-up + viewport positivo + front_face
+  CCW. `--no-helpers` solo apaga rejilla/gizmo; `--no-grid` apaga solo la rejilla.
+- **Present mode (D49):** `--no-vsync` usa MAILBOX/IMMEDIATE (con fallback FIFO y
+  aviso). El render registra frame time medio y p99 en ventanas de 10 s.

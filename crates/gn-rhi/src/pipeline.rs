@@ -79,8 +79,10 @@ pub fn cube_vertices() -> [Vertex; 24] {
         [0.0, 1.0, 0.0],  // +Y
         [0.0, -1.0, 0.0], // -Y
     ];
-    // UV con origen arriba-izquierda (D37).
-    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    // UV con origen arriba-izquierda (D37): v=0 (fila superior de la textura) va
+    // al borde SUPERIOR del mundo ( esquinas 2/3 = +Y ). Esto evita el espejo
+    // vertical que producía la asignación anterior (v=0 abajo).
+    let uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
     let mut vertices = [Vertex {
         position: [0.0; 3],
@@ -138,7 +140,6 @@ impl CubePipeline {
         color_format: vk::Format,
         depth_format: vk::Format,
         flip_winding: bool,
-        y_down: bool,
     ) -> Result<Self> {
         let device = &ctx.device;
 
@@ -216,11 +217,9 @@ impl CubePipeline {
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes);
 
-        // TRIANGLE_LIST, back-face culling. Con proyección Y-up RH (helpers) las
-        // caras frontales aparecen CCW; con la proyección Y-down de regresión
-        // (--no-helpers) aparecen CW. `flip_winding` invierte para el test de culling.
-        let clockwise = y_down ^ flip_winding;
-        let front_face = if clockwise {
+        // TRIANGLE_LIST, back-face culling. Convención única Y-up (D47): las caras
+        // frontales aparecen COUNTER_CLOCKWISE. `flip_winding` invierte para el test.
+        let front_face = if flip_winding {
             vk::FrontFace::CLOCKWISE
         } else {
             vk::FrontFace::COUNTER_CLOCKWISE

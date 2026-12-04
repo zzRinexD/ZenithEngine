@@ -24,6 +24,10 @@ pub struct Args {
     pub face_on: Option<u32>,
     /// Desactiva rejilla y gizmo (goldens anteriores).
     pub no_helpers: bool,
+    /// Desactiva solo la rejilla (el gizmo sigue visible).
+    pub no_grid: bool,
+    /// Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO con aviso).
+    pub no_vsync: bool,
     /// Órbita automática (goldens antiguos).
     pub orbit: bool,
     /// Posición inicial de la cámara.
@@ -53,6 +57,8 @@ Opciones:
   --camera-fixed               Cámara fija y cubo girando (regresión 2a).
   --face-on [0..5]             Mira una cara de frente (0..5).
   --no-helpers                 Desactiva rejilla y gizmo.
+  --no-grid                    Desactiva solo la rejilla (gizmo visible).
+  --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
   --orbit                      Órbita automática de la cámara.
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
@@ -148,6 +154,8 @@ pub fn parse() -> Args {
                 );
             }
             "--no-helpers" => args.no_helpers = true,
+            "--no-grid" => args.no_grid = true,
+            "--no-vsync" => args.no_vsync = true,
             "--orbit" => args.orbit = true,
             "--scene" => {
                 let value = iter

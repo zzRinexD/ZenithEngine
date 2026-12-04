@@ -38,6 +38,8 @@ struct DemoApp {
     two_cubes: bool,
     reverse_order: bool,
     no_helpers: bool,
+    no_grid: bool,
+    no_vsync: bool,
     orbit: bool,
     fixed_camera: bool,
     camera: Camera,
@@ -52,6 +54,9 @@ struct DemoApp {
     fps_timer: f32,
     current_size: (u32, u32),
     minimized: bool,
+    frame_times: std::collections::VecDeque<f32>,
+    stats_timer: f32,
+    last_elapsed: f32,
 }
 
 impl App for DemoApp {
@@ -74,6 +79,8 @@ impl App for DemoApp {
             size.height,
             self.flip_winding,
             self.no_helpers,
+            self.no_grid,
+            self.no_vsync,
         ) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -178,6 +185,30 @@ impl App for DemoApp {
             let fps = self.rendered_frames as f32 / elapsed;
             let frame_ms = 1000.0 / fps.max(0.001);
             window.set_title(&format!("GameNgine — {:.1} FPS ({:.2} ms)", fps, frame_ms));
+        }
+
+        // Estadística de frame time (media y p99) en ventanas de 10 s (2f).
+        let elapsed = self.time.elapsed();
+        let dt = (elapsed - self.last_elapsed).max(0.0);
+        self.last_elapsed = elapsed;
+        if dt > 0.0 && !self.minimized {
+            self.frame_times.push_back(dt);
+            self.stats_timer += dt;
+        }
+        if self.stats_timer >= 10.0 && !self.frame_times.is_empty() {
+            let mut samples: Vec<f32> = self.frame_times.iter().copied().collect();
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+            let p99 = samples[((samples.len() - 1) as f32 * 0.99) as usize];
+            info!(
+                "FRAME mean={:.2} ms p99={:.2} ms ({} frames en {:.1}s)",
+                mean * 1000.0,
+                p99 * 1000.0,
+                samples.len(),
+                self.stats_timer
+            );
+            self.frame_times.clear();
+            self.stats_timer = 0.0;
         }
 
         if !self.exit_requested {
@@ -477,6 +508,8 @@ fn main() {
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
         no_helpers: args.no_helpers,
+        no_grid: args.no_grid,
+        no_vsync: args.no_vsync,
         orbit: args.orbit || (args.no_helpers && args.cam_pos.is_none() && args.face_on.is_none()),
         fixed_camera,
         camera,
@@ -491,6 +524,9 @@ fn main() {
         fps_timer: 0.0,
         current_size: (0, 0),
         minimized: false,
+        frame_times: std::collections::VecDeque::new(),
+        stats_timer: 0.0,
+        last_elapsed: 0.0,
     };
 
     if let Err(err) = gn_platform::run(desc, app) {
