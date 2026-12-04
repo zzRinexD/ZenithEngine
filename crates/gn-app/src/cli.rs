@@ -18,6 +18,8 @@ pub struct Args {
     pub two_cubes: bool,
     /// Invierte el orden de dibujo (test de depth).
     pub reverse_order: bool,
+    /// Cámara fija en (0,0,3) y cubo girando (regresión 2a).
+    pub camera_fixed: bool,
 }
 
 const HELP: &str = "\
@@ -34,6 +36,7 @@ Opciones:
   --flip-winding               Invierte el winding (test de culling).
   --two-cubes                  Dibuja dos cubos (test de depth).
   --reverse-order              Invierte el orden de dibujo (test de depth).
+  --camera-fixed               Cámara fija y cubo girando (regresión 2a).
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -104,6 +107,7 @@ pub fn parse() -> Args {
             "--flip-winding" => args.flip_winding = true,
             "--two-cubes" => args.two_cubes = true,
             "--reverse-order" => args.reverse_order = true,
+            "--camera-fixed" => args.camera_fixed = true,
             other => die(&format!("argumento desconocido: {other}")),
         }
     }

@@ -12,6 +12,7 @@ naga.workspace = true
 gn-log.workspace = true
 gn-math.workspace = true
 gpu-allocator.workspace = true
+bytemuck.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true

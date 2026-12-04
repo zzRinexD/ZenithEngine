@@ -3,7 +3,7 @@
 use std::slice;
 
 use ash::vk;
-use gn_math::{Mat4, Vec3};
+use gn_math::Mat4;
 
 use crate::{Context, Result, RhiError};
 
@@ -15,12 +15,11 @@ pub struct Vertex {
     pub color: [f32; 3],
 }
 
-/// Push constants: model_view (64 B) + proj (64 B) = 128 B (D30).
+/// Push constants: matriz de modelo (64 B). La cámara va al UBO (D20/2b).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {
-    pub model_view: Mat4,
-    pub proj: Mat4,
+    pub model: Mat4,
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -117,6 +116,7 @@ pub fn cube_indices() -> [u16; 36] {
 pub struct CubePipeline {
     pub pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
+    pub(crate) descriptor_layout: vk::DescriptorSetLayout,
 }
 
 fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -243,13 +243,29 @@ impl CubePipeline {
             .viewport_count(1)
             .scissor_count(1);
 
+        // Push constants: solo la matriz de modelo (64 B). La cámara va al UBO.
+        let model_size = std::mem::size_of::<Mat4>() as u32;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
-            .size(required);
+            .size(model_size);
+
+        // Descriptor set layout: UBO de cámara en binding 0 (vertex).
+        let descriptor_binding = vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX);
+        let descriptor_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(slice::from_ref(&descriptor_binding));
+        // SAFETY: estructura válida; el binding apunta a una variable viva.
+        let descriptor_layout =
+            unsafe { device.create_descriptor_set_layout(&descriptor_info, None)? };
+
         let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .push_constant_ranges(slice::from_ref(&push_range));
-        // SAFETY: estructura válida; el rango apunta a una variable viva.
+            .push_constant_ranges(slice::from_ref(&push_range))
+            .set_layouts(slice::from_ref(&descriptor_layout));
+        // SAFETY: estructuras válidas; layouts vivos.
         let layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
 
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -291,10 +307,14 @@ impl CubePipeline {
             device.destroy_shader_module(fragment_module, None);
         }
 
-        Ok(Self { pipeline, layout })
+        Ok(Self {
+            pipeline,
+            layout,
+            descriptor_layout,
+        })
     }
 
-    /// Destruye pipeline y layout, en ese orden.
+    /// Destruye pipeline, layout y descriptor set layout, en ese orden.
     ///
     /// # Safety
     /// El dispositivo debe estar inactivo y el pipeline no puede estar en uso.
@@ -302,17 +322,7 @@ impl CubePipeline {
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }
-}
-
-/// Matriz de proyección reverse-Z RH (near→1, far→0), 64 bytes.
-pub fn reverse_z_perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    let f = 1.0 / (fov_y / 2.0).tan();
-    Mat4::from_cols(
-        Vec3::new(f / aspect, 0.0, 0.0).extend(0.0),
-        Vec3::new(0.0, f, 0.0).extend(0.0),
-        Vec3::new(0.0, 0.0, near / (far - near)).extend(-1.0),
-        Vec3::new(0.0, 0.0, (far * near) / (far - near)).extend(0.0),
-    )
 }

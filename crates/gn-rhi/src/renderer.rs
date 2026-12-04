@@ -7,15 +7,14 @@ use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
 use crate::{
-    Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, PushConstants, Result, RhiError,
-    Vertex, choose_depth_format, create_depth, cube_indices, cube_vertices, destroy_depth,
-    pipeline::reverse_z_perspective,
+    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, PushConstants,
+    Result, RhiError, Vertex, choose_depth_format, create_depth, cube_indices, cube_vertices,
+    destroy_depth,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const FOV_Y: f32 = 1.2; // radianes (~69°)
 const NEAR: f32 = 0.1;
-const FAR: f32 = 100.0;
 
 /// Redondea al alineamiento pedido (row pitch del readback).
 fn align_up(value: u32, alignment: u32) -> u32 {
@@ -52,6 +51,9 @@ pub struct Renderer {
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
     pipeline: CubePipeline,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_sets: Vec<vk::DescriptorSet>,
+    uniform_buffers: Vec<GpuBuffer>,
     vertex_buffer: Option<GpuBuffer>,
     index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
@@ -63,6 +65,7 @@ pub struct Renderer {
     old_retired: bool,
     two_cubes: bool,
     reverse_order: bool,
+    camera_fixed: bool,
 }
 
 impl Renderer {
@@ -73,6 +76,7 @@ impl Renderer {
         flip_winding: bool,
         two_cubes: bool,
         reverse_order: bool,
+        camera_fixed: bool,
     ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -117,6 +121,58 @@ impl Renderer {
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
 
+        // Descriptor pool + sets + UBO por frame en vuelo.
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(FRAMES_IN_FLIGHT as u32)];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(FRAMES_IN_FLIGHT as u32)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: estructura válida; el pool se destruye antes que el device.
+        let descriptor_pool = unsafe { ctx.device.create_descriptor_pool(&pool_info, None)? };
+
+        let layouts = [pipeline.descriptor_layout; FRAMES_IN_FLIGHT];
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&layouts);
+        // SAFETY: el pool y el layout siguen vivos; se piden exactamente N sets.
+        let descriptor_sets = unsafe { ctx.device.allocate_descriptor_sets(&allocate_info)? };
+
+        let mut uniform_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            uniform_buffers.push(allocator.create_buffer(
+                CameraUniform::SIZE as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?);
+        }
+
+        // Actualizamos los descriptor sets con el UBO de cada frame.
+        let buffer_infos: Vec<vk::DescriptorBufferInfo> = uniform_buffers
+            .iter()
+            .map(|buffer| {
+                vk::DescriptorBufferInfo::default()
+                    .buffer(buffer.buffer)
+                    .offset(0)
+                    .range(CameraUniform::SIZE as u64)
+            })
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet> = descriptor_sets
+            .iter()
+            .zip(buffer_infos.iter())
+            .map(|(set, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(0)
+                    .dst_array_element(0)
+                    .descriptor_count(1)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(slice::from_ref(info))
+            })
+            .collect();
+        // SAFETY: sets y buffers vivos; la actualización es síncrona.
+        unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+
         let mut depths = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
             depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
@@ -132,6 +188,9 @@ impl Renderer {
             command_pool,
             command_buffers,
             pipeline,
+            descriptor_pool,
+            descriptor_sets,
+            uniform_buffers,
             vertex_buffer: Some(vertex_buffer),
             index_buffer: Some(index_buffer),
             depths,
@@ -143,6 +202,7 @@ impl Renderer {
             old_retired: false,
             two_cubes,
             reverse_order,
+            camera_fixed,
         })
     }
 
@@ -247,6 +307,29 @@ impl Renderer {
         }
 
         let frame = self.frame_index;
+
+        // Cámara en órbita (el cubo ya no rota). UBO por frame en vuelo.
+        let eye = if self.camera_fixed {
+            Vec3::new(0.0, 0.0, 3.0)
+        } else {
+            Vec3::new(angle.sin() * 3.0, 1.5, angle.cos() * 3.0)
+        };
+        let view_matrix = gn_math::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let aspect = self.extent.width as f32 / self.extent.height as f32;
+        let proj =
+            gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(FOV_Y, aspect, NEAR);
+        let view_proj = proj * view_matrix;
+        let uniform = CameraUniform {
+            view: view_matrix.to_cols_array(),
+            proj: proj.to_cols_array(),
+            view_proj: view_proj.to_cols_array(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+        };
+        self.allocator.write_bytes(
+            &mut self.uniform_buffers[frame],
+            bytemuck::bytes_of(&uniform),
+        )?;
+
         let device = &self.ctx.device;
         let row_pitch = align_up(self.extent.width * 4, 256);
         let readback = if capture {
@@ -374,23 +457,18 @@ impl Renderer {
             .base_array_layer(0)
             .layer_count(1);
 
-        let view_matrix =
-            gn_math::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y);
-        let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let proj = reverse_z_perspective(FOV_Y, aspect, NEAR, FAR);
-
-        // Modelos a dibujar. Con dos cubos, se separan en X para que el depth
-        // resuelva la visibilidad; `reverse_order` invierte el orden de dibujo.
+        // Modelos a dibujar. Con dos cubos, se solapan en pantalla a distinta
+        // profundidad (el depth resuelve la visibilidad); `reverse_order`
+        // invierte el orden de dibujo.
         let mut models: Vec<Mat4> = Vec::new();
         if self.two_cubes {
-            let left = Mat4::from_euler(gn_math::EulerRot::YXZ, angle, 0.4, 0.0)
-                * Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0));
-            let right = Mat4::from_euler(gn_math::EulerRot::YXZ, -angle, 0.4, 0.0)
-                * Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0));
-            models.push(left);
-            models.push(right);
-        } else {
+            models.push(Mat4::from_translation(Vec3::new(-0.3, 0.0, 0.4)));
+            models.push(Mat4::from_translation(Vec3::new(0.3, 0.0, -0.6)));
+        } else if self.camera_fixed {
+            // Modo regresión 2a: cubo girando, cámara fija.
             models.push(Mat4::from_euler(gn_math::EulerRot::YXZ, angle, 0.4, 0.0));
+        } else {
+            models.push(Mat4::IDENTITY);
         }
         if self.reverse_order {
             models.reverse();
@@ -466,12 +544,13 @@ impl Renderer {
                 .depth_attachment(&depth_attachment);
             device.cmd_begin_rendering(command_buffer, &rendering);
 
-            // Viewport de altura negativa: invierte Y (D28). Ocupa toda la ventana.
+            // Viewport positivo: la proyección de glam para Vulkan ya es Y-down
+            // (D28). Ocupa toda la ventana; el aspect ratio está en la proyección.
             let viewport = vk::Viewport::default()
                 .x(0.0)
-                .y(self.extent.height as f32)
+                .y(0.0)
                 .width(self.extent.width as f32)
-                .height(-(self.extent.height as f32))
+                .height(self.extent.height as f32)
                 .min_depth(0.0)
                 .max_depth(1.0);
             let scissor = vk::Rect2D {
@@ -485,11 +564,16 @@ impl Renderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline.pipeline,
             );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout,
+                0,
+                slice::from_ref(&self.descriptor_sets[frame]),
+                &[],
+            );
             for model in &models {
-                let push = PushConstants {
-                    model_view: view_matrix * *model,
-                    proj,
-                };
+                let push = PushConstants { model: *model };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
                     std::mem::size_of::<PushConstants>(),
@@ -636,10 +720,15 @@ impl Drop for Renderer {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
-            // Orden: depth → buffers → pipeline → allocator → device.
+            // Orden: depth → buffers → descriptor pool → pipeline → allocator → device.
             for depth in self.depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
                     .expect("no se pudo liberar el depth");
+            }
+            for buffer in self.uniform_buffers.drain(..) {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el UBO");
             }
             if let Some(buffer) = self.index_buffer.take() {
                 self.allocator
@@ -651,6 +740,7 @@ impl Drop for Renderer {
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el vertex buffer");
             }
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.pipeline.destroy(device);
             for semaphore in &self.acquire_semaphores {
                 device.destroy_semaphore(*semaphore, None);

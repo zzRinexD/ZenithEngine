@@ -64,7 +64,9 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
   que **deben ejecutarse con `--test-threads=1`**:
   `cargo test -p gn-app -- --test-threads=1`. En paralelo, varias ventanas
   compiten por el foco/GPU y la comparación con el golden se vuelve inestable.
-- El golden de referencia vive en `crates/gn-app/tests/golden/`. Para
-  regenerarlo tras un cambio legítimo del render:
-  `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/cube_900x600.png --frames 1 --size 900x600`
-  y revisar el diff antes de commitearlo.
+- El golden de referencia vive en `crates/gn-app/tests/golden/`:
+  - `cube_900x600.png` es la regresión 2a (cámara fija, `--camera-fixed`).
+  - `orbit_900x600.png` es la vista orbital actual.
+  Para regenerarlos tras un cambio legítimo del render:
+  `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/orbit_900x600.png --frames 1 --size 900x600`
+  (y con `--camera-fixed` para el de regresión). Revisar el diff antes de commitearlo.
