@@ -23,6 +23,9 @@ gpu-allocator = "0.28"
 png = "0.18"
 bytemuck = { version = "1.23", features = ["derive"] }
 
+# ECS: gn-scene envuelve hecs y no expone sus tipos (D44)
+hecs = "0.10"
+
 # Utilidades
 glam = "0.34"
 tracing = "0.1"
@@ -34,3 +37,4 @@ gn-core = { path = "crates/gn-core" }
 gn-math = { path = "crates/gn-math" }
 gn-platform = { path = "crates/gn-platform" }
 gn-rhi = { path = "crates/gn-rhi" }
+gn-scene = { path = "crates/gn-scene" }

@@ -457,4 +457,18 @@ mod tests {
         assert!(!state.right_button(true));
         assert!(!state.is_captured());
     }
+
+    #[test]
+    fn clear_empties_keys_and_deltas() {
+        // Al perder el foco/minimizar se vacía todo el estado de teclas.
+        let mut input = super::InputState::default();
+        input.keys.insert(winit::keyboard::KeyCode::KeyW);
+        input.keys.insert(winit::keyboard::KeyCode::Space);
+        input.mouse_delta = (12.0, -34.0);
+        input.wheel = 3.0;
+        input.clear();
+        assert!(input.keys.is_empty(), "las teclas deben vaciarse");
+        assert_eq!(input.mouse_delta, (0.0, 0.0));
+        assert_eq!(input.wheel, 0.0);
+    }
 }

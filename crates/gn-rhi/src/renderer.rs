@@ -76,20 +76,15 @@ pub struct Renderer {
     frame_index: usize,
     needs_recreate: bool,
     old_retired: bool,
-    two_cubes: bool,
-    reverse_order: bool,
     no_helpers: bool,
 }
 
 impl Renderer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: Arc<Context>,
         width: u32,
         height: u32,
         flip_winding: bool,
-        two_cubes: bool,
-        reverse_order: bool,
         no_helpers: bool,
     ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
@@ -287,8 +282,6 @@ impl Renderer {
             frame_index: 0,
             needs_recreate: false,
             old_retired: false,
-            two_cubes,
-            reverse_order,
             no_helpers,
         })
     }
@@ -390,6 +383,7 @@ impl Renderer {
         height: u32,
         capture: bool,
         camera: &Camera,
+        models: &[Mat4],
     ) -> Result<Option<CapturedImage>> {
         if width == 0 || height == 0 {
             return Ok(None);
@@ -466,7 +460,14 @@ impl Renderer {
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
-            self.record(frame, image_index, readback.as_ref(), row_pitch, camera)?;
+            self.record(
+                frame,
+                image_index,
+                readback.as_ref(),
+                row_pitch,
+                camera,
+                models,
+            )?;
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -530,6 +531,7 @@ impl Renderer {
         readback: Option<&GpuBuffer>,
         row_pitch: u32,
         camera: &Camera,
+        models: &[Mat4],
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -549,20 +551,7 @@ impl Renderer {
             .base_array_layer(0)
             .layer_count(1);
 
-        // Modelos a dibujar. Con dos cubos, se solapan en pantalla a distinta
-        // profundidad (el depth resuelve la visibilidad); `reverse_order`
-        // invierte el orden de dibujo.
-        let mut models: Vec<Mat4> = Vec::new();
-        if self.two_cubes {
-            models.push(Mat4::from_translation(Vec3::new(-0.3, 0.0, 0.4)));
-            models.push(Mat4::from_translation(Vec3::new(0.3, 0.0, -0.6)));
-        } else {
-            models.push(Mat4::IDENTITY);
-        }
-        if self.reverse_order {
-            models.reverse();
-        }
-
+        // Lista de modelos a dibujar (la construye el llamador desde la escena).
         // SAFETY: command buffer reseteado; imágenes del swapchain/depth actuales;
         // synchronization2 activo.
         unsafe {
@@ -669,7 +658,7 @@ impl Renderer {
                 slice::from_ref(&self.material_set),
                 &[],
             );
-            for model in &models {
+            for model in models {
                 let push = PushConstants { model: *model };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,

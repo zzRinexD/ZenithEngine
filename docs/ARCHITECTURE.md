@@ -8,7 +8,8 @@ Mapa del motor a día de hoy (hito 2e). Cada crate tiene una responsabilidad
 ```
 gn-app  ──► gn-platform ──► (winit)
    │  ──► gn-rhi ──► gn-log, gn-math(glam), ash, naga, gpu-allocator
-   │  ──► gn-core (tiempo)
+   │  ──► gn-core (tiempo, cámara)
+   │  ──► gn-scene ──► gn-math, hecs
    └──► gn-log, gn-math
 ```
 
@@ -56,9 +57,21 @@ Orden de destrucción global (de dentro hacia fuera):
 pipeline → layout → descriptor set layouts → allocator → device → messenger →
 surface → instance`.
 
+### `gn-scene`
+ECS y escena (3a). `World` envuelve `hecs` y **no expone ningún tipo de `hecs`**
+(D44): `Entity` es un newtype propio sobre `u32` con mapeo interno
+`HashMap<u32, hecs::Entity>`. Componentes: `Transform` (local: traslación,
+rotación, escala), `GlobalTransform` (Mat4), `Parent`/`Children`, `MeshRenderer`
+(índices de malla/material) y `Name`. Jerarquía con `set_parent`/`remove_parent`
+(rechaza ciclos y auto-parentesco), `despawn` recursivo y `propagate()`
+(`GlobalTransform = padre * local`, iterativo hasta estabilizar). `models()`
+devuelve las matrices globales de las entidades con `MeshRenderer`.
+
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
-`main` (bucle `App`, captura y verificación). Tests en `tests/capture.rs`.
+`main` (bucle `App`, captura y verificación). Construye la lista de modelos por
+frame (desde `gn-scene` en modo `--scene hierarchy`, o la demo de un/dos cubos).
+Tests en `tests/capture.rs`.
 
 ## Flujo de un frame
 
@@ -78,3 +91,7 @@ Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB)
 - La rejilla "infinita" es una ilusión por desvanecimiento (D42): un quad en
   Y=0 con snap a 10 y fade por distancia; `--no-helpers` desactiva rejilla y
   gizmo (regresión de goldens 2c con proyección Y-down, D43).
+- La escena (`gn-scene`) vive fuera del renderer: `gn-app` construye la lista de
+  matrices de modelo por frame y la pasa a `Renderer::render(..., models)`. El
+  renderer ya no tiene lista fija de objetos; dibuja una instancia por modelo con
+  push constants. La cámara libre también queda fuera del ECS (D46).
