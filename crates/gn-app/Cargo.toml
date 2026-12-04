@@ -9,5 +9,6 @@ publish.workspace = true
 gn-log.workspace = true
 gn-platform.workspace = true
 gn-rhi.workspace = true
+png.workspace = true
 winit.workspace = true
 ash.workspace = true

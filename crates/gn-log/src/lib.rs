@@ -18,6 +18,7 @@ use tracing_subscriber::prelude::*;
 pub use tracing::{debug, error, info, trace, warn};
 
 static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
+static VALIDATION_FAILED: AtomicUsize = AtomicUsize::new(0);
 
 /// Ruta del archivo de log. Se puede sobreescribir con `GN_LOG_DIR`.
 pub fn log_file_path() -> PathBuf {
@@ -66,18 +67,24 @@ pub fn validation_error_count() -> usize {
 
 pub fn reset_validation_errors() {
     VALIDATION_ERRORS.store(0, Ordering::Relaxed);
+    VALIDATION_FAILED.store(0, Ordering::Relaxed);
 }
 
-/// En debug, falla si ha habido cualquier error de validación.
-/// En release solo avisa por log.
+/// `true` si `assert_clean` detectó errores. El binario debe salir con código 1.
+pub fn validation_failed() -> bool {
+    VALIDATION_FAILED.load(Ordering::Relaxed) != 0
+}
+
+/// Registra que la validación falló. En release solo avisa; en debug marca
+/// el proceso como fallido para que `main` termine con código de salida 1.
 pub fn assert_clean(context: &str) {
     let count = validation_error_count();
     if count == 0 {
         return;
     }
+    VALIDATION_FAILED.store(1, Ordering::Relaxed);
     if cfg!(debug_assertions) {
         error!("{context}: {count} error(es) de validación de Vulkan");
-        panic!("validación de Vulkan fallida en {context}");
     } else {
         warn!("{context}: {count} error(es) de validación de Vulkan");
     }

@@ -19,6 +19,8 @@ winit = "0.30"
 
 # Shaders: WGSL -> SPIR-V, 100% Rust
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
+gpu-allocator = "0.28"
+png = "0.18"
 
 # Utilidades
 glam = "0.34"

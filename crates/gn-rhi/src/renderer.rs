@@ -1,13 +1,18 @@
-//! Swapchain y bucle de frame con dynamic rendering y sincronización 2.
+//! Swapchain, frame loop y captura PNG con dynamic rendering y sincronización 2.
 
 use std::{slice, sync::Arc};
 
 use ash::{khr::swapchain, vk};
 use gn_log::{info, warn};
 
-use crate::{Context, Result, RhiError};
+use crate::{Context, GpuAllocator, GpuBuffer, Result, RhiError};
 
 const FRAMES_IN_FLIGHT: usize = 2;
+
+/// Redondea al alineamiento pedido (para el row pitch del readback).
+fn align_up(value: u32, alignment: u32) -> u32 {
+    value.div_ceil(alignment) * alignment
+}
 
 /// Recursos que se recrean cuando cambia el tamaño o el swapchain se invalida.
 struct Bundle {
@@ -16,10 +21,22 @@ struct Bundle {
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
+    /// Un semáforo POR IMAGEN del swapchain: el submit señala
+    /// `render_finished[image_index]` y el present espera ese mismo semáforo.
     render_finished: Vec<vk::Semaphore>,
 }
 
-/// Renderer de color sólido. 0b-2: limpia a cornflower blue.
+/// Imagen capturada del frame recién renderizado, ya en RGBA8.
+pub struct CapturedImage {
+    pub width: u32,
+    pub height: u32,
+    /// Píxeles RGBA8, sin padding de row pitch.
+    pub rgba: Vec<u8>,
+    /// Color del píxel central para el log y los tests.
+    pub center: [u8; 4],
+}
+
+/// Renderer de color sólido. 0b-3: captura del framebuffer.
 pub struct Renderer {
     ctx: Arc<Context>,
     swapchain_loader: swapchain::Device,
@@ -30,6 +47,7 @@ pub struct Renderer {
     command_buffers: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
+    allocator: GpuAllocator,
     frame_index: usize,
     needs_recreate: bool,
     /// El driver ya retiró el swapchain actual: no se puede pasar como
@@ -77,6 +95,7 @@ impl Renderer {
         )?;
         let format = bundle.format;
         let extent = bundle.extent;
+        let allocator = GpuAllocator::new(&ctx)?;
 
         Ok(Self {
             ctx,
@@ -88,6 +107,7 @@ impl Renderer {
             command_buffers,
             fences,
             acquire_semaphores,
+            allocator,
             frame_index: 0,
             needs_recreate: false,
             old_retired: false,
@@ -169,18 +189,33 @@ impl Renderer {
         Ok(())
     }
 
-    /// Dibuja un frame. Devuelve `Ok(())` si se saltó por recreate/minimizada.
-    pub fn render(&mut self, width: u32, height: u32) -> Result<()> {
+    /// Dibuja un frame. Si `capture` es true, copia la imagen adquirida a un
+    /// buffer de readback ANTES de presentarla y devuelve el PNG en RGBA8.
+    pub fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        capture: bool,
+    ) -> Result<Option<CapturedImage>> {
         if width == 0 || height == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if self.needs_recreate {
             self.recreate(width, height)?;
-            return Ok(());
+            return Ok(None);
         }
 
         let frame = self.frame_index;
         let device = &self.ctx.device;
+        let row_pitch = align_up(self.extent.width * 4, 256);
+        let readback = if capture {
+            Some(
+                self.allocator
+                    .create_buffer((row_pitch * self.extent.height) as u64)?,
+            )
+        } else {
+            None
+        };
 
         // SAFETY: el fence se usa solo para este frame y ya fue esperado en
         // el ciclo anterior; no hay submit pendiente que lo referencie.
@@ -196,9 +231,12 @@ impl Renderer {
         } {
             Ok(result) => result,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                if let Some(buffer) = readback {
+                    self.allocator.destroy_buffer(buffer)?;
+                }
                 self.needs_recreate = true;
                 self.old_retired = true;
-                return Ok(());
+                return Ok(None);
             }
             Err(err) => return Err(err.into()),
         };
@@ -213,7 +251,7 @@ impl Renderer {
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
-            self.record(frame, image_index)?;
+            self.record(frame, image_index, readback.as_ref(), row_pitch)?;
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -229,6 +267,19 @@ impl Renderer {
         unsafe {
             device.queue_submit(self.ctx.queue, slice::from_ref(&submit), self.fences[frame])?;
         }
+
+        let captured = if let Some(buffer) = readback {
+            // SAFETY: esperamos al submit antes de leer la memoria mapeada.
+            unsafe {
+                device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            }
+            let pixels = self.allocator.read_bytes(&buffer)?;
+            let image = self.convert_capture(pixels, row_pitch);
+            self.allocator.destroy_buffer(buffer)?;
+            Some(image)
+        } else {
+            None
+        };
 
         let present = vk::PresentInfoKHR::default()
             .wait_semaphores(slice::from_ref(
@@ -253,11 +304,17 @@ impl Renderer {
         }
 
         self.frame_index = (frame + 1) % FRAMES_IN_FLIGHT;
-        Ok(())
+        Ok(captured)
     }
 
-    /// Graba las barreras synchronization2, dynamic rendering y el clear.
-    unsafe fn record(&self, frame: usize, image_index: u32) -> Result<()> {
+    /// Graba el clear, la copia opcional al readback y la barrera a PRESENT.
+    unsafe fn record(
+        &self,
+        frame: usize,
+        image_index: u32,
+        readback: Option<&GpuBuffer>,
+        row_pitch: u32,
+    ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
         let image = self.bundle.images[image_index as usize];
@@ -270,7 +327,7 @@ impl Renderer {
             .layer_count(1);
 
         // SAFETY: command buffer recién reseteado y no en vuelo; image/view
-        // pertenecen al swapchain actual; el dispositivo tiene synchronization2.
+        // pertenecen al swapchain actual; synchronization2 está activo.
         unsafe {
             device.begin_command_buffer(
                 command_buffer,
@@ -316,12 +373,63 @@ impl Renderer {
             device.cmd_begin_rendering(command_buffer, &rendering);
             device.cmd_end_rendering(command_buffer);
 
+            let (source_stage, source_access, source_layout) = if let Some(buffer) = readback {
+                let to_transfer = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(subresource_range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(slice::from_ref(&to_transfer)),
+                );
+
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(row_pitch / 4)
+                    .buffer_image_height(self.extent.height)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D::default())
+                    .image_extent(self.extent.into());
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer.buffer,
+                    slice::from_ref(&copy),
+                );
+                (
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                )
+            };
+
             let final_barrier = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .src_stage_mask(source_stage)
+                .src_access_mask(source_access)
                 .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
                 .dst_access_mask(vk::AccessFlags2::NONE)
-                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .old_layout(source_layout)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -336,6 +444,42 @@ impl Renderer {
             device.end_command_buffer(command_buffer)?;
         }
         Ok(())
+    }
+
+    /// Los bytes ya están en sRGB: solo reordenamos BGR→RGB y quitamos padding.
+    fn convert_capture(&self, raw: Vec<u8>, row_pitch: u32) -> CapturedImage {
+        let width = self.extent.width;
+        let height = self.extent.height;
+        let bgra = matches!(
+            self.format,
+            vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
+        );
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let row = &raw[(y * row_pitch) as usize..((y + 1) * row_pitch) as usize];
+            for x in 0..width {
+                let index = (x * 4) as usize;
+                let pixel = if bgra {
+                    [row[index + 2], row[index + 1], row[index], row[index + 3]]
+                } else {
+                    [row[index], row[index + 1], row[index + 2], row[index + 3]]
+                };
+                rgba.extend_from_slice(&pixel);
+            }
+        }
+        let center_index = ((height / 2 * width + width / 2) * 4) as usize;
+        let center = [
+            rgba[center_index],
+            rgba[center_index + 1],
+            rgba[center_index + 2],
+            rgba[center_index + 3],
+        ];
+        CapturedImage {
+            width,
+            height,
+            rgba,
+            center,
+        }
     }
 }
 
@@ -365,10 +509,11 @@ impl Drop for Renderer {
             self.swapchain_loader
                 .destroy_swapchain(self.bundle.handle, None);
         }
+        // `allocator` se suelta aquí, antes de que `Context` destruya el device.
     }
 }
 
-/// Crea swapchain, imágenes, views y semáforos por imagen.
+/// Crea swapchain, imágenes, views y un semáforo por imagen.
 fn create_bundle(
     ctx: &Context,
     loader: &swapchain::Device,

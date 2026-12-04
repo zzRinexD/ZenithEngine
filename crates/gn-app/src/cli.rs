@@ -8,6 +8,8 @@ pub struct Args {
     pub screenshot: Option<PathBuf>,
     /// Número de frames a renderizar antes de capturar/salir.
     pub frames: Option<u32>,
+    /// Tamaño inicial de la ventana, para pruebas de row pitch.
+    pub size: Option<(u32, u32)>,
 }
 
 const HELP: &str = "\
@@ -19,6 +21,7 @@ Uso:
 Opciones:
   --screenshot <archivo.png>   Guarda una captura del framebuffer.
   --frames <N>                 Renderiza N frames y termina (0 = infinito).
+  --size <W>x<H>               Tamaño inicial de la ventana (pruebas).
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -61,11 +64,31 @@ pub fn parse() -> Args {
                     .unwrap_or_else(|_| die("--frames debe ser un entero positivo"));
                 args.frames = Some(n);
             }
+            "--size" => {
+                let value = iter.next().unwrap_or_else(|| die("--size necesita WxH"));
+                args.size = Some(parse_size(&value.to_string_lossy()));
+            }
+            other if other.starts_with("--size=") => {
+                args.size = Some(parse_size(&other["--size=".len()..]));
+            }
             other => die(&format!("argumento desconocido: {other}")),
         }
     }
 
     args
+}
+
+fn parse_size(text: &str) -> (u32, u32) {
+    let (width, height) = text
+        .split_once(['x', 'X'])
+        .unwrap_or_else(|| die("--size debe tener el formato WxH"));
+    let width = width
+        .parse::<u32>()
+        .unwrap_or_else(|_| die("--size: ancho inválido"));
+    let height = height
+        .parse::<u32>()
+        .unwrap_or_else(|_| die("--size: alto inválido"));
+    (width, height)
 }
 
 fn die(message: &str) -> ! {
