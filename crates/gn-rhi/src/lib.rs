@@ -6,6 +6,7 @@ mod allocator;
 mod context;
 mod depth;
 mod error;
+mod grid_pipeline;
 mod line_pipeline;
 mod renderer;
 mod texture;
@@ -18,6 +19,7 @@ pub use allocator::{GpuAllocator, GpuBuffer};
 pub use context::{Context, GpuInfo, HeapInfo};
 pub use depth::{DepthImage, choose_depth_format, create_depth, destroy_depth};
 pub use error::RhiError;
+pub use grid_pipeline::{GridPipeline, GridVertex, grid_indices, grid_vertices};
 pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };

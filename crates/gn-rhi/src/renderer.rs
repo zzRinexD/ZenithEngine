@@ -9,10 +9,11 @@ use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
 use crate::{
-    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, LinePipeline,
-    LineVertex, PushConstants, Result, RhiError, Texture, Vertex, choose_depth_format,
-    create_depth, create_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
-    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, procedural_pixels,
+    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
+    GridVertex, LinePipeline, LineVertex, PushConstants, Result, RhiError, Texture, Vertex,
+    choose_depth_format, create_depth, create_sampler, create_texture, cube_indices, cube_vertices,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
+    line_vertices_bytes, procedural_pixels,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -54,6 +55,7 @@ pub struct Renderer {
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
     pipeline: CubePipeline,
+    grid_pipeline: GridPipeline,
     line_pipeline: LinePipeline,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
@@ -63,6 +65,8 @@ pub struct Renderer {
     sampler: vk::Sampler,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
+    grid_vertex_buffer: Option<GpuBuffer>,
+    grid_index_buffer: Option<GpuBuffer>,
     vertex_buffer: Option<GpuBuffer>,
     index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
@@ -126,12 +130,17 @@ impl Renderer {
         let depth_format = choose_depth_format(&ctx)?;
         let extent = bundle.extent;
         let mut allocator = GpuAllocator::new(&ctx)?;
-        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
+        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding, no_helpers)?;
+        let grid_pipeline =
+            GridPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
         let line_pipeline =
             LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
+        let grid_vertices_data = grid_vertices();
+        let grid_vertex_buffer = upload_grid_vertices(&ctx, &mut allocator, &grid_vertices_data)?;
+        let grid_index_buffer = upload_grid_indices(&ctx, &mut allocator, &grid_indices())?;
         let line_vertices = grid_and_gizmo_vertices();
         let line_vertex_count = line_vertices.len();
         let line_vertex_buffer = upload_line_vertices(&ctx, &mut allocator, &line_vertices)?;
@@ -257,6 +266,7 @@ impl Renderer {
             command_pool,
             command_buffers,
             pipeline,
+            grid_pipeline,
             line_pipeline,
             descriptor_pool,
             descriptor_sets,
@@ -266,6 +276,8 @@ impl Renderer {
             sampler,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
+            grid_vertex_buffer: Some(grid_vertex_buffer),
+            grid_index_buffer: Some(grid_index_buffer),
             vertex_buffer: Some(vertex_buffer),
             index_buffer: Some(index_buffer),
             depths,
@@ -355,7 +367,13 @@ impl Renderer {
         if new.format != self.format {
             // SAFETY: sin trabajo en vuelo; pipeline viejo fuera de uso.
             unsafe { self.pipeline.destroy(&self.ctx.device) };
-            self.pipeline = CubePipeline::new(&self.ctx, new.format, self.depth_format, false)?;
+            self.pipeline = CubePipeline::new(
+                &self.ctx,
+                new.format,
+                self.depth_format,
+                false,
+                self.no_helpers,
+            )?;
         }
         self.format = new.format;
         self.extent = new.extent;
@@ -386,7 +404,12 @@ impl Renderer {
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
         let view_matrix = camera.view();
         let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR);
+        let proj = if self.no_helpers {
+            // Modo regresión: proyección Y-down (goldens 2c).
+            gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(FOV_Y, aspect, NEAR)
+        } else {
+            gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR)
+        };
         let view_proj = proj * view_matrix;
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
@@ -443,7 +466,7 @@ impl Renderer {
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
-            self.record(frame, image_index, readback.as_ref(), row_pitch)?;
+            self.record(frame, image_index, readback.as_ref(), row_pitch, camera)?;
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -506,6 +529,7 @@ impl Renderer {
         image_index: u32,
         readback: Option<&GpuBuffer>,
         row_pitch: u32,
+        camera: &Camera,
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -674,6 +698,7 @@ impl Renderer {
             }
 
             if !self.no_helpers {
+                self.draw_grid(command_buffer, camera);
                 self.draw_lines(command_buffer);
             }
 
@@ -750,6 +775,59 @@ impl Renderer {
             device.end_command_buffer(command_buffer)?;
         }
         Ok(())
+    }
+
+    /// Dibuja la rejilla por shader (quad en Y=0, snap a 10).
+    fn draw_grid(&self, command_buffer: vk::CommandBuffer, camera: &Camera) {
+        let device = &self.ctx.device;
+        let snap = 10.0;
+        let model = Mat4::from_translation(Vec3::new(
+            (camera.position.x / snap).round() * snap,
+            0.0,
+            (camera.position.z / snap).round() * snap,
+        ));
+        let bytes: &[u8] = unsafe {
+            slice::from_raw_parts(
+                &model as *const Mat4 as *const u8,
+                std::mem::size_of::<Mat4>(),
+            )
+        };
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.grid_pipeline.pipeline,
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                self.grid_pipeline.layout,
+                vk::ShaderStageFlags::VERTEX,
+                0,
+                bytes,
+            );
+            device.cmd_bind_vertex_buffers(
+                command_buffer,
+                0,
+                slice::from_ref(
+                    &self
+                        .grid_vertex_buffer
+                        .as_ref()
+                        .expect("grid vertex buffer")
+                        .buffer,
+                ),
+                &[0],
+            );
+            device.cmd_bind_index_buffer(
+                command_buffer,
+                self.grid_index_buffer
+                    .as_ref()
+                    .expect("grid index buffer")
+                    .buffer,
+                0,
+                vk::IndexType::UINT16,
+            );
+            device.cmd_draw_indexed(command_buffer, 6, 1, 0, 0, 0);
+        }
     }
 
     /// Dibuja rejilla + gizmo con el pipeline de líneas.
@@ -851,6 +929,13 @@ impl Drop for Renderer {
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el UBO");
             }
+            if let Some(buffer) = self.grid_index_buffer.take() {
+                self.allocator.destroy_buffer(buffer).expect("grid index");
+            }
+            if let Some(buffer) = self.grid_vertex_buffer.take() {
+                self.allocator.destroy_buffer(buffer).expect("grid vertex");
+            }
+            self.grid_pipeline.destroy(device);
             if let Some(buffer) = self.line_vertex_buffer.take() {
                 self.allocator
                     .destroy_buffer(buffer)
@@ -921,6 +1006,30 @@ fn upload_line_vertices(
 ) -> Result<GpuBuffer> {
     let bytes = line_vertices_bytes(vertices);
     upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
+}
+
+/// Sube vértices de la rejilla (vec2 xz) con staging.
+fn upload_grid_vertices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    vertices: &[GridVertex],
+) -> Result<GpuBuffer> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
+    for vertex in vertices {
+        bytes.extend_from_slice(&vertex.xz[0].to_le_bytes());
+        bytes.extend_from_slice(&vertex.xz[1].to_le_bytes());
+    }
+    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
+}
+
+/// Sube índices de la rejilla (u16).
+fn upload_grid_indices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    indices: &[u16],
+) -> Result<GpuBuffer> {
+    let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::INDEX_BUFFER)
 }
 
 /// Sube índices u16: staging → buffer INDEX_BUFFER en GpuOnly.

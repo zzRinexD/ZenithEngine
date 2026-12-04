@@ -25,6 +25,8 @@ pub struct InputState {
     pub wheel: f32,
     /// `true` mientras el ratón está capturado (botón derecho).
     pub mouse_captured: bool,
+    /// Última posición del cursor (para restaurarla al soltar).
+    pub cursor_pos: (i32, i32),
 }
 
 impl InputState {
@@ -48,6 +50,55 @@ impl InputState {
         let wheel = self.wheel;
         self.wheel = 0.0;
         wheel
+    }
+}
+
+/// Máquina de estado PURA de captura del ratón (testeable sin ventana).
+///
+/// Regla: solo se captura con el botón **derecho** pulsado Y la ventana con
+/// foco. Cualquier otro caso = no capturado. Al perder el foco se vacía el
+/// botón y se libera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureState {
+    right_pressed: bool,
+    focused: bool,
+    captured: bool,
+}
+
+impl CaptureState {
+    fn recompute(&mut self) -> bool {
+        let target = self.right_pressed && self.focused;
+        if target != self.captured {
+            self.captured = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evento del botón derecho. Devuelve `true` si cambia el estado capturado.
+    pub fn right_button(&mut self, pressed: bool) -> bool {
+        self.right_pressed = pressed;
+        self.recompute()
+    }
+
+    /// Evento de foco. Al perderlo se vacía el botón y se libera la captura.
+    pub fn focus(&mut self, focused: bool) -> bool {
+        self.focused = focused;
+        if !focused {
+            self.right_pressed = false;
+        }
+        self.recompute()
+    }
+
+    /// Vacía el estado (minimizar/oclusión) y libera la captura.
+    pub fn clear(&mut self) -> bool {
+        self.right_pressed = false;
+        self.recompute()
+    }
+
+    pub fn is_captured(&self) -> bool {
+        self.captured
     }
 }
 
@@ -91,6 +142,9 @@ struct Host<A: App> {
     desc: WindowDesc,
     window: Option<Window>,
     input: InputState,
+    focused: bool,
+    capture: CaptureState,
+    cursor_pos: Option<winit::dpi::PhysicalPosition<i32>>,
     last_frame: Option<Instant>,
 }
 
@@ -101,31 +155,40 @@ impl<A: App> Host<A> {
             desc,
             window: None,
             input: InputState::default(),
+            focused: false,
+            capture: CaptureState::default(),
+            cursor_pos: None,
             last_frame: None,
         }
     }
 
+    #[allow(clippy::collapsible_if)]
     fn set_mouse_captured(&mut self, captured: bool) {
         if captured {
-            let grabbed_ok = self
-                .window
-                .as_ref()
-                .map(|w| {
-                    w.set_cursor_grab(CursorGrabMode::Locked)
-                        .or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
-                        .is_ok()
-                })
-                .unwrap_or(false);
+            let Some(window) = self.window.as_ref() else {
+                return;
+            };
+            self.cursor_pos = Some(winit::dpi::PhysicalPosition::new(
+                self.input.cursor_pos.0,
+                self.input.cursor_pos.1,
+            ));
+            let grabbed_ok = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
             if !grabbed_ok {
                 gn_log::warn!("no se pudo capturar el ratón");
             }
-            if let Some(window) = self.window.as_ref() {
-                window.set_cursor_visible(false);
-            }
+            window.set_cursor_visible(false);
         } else {
             if let Some(window) = self.window.as_ref() {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 window.set_cursor_visible(true);
+                if let Some(position) = self.cursor_pos.take() {
+                    if window.set_cursor_position(position).is_err() {
+                        gn_log::warn!("no se pudo restaurar la posición del cursor");
+                    }
+                }
             }
         }
         self.input.mouse_captured = captured;
@@ -134,6 +197,8 @@ impl<A: App> Host<A> {
     fn release_all(&mut self) {
         self.input.clear();
         self.input.mouse_captured = false;
+        self.capture.clear();
+        self.cursor_pos = None;
         if let Some(window) = self.window.as_ref() {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
@@ -162,6 +227,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         self.window = Some(window);
     }
 
+    #[allow(clippy::collapsible_if)]
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -208,8 +274,10 @@ impl<A: App> ApplicationHandler for Host<A> {
                 button: MouseButton::Right,
                 ..
             } => {
-                let captured = *state == ElementState::Pressed;
-                self.set_mouse_captured(captured);
+                let changed = self.capture.right_button(*state == ElementState::Pressed);
+                if changed {
+                    self.set_mouse_captured(self.capture.is_captured());
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
@@ -219,8 +287,14 @@ impl<A: App> ApplicationHandler for Host<A> {
                 self.input.wheel += y;
                 let _ = x;
             }
-            WindowEvent::Focused(false) => {
-                self.release_all();
+            WindowEvent::Focused(focused) => {
+                self.focused = *focused;
+                let changed = self.capture.focus(*focused);
+                if !focused {
+                    self.release_all();
+                } else if changed {
+                    self.set_mouse_captured(self.capture.is_captured());
+                }
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
                 }
@@ -249,6 +323,12 @@ impl<A: App> ApplicationHandler for Host<A> {
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.cursor_pos = (position.x as i32, position.y as i32);
+                if let Some(window) = self.window.as_ref() {
+                    self.app.on_event(&event, window);
+                }
+            }
             _ => {
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
@@ -263,7 +343,9 @@ impl<A: App> ApplicationHandler for Host<A> {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta } = event {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.input.mouse_captured
+        {
             self.input.mouse_delta.0 += delta.0 as f32;
             self.input.mouse_delta.1 += delta.1 as f32;
         }
@@ -323,5 +405,56 @@ pub mod input {
             }
         }
         Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptureState;
+
+    #[test]
+    fn left_button_only_does_not_capture() {
+        // Solo el botón izquierdo no tiene efecto en la máquina de captura.
+        let mut state = CaptureState::default();
+        state.focus(true);
+        assert!(!state.is_captured());
+    }
+
+    #[test]
+    fn right_button_captures() {
+        let mut state = CaptureState::default();
+        state.focus(true);
+        assert!(state.right_button(true));
+        assert!(state.is_captured());
+    }
+
+    #[test]
+    fn releasing_right_button_releases() {
+        let mut state = CaptureState::default();
+        state.focus(true);
+        state.right_button(true);
+        assert!(state.right_button(false));
+        assert!(!state.is_captured());
+    }
+
+    #[test]
+    fn losing_focus_with_right_pressed_releases() {
+        let mut state = CaptureState::default();
+        state.focus(true);
+        state.right_button(true);
+        assert!(state.is_captured());
+        assert!(state.focus(false));
+        assert!(!state.is_captured());
+        // Tras recuperar el foco no se recaptura sin volver a pulsar el botón.
+        state.focus(true);
+        assert!(!state.is_captured());
+    }
+
+    #[test]
+    fn right_pressed_without_focus_does_not_capture() {
+        let mut state = CaptureState::default();
+        // Botón derecho pulsado sin foco (p. ej. antes de enfocar la ventana).
+        assert!(!state.right_button(true));
+        assert!(!state.is_captured());
     }
 }

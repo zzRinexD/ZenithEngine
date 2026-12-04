@@ -138,6 +138,7 @@ impl CubePipeline {
         color_format: vk::Format,
         depth_format: vk::Format,
         flip_winding: bool,
+        y_down: bool,
     ) -> Result<Self> {
         let device = &ctx.device;
 
@@ -215,13 +216,14 @@ impl CubePipeline {
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes);
 
-        // TRIANGLE_LIST, back-face culling. El viewport de altura negativa
-        // invierte Y, así que usamos front_face CLOCKWISE (D28). `flip_winding`
-        // invierte el winding a propósito para el test de culling.
-        let front_face = if flip_winding {
-            vk::FrontFace::COUNTER_CLOCKWISE
-        } else {
+        // TRIANGLE_LIST, back-face culling. Con proyección Y-up RH (helpers) las
+        // caras frontales aparecen CCW; con la proyección Y-down de regresión
+        // (--no-helpers) aparecen CW. `flip_winding` invierte para el test de culling.
+        let clockwise = y_down ^ flip_winding;
+        let front_face = if clockwise {
             vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
         };
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
@@ -266,7 +268,7 @@ impl CubePipeline {
             .binding(0)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX);
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
         let descriptor_info = vk::DescriptorSetLayoutCreateInfo::default()
             .bindings(slice::from_ref(&descriptor_binding));
         // SAFETY: estructura válida; el binding apunta a una variable viva.
