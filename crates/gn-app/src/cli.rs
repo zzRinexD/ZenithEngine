@@ -32,6 +32,8 @@ pub struct Args {
     pub cam_yaw: Option<f32>,
     /// Pitch inicial (radianes).
     pub cam_pitch: Option<f32>,
+    /// Escena de demostración (p. ej. `hierarchy`).
+    pub scene: Option<String>,
 }
 
 const HELP: &str = "\
@@ -55,6 +57,7 @@ Opciones:
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
   --cam-pitch <rad>            Pitch inicial.
+  --scene <nombre>             Escena de demostración (hierarchy).
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -146,6 +149,15 @@ pub fn parse() -> Args {
             }
             "--no-helpers" => args.no_helpers = true,
             "--orbit" => args.orbit = true,
+            "--scene" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--scene necesita un nombre"));
+                args.scene = Some(value.to_string_lossy().to_string());
+            }
+            other if other.starts_with("--scene=") => {
+                args.scene = Some(other["--scene=".len()..].to_string());
+            }
             "--cam-pos" => {
                 let value = iter
                     .next()

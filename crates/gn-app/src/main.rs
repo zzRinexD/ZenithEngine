@@ -14,7 +14,7 @@ use std::{
 
 use gn_core::{Camera, CameraInput, Time};
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
-use gn_math::Vec3;
+use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{CapturedImage, Context, Renderer};
 use pixel::expected_clear_pixel;
@@ -41,6 +41,9 @@ struct DemoApp {
     orbit: bool,
     fixed_camera: bool,
     camera: Camera,
+    scene: Option<gn_scene::World>,
+    scene_parent: Option<gn_scene::Entity>,
+    scene_mode: bool,
     time: Time,
     rendered_frames: u32,
     captured: bool,
@@ -70,8 +73,6 @@ impl App for DemoApp {
             size.width,
             size.height,
             self.flip_winding,
-            self.two_cubes,
-            self.reverse_order,
             self.no_helpers,
         ) {
             Ok(renderer) => renderer,
@@ -117,6 +118,24 @@ impl App for DemoApp {
             self.camera.update(camera_input, dt);
         }
 
+        // Escena de demostración: el padre rota en vivo (en captura se usa el
+        // ángulo fijo con el que se construyó la escena, determinista).
+        if self.scene_mode
+            && self.screenshot.is_none()
+            && let (Some(scene), Some(parent)) = (self.scene.as_mut(), self.scene_parent)
+        {
+            use gn_math::Quat;
+            let angle = self.time.elapsed() * ROTATION_SPEED;
+            let _ = scene.insert(
+                parent,
+                gn_scene::Transform {
+                    rotation: Quat::from_rotation_y(angle),
+                    ..Default::default()
+                },
+            );
+            scene.propagate();
+        }
+
         self.frames_since_log += 1;
         self.fps_timer += dt;
         if self.fps_timer >= 2.0 {
@@ -139,9 +158,10 @@ impl App for DemoApp {
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
+        let models = self.models();
         let mut captured_image = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            match renderer.render(width, height, capture_now, &self.camera) {
+            match renderer.render(width, height, capture_now, &self.camera, &models) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
             }
@@ -210,6 +230,26 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
+    /// Lista de matrices de modelo a dibujar. En modo escena, las matrices
+    /// globales de las entidades con `MeshRenderer`; si no, la demo de siempre
+    /// (un cubo, o dos cubos / orden invertido para los tests de depth).
+    fn models(&self) -> Vec<Mat4> {
+        if let Some(scene) = self.scene.as_ref() {
+            return scene.models();
+        }
+        let mut models = Vec::new();
+        if self.two_cubes {
+            models.push(Mat4::from_translation(Vec3::new(-0.3, 0.0, 0.4)));
+            models.push(Mat4::from_translation(Vec3::new(0.3, 0.0, -0.6)));
+        } else {
+            models.push(Mat4::IDENTITY);
+        }
+        if self.reverse_order {
+            models.reverse();
+        }
+        models
+    }
+
     /// Escribe el PNG y verifica centro (cubo) y esquina (fondo).
     fn handle_captured(&mut self, image: CapturedImage) {
         let background = expected_clear_pixel();
@@ -284,6 +324,85 @@ fn write_png(path: &Path, image: &CapturedImage) -> std::io::Result<()> {
         .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
+/// Construye la escena de demostración `--scene hierarchy` (3a):
+/// padre en el origen que rota, hijo en (2,0,0) escala 0.5, nieto en (1,0,0).
+/// Devuelve el mundo y la entidad del padre (para rotarlo en vivo).
+fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
+    use gn_math::{Quat, Vec3};
+    use gn_scene::{MeshRenderer, Name, Transform, World};
+
+    let mut world = World::new();
+
+    let parent = world.spawn();
+    world.insert(parent, Name("padre".into())).ok();
+    world
+        .insert(
+            parent,
+            Transform {
+                rotation: Quat::from_rotation_y(DETERMINISTIC_ANGLE),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            parent,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+
+    let child = world.spawn();
+    world.insert(child, Name("hijo".into())).ok();
+    world
+        .insert(
+            child,
+            Transform {
+                translation: Vec3::new(2.0, 0.0, 0.0),
+                scale: Vec3::splat(0.5),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            child,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+
+    let grandchild = world.spawn();
+    world.insert(grandchild, Name("nieto".into())).ok();
+    world
+        .insert(
+            grandchild,
+            Transform {
+                translation: Vec3::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            grandchild,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+
+    world.set_parent(child, parent).ok();
+    world.set_parent(grandchild, child).ok();
+    world.propagate();
+    (world, parent)
+}
+
 fn main() {
     let args = cli::parse();
     gn_log::init();
@@ -340,6 +459,15 @@ fn main() {
     }
     let fixed_camera = args.screenshot.is_some() || args.face_on.is_some();
 
+    // Escena de demostración (3a). `--scene hierarchy` crea la jerarquía.
+    let scene_mode = args.scene.is_some();
+    let (scene, scene_parent) = if scene_mode {
+        let (world, parent) = build_hierarchy_scene();
+        (Some(world), Some(parent))
+    } else {
+        (None, None)
+    };
+
     let app = DemoApp {
         renderer: None,
         context: None,
@@ -352,6 +480,9 @@ fn main() {
         orbit: args.orbit || (args.no_helpers && args.cam_pos.is_none() && args.face_on.is_none()),
         fixed_camera,
         camera,
+        scene,
+        scene_parent,
+        scene_mode,
         time: Time::new(),
         rendered_frames: 0,
         captured: false,

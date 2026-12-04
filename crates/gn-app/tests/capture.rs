@@ -2,7 +2,8 @@
 
 use std::{fs::File, io::BufReader, path::PathBuf, process::Command};
 
-use gn_math::{Vec3, Vec4};
+use gn_math::{Mat4, Vec3, Vec4};
+use gn_scene::{MeshRenderer, Name, Transform, World};
 
 fn temp_png(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("gn_tri_{label}_{}.png", std::process::id()));
@@ -343,5 +344,134 @@ fn grid_is_effectively_infinite_and_fades_at_horizon() {
     assert!(
         non_bg < width / 8,
         "cerca del horizonte la rejilla debe desvanecerse (no_bg={non_bg} de {width})"
+    );
+}
+
+fn build_hierarchy_scene() -> (World, Vec<Mat4>) {
+    let mut world = World::new();
+    let parent = world.spawn();
+    world.insert(parent, Name("padre".into())).ok();
+    world
+        .insert(
+            parent,
+            Transform {
+                rotation: gn_math::Quat::from_rotation_y(0.6),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            parent,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+    let child = world.spawn();
+    world.insert(child, Name("hijo".into())).ok();
+    world
+        .insert(
+            child,
+            Transform {
+                translation: Vec3::new(2.0, 0.0, 0.0),
+                scale: Vec3::splat(0.5),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            child,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+    let grandchild = world.spawn();
+    world.insert(grandchild, Name("nieto".into())).ok();
+    world
+        .insert(
+            grandchild,
+            Transform {
+                translation: Vec3::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world
+        .insert(
+            grandchild,
+            MeshRenderer {
+                mesh: 0,
+                material: 0,
+            },
+        )
+        .ok();
+    world.set_parent(child, parent).ok();
+    world.set_parent(grandchild, child).ok();
+    world.propagate();
+    let models = world.models();
+    (world, models)
+}
+
+#[test]
+fn hierarchy_scene_shows_three_distinct_cubes() {
+    let path = temp_png("hierarchy");
+    run_capture(&path, 1, Some((900, 600)), &["--scene", "hierarchy"]);
+    let decoded = decode(&path);
+    let (_world, models) = build_hierarchy_scene();
+    assert_eq!(models.len(), 3, "debe haber 3 cubos");
+
+    let width = decoded.width as f32;
+    let height = decoded.height as f32;
+    let aspect = width / height;
+    let eye = Vec3::new(0.0, 2.0, 6.0);
+    let pitch = -0.3_f32;
+    let forward = Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let view = gn_math::camera::rh::view::look_at_mat4(eye, eye + forward, Vec3::Y);
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let view_proj = proj * view;
+
+    let mut centers: Vec<(f32, f32, [u8; 3])> = Vec::new();
+    for model in &models {
+        let world = model.transform_point3(Vec3::ZERO);
+        let clip = view_proj * Vec4::new(world.x, world.y, world.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        let sx = (ndc.x * 0.5 + 0.5) * width;
+        let sy = (0.5 - ndc.y * 0.5) * height;
+        let color = pixel(&decoded, sx as u32, sy as u32);
+        assert!(
+            color != [167, 200, 247],
+            "el centro del cubo en ({sx:.0},{sy:.0}) es fondo: {color:?}"
+        );
+        centers.push((sx, sy, color));
+    }
+    for i in 0..centers.len() {
+        for j in (i + 1)..centers.len() {
+            let dx = centers[i].0 - centers[j].0;
+            let dy = centers[i].1 - centers[j].1;
+            assert!(
+                (dx * dx + dy * dy).sqrt() > 5.0,
+                "los cubos {i} y {j} se solapan en pantalla: {:?} vs {:?}",
+                centers[i],
+                centers[j]
+            );
+        }
+    }
+}
+
+#[test]
+fn hierarchy_scene_matches_golden() {
+    let path = temp_png("hierarchy_golden");
+    run_capture(&path, 1, Some((900, 600)), &["--scene", "hierarchy"]);
+    let decoded = decode(&path);
+    let golden = decode(&golden("scene_hierarchy_900x600.png"));
+    assert!(
+        max_channel_diff(&decoded, &golden) <= 3,
+        "golden de jerarquía: diferencia {} (tol 3)",
+        max_channel_diff(&decoded, &golden)
     );
 }

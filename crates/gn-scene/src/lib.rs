@@ -1,0 +1,454 @@
+//! Escena y ECS (hito 3a).
+//!
+//! `World` envuelve `hecs` y **ningún tipo de `hecs` aparece en la API pública**
+//! (D44): `Entity` es un newtype propio sobre un `u32` y se mantiene el mapeo
+//! interno a/desde `hecs::Entity`. Los componentes son structs simples.
+//!
+//! Jerarquía: `Parent`/`Children`, `set_parent`/`remove_parent` con rechazo de
+//! ciclos y auto-parentesco, `despawn` recursivo y propagación de
+//! `GlobalTransform = padre * local` en orden topológico (iterativo hasta
+//! estabilizar; recalcular todo cada frame es aceptable, deuda conocida).
+
+use std::{collections::HashMap, fmt};
+
+use gn_math::{Mat4, Quat, Vec3};
+use hecs::Entity as HecsEntity;
+
+/// Identificador de entidad propio (no expone `hecs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Entity(u32);
+
+/// Transformación local (traducción, rotación, escala).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+impl Transform {
+    /// Matriz local a partir de escala, rotación y traslación.
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+}
+
+/// Matriz global calculada (mundo).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobalTransform(pub Mat4);
+
+/// Referencia al padre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Parent(pub Entity);
+
+/// Lista de hijos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Children(pub Vec<Entity>);
+
+/// Renderizador de malla: índices a la malla y al material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshRenderer {
+    pub mesh: usize,
+    pub material: usize,
+}
+
+/// Nombre legible.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Name(pub String);
+
+/// Errores de escena.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SceneError {
+    /// Se intentó crear un ciclo o auto-parentesco.
+    Cycle,
+    /// La entidad no existe.
+    MissingEntity,
+}
+
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SceneError::Cycle => {
+                write!(
+                    f,
+                    "no se puede emparentar: crearía un ciclo o auto-parentesco"
+                )
+            }
+            SceneError::MissingEntity => write!(f, "la entidad no existe en el mundo"),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+/// Mundo de escena que envuelve `hecs`.
+pub struct World {
+    inner: hecs::World,
+    to_hecs: HashMap<u32, HecsEntity>,
+    to_id: HashMap<HecsEntity, u32>,
+    next: u32,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self {
+            inner: hecs::World::new(),
+            to_hecs: HashMap::new(),
+            to_id: HashMap::new(),
+            next: 0,
+        }
+    }
+
+    fn he(&self, e: Entity) -> Result<HecsEntity, SceneError> {
+        self.to_hecs
+            .get(&e.0)
+            .copied()
+            .ok_or(SceneError::MissingEntity)
+    }
+
+    /// Crea una entidad vacía (con `Transform` y `GlobalTransform` por defecto).
+    pub fn spawn(&mut self) -> Entity {
+        let handle = self.inner.spawn((
+            Transform::default(),
+            GlobalTransform(Mat4::IDENTITY),
+            Children(Vec::new()),
+            Name(String::new()),
+        ));
+        let id = self.next;
+        self.next += 1;
+        self.to_hecs.insert(id, handle);
+        self.to_id.insert(handle, id);
+        Entity(id)
+    }
+
+    /// Inserta o reemplaza un componente.
+    pub fn insert<T: hecs::Component>(
+        &mut self,
+        e: Entity,
+        component: T,
+    ) -> Result<(), SceneError> {
+        let handle = self.he(e)?;
+        self.inner
+            .insert_one(handle, component)
+            .map_err(|_| SceneError::MissingEntity)
+    }
+
+    fn remove_component<T: hecs::Component>(&mut self, e: Entity) {
+        if let Ok(handle) = self.he(e) {
+            let _ = self.inner.remove_one::<T>(handle);
+        }
+    }
+
+    fn parent_of(&self, e: Entity) -> Option<Entity> {
+        let handle = self.to_hecs.get(&e.0).copied()?;
+        self.inner.get::<&Parent>(handle).ok().map(|p| p.0)
+    }
+
+    fn children_of(&self, e: Entity) -> Vec<Entity> {
+        let Ok(handle) = self.he(e) else {
+            return Vec::new();
+        };
+        self.inner
+            .get::<&Children>(handle)
+            .map(|c| c.0.clone())
+            .unwrap_or_default()
+    }
+
+    fn global_of(&self, e: Entity) -> Option<Mat4> {
+        let handle = self.to_hecs.get(&e.0).copied()?;
+        self.inner.get::<&GlobalTransform>(handle).ok().map(|g| g.0)
+    }
+
+    /// `true` si `candidate` es descendiente de `ancestor` (o el mismo).
+    fn is_descendant(&self, mut candidate: Entity, ancestor: Entity) -> bool {
+        let mut guard = 0;
+        loop {
+            if candidate == ancestor {
+                return true;
+            }
+            let Some(parent) = self.parent_of(candidate) else {
+                return false;
+            };
+            candidate = parent;
+            guard += 1;
+            if guard > 100_000 {
+                return false;
+            }
+        }
+    }
+
+    /// Fija el padre de `child`, quitándolo del padre anterior.
+    /// Rechaza ciclos y auto-parentesco.
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) -> Result<(), SceneError> {
+        if child == parent {
+            return Err(SceneError::Cycle);
+        }
+        // Si `child` ya es ancestro de `parent`, emparentar crearía un ciclo.
+        if self.is_descendant(parent, child) {
+            return Err(SceneError::Cycle);
+        }
+        // Aseguramos que ambos existen.
+        self.he(child)?;
+        self.he(parent)?;
+
+        self.remove_parent(child)?;
+
+        self.insert(child, Parent(parent))?;
+        let mut siblings = self.children_of(parent);
+        if !siblings.contains(&child) {
+            siblings.push(child);
+        }
+        self.insert(parent, Children(siblings))?;
+        Ok(())
+    }
+
+    /// Quita el padre de `child` (si tiene).
+    pub fn remove_parent(&mut self, child: Entity) -> Result<(), SceneError> {
+        self.he(child)?;
+        if let Some(parent) = self.parent_of(child) {
+            let mut siblings = self.children_of(parent);
+            siblings.retain(|c| *c != child);
+            let _ = self.insert(parent, Children(siblings));
+        }
+        self.remove_component::<Parent>(child);
+        Ok(())
+    }
+
+    fn remove_one(&mut self, e: Entity) {
+        if let Some(handle) = self.to_hecs.remove(&e.0) {
+            self.to_id.remove(&handle);
+            let _ = self.inner.despawn(handle);
+        }
+    }
+
+    /// Destruye `e` y recursivamente todos sus descendientes.
+    pub fn despawn(&mut self, e: Entity) {
+        if self.he(e).is_err() {
+            return;
+        }
+        let mut to_remove = vec![e];
+        let mut i = 0;
+        while i < to_remove.len() {
+            let current = to_remove[i];
+            i += 1;
+            to_remove.extend(self.children_of(current));
+        }
+        for entity in to_remove {
+            self.remove_one(entity);
+        }
+    }
+
+    /// Recalcula `GlobalTransform` de todas las entidades en orden topológico.
+    /// Se itera hasta estabilizar (acepta recurse; deuda conocida).
+    pub fn propagate(&mut self) {
+        let passes = self.to_hecs.len() + 1;
+        for _ in 0..passes {
+            let mut updates: Vec<(HecsEntity, Mat4)> = Vec::new();
+            let mut changed = false;
+            for (handle, (local, parent, global)) in self
+                .inner
+                .query::<(&Transform, Option<&Parent>, &GlobalTransform)>()
+                .iter()
+            {
+                let parent_matrix = parent
+                    .and_then(|p| self.global_of(p.0))
+                    .unwrap_or(Mat4::IDENTITY);
+                let new_global = parent_matrix * local.matrix();
+                if !new_global.abs_diff_eq(global.0, 1e-6) {
+                    changed = true;
+                }
+                updates.push((handle, new_global));
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (handle, matrix) in updates {
+                if let Ok(mut global) = self.inner.get::<&mut GlobalTransform>(handle) {
+                    global.0 = matrix;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Matrices globales de las entidades con `(GlobalTransform, MeshRenderer)`.
+    pub fn models(&self) -> Vec<Mat4> {
+        self.inner
+            .query::<(&GlobalTransform, &MeshRenderer)>()
+            .iter()
+            .map(|(_, (global, _))| global.0)
+            .collect()
+    }
+
+    /// Número de entidades vivas.
+    pub fn len(&self) -> usize {
+        self.to_hecs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.to_hecs.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: Vec3, b: Vec3) -> bool {
+        (a - b).length() < 1e-4
+    }
+
+    #[test]
+    fn spawn_and_despawn() {
+        let mut world = World::new();
+        let e = world.spawn();
+        assert_eq!(world.len(), 1);
+        world.despawn(e);
+        assert!(world.is_empty());
+    }
+
+    #[test]
+    fn reject_self_parent() {
+        let mut world = World::new();
+        let a = world.spawn();
+        assert_eq!(world.set_parent(a, a), Err(SceneError::Cycle));
+    }
+
+    #[test]
+    fn reject_cycle() {
+        let mut world = World::new();
+        let a = world.spawn();
+        let b = world.spawn();
+        world.set_parent(b, a).unwrap();
+        // a -> b crearía ciclo (b ya es descendiente de a... b es hijo de a).
+        assert_eq!(world.set_parent(a, b), Err(SceneError::Cycle));
+    }
+
+    #[test]
+    fn despawn_is_recursive() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let child = world.spawn();
+        let grandchild = world.spawn();
+        world.set_parent(child, parent).unwrap();
+        world.set_parent(grandchild, child).unwrap();
+        assert_eq!(world.len(), 3);
+        world.despawn(parent);
+        assert!(world.is_empty(), "no deben quedar huérfanos");
+    }
+
+    #[test]
+    fn rotation_propagates_to_child() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let child = world.spawn();
+        world.set_parent(child, parent).unwrap();
+        world
+            .insert(
+                parent,
+                Transform {
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(2.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let global = world.global_of(child).unwrap();
+        let position = global.transform_point3(Vec3::ZERO);
+        assert!(
+            approx(position, Vec3::new(0.0, 0.0, -2.0)),
+            "hijo (2,0,0) con padre rotado 90°Y debe quedar en (0,0,-2), salió {position:?}"
+        );
+    }
+
+    #[test]
+    fn parent_scale_doubles_child_position() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let child = world.spawn();
+        world.set_parent(child, parent).unwrap();
+        world
+            .insert(
+                parent,
+                Transform {
+                    scale: Vec3::splat(2.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(2.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let position = world.global_of(child).unwrap().transform_point3(Vec3::ZERO);
+        assert!(
+            approx(position, Vec3::new(4.0, 0.0, 0.0)),
+            "con escala 2 el hijo (2,0,0) debe ir a (4,0,0), salió {position:?}"
+        );
+    }
+
+    #[test]
+    fn child_created_before_parent_propagates() {
+        let mut world = World::new();
+        let child = world.spawn();
+        let parent = world.spawn();
+        world.set_parent(child, parent).unwrap();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(0.0, 5.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let position = world.global_of(child).unwrap().transform_point3(Vec3::ZERO);
+        assert!(
+            approx(position, Vec3::new(1.0, 5.0, 0.0)),
+            "hijo creado antes que el padre debe propagar, salió {position:?}"
+        );
+    }
+}
