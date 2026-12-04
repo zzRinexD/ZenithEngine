@@ -53,6 +53,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **2a** — Cubo 3D: depth reverse-Z, index buffer, push constants.
 - [x] **2b** — UBO de cámara, descriptor sets y cámara orbital.
 - [x] **2c** — Textura procedural con mipmaps, sampler y UV en el cubo.
+- [x] **2d** — Input, cámara libre, rejilla y gizmo, FPS en el título.
 
 ### Hitos posteriores
 - [ ] **1** — Cámara + UBO + cubo 3D.
