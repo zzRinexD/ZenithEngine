@@ -107,6 +107,8 @@ pub struct Context {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub queue_family_index: u32,
+    pub(crate) anisotropy_supported: bool,
+    pub(crate) anisotropy_enabled: bool,
 }
 
 impl Context {
@@ -388,6 +390,17 @@ impl Context {
         };
         gpu_info.log();
 
+        // ¿Soporta el dispositivo anisotropía? Se habilita solo si está soportada.
+        let mut chosen_features = vk::PhysicalDeviceFeatures2::default();
+        // SAFETY: dispositivo físico validado; consulta pura.
+        unsafe { instance.get_physical_device_features2(physical_device, &mut chosen_features) };
+        let anisotropy_supported = chosen_features.features.sampler_anisotropy != 0;
+        let anisotropy_enabled = anisotropy_supported;
+        info!(
+            "samplerAnisotropy: soportado={}, habilitado={}",
+            anisotropy_supported, anisotropy_enabled
+        );
+
         let priorities = [1.0_f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(gpu_info.queue_family_index)
@@ -404,6 +417,7 @@ impl Context {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut dynamic_rendering)
             .push_next(&mut synchronization2);
+        features.features.sampler_anisotropy = if anisotropy_supported { vk::TRUE } else { 0 };
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(slice::from_ref(&queue_info))
             .enabled_extension_names(&device_extensions)
@@ -426,6 +440,8 @@ impl Context {
             device,
             queue,
             queue_family_index: gpu_info.queue_family_index,
+            anisotropy_supported,
+            anisotropy_enabled,
         })
     }
 }

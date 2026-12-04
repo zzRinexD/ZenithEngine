@@ -37,14 +37,16 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `context` | Loader, instancia, validation layers + messenger, superficie, selección de GPU, dispositivo lógico y cola. `Drop`: superficie → device → messenger → instancia. |
 | `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
-| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout (UBO cámara), depth, culling, viewport/scissor dinámicos. |
+| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. |
+| `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, vertex/index/UBO buffers, descriptor pool/sets, push constants, dibujo y captura PNG. |
+| `renderer` | Swapchain, frames en vuelo, depth, vertex/index/UBO buffers, descriptor pool/sets, textura, push constants, dibujo y captura PNG. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
-`depth → buffers (index/vertex/UBO) → descriptor pool → pipeline → layout →
-descriptor set layout → allocator → device → messenger → surface → instance`.
+`sampler → textura → depth → buffers (index/vertex/UBO) → descriptor pool →
+pipeline → layout → descriptor set layouts → allocator → device → messenger →
+surface → instance`.
 
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),

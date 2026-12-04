@@ -20,6 +20,8 @@ pub struct Args {
     pub reverse_order: bool,
     /// Cámara fija en (0,0,3) y cubo girando (regresión 2a).
     pub camera_fixed: bool,
+    /// Cámara frontal y cubo sin rotar (prueba de textura).
+    pub face_on: bool,
 }
 
 const HELP: &str = "\
@@ -37,6 +39,7 @@ Opciones:
   --two-cubes                  Dibuja dos cubos (test de depth).
   --reverse-order              Invierte el orden de dibujo (test de depth).
   --camera-fixed               Cámara fija y cubo girando (regresión 2a).
+  --face-on                    Cámara frontal y cubo sin rotar (prueba de textura).
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -108,6 +111,7 @@ pub fn parse() -> Args {
             "--two-cubes" => args.two_cubes = true,
             "--reverse-order" => args.reverse_order = true,
             "--camera-fixed" => args.camera_fixed = true,
+            "--face-on" => args.face_on = true,
             other => die(&format!("argumento desconocido: {other}")),
         }
     }

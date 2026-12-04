@@ -37,6 +37,7 @@ struct DemoApp {
     two_cubes: bool,
     reverse_order: bool,
     camera_fixed: bool,
+    face_on: bool,
     time: Time,
     angle: f32,
     rendered_frames: u32,
@@ -70,6 +71,7 @@ impl App for DemoApp {
             self.two_cubes,
             self.reverse_order,
             self.camera_fixed,
+            self.face_on,
         ) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -290,6 +292,7 @@ fn main() {
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
         camera_fixed: args.camera_fixed,
+        face_on: args.face_on,
         time: Time::new(),
         angle: 0.0,
         rendered_frames: 0,

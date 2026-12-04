@@ -3,13 +3,14 @@
 use std::{slice, sync::Arc};
 
 use ash::{khr::swapchain, vk};
+use gn_log::info;
 use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
 use crate::{
     CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, PushConstants,
-    Result, RhiError, Vertex, choose_depth_format, create_depth, cube_indices, cube_vertices,
-    destroy_depth,
+    Result, RhiError, Texture, Vertex, choose_depth_format, create_depth, create_sampler,
+    create_texture, cube_indices, cube_vertices, destroy_depth, destroy_texture, procedural_pixels,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -53,7 +54,10 @@ pub struct Renderer {
     pipeline: CubePipeline,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
+    material_set: vk::DescriptorSet,
     uniform_buffers: Vec<GpuBuffer>,
+    texture: Option<Texture>,
+    sampler: vk::Sampler,
     vertex_buffer: Option<GpuBuffer>,
     index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
@@ -66,9 +70,11 @@ pub struct Renderer {
     two_cubes: bool,
     reverse_order: bool,
     camera_fixed: bool,
+    face_on: bool,
 }
 
 impl Renderer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: Arc<Context>,
         width: u32,
@@ -77,6 +83,7 @@ impl Renderer {
         two_cubes: bool,
         reverse_order: bool,
         camera_fixed: bool,
+        face_on: bool,
     ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -121,12 +128,20 @@ impl Renderer {
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
 
-        // Descriptor pool + sets + UBO por frame en vuelo.
-        let pool_sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(FRAMES_IN_FLIGHT as u32)];
+        // Descriptor pool + sets + UBO por frame en vuelo + material.
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1),
+        ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(FRAMES_IN_FLIGHT as u32)
+            .max_sets((FRAMES_IN_FLIGHT + 1) as u32)
             .pool_sizes(&pool_sizes);
         // SAFETY: estructura válida; el pool se destruye antes que el device.
         let descriptor_pool = unsafe { ctx.device.create_descriptor_pool(&pool_info, None)? };
@@ -137,6 +152,14 @@ impl Renderer {
             .set_layouts(&layouts);
         // SAFETY: el pool y el layout siguen vivos; se piden exactamente N sets.
         let descriptor_sets = unsafe { ctx.device.allocate_descriptor_sets(&allocate_info)? };
+
+        // Set 1: material (imagen + sampler).
+        let material_layouts = [pipeline.material_layout];
+        let material_allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&material_layouts);
+        // SAFETY: pool y layout vivos; se pide un set.
+        let material_set = unsafe { ctx.device.allocate_descriptor_sets(&material_allocate)?[0] };
 
         let mut uniform_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -173,6 +196,44 @@ impl Renderer {
         // SAFETY: sets y buffers vivos; la actualización es síncrona.
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
 
+        // Textura procedural 256x256 + sampler + update del set material.
+        let texture = create_texture(
+            &ctx,
+            &mut allocator,
+            256,
+            256,
+            &procedural_pixels(256),
+            vk::Format::R8G8B8A8_SRGB,
+        )?;
+        let anisotropy = ctx.anisotropy_supported && ctx.anisotropy_enabled;
+        let sampler = create_sampler(&ctx, anisotropy)?;
+        info!(
+            "sampler: linear, mipmap_linear, repeat, anisotropía={}",
+            anisotropy
+        );
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(texture.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let material_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(0)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(1)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
+        // SAFETY: set, imagen y sampler vivos; actualización síncrona.
+        unsafe { ctx.device.update_descriptor_sets(&material_writes, &[]) };
+
         let mut depths = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
             depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
@@ -190,7 +251,10 @@ impl Renderer {
             pipeline,
             descriptor_pool,
             descriptor_sets,
+            material_set,
             uniform_buffers,
+            texture: Some(texture),
+            sampler,
             vertex_buffer: Some(vertex_buffer),
             index_buffer: Some(index_buffer),
             depths,
@@ -203,6 +267,7 @@ impl Renderer {
             two_cubes,
             reverse_order,
             camera_fixed,
+            face_on,
         })
     }
 
@@ -309,7 +374,7 @@ impl Renderer {
         let frame = self.frame_index;
 
         // Cámara en órbita (el cubo ya no rota). UBO por frame en vuelo.
-        let eye = if self.camera_fixed {
+        let eye = if self.camera_fixed || self.face_on {
             Vec3::new(0.0, 0.0, 3.0)
         } else {
             Vec3::new(angle.sin() * 3.0, 1.5, angle.cos() * 3.0)
@@ -572,6 +637,14 @@ impl Renderer {
                 slice::from_ref(&self.descriptor_sets[frame]),
                 &[],
             );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout,
+                1,
+                slice::from_ref(&self.material_set),
+                &[],
+            );
             for model in &models {
                 let push = PushConstants { model: *model };
                 let bytes: &[u8] = slice::from_raw_parts(
@@ -720,7 +793,12 @@ impl Drop for Renderer {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
-            // Orden: depth → buffers → descriptor pool → pipeline → allocator → device.
+            // Orden: sampler → textura → depth → buffers → descriptor pool → pipeline → allocator → device.
+            device.destroy_sampler(self.sampler, None);
+            if let Some(texture) = self.texture.take() {
+                destroy_texture(&self.ctx, &mut self.allocator, texture)
+                    .expect("no se pudo liberar la textura");
+            }
             for depth in self.depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
                     .expect("no se pudo liberar el depth");
@@ -774,9 +852,11 @@ fn upload_vertices(
             vertex.position[0],
             vertex.position[1],
             vertex.position[2],
-            vertex.color[0],
-            vertex.color[1],
-            vertex.color[2],
+            vertex.normal[0],
+            vertex.normal[1],
+            vertex.normal[2],
+            vertex.uv[0],
+            vertex.uv[1],
         ] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
