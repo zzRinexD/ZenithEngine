@@ -50,7 +50,8 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **0b-2** — Superficie, swapchain, 2 frames en vuelo, dynamic rendering y clear a cornflower blue.
 - [x] **0b-3** — Allocator `gpu-allocator`, captura PNG del último frame y verificación del píxel central.
 - [x] **0c** — Triángulo: shaders WGSL→SPIR-V (build.rs), pipeline con dynamic rendering, vertex buffer con staging y `vkCmdDraw`.
-- [x] **2a** — Cubo 3D: depth reverse-Z, index buffer, push constants, culling y rotación por tiempo.
+- [x] **2a** — Cubo 3D: depth reverse-Z, index buffer, push constants.
+- [x] **2b** — UBO de cámara por frame, descriptor sets, cámara en órbita y regresión 2a verificada.
 
 ### Hitos posteriores
 - [ ] **1** — Cámara + UBO + cubo 3D.

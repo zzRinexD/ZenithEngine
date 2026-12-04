@@ -21,6 +21,7 @@ winit = "0.30"
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 gpu-allocator = "0.28"
 png = "0.18"
+bytemuck = { version = "1.23", features = ["derive"] }
 
 # Utilidades
 glam = "0.34"

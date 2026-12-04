@@ -1,4 +1,4 @@
-//! Tests end-to-end del cubo (2a): captura real, depth, culling y golden.
+//! Tests end-to-end del cubo (2b): regresión 2a, órbita, depth, culling y golden.
 //!
 //! Se ejecutan con `--test-threads=1` porque abren una ventana Vulkan real
 //! (ver AGENTS.md).
@@ -16,7 +16,6 @@ fn linear_to_srgb_8bit(linear: f32) -> u8 {
     (srgb * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
 }
 
-/// Fondo esperado (cornflower blue) codificado a sRGB.
 fn expected_background() -> [u8; 3] {
     [
         linear_to_srgb_8bit(0.39),
@@ -102,17 +101,35 @@ fn max_channel_diff(a: &Decoded, b: &Decoded) -> u8 {
         .unwrap_or(0)
 }
 
+fn golden(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name)
+}
+
 #[test]
-fn cube_center_differs_from_background_and_corner_matches() {
-    let path = temp_png("center_corner");
+fn regression_camera_at_2a_position_matches_old_golden() {
+    // Cámara fija en (0,0,3) y cubo girando: debe reproducir el golden 2a.
+    let path = temp_png("reg2a");
+    run_capture(&path, 1, Some((900, 600)), &["--camera-fixed"]);
+    let actual = decode(&path);
+    let old = decode(&golden("cube_900x600.png"));
+    assert_eq!((actual.width, actual.height), (900, 600));
+    assert!(
+        max_channel_diff(&actual, &old) <= 3,
+        "regresión 2a: diferencia máxima {} (tol 3)",
+        max_channel_diff(&actual, &old)
+    );
+}
+
+#[test]
+fn orbit_camera_keeps_cube_centered_with_new_face() {
+    let path = temp_png("orbit");
     run_capture(&path, 1, Some((900, 600)), &[]);
     let decoded = decode(&path);
-    assert_eq!((decoded.width, decoded.height), (900, 600));
-
     let background = expected_background();
     let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
     let corner = pixel(&decoded, 2, 2);
-
     assert!(
         center
             .iter()
@@ -121,29 +138,17 @@ fn cube_center_differs_from_background_and_corner_matches() {
         "el centro {center:?} no difiere del fondo {background:?}"
     );
     assert_near(corner, background, 2, "esquina");
-}
 
-#[test]
-fn cube_matches_golden_image() {
-    let path = temp_png("golden");
-    run_capture(&path, 1, Some((900, 600)), &[]);
-    let actual = decode(&path);
-
-    let golden_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cube_900x600.png");
-    let golden = decode(&golden_path);
-
-    assert_eq!((actual.width, actual.height), (golden.width, golden.height));
+    let golden = decode(&golden("orbit_900x600.png"));
     assert!(
-        max_channel_diff(&actual, &golden) <= 3,
-        "diferencia máxima {} por canal vs golden (tol 3)",
-        max_channel_diff(&actual, &golden)
+        max_channel_diff(&decoded, &golden) <= 3,
+        "diferencia vs golden de órbita: {} (tol 3)",
+        max_channel_diff(&decoded, &golden)
     );
 }
 
 #[test]
 fn depth_is_order_independent() {
-    // Dos cubos solapados en X: con depth, el orden de dibujo no cambia la imagen.
     let a = temp_png("two_a");
     let b = temp_png("two_b");
     run_capture(&a, 1, Some((900, 600)), &["--two-cubes"]);
@@ -159,7 +164,6 @@ fn depth_is_order_independent() {
 
 #[test]
 fn back_face_culling_is_active() {
-    // Con el winding invertido, las caras frontales se descartan: la imagen cambia.
     let normal = temp_png("cull_normal");
     let flipped = temp_png("cull_flip");
     run_capture(&normal, 1, Some((900, 600)), &[]);

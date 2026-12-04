@@ -36,6 +36,7 @@ struct DemoApp {
     flip_winding: bool,
     two_cubes: bool,
     reverse_order: bool,
+    camera_fixed: bool,
     time: Time,
     angle: f32,
     rendered_frames: u32,
@@ -68,6 +69,7 @@ impl App for DemoApp {
             self.flip_winding,
             self.two_cubes,
             self.reverse_order,
+            self.camera_fixed,
         ) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -287,6 +289,7 @@ fn main() {
         flip_winding: args.flip_winding,
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
+        camera_fixed: args.camera_fixed,
         time: Time::new(),
         angle: 0.0,
         rendered_frames: 0,
