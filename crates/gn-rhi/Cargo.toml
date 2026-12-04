@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+naga.workspace = true
+
 [dependencies]
 gn-log.workspace = true
 gpu-allocator.workspace = true

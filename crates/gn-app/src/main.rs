@@ -153,24 +153,34 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
-    /// Escribe el PNG y verifica el píxel central de la imagen capturada.
+    /// Escribe el PNG y verifica píxel central (dentro del triángulo) y esquina (fondo).
     fn handle_captured(&mut self, image: CapturedImage) {
+        let background = expected_clear_pixel();
+        let center = [image.center[0], image.center[1], image.center[2]];
+        let corner = sample(&image, 2, 2);
         info!(
             "píxel central capturado: RGB=({}, {}, {}), A={}",
             image.center[0], image.center[1], image.center[2], image.center[3]
         );
-        let expected = expected_clear_pixel();
-        let ok = image.center[..3]
+        info!(
+            "píxel de esquina (2,2): RGB=({}, {}, {})",
+            corner[0], corner[1], corner[2]
+        );
+
+        let center_differs = center
             .iter()
-            .zip(expected[..3].iter())
+            .zip(background.iter())
+            .any(|(actual, expected)| actual.abs_diff(*expected) > 2);
+        let corner_is_background = corner
+            .iter()
+            .zip(background.iter())
             .all(|(actual, expected)| actual.abs_diff(*expected) <= 2);
-        if ok {
-            info!("color del clear verificado contra conversión lineal→sRGB");
+
+        if center_differs && corner_is_background {
+            info!("triángulo verificado: centro ≠ fondo y esquina = fondo");
         } else {
             error!(
-                "color inesperado: obtenido {:?}, esperado {:?}",
-                &image.center[..3],
-                &expected[..3]
+                "verificación falló: centro={center:?} (fondo={background:?}, difiere={center_differs}), esquina={corner:?} (fondo={background:?}, coincide={corner_is_background})"
             );
             CAPTURE_FAILED.store(true, Ordering::Relaxed);
         }
@@ -187,6 +197,16 @@ impl DemoApp {
         self.captured = true;
         self.exit_requested = true;
     }
+}
+
+/// Lee el RGB de un píxel de la imagen capturada.
+fn sample(image: &CapturedImage, x: u32, y: u32) -> [u8; 3] {
+    let index = ((y * image.width + x) * 4) as usize;
+    [
+        image.rgba[index],
+        image.rgba[index + 1],
+        image.rgba[index + 2],
+    ]
 }
 
 /// Escribe RGBA8 tal cual: los bytes ya están en sRGB, sin reconversión.
