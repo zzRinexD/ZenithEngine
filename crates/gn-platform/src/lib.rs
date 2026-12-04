@@ -54,7 +54,6 @@ struct Host<A: App> {
     desc: WindowDesc,
     window: Option<Window>,
     last_frame: Option<Instant>,
-    elapsed: f32,
 }
 
 impl<A: App> Host<A> {
@@ -64,7 +63,6 @@ impl<A: App> Host<A> {
             desc,
             window: None,
             last_frame: None,
-            elapsed: 0.0,
         }
     }
 }
@@ -126,7 +124,6 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::RedrawRequested => {
                 self.app.on_render(window);
-                window.request_redraw();
             }
             _ => self.app.on_event(&event, window),
         }
@@ -141,19 +138,16 @@ impl<A: App> ApplicationHandler for Host<A> {
             .unwrap_or(0.0);
 
         // Limitar el salto de tiempo si la ventana estuvo en segundo plano.
-        self.elapsed += dt.min(0.1);
         self.app.on_update(dt.min(0.1));
-
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
+        // Sin redraw aquí: con ControlFlow::Wait el bucle duerme hasta un evento.
     }
 }
 
 /// Arranca el bucle de la aplicación. Bloquea hasta que se cierre la ventana.
 pub fn run<A: App>(desc: WindowDesc, app: A) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // D18: dormir hasta el siguiente evento en vez de girar a CPU llena.
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut host = Host::new(desc, app);
     event_loop.run_app(&mut host)
 }
