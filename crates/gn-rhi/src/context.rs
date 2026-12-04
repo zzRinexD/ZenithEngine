@@ -1,26 +1,29 @@
-//! Instancia de Vulkan, validación y dispositivo lógico.
+//! Instancia de Vulkan, superficie, validación y dispositivo lógico.
 //!
-//! Todo el código `unsafe` de este crate vive aquí. Cada bloque lleva un
-//! comentario que explica por qué es seguro llamarlo.
+//! Orden de creación: instancia → superficie → GPU → dispositivo.
+//! Todo el código `unsafe` de este crate vive aquí o en `renderer.rs`, con
+//! comentarios que explican por qué cada llamada es segura.
 
 use std::{
     ffi::{CStr, c_char, c_void},
     slice,
 };
 
-use ash::{ext::debug_utils, vk};
+use ash::{ext::debug_utils, khr::surface, vk};
 use gn_log::{debug, error, info, validation_error, warn};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::{Result, RhiError};
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 const DEBUG_UTILS: &CStr = c"VK_EXT_debug_utils";
+const VALIDATION_FEATURES: &CStr = c"VK_EXT_validation_features";
+const SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
 
 /// `ash` expone los nombres como arrays fijos de `c_char`, terminados en NUL.
 fn cstr_from_array<const N: usize>(value: &[c_char; N]) -> &CStr {
-    // SAFETY: la spec de Vulkan (y ash) garantiza que estos arrays tienen un
-    // NUL terminal y están rellenos de ceros; el puntero es válido mientras
-    // viva la estructura de properties de la que sale el array.
+    // SAFETY: Vulkan garantiza que estos arrays acaban en NUL y están rellenos
+    // de ceros; el puntero vive mientras viva la estructura de properties.
     unsafe { CStr::from_ptr(value.as_ptr()) }
 }
 
@@ -43,6 +46,7 @@ pub struct GpuInfo {
     pub queue_families: Vec<vk::QueueFamilyProperties>,
     pub queue_family_index: u32,
     pub heaps: Vec<HeapInfo>,
+    pub memory_types: Vec<vk::MemoryPropertyFlags>,
     pub unified_memory: bool,
 }
 
@@ -78,59 +82,106 @@ impl GpuInfo {
                 heap.flags
             );
         }
+        for (index, flags) in self.memory_types.iter().enumerate() {
+            info!("  memory type [{index}]: {flags:?}");
+        }
         info!("  memoria unificada: {}", self.unified_memory);
-        info!("  cola de gráficos elegida: {}", self.queue_family_index);
+        info!(
+            "  cola de gráficos/presentación: {}",
+            self.queue_family_index
+        );
     }
 }
 
-/// Contexto de Vulkan: loader, instancia, validación y dispositivo lógico.
-/// Se destruye en orden inverso al de creación en `Drop`.
+/// Contexto de Vulkan: loader, instancia, superficie, validación y dispositivo.
 pub struct Context {
-    /// Se guarda para que el loader viva más que la instancia; no se llama
-    /// directamente, pero su `Drop` libera la librería Vulkan.
+    /// Mantiene el loader vivo durante toda la vida de la instancia.
     #[allow(dead_code)]
     entry: ash::Entry,
-    instance: ash::Instance,
+    pub(crate) instance: ash::Instance,
     debug_utils: debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
+    pub(crate) surface_loader: surface::Instance,
+    pub(crate) surface: vk::SurfaceKHR,
+    pub(crate) physical_device: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub queue_family_index: u32,
 }
 
 impl Context {
-    /// Crea el loader, la instancia, el messenger de validación y el dispositivo.
-    pub fn new() -> Result<Self> {
-        // SAFETY: `Entry::load` solo obtiene punteros del loader del sistema.
-        // No crea objetos Vulkan y falla limpiamente si no hay driver.
+    /// Crea instancia, superficie a partir del handle de la ventana, GPU y dispositivo.
+    pub fn new<W: HasWindowHandle + HasDisplayHandle>(window: &W) -> Result<Self> {
+        let display_handle = window
+            .display_handle()
+            .map_err(|err| RhiError::MissingRequirement(format!("display handle: {err}")))?
+            .as_raw();
+        let window_handle = window
+            .window_handle()
+            .map_err(|err| RhiError::MissingRequirement(format!("window handle: {err}")))?
+            .as_raw();
+
+        // Las extensiones de superficie dependen del sistema (Win32/X11/Wayland).
+        let required_extensions = ash_window::enumerate_required_extensions(display_handle)?;
+        Self::create(Some((display_handle, window_handle, required_extensions)))
+    }
+
+    /// Variante solo para tests: sin superficie, sin exigir presentación.
+    #[cfg(test)]
+    fn new_headless() -> Result<Self> {
+        Self::create(None)
+    }
+
+    fn create(
+        window: Option<(
+            raw_window_handle::RawDisplayHandle,
+            raw_window_handle::RawWindowHandle,
+            &'static [*const c_char],
+        )>,
+    ) -> Result<Self> {
+        let has_surface = window.is_some();
+        // SAFETY: `Entry::load` solo obtiene punteros del loader del sistema;
+        // no crea objetos y falla limpiamente si no hay driver Vulkan.
         let entry = unsafe { ash::Entry::load()? };
 
-        let validation_enabled = cfg!(debug_assertions);
-        if validation_enabled {
-            // SAFETY: consulta de properties de instancia; no modifica estado.
-            let layers = unsafe { entry.enumerate_instance_layer_properties()? };
-            if !layers
-                .iter()
-                .any(|layer| cstr_from_array(&layer.layer_name) == VALIDATION_LAYER)
-            {
+        // SAFETY: consultas de properties; no modifican estado de Vulkan.
+        let layers = unsafe { entry.enumerate_instance_layer_properties()? };
+        let extensions = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let has_validation = layers
+            .iter()
+            .any(|layer| cstr_from_array(&layer.layer_name) == VALIDATION_LAYER);
+        let has_debug_utils = extensions
+            .iter()
+            .any(|ext| cstr_from_array(&ext.extension_name) == DEBUG_UTILS);
+        let has_validation_features = extensions
+            .iter()
+            .any(|ext| cstr_from_array(&ext.extension_name) == VALIDATION_FEATURES);
+
+        let validation_enabled = if cfg!(debug_assertions) {
+            if !has_validation {
                 return Err(RhiError::MissingRequirement(format!(
-                    "falta {}",
+                    "falta {} en debug",
                     VALIDATION_LAYER.to_string_lossy()
                 )));
             }
-        }
-
-        // SAFETY: consulta de extensiones de instancia; el puntero `None`
-        // significa "extensiones globales", que es lo que queremos.
-        let supported_extensions = unsafe { entry.enumerate_instance_extension_properties(None)? };
-        let debug_utils_available = supported_extensions
-            .iter()
-            .any(|ext| cstr_from_array(&ext.extension_name) == DEBUG_UTILS);
-        if validation_enabled && !debug_utils_available {
-            return Err(RhiError::MissingRequirement(format!(
-                "falta {} (necesaria para enviar los errores de validación a gn-log)",
-                DEBUG_UTILS.to_string_lossy()
-            )));
+            true
+        } else {
+            if !has_validation {
+                warn!(
+                    "{} no disponible en release: se continúa sin validación",
+                    VALIDATION_LAYER.to_string_lossy()
+                );
+            }
+            has_validation
+        };
+        if validation_enabled && !has_debug_utils {
+            if cfg!(debug_assertions) {
+                return Err(RhiError::MissingRequirement(format!(
+                    "falta {} para enviar validación a gn-log",
+                    DEBUG_UTILS.to_string_lossy()
+                )));
+            }
+            warn!("{} no disponible en release", DEBUG_UTILS.to_string_lossy());
         }
 
         let app_info = vk::ApplicationInfo::default()
@@ -141,8 +192,14 @@ impl Context {
             .api_version(vk::API_VERSION_1_3);
 
         let mut extension_names: Vec<*const c_char> = Vec::new();
-        if debug_utils_available {
+        if let Some((_, _, required)) = window {
+            extension_names.extend_from_slice(required);
+        }
+        if has_debug_utils {
             extension_names.push(DEBUG_UTILS.as_ptr());
+        }
+        if validation_enabled && has_validation_features {
+            extension_names.push(VALIDATION_FEATURES.as_ptr());
         }
         let layer_names: Vec<*const c_char> = if validation_enabled {
             vec![VALIDATION_LAYER.as_ptr()]
@@ -150,18 +207,25 @@ impl Context {
             Vec::new()
         };
 
-        let instance_info = vk::InstanceCreateInfo::default()
+        let sync_validation = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut validation_features =
+            vk::ValidationFeaturesEXT::default().enabled_validation_features(&sync_validation);
+        let mut instance_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
             .enabled_extension_names(&extension_names)
             .enabled_layer_names(&layer_names);
+        if validation_enabled && has_validation_features {
+            instance_info = instance_info.push_next(&mut validation_features);
+        }
 
-        // SAFETY: `app_info`, `extension_names` y `layer_names` viven hasta que
-        // `create_instance` termina; las layers/extensions fueron verificadas
-        // contra las properties consultadas arriba.
+        // SAFETY: `app_info`, arrays de nombres y la cadena `p_next` viven
+        // hasta que termina la llamada; layers y extensiones se verificaron.
         let instance = unsafe { entry.create_instance(&instance_info, None)? };
 
+        // SAFETY: el messenger se crea con una estructura válida y un callback
+        // `extern "system"` con la firma exacta de la spec.
         let debug_utils = debug_utils::Instance::new(&entry, &instance);
-        let messenger = if debug_utils_available {
+        let messenger = if has_debug_utils {
             let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
@@ -175,30 +239,31 @@ impl Context {
                         | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
                 )
                 .pfn_user_callback(Some(debug_callback));
-
-            // SAFETY: `messenger_info` es válido durante la llamada y el
-            // callback es `extern "system"` con la firma exacta de la spec.
             unsafe { debug_utils.create_debug_utils_messenger(&messenger_info, None)? }
         } else {
             vk::DebugUtilsMessengerEXT::default()
         };
 
-        // SAFETY: `enumerate_physical_devices` solo consulta dispositivos; la
-        // instancia sigue viva y es la que creamos arriba.
+        let surface_loader = surface::Instance::new(&entry, &instance);
+        let surface = if let Some((display, window_handle, _)) = window {
+            // SAFETY: los handles salen de `winit` y viven mientras la ventana
+            // esté abierta; el loader y la instancia son válidos.
+            unsafe { ash_window::create_surface(&entry, &instance, display, window_handle, None)? }
+        } else {
+            vk::SurfaceKHR::null()
+        };
+
+        // SAFETY: enumeración de dispositivos con instancia válida.
         let devices = unsafe { instance.enumerate_physical_devices()? };
         let mut best: Option<(i32, vk::PhysicalDevice, GpuInfo)> = None;
 
         for device in devices {
-            // SAFETY: el handle viene de `enumerate_physical_devices` y la
-            // instancia sigue viva; leer properties es una consulta pura.
+            // SAFETY: handle válido de la enumeración; consulta pura.
             let props = unsafe { instance.get_physical_device_properties(device) };
             if props.api_version < vk::API_VERSION_1_3 {
                 debug!(
-                    "GPU '{}' descartada: API {}.{}.{} < 1.3",
-                    cstr_from_array(&props.device_name).to_string_lossy(),
-                    vk::api_version_major(props.api_version),
-                    vk::api_version_minor(props.api_version),
-                    vk::api_version_patch(props.api_version)
+                    "GPU '{}' descartada: API < 1.3",
+                    cstr_from_array(&props.device_name).to_string_lossy()
                 );
                 continue;
             }
@@ -208,39 +273,67 @@ impl Context {
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut dynamic_rendering)
                 .push_next(&mut synchronization2);
-
-            // SAFETY: la cadena `p_next` apunta a variables locales que siguen
-            // vivas; `features` es la estructura de salida correcta para 1.1+.
+            // SAFETY: cadena `p_next` apunta a variables locales vivas.
             unsafe { instance.get_physical_device_features2(device, &mut features) };
-
-            let has_dynamic_rendering = dynamic_rendering.dynamic_rendering != 0;
-            let has_sync2 = synchronization2.synchronization2 != 0;
-            if !has_dynamic_rendering || !has_sync2 {
+            if dynamic_rendering.dynamic_rendering == 0 || synchronization2.synchronization2 == 0 {
                 debug!(
-                    "GPU '{}' descartada: dynamicRendering={}, synchronization2={}",
-                    cstr_from_array(&props.device_name).to_string_lossy(),
-                    has_dynamic_rendering,
-                    has_sync2
+                    "GPU '{}' descartada: dynamicRendering/synchronization2 no soportadas",
+                    cstr_from_array(&props.device_name).to_string_lossy()
                 );
                 continue;
             }
 
-            // SAFETY: consulta de propiedades de colas con un dispositivo válido.
-            let families = unsafe { instance.get_physical_device_queue_family_properties(device) };
-            let Some(queue_family_index) = families
-                .iter()
-                .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            else {
+            // SAFETY: consulta de extensiones de dispositivo con handle válido.
+            let device_extensions =
+                unsafe { instance.enumerate_device_extension_properties(device)? };
+            if has_surface
+                && !device_extensions
+                    .iter()
+                    .any(|ext| cstr_from_array(&ext.extension_name) == SWAPCHAIN)
+            {
                 debug!(
-                    "GPU '{}' descartada: sin cola de gráficos",
+                    "GPU '{}' descartada: sin VK_KHR_swapchain",
+                    cstr_from_array(&props.device_name).to_string_lossy()
+                );
+                continue;
+            }
+
+            // SAFETY: consulta de familias de cola con handle válido.
+            let families = unsafe { instance.get_physical_device_queue_family_properties(device) };
+            let mut queue_family_index = None;
+            for (index, family) in families.iter().enumerate() {
+                if !family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                    continue;
+                }
+                let presents = if surface != vk::SurfaceKHR::null() {
+                    // SAFETY: superficie y dispositivo válidos; consulta pura.
+                    unsafe {
+                        surface_loader.get_physical_device_surface_support(
+                            device,
+                            index as u32,
+                            surface,
+                        )?
+                    }
+                } else {
+                    true
+                };
+                if presents {
+                    queue_family_index = Some(index as u32);
+                    break;
+                }
+            }
+            let Some(queue_family_index) = queue_family_index else {
+                debug!(
+                    "GPU '{}' descartada: sin cola gráfica con presentación",
                     cstr_from_array(&props.device_name).to_string_lossy()
                 );
                 continue;
             };
 
-            // SAFETY: consulta de memoria con un dispositivo físico válido.
+            // SAFETY: consulta de memoria con handle válido.
             let memory = unsafe { instance.get_physical_device_memory_properties(device) };
             let heap_count = memory.memory_heap_count as usize;
+            let type_count = memory.memory_type_count as usize;
             let heaps: Vec<HeapInfo> = memory.memory_heaps[..heap_count]
                 .iter()
                 .map(|heap| HeapInfo {
@@ -248,14 +341,15 @@ impl Context {
                     size: heap.size,
                 })
                 .collect();
-            let unified_memory = memory.memory_types[..memory.memory_type_count as usize]
+            let memory_types: Vec<_> = memory.memory_types[..type_count]
                 .iter()
-                .any(|memory_type| {
-                    memory_type.property_flags.contains(
-                        vk::MemoryPropertyFlags::DEVICE_LOCAL
-                            | vk::MemoryPropertyFlags::HOST_VISIBLE,
-                    )
-                });
+                .map(|memory_type| memory_type.property_flags)
+                .collect();
+            let unified_memory = memory_types.iter().any(|flags| {
+                flags.contains(
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+            });
 
             let score = match props.device_type {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 3,
@@ -273,14 +367,14 @@ impl Context {
                 api_version: props.api_version,
                 driver_version: props.driver_version,
                 queue_families: families,
-                queue_family_index: queue_family_index as u32,
+                queue_family_index,
                 heaps,
+                memory_types,
                 unified_memory,
             };
-
             let is_better = best
                 .as_ref()
-                .map(|(current_score, _, _)| score > *current_score)
+                .map(|(current, _, _)| score > *current)
                 .unwrap_or(true);
             if is_better {
                 best = Some((score, device, info));
@@ -289,7 +383,7 @@ impl Context {
 
         let Some((_, physical_device, gpu_info)) = best else {
             return Err(RhiError::NoSuitableDevice(
-                "se probaron todos los dispositivos; se necesita Vulkan 1.3, dynamicRendering, synchronization2 y cola de gráficos".into(),
+                "se necesita Vulkan 1.3, dynamicRendering, synchronization2, VK_KHR_swapchain y una cola gráfica con presentación".into(),
             ));
         };
         gpu_info.log();
@@ -298,7 +392,11 @@ impl Context {
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(gpu_info.queue_family_index)
             .queue_priorities(&priorities);
-
+        let device_extensions: Vec<*const c_char> = if has_surface {
+            vec![SWAPCHAIN.as_ptr()]
+        } else {
+            Vec::new()
+        };
         let mut dynamic_rendering =
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut synchronization2 =
@@ -308,15 +406,13 @@ impl Context {
             .push_next(&mut synchronization2);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(slice::from_ref(&queue_info))
+            .enabled_extension_names(&device_extensions)
             .push_next(&mut features);
 
-        // SAFETY: el dispositivo físico fue validado arriba; `queue_info`,
-        // `features` y su cadena `p_next` siguen vivos durante la llamada y
-        // las features creadas son exactamente las que el dispositivo reportó.
+        // SAFETY: dispositivo físico validado; estructuras y cadenas `p_next`
+        // viven hasta el final de la llamada; las features están activadas.
         let device = unsafe { instance.create_device(physical_device, &device_info, None)? };
-
-        // SAFETY: la familia y el índice de cola se obtuvieron de las
-        // properties; el dispositivo lógico recién creado está activo.
+        // SAFETY: familia validada y dispositivo creado.
         let queue = unsafe { device.get_device_queue(gpu_info.queue_family_index, 0) };
 
         Ok(Self {
@@ -324,6 +420,9 @@ impl Context {
             instance,
             debug_utils,
             messenger,
+            surface_loader,
+            surface,
+            physical_device,
             device,
             queue,
             queue_family_index: gpu_info.queue_family_index,
@@ -333,22 +432,21 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // Orden inverso: cola (no se destruye), dispositivo, messenger, instancia.
-        // SAFETY: no hay trabajo en vuelo (todavía no hay swapchain ni buffers)
-        // y el dispositivo fue creado por esta instancia.
+        // Orden inverso: superficie, dispositivo, messenger, instancia.
+        // SAFETY: el renderer (que usa el dispositivo) ya fue destruido; la
+        // superficie pertenece a esta instancia y la ventana sigue abierta.
         unsafe {
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
+            // SAFETY: sin trabajo en vuelo (el renderer llamó a device_wait_idle).
             self.device.destroy_device(None);
             if self.messenger != vk::DebugUtilsMessengerEXT::default() {
-                // SAFETY: el messenger fue creado por este `debug_utils` y no
-                // se usa ningún callback después de destruirlo.
                 self.debug_utils
                     .destroy_debug_utils_messenger(self.messenger, None);
             }
-            // SAFETY: la instancia fue creada por `entry`; todos sus objetos
-            // hijos (dispositivo y messenger) ya fueron destruidos.
             self.instance.destroy_instance(None);
         }
-        // `entry` solo guarda el handle de la librería; se libera al salir.
     }
 }
 
@@ -361,15 +459,12 @@ unsafe extern "system" fn debug_callback(
     if callback_data.is_null() {
         return vk::FALSE;
     }
-
-    // SAFETY: la spec de Vulkan garantiza que `callback_data` apunta a una
-    // estructura válida durante toda la llamada al callback.
+    // SAFETY: la spec garantiza un puntero válido durante el callback.
     let data = unsafe { &*callback_data };
     let message = if data.p_message.is_null() {
         "<mensaje vacío>".to_string()
     } else {
-        // SAFETY: la spec garantiza que `p_message` es un CStr NUL-terminado
-        // y válido mientras dura el callback.
+        // SAFETY: CStr NUL-terminado y válido durante el callback.
         unsafe { CStr::from_ptr(data.p_message) }
             .to_string_lossy()
             .into_owned()
@@ -377,7 +472,7 @@ unsafe extern "system" fn debug_callback(
     let id = if data.p_message_id_name.is_null() {
         "UNKNOWN"
     } else {
-        // SAFETY: mismo argumento de validez que `p_message`.
+        // SAFETY: mismo contrato que `p_message`.
         unsafe { CStr::from_ptr(data.p_message_id_name) }
             .to_str()
             .unwrap_or("UNKNOWN")
@@ -398,23 +493,18 @@ unsafe extern "system" fn debug_callback(
     } else {
         debug!("{text}");
     }
-
-    // `FALSE`: la spec exige devolver false para no abortar la llamada.
     vk::FALSE
 }
 
 /// Provoca a propósito un error de validación para verificar el messenger.
-/// Solo se compila en tests.
 #[cfg(test)]
 pub fn trigger_test_validation_error(device: &ash::Device) {
-    // SAFETY: el valor de enum es inválido a propósito; la validation layer
-    // detecta el parámetro antes de pasarlo al driver y emite un mensaje. El
-    // dispositivo pertenece al contexto que creó el test.
+    // SAFETY: enum inválido a propósito; la validation layer lo detecta antes
+    // de pasarlo al driver. El sampler se destruye para no filtrar objetos.
     unsafe {
         let info = vk::SamplerCreateInfo::default()
             .address_mode_u(vk::SamplerAddressMode::from_raw(i32::MAX));
         if let Ok(sampler) = device.create_sampler(&info, None) {
-            // Evitamos un segundo error de validación por objeto filtrado.
             device.destroy_sampler(sampler, None);
         }
     }
@@ -428,12 +518,10 @@ mod tests {
     fn validation_error_is_counted() {
         gn_log::init();
         gn_log::reset_validation_errors();
-
-        let context = Context::new().expect("no se pudo crear el contexto de Vulkan");
+        let context = Context::new_headless().expect("no se pudo crear el contexto de Vulkan");
         let before = gn_log::validation_error_count();
         trigger_test_validation_error(&context.device);
         let after = gn_log::validation_error_count();
-
         assert!(
             after > before,
             "el error de validación provocado no incrementó el contador ({before} -> {after})"

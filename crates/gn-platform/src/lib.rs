@@ -45,6 +45,8 @@ pub trait App: 'static {
     fn on_render(&mut self, window: &Window);
     /// La ventana cambió de tamaño (píxeles físicos).
     fn on_resize(&mut self, width: u32, height: u32);
+    /// La ventana pasó a estar oculta/minimizada (`true`) o visible (`false`).
+    fn on_occlusion(&mut self, _occluded: bool) {}
     /// El bucle va a terminar.
     fn on_exit(&mut self);
 }
@@ -116,10 +118,13 @@ impl<A: App> ApplicationHandler for Host<A> {
                 self.app.on_exit();
                 event_loop.exit();
             }
+            WindowEvent::Occluded(occluded) => {
+                self.app.on_occlusion(*occluded);
+            }
             WindowEvent::Resized(size) => {
-                if size.width != 0 && size.height != 0 {
-                    self.app.on_resize(size.width, size.height);
-                }
+                // 0x0 también se notifica: el motor lo usa para suspender el
+                // render mientras la ventana está minimizada (D19).
+                self.app.on_resize(size.width, size.height);
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
