@@ -1,6 +1,6 @@
 # Arquitectura
 
-Mapa del motor a día de hoy (hito 2a). Cada crate tiene una responsabilidad
+Mapa del motor a día de hoy (hito 2e). Cada crate tiene una responsabilidad
 única y `unsafe` se confina a `gn-rhi`.
 
 ## Diagrama de dependencias
@@ -22,12 +22,18 @@ Logging (`tracing`) a consola y archivo, y contador de errores de validación.
 Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 
 ### `gn-core`
-Tiempo: `Time` con `delta()` y `elapsed()`. Sin ECS.
+Tiempo (`Time` con `delta()` y `elapsed()`) y **cámara libre pura**
+(`camera::Camera` + `camera::CameraInput`): posición, yaw, pitch (sin roll),
+`update(input, dt)` testeable sin ventana ni GPU. Convención D27/D40: yaw 0 mira
+a -Z, ratón derecha gira a la derecha, arriba mira arriba, pitch ±89°. Sin ECS.
 
 ### `gn-platform`
 Ventana, eventos e input (`winit`). Trait `App` (`on_start`, `on_event`,
 `on_update`, `on_render`, `on_resize`, `on_occlusion`, `should_exit`,
-`on_exit`). `ControlFlow::Wait`.
+`on_exit`). `ControlFlow::Wait`. `InputState` usa teclas **físicas** (`KeyCode`),
+delta de ratón **raw** y rueda; al perder foco/minimizar se vacía el estado y se
+libera el ratón. **Máquina de captura pura** `CaptureState` (D41): solo captura
+con **botón derecho + foco**.
 
 ### `gn-rhi`
 Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
@@ -37,10 +43,12 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `context` | Loader, instancia, validation layers + messenger, superficie, selección de GPU, dispositivo lógico y cola. `Drop`: superficie → device → messenger → instancia. |
 | `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
-| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. |
+| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). |
+| `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
+| `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, vertex/index/UBO buffers, descriptor pool/sets, textura, push constants, dibujo y captura PNG. |
+| `renderer` | Swapchain, frames en vuelo, depth, vertex/index/UBO buffers, descriptor pool/sets, textura, push constants, dibujo (cubo → rejilla → gizmo) y captura PNG. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
@@ -57,7 +65,16 @@ Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB)
 1. `acquire_next_image` (semáforo de acquire por frame en vuelo).
 2. Barrera `UNDEFINED → DEPTH_ATTACHMENT_OPTIMAL` (depth) y
    `UNDEFINED → COLOR_ATTACHMENT_OPTIMAL` (color).
-3. `cmd_begin_rendering` (color + depth), push constants, draw indexado.
+3. `cmd_begin_rendering` (color + depth), push constants, draw indexado del cubo.
+   Si hay helpers: draw de la rejilla (quad) y del gizmo (líneas).
 4. Barrera `COLOR_ATTACHMENT_OPTIMAL → TRANSFER_SRC_OPTIMAL` (si hay captura) y
    copia a readback.
 5. Barrera a `PRESENT_SRC_KHR`, submit, present (semáforo por imagen).
+
+## Escena y rejilla
+
+- La cámara libre (`gn-core`) vive **fuera** del renderer; el renderer recibe la
+  `Camera` y construye la vista/ubo de cámara por frame.
+- La rejilla "infinita" es una ilusión por desvanecimiento (D42): un quad en
+  Y=0 con snap a 10 y fade por distancia; `--no-helpers` desactiva rejilla y
+  gizmo (regresión de goldens 2c con proyección Y-down, D43).

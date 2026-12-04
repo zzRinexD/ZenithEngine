@@ -183,40 +183,11 @@ fn line(a: [f32; 3], b: [f32; 3], color: [f32; 3], out: &mut Vec<LineVertex>) {
     out.push(LineVertex { position: b, color });
 }
 
-/// Rejilla en Y=0 (±20, espaciado 1) + gizmo de ejes en el origen (longitud 2).
+/// Gizmo de ejes en el origen (longitud 2). La rejilla va por shader.
 pub fn grid_and_gizmo_vertices() -> Vec<LineVertex> {
     let mut vertices = Vec::new();
-    let minor = [0.35_f32, 0.35, 0.35];
-    let major = [0.7_f32, 0.7, 0.7];
     let axis_x = [1.0_f32, 0.2, 0.2];
     let axis_z = [0.2_f32, 0.2, 1.0];
-
-    for i in -20..=20 {
-        let color = if i == 0 {
-            minor
-        } else if i % 10 == 0 {
-            major
-        } else {
-            minor
-        };
-        // Línea paralela a X (z = i).
-        line(
-            [-20.0, 0.0, i as f32],
-            [20.0, 0.0, i as f32],
-            color,
-            &mut vertices,
-        );
-        // Línea paralela a Z (x = i).
-        line(
-            [i as f32, 0.0, -20.0],
-            [i as f32, 0.0, 20.0],
-            color,
-            &mut vertices,
-        );
-    }
-    // Ejes de la rejilla con color propio.
-    line([-20.0, 0.0, 0.0], [20.0, 0.0, 0.0], axis_x, &mut vertices);
-    line([0.0, 0.0, -20.0], [0.0, 0.0, 20.0], axis_z, &mut vertices);
 
     // Gizmo en el origen (longitud 2).
     line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], axis_x, &mut vertices);

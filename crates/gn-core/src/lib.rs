@@ -49,7 +49,9 @@ impl Default for Time {
     }
 }
 
-/// Matriz de proyección reverse-Z RH para Vulkan (near→1, far→0).
+/// Matriz de proyección reverse-Z RH para Vulkan (near→1, far→0), Y-UP.
+/// Usamos la variante Y-up de glam para que +Y sea arriba y el viewport
+/// positivo no invierta la imagen (causa raíz de B1/B3).
 pub fn reverse_z_perspective(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
-    gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(fov_y, aspect, near)
+    gn_math::camera::rh::proj::directx::perspective_infinite_reverse(fov_y, aspect, near)
 }

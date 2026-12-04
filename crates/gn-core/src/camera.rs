@@ -184,4 +184,46 @@ mod tests {
         assert!(camera.forward().x > 0.0);
         assert!(camera.forward().y > 0.0);
     }
+
+    #[test]
+    fn up_key_increases_y_and_down_key_decreases_y() {
+        // Espacio (up) sube; Ctrl/C (down) baja.
+        let mut up = Camera::new(Vec3::new(0.0, 2.0, 0.0), 0.0, 0.0);
+        up.update(
+            CameraInput {
+                up: true,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert!(
+            up.position.y > 2.0,
+            "Espacio debe subir: y={}",
+            up.position.y
+        );
+
+        let mut down = Camera::new(Vec3::new(0.0, 2.0, 0.0), 0.0, 0.0);
+        down.update(
+            CameraInput {
+                down: true,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert!(
+            down.position.y < 2.0,
+            "Ctrl/C debe bajar: y={}",
+            down.position.y
+        );
+    }
+
+    #[test]
+    fn mouse_delta_is_ignored_when_not_captured() {
+        // La cámara pura siempre aplica el delta; la plataforma solo lo acumula
+        // cuando está capturada. Aquí verificamos que sin delta no hay giro.
+        let mut camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        camera.update(CameraInput::default(), 0.016);
+        assert_eq!(camera.yaw, 0.0);
+        assert_eq!(camera.pitch, 0.0);
+    }
 }

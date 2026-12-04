@@ -311,11 +311,8 @@ fn main() {
         ..WindowDesc::default()
     };
 
-    // Cámara inicial: mirando al origen desde (3,3,3), salvo overrides.
-    let mut camera = Camera::new(Vec3::new(3.0, 3.0, 3.0), 0.0, 0.0);
-    let dir = (Vec3::ZERO - camera.position).normalize();
-    camera.yaw = dir.x.atan2(-dir.z);
-    camera.pitch = dir.y.asin();
+    // Cámara inicial por defecto: (0,2,6), yaw 0 (mira -Z), pitch -0.3.
+    let mut camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
     if let Some((x, y, z)) = args.cam_pos {
         camera.position = Vec3::new(x, y, z);
         let dir = (Vec3::ZERO - camera.position).normalize();

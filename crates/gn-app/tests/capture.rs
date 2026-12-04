@@ -152,21 +152,33 @@ fn face_on_samples_f_and_checker() {
 
 #[test]
 fn axis_gizmo_endpoints_are_oriented() {
-    // Cámara por defecto (3,3,3) mirando al origen, helpers activos.
+    // Cámara fija en (3,3,3) mirando al origen, helpers activos.
     let path = temp_png("axes");
-    run_capture(&path, 1, Some((900, 600)), &[]);
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "3,3,3",
+            "--cam-yaw",
+            "-0.7853982",
+            "--cam-pitch",
+            "-0.6154797",
+        ],
+    );
     let decoded = decode(&path);
     let width = decoded.width as f32;
     let height = decoded.height as f32;
     let aspect = width / height;
     let view =
         gn_math::camera::rh::view::look_at_mat4(Vec3::new(3.0, 3.0, 3.0), Vec3::ZERO, Vec3::Y);
-    let proj = gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
     let view_proj = proj * view;
     let project = |point: Vec3| -> (f32, f32) {
         let clip = view_proj * Vec4::new(point.x, point.y, point.z, 1.0);
         let ndc = clip.truncate() / clip.w;
-        ((ndc.x * 0.5 + 0.5) * width, (ndc.y * 0.5 + 0.5) * height)
+        ((ndc.x * 0.5 + 0.5) * width, (0.5 - ndc.y * 0.5) * height)
     };
     let origin = project(Vec3::ZERO);
     let x_end = project(Vec3::new(2.0, 0.0, 0.0));
@@ -196,4 +208,140 @@ fn cube_is_stable_across_frame_counts() {
     let a = decode(&one);
     let b = decode(&ten);
     assert_eq!(a.rgba, b.rgba, "las capturas con 1 y 10 frames difieren");
+}
+
+fn is_red([r, g, b]: [u8; 3]) -> bool {
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    r > 150 && r - g > 60 && r - b > 60
+}
+
+/// Fila (y) del origen: el eje X rojo (línea horizontal en z=0) es visible a los
+/// lados del cubo. Su fila = fila del origen (donde se cruza con el eje Z azul).
+fn origin_row(decoded: &Decoded) -> u32 {
+    let (width, height) = (decoded.width, decoded.height);
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in 0..height {
+        for x in 0..width / 3 {
+            if is_red(pixel(decoded, x, y)) {
+                sum += y as u64;
+                count += 1;
+            }
+        }
+        for x in (2 * width / 3)..width {
+            if is_red(pixel(decoded, x, y)) {
+                sum += y as u64;
+                count += 1;
+            }
+        }
+    }
+    sum.checked_div(count).map_or(height, |v| v as u32)
+}
+
+const BACKGROUND: [u8; 3] = [167, 200, 247];
+
+fn is_gridline([r, g, b]: [u8; 3]) -> bool {
+    // Cualquier píxel que no sea el fondo (la rejilla se mezcla con el fondo
+    // azulado y queda muy tenue; el cubo no entra en esta región del test).
+    r != BACKGROUND[0] || g != BACKGROUND[1] || b != BACKGROUND[2]
+}
+
+#[test]
+fn grid_origin_is_in_lower_half_and_drops_with_height() {
+    // Cámara por defecto (0,2,6): el origen debe estar en la mitad inferior.
+    let low_path = temp_png("grid_low");
+    run_capture(&low_path, 1, Some((900, 600)), &[]);
+    let low = decode(&low_path);
+    let low_row = origin_row(&low);
+    assert!(
+        low_row > low.height / 2,
+        "el origen debe estar en la mitad inferior: fila {low_row} de {}",
+        low.height
+    );
+
+    // Cámara 2 unidades más alta (0,4,6): el origen baja o se mantiene, nunca sube.
+    let high_path = temp_png("grid_high");
+    run_capture(
+        &high_path,
+        1,
+        Some((900, 600)),
+        &["--cam-pos", "0,4,6", "--cam-pitch", "-0.3"],
+    );
+    let high = decode(&high_path);
+    let high_row = origin_row(&high);
+    assert!(
+        high_row >= low_row,
+        "subir la cámara debe bajar el origen en pantalla: {high_row} vs {low_row}"
+    );
+}
+
+fn project(view_proj: gn_math::Mat4, width: u32, height: u32, p: Vec3) -> (f32, f32) {
+    let clip = view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    (
+        (ndc.x * 0.5 + 0.5) * width as f32,
+        (0.5 - ndc.y * 0.5) * height as f32,
+    )
+}
+
+#[test]
+fn grid_is_effectively_infinite_and_fades_at_horizon() {
+    // Cámara en (0,2,0) mirando a -Z con pitch ligeramente negativo.
+    let path = temp_png("grid_infinite");
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "0,2,0",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "-0.1",
+        ],
+    );
+    let decoded = decode(&path);
+    let (width, height) = (decoded.width, decoded.height);
+    let aspect = width as f32 / height as f32;
+    let eye = Vec3::new(0.0, 2.0, 0.0);
+    let pitch = -0.1_f32;
+    let forward = Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let view = gn_math::camera::rh::view::look_at_mat4(eye, eye + forward, Vec3::Y);
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let view_proj = proj * view;
+
+    // Acotamos la región de pantalla de z=-30 y z=-60 (solo para el test).
+    let near = project(view_proj, width, height, Vec3::new(0.0, 0.0, -30.0));
+    let far = project(view_proj, width, height, Vec3::new(0.0, 0.0, -60.0));
+    let y0 = near.1.min(far.1) as u32;
+    let y1 = near.1.max(far.1) as u32;
+
+    let mut line_pixels = 0u32;
+    for y in y0..=y1 {
+        for x in 0..width {
+            if is_gridline(pixel(&decoded, x, y)) {
+                line_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        line_pixels > 50,
+        "debe haber líneas de rejilla entre z=-30 y z=-60 (encontradas {line_pixels})"
+    );
+
+    // Cerca del horizonte (z muy lejos) la rejilla se desvanece hacia el fondo.
+    let horizon = project(view_proj, width, height, Vec3::new(0.0, 0.0, -400.0));
+    let hy = horizon.1 as u32;
+    let mut non_bg = 0u32;
+    for x in 0..width {
+        let c = pixel(&decoded, x, hy);
+        if c != [167, 200, 247] {
+            non_bg += 1;
+        }
+    }
+    assert!(
+        non_bg < width / 8,
+        "cerca del horizonte la rejilla debe desvanecerse (no_bg={non_bg} de {width})"
+    );
 }
