@@ -164,3 +164,25 @@ impl GpuAllocator {
 fn map_allocation_error(err: AllocationError) -> RhiError {
     RhiError::MissingRequirement(format!("gpu-allocator: {err}"))
 }
+
+impl GpuAllocator {
+    /// Asigna memoria para una imagen (depth). No asume memoria unificada.
+    pub fn allocate_image(&mut self, requirements: vk::MemoryRequirements) -> Result<Allocation> {
+        self.allocator
+            .allocate(&AllocationCreateDesc {
+                name: "gn-image",
+                requirements,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(map_allocation_error)
+    }
+
+    /// Libera la memoria de una imagen.
+    pub fn free_image(&mut self, allocation: Allocation) -> Result<()> {
+        self.allocator
+            .free(allocation)
+            .map_err(map_allocation_error)
+    }
+}

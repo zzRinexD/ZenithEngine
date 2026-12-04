@@ -1,63 +1,165 @@
-//! Pipeline gráfico del triángulo, con dynamic rendering y estado dinámico.
+//! Pipeline gráfico del cubo: dynamic rendering, push constants, depth y culling.
 
 use std::slice;
 
 use ash::vk;
-use gpu_allocator::MemoryLocation;
+use gn_math::{Mat4, Vec3};
 
-use crate::{Context, Result};
+use crate::{Context, Result, RhiError};
 
-/// Vértice entrelazado: posición vec2 + color vec3 (20 bytes).
+/// Vértice entrelazado: posición vec3 + color vec3 (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
-    pub position: [f32; 2],
+    pub position: [f32; 3],
     pub color: [f32; 3],
 }
 
-/// Tres vértices con colores lineales rojo, verde y azul.
-pub const TRIANGLE_VERTICES: [Vertex; 3] = [
-    Vertex {
-        position: [0.0, 0.55],
-        color: [1.0, 0.0, 0.0],
-    },
-    Vertex {
-        position: [-0.55, -0.45],
-        color: [0.0, 1.0, 0.0],
-    },
-    Vertex {
-        position: [0.55, -0.45],
-        color: [0.0, 0.0, 1.0],
-    },
-];
-
-/// Pipeline + layout. El layout se destruye después del pipeline.
-pub struct TrianglePipeline {
-    pub pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
+/// Push constants: model_view (64 B) + proj (64 B) = 128 B (D30).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PushConstants {
+    pub model_view: Mat4,
+    pub proj: Mat4,
 }
 
-fn spirv_bytes_to_words(bytes: &[u8]) -> Vec<u32> {
+/// Un cubo de 24 vértices (4 por cara) y 36 índices.
+/// Winding CCW visto desde fuera (cara frontal) en espacio RH.
+pub fn cube_vertices() -> [Vertex; 24] {
+    // Cada cara: 4 esquinas en orden CCW visto desde fuera.
+    let faces: [[[f32; 3]; 4]; 6] = [
+        // +Z (front)
+        [
+            [-0.5, -0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+        ],
+        // -Z (back)
+        [
+            [0.5, -0.5, -0.5],
+            [-0.5, -0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+            [0.5, 0.5, -0.5],
+        ],
+        // +X (right)
+        [
+            [0.5, -0.5, 0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [0.5, 0.5, 0.5],
+        ],
+        // -X (left)
+        [
+            [-0.5, -0.5, -0.5],
+            [-0.5, -0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+            [-0.5, 0.5, -0.5],
+        ],
+        // +Y (top)
+        [
+            [-0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+        ],
+        // -Y (bottom)
+        [
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, -0.5, 0.5],
+            [-0.5, -0.5, 0.5],
+        ],
+    ];
+    let colors: [[f32; 3]; 6] = [
+        [0.9, 0.2, 0.2], // rojo
+        [0.2, 0.9, 0.2], // verde
+        [0.2, 0.2, 0.9], // azul
+        [0.9, 0.9, 0.2], // amarillo
+        [0.2, 0.9, 0.9], // cian
+        [0.9, 0.2, 0.9], // magenta
+    ];
+
+    let mut vertices = [Vertex {
+        position: [0.0; 3],
+        color: [0.0; 3],
+    }; 24];
+    for (face, corners) in faces.iter().enumerate() {
+        for (corner, position) in corners.iter().enumerate() {
+            vertices[face * 4 + corner] = Vertex {
+                position: *position,
+                color: colors[face],
+            };
+        }
+    }
+    vertices
+}
+
+/// 36 índices u16 (2 triángulos por cara).
+pub fn cube_indices() -> [u16; 36] {
+    let mut indices = [0u16; 36];
+    for face in 0..6 {
+        let base = (face * 4) as u16;
+        let offset = face * 6;
+        indices[offset..offset + 6].copy_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
+    }
+    indices
+}
+
+/// Pipeline + layout. El layout se destruye después del pipeline.
+pub struct CubePipeline {
+    pub pipeline: vk::Pipeline,
+    pub(crate) layout: vk::PipelineLayout,
+}
+
+fn spirv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks(4)
         .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("palabra SPIR-V de 4 bytes")))
         .collect()
 }
 
-impl TrianglePipeline {
-    pub fn new(ctx: &Context, format: vk::Format) -> Result<Self> {
+impl CubePipeline {
+    pub fn new(
+        ctx: &Context,
+        color_format: vk::Format,
+        depth_format: vk::Format,
+        flip_winding: bool,
+    ) -> Result<Self> {
         let device = &ctx.device;
-        let vertex_words = spirv_bytes_to_words(include_bytes!(concat!(
+
+        // Comprobamos el límite de push constants (necesitamos 128 bytes).
+        // SAFETY: consulta de propiedades con dispositivo físico válido.
+        let limits = unsafe {
+            ctx.instance
+                .get_physical_device_properties(ctx.physical_device)
+                .limits
+        };
+        let required = std::mem::size_of::<PushConstants>() as u32;
+        if limits.max_push_constants_size < required {
+            return Err(RhiError::MissingRequirement(format!(
+                "maxPushConstantsSize={} < {required} bytes necesarios",
+                limits.max_push_constants_size
+            )));
+        }
+
+        let vertex_words = spirv_words(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/triangle.wgsl.vert.spv"
         )));
-        let fragment_words = spirv_bytes_to_words(include_bytes!(concat!(
+        let fragment_words = spirv_words(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/triangle.wgsl.frag.spv"
         )));
 
-        // SAFETY: los array de u32 son SPIR-V válido generado por naga en
-        // build.rs; los módulos se destruyen justo después de crear el pipeline.
+        // SAFETY: SPIR-V válido de naga; los módulos se destruyen tras el pipeline.
         let (vertex_module, fragment_module) = unsafe {
             (
                 device.create_shader_module(
@@ -82,8 +184,6 @@ impl TrianglePipeline {
                 .name(c"fs_main"),
         ];
 
-        // posición: location 0, FLOAT32x2, offset 0.
-        // color: location 1, FLOAT32x3, offset 8. Stride = 5 floats = 20 bytes.
         let bindings = [vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(std::mem::size_of::<Vertex>() as u32)
@@ -92,31 +192,41 @@ impl TrianglePipeline {
             vk::VertexInputAttributeDescription::default()
                 .location(0)
                 .binding(0)
-                .format(vk::Format::R32G32_SFLOAT)
+                .format(vk::Format::R32G32B32_SFLOAT)
                 .offset(0),
             vk::VertexInputAttributeDescription::default()
                 .location(1)
                 .binding(0)
                 .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(8),
+                .offset(12),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attributes);
 
-        // TRIANGLE_LIST. En Vulkan el eje Y del clip space apunta hacia abajo,
-        // así que elegimos FRONT_FACE_CLOCKWISE; CULL_MODE_NONE hace que el
-        // winding no afecte a la visibilidad del triángulo (D24).
+        // TRIANGLE_LIST, back-face culling. El viewport de altura negativa
+        // invierte Y, así que usamos front_face CLOCKWISE (D28). `flip_winding`
+        // invierte el winding a propósito para el test de culling.
+        let front_face = if flip_winding {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        } else {
+            vk::FrontFace::CLOCKWISE
+        };
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
             .primitive_restart_enable(false);
         let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::CLOCKWISE)
+            .cull_mode(vk::CullModeFlags::BACK)
+            .front_face(front_face)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // Reverse-Z: clear 0.0, depth GREATER (D29).
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::GREATER);
         let color_attachment = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(
                 vk::ColorComponentFlags::R
@@ -129,24 +239,31 @@ impl TrianglePipeline {
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attachment);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        // Con estado dinámico los punteros pueden ser nulos, pero la estructura
-        // y los contadores son obligatorios (VUID-09024).
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
 
-        let layout_info = vk::PipelineLayoutCreateInfo::default();
-        // SAFETY: sin descriptores; estructura por defecto válida.
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .offset(0)
+            .size(required);
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .push_constant_ranges(slice::from_ref(&push_range));
+        // SAFETY: estructura válida; el rango apunta a una variable viva.
         let layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
 
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(slice::from_ref(&format));
+            .color_attachment_formats(slice::from_ref(&color_format));
+        if depth_format != vk::Format::UNDEFINED {
+            rendering = rendering.depth_attachment_format(depth_format);
+        }
         let create_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
             .rasterization_state(&rasterization)
             .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
             .color_blend_state(&color_blend)
             .dynamic_state(&dynamic)
             .viewport_state(&viewport_state)
@@ -154,8 +271,7 @@ impl TrianglePipeline {
             .render_pass(vk::RenderPass::null())
             .push_next(&mut rendering);
 
-        // SAFETY: todos los punteros/apuntan a variables locales vivas; no hay
-        // render pass (dynamic rendering) y el formato es el del attachment.
+        // SAFETY: punteros a variables locales vivas; dynamic rendering.
         let pipeline = unsafe {
             device
                 .create_graphics_pipelines(
@@ -163,13 +279,13 @@ impl TrianglePipeline {
                     slice::from_ref(&create_info),
                     None,
                 )
-                .map_err(|(_, result)| crate::RhiError::Vulkan(result))?
+                .map_err(|(_, result)| RhiError::Vulkan(result))?
                 .into_iter()
                 .next()
-                .ok_or_else(|| crate::RhiError::MissingRequirement("pipeline vacío".into()))?
+                .ok_or_else(|| RhiError::MissingRequirement("pipeline vacío".into()))?
         };
 
-        // SAFETY: el pipeline ya copió los módulos; no se usan más.
+        // SAFETY: el pipeline ya copió los módulos.
         unsafe {
             device.destroy_shader_module(vertex_module, None);
             device.destroy_shader_module(fragment_module, None);
@@ -190,12 +306,13 @@ impl TrianglePipeline {
     }
 }
 
-/// Ubicación de la ruta de subida: staging HOST_VISIBLE + copia a GpuOnly.
-pub fn vertex_upload_location() -> MemoryLocation {
-    MemoryLocation::CpuToGpu
-}
-
-/// Ubicación del buffer de vértices final (no asumimos memoria unificada).
-pub fn vertex_storage_location() -> MemoryLocation {
-    MemoryLocation::GpuOnly
+/// Matriz de proyección reverse-Z RH (near→1, far→0), 64 bytes.
+pub fn reverse_z_perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y / 2.0).tan();
+    Mat4::from_cols(
+        Vec3::new(f / aspect, 0.0, 0.0).extend(0.0),
+        Vec3::new(0.0, f, 0.0).extend(0.0),
+        Vec3::new(0.0, 0.0, near / (far - near)).extend(-1.0),
+        Vec3::new(0.0, 0.0, (far * near) / (far - near)).extend(0.0),
+    )
 }

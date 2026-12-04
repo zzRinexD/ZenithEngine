@@ -10,6 +10,14 @@ pub struct Args {
     pub frames: Option<u32>,
     /// Tamaño inicial de la ventana, para pruebas de row pitch.
     pub size: Option<(u32, u32)>,
+    /// Ángulo fijo (radianes) para captura determinista.
+    pub time: Option<f32>,
+    /// Invierte el winding a propósito (test de culling).
+    pub flip_winding: bool,
+    /// Dibuja dos cubos (test de depth).
+    pub two_cubes: bool,
+    /// Invierte el orden de dibujo (test de depth).
+    pub reverse_order: bool,
 }
 
 const HELP: &str = "\
@@ -22,6 +30,10 @@ Opciones:
   --screenshot <archivo.png>   Guarda una captura del framebuffer.
   --frames <N>                 Renderiza N frames y termina (0 = infinito).
   --size <W>x<H>               Tamaño inicial de la ventana (pruebas).
+  --time <rad>                 Ángulo fijo del cubo (captura determinista).
+  --flip-winding               Invierte el winding (test de culling).
+  --two-cubes                  Dibuja dos cubos (test de depth).
+  --reverse-order              Invierte el orden de dibujo (test de depth).
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -71,6 +83,27 @@ pub fn parse() -> Args {
             other if other.starts_with("--size=") => {
                 args.size = Some(parse_size(&other["--size=".len()..]));
             }
+            "--time" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--time necesita un número"));
+                args.time = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<f32>()
+                        .unwrap_or_else(|_| die("--time debe ser un número")),
+                );
+            }
+            other if other.starts_with("--time=") => {
+                args.time = Some(
+                    other["--time=".len()..]
+                        .parse::<f32>()
+                        .unwrap_or_else(|_| die("--time debe ser un número")),
+                );
+            }
+            "--flip-winding" => args.flip_winding = true,
+            "--two-cubes" => args.two_cubes = true,
+            "--reverse-order" => args.reverse_order = true,
             other => die(&format!("argumento desconocido: {other}")),
         }
     }

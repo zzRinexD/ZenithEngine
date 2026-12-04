@@ -4,6 +4,7 @@
 
 mod allocator;
 mod context;
+mod depth;
 mod error;
 mod renderer;
 
@@ -12,8 +13,11 @@ pub mod shader_compile;
 
 pub use allocator::{GpuAllocator, GpuBuffer};
 pub use context::{Context, GpuInfo, HeapInfo};
+pub use depth::{DepthImage, choose_depth_format, create_depth, destroy_depth};
 pub use error::RhiError;
-pub use pipeline::{TRIANGLE_VERTICES, TrianglePipeline, Vertex};
+pub use pipeline::{
+    CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, reverse_z_perspective,
+};
 pub use renderer::{CapturedImage, Renderer};
 
 /// Resultado de las operaciones del RHI.

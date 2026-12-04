@@ -517,12 +517,17 @@ name = "gn-app"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "gn-core",
  "gn-log",
  "gn-platform",
  "gn-rhi",
  "png",
  "winit",
 ]
+
+[[package]]
+name = "gn-core"
+version = "0.1.0"
 
 [[package]]
 name = "gn-log"
@@ -553,6 +558,7 @@ dependencies = [
  "ash",
  "ash-window",
  "gn-log",
+ "gn-math",
  "gpu-allocator",
  "naga",
  "raw-window-handle",

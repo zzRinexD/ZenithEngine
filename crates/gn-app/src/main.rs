@@ -1,4 +1,4 @@
-//! Punto de entrada del motor. Subhito 0b-3: captura PNG del framebuffer.
+//! Punto de entrada del motor. Subhito 2a: cubo girando con depth reverse-Z.
 
 mod cli;
 mod pixel;
@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use gn_core::Time;
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_platform::{App, WindowDesc};
 use gn_rhi::{CapturedImage, Context, Renderer};
@@ -21,12 +22,22 @@ use winit::{event::WindowEvent, window::Window};
 
 static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Ángulo fijo para captura determinista (radianes).
+const DETERMINISTIC_ANGLE: f32 = 0.6;
+const ROTATION_SPEED: f32 = 0.8; // rad/s
+
 struct DemoApp {
     // El renderer se declara antes que el contexto para que se destruya primero.
     renderer: Option<Renderer>,
     context: Option<Arc<Context>>,
     screenshot: Option<std::path::PathBuf>,
     target_frames: Option<u32>,
+    fixed_time: Option<f32>,
+    flip_winding: bool,
+    two_cubes: bool,
+    reverse_order: bool,
+    time: Time,
+    angle: f32,
     rendered_frames: u32,
     captured: bool,
     exit_requested: bool,
@@ -50,7 +61,14 @@ impl App for DemoApp {
                 std::process::exit(1);
             }
         };
-        let renderer = match Renderer::new(context.clone(), size.width, size.height) {
+        let renderer = match Renderer::new(
+            context.clone(),
+            size.width,
+            size.height,
+            self.flip_winding,
+            self.two_cubes,
+            self.reverse_order,
+        ) {
             Ok(renderer) => renderer,
             Err(err) => {
                 error!("no se pudo crear el swapchain: {err}");
@@ -66,7 +84,9 @@ impl App for DemoApp {
         trace!("evento: {event:?}");
     }
 
-    fn on_update(&mut self, dt: f32) {
+    fn on_update(&mut self, _dt: f32) {
+        let dt = self.time.tick();
+        self.angle += dt * ROTATION_SPEED;
         self.frames_since_log += 1;
         self.fps_timer += dt;
         if self.fps_timer >= 2.0 {
@@ -89,10 +109,16 @@ impl App for DemoApp {
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
+        // En captura el ángulo es determinista (fijo o --time).
+        let angle = if self.screenshot.is_some() {
+            self.fixed_time.unwrap_or(DETERMINISTIC_ANGLE)
+        } else {
+            self.angle
+        };
 
         let mut captured_image = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            match renderer.render(width, height, capture_now) {
+            match renderer.render(width, height, capture_now, angle) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
             }
@@ -145,7 +171,6 @@ impl App for DemoApp {
 
     fn on_exit(&mut self) {
         info!("saliendo después de {} frames", self.rendered_frames);
-        // Orden inverso: renderer (swapchain, allocator) y luego contexto.
         self.renderer = None;
         self.context = None;
         assert_clean("salida del Motor");
@@ -153,7 +178,7 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
-    /// Escribe el PNG y verifica píxel central (dentro del triángulo) y esquina (fondo).
+    /// Escribe el PNG y verifica centro (cubo) y esquina (fondo).
     fn handle_captured(&mut self, image: CapturedImage) {
         let background = expected_clear_pixel();
         let center = [image.center[0], image.center[1], image.center[2]];
@@ -176,8 +201,11 @@ impl DemoApp {
             .zip(background.iter())
             .all(|(actual, expected)| actual.abs_diff(*expected) <= 2);
 
-        if center_differs && corner_is_background {
-            info!("triángulo verificado: centro ≠ fondo y esquina = fondo");
+        if self.two_cubes || self.flip_winding {
+            // Modos de test: la verificación la hace el test comparando PNGs.
+            info!("modo de test (two_cubes/flip_winding): verificación en el test");
+        } else if center_differs && corner_is_background {
+            info!("cubo verificado: centro ≠ fondo y esquina = fondo");
         } else {
             error!(
                 "verificación falló: centro={center:?} (fondo={background:?}, difiere={center_differs}), esquina={corner:?} (fondo={background:?}, coincide={corner_is_background})"
@@ -199,7 +227,7 @@ impl DemoApp {
     }
 }
 
-/// Lee el RGB de un píxel de la imagen capturada.
+/// Lee el RGB de un píxel.
 fn sample(image: &CapturedImage, x: u32, y: u32) -> [u8; 3] {
     let index = ((y * image.width + x) * 4) as usize;
     [
@@ -209,7 +237,7 @@ fn sample(image: &CapturedImage, x: u32, y: u32) -> [u8; 3] {
     ]
 }
 
-/// Escribe RGBA8 tal cual: los bytes ya están en sRGB, sin reconversión.
+/// Escribe RGBA8 tal cual: los bytes ya están en sRGB.
 fn write_png(path: &Path, image: &CapturedImage) -> std::io::Result<()> {
     let file = File::create(path)?;
     let mut encoder = Encoder::new(file, image.width, image.height);
@@ -245,7 +273,7 @@ fn main() {
 
     let (width, height) = args.size.unwrap_or((1280, 720));
     let desc = WindowDesc {
-        title: "GameNgine — 0b-3: captura".into(),
+        title: "GameNgine — 2a: cubo".into(),
         width,
         height,
         ..WindowDesc::default()
@@ -255,6 +283,12 @@ fn main() {
         context: None,
         screenshot: args.screenshot,
         target_frames: args.frames,
+        fixed_time: args.time,
+        flip_winding: args.flip_winding,
+        two_cubes: args.two_cubes,
+        reverse_order: args.reverse_order,
+        time: Time::new(),
+        angle: 0.0,
         rendered_frames: 0,
         captured: false,
         exit_requested: false,

@@ -1,72 +1,82 @@
-//! Swapchain, frame loop y captura PNG con dynamic rendering y sincronización 2.
+//! Swapchain, frame loop, depth, geometría del cubo y captura PNG.
 
 use std::{slice, sync::Arc};
 
 use ash::{khr::swapchain, vk};
-use gn_log::{info, warn};
+use gn_math::{Mat4, Vec3};
+use gpu_allocator::MemoryLocation;
 
 use crate::{
-    Context, GpuAllocator, GpuBuffer, Result, RhiError, TrianglePipeline, Vertex,
-    pipeline::{TRIANGLE_VERTICES, vertex_storage_location, vertex_upload_location},
+    Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, PushConstants, Result, RhiError,
+    Vertex, choose_depth_format, create_depth, cube_indices, cube_vertices, destroy_depth,
+    pipeline::reverse_z_perspective,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
+const FOV_Y: f32 = 1.2; // radianes (~69°)
+const NEAR: f32 = 0.1;
+const FAR: f32 = 100.0;
 
-/// Redondea al alineamiento pedido (para el row pitch del readback).
+/// Redondea al alineamiento pedido (row pitch del readback).
 fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
 }
 
-/// Recursos que se recrean cuando cambia el tamaño o el swapchain se invalida.
+/// Recursos que se recrean al cambiar el tamaño o invalidarse el swapchain.
 struct Bundle {
     handle: vk::SwapchainKHR,
     format: vk::Format,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
-    /// Un semáforo POR IMAGEN del swapchain: el submit señala
-    /// `render_finished[image_index]` y el present espera ese mismo semáforo.
+    /// Un semáforo POR IMAGEN del swapchain.
     render_finished: Vec<vk::Semaphore>,
 }
 
-/// Imagen capturada del frame recién renderizado, ya en RGBA8.
+/// Imagen capturada del frame, ya en RGBA8.
 pub struct CapturedImage {
     pub width: u32,
     pub height: u32,
-    /// Píxeles RGBA8, sin padding de row pitch.
     pub rgba: Vec<u8>,
-    /// Color del píxel central para el log y los tests.
     pub center: [u8; 4],
 }
 
-/// Renderer de color sólido. 0b-3: captura del framebuffer.
+/// Renderer del cubo con depth reverse-Z.
 pub struct Renderer {
     ctx: Arc<Context>,
     swapchain_loader: swapchain::Device,
     bundle: Bundle,
     format: vk::Format,
+    depth_format: vk::Format,
     extent: vk::Extent2D,
     command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
-    pipeline: TrianglePipeline,
+    pipeline: CubePipeline,
     vertex_buffer: Option<GpuBuffer>,
+    index_buffer: Option<GpuBuffer>,
+    depths: Vec<DepthImage>,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
     allocator: GpuAllocator,
     frame_index: usize,
     needs_recreate: bool,
-    /// El driver ya retiró el swapchain actual: no se puede pasar como
-    /// `old_swapchain` al recrear.
     old_retired: bool,
+    two_cubes: bool,
+    reverse_order: bool,
 }
 
 impl Renderer {
-    /// Crea el swapchain y los recursos de los 2 frames en vuelo.
-    pub fn new(ctx: Arc<Context>, width: u32, height: u32) -> Result<Self> {
+    pub fn new(
+        ctx: Arc<Context>,
+        width: u32,
+        height: u32,
+        flip_winding: bool,
+        two_cubes: bool,
+        reverse_order: bool,
+    ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
-        // SAFETY: el pool pertenece a la familia validada y se usa solo desde
-        // este renderer; `RESET_COMMAND_BUFFER` permite regrabar cada frame.
+        // SAFETY: pool de la familia validada; RESET_COMMAND_BUFFER por frame.
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -75,18 +85,16 @@ impl Renderer {
         let allocate_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count((FRAMES_IN_FLIGHT + 1) as u32);
-        // SAFETY: `allocate_info` es válida y el pool sigue vivo.
-        let mut allocated = unsafe { ctx.device.allocate_command_buffers(&allocate_info)? };
-        let upload_command_buffer = allocated.pop().expect("command buffer de subida");
-        let command_buffers = allocated;
+            .command_buffer_count(FRAMES_IN_FLIGHT as u32);
+        // SAFETY: `allocate_info` válida y pool vivo.
+        let command_buffers = unsafe { ctx.device.allocate_command_buffers(&allocate_info)? };
 
         let semaphore_info = vk::SemaphoreCreateInfo::default();
         let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
         let mut fences = Vec::with_capacity(FRAMES_IN_FLIGHT);
         let mut acquire_semaphores = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
-            // SAFETY: estructuras por defecto válidas; dispositivo creado.
+            // SAFETY: estructuras por defecto válidas.
             unsafe {
                 fences.push(ctx.device.create_fence(&fence_info, None)?);
                 acquire_semaphores.push(ctx.device.create_semaphore(&semaphore_info, None)?);
@@ -101,140 +109,62 @@ impl Renderer {
             vk::SwapchainKHR::null(),
         )?;
         let format = bundle.format;
+        let depth_format = choose_depth_format(&ctx)?;
         let extent = bundle.extent;
         let mut allocator = GpuAllocator::new(&ctx)?;
-        let pipeline = TrianglePipeline::new(&ctx, format)?;
-        let vertex_buffer = Self::upload_vertices(
-            &ctx,
-            &mut allocator,
-            upload_command_buffer,
-            &TRIANGLE_VERTICES,
-        )?;
+        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
+
+        let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
+        let index_buffer = upload_indices(&ctx, &mut allocator, &cube_indices())?;
+
+        let mut depths = Vec::with_capacity(FRAMES_IN_FLIGHT);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
+        }
 
         Ok(Self {
             ctx,
             swapchain_loader,
             bundle,
             format,
+            depth_format,
             extent,
             command_pool,
             command_buffers,
             pipeline,
             vertex_buffer: Some(vertex_buffer),
+            index_buffer: Some(index_buffer),
+            depths,
             fences,
             acquire_semaphores,
             allocator,
             frame_index: 0,
             needs_recreate: false,
             old_retired: false,
+            two_cubes,
+            reverse_order,
         })
     }
 
-    /// Sube los vértices con una ruta explícita: staging HOST_VISIBLE →
-    /// copia por transferencia → buffer VERTEX_BUFFER en GpuOnly.
-    fn upload_vertices(
-        ctx: &Context,
-        allocator: &mut GpuAllocator,
-        command_buffer: vk::CommandBuffer,
-        vertices: &[Vertex],
-    ) -> Result<GpuBuffer> {
-        let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
-        for vertex in vertices {
-            for value in [
-                vertex.position[0],
-                vertex.position[1],
-                vertex.color[0],
-                vertex.color[1],
-                vertex.color[2],
-            ] {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-
-        let mut staging = allocator.create_buffer(
-            bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vertex_upload_location(),
-        )?;
-        allocator.write_bytes(&mut staging, &bytes)?;
-        let vertex_buffer = allocator.create_buffer(
-            bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::VERTEX_BUFFER,
-            vertex_storage_location(),
-        )?;
-
-        // SAFETY: command buffer propio, ambos buffers vivos y sin trabajo en
-        // vuelo; la barrera hace visible la copia para la etapa de vértices.
-        unsafe {
-            ctx.device.begin_command_buffer(
-                command_buffer,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            ctx.device.cmd_copy_buffer(
-                command_buffer,
-                staging.buffer,
-                vertex_buffer.buffer,
-                &[vk::BufferCopy::default().size(bytes.len() as u64)],
-            );
-            let barrier = vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT)
-                .dst_access_mask(vk::AccessFlags2::VERTEX_ATTRIBUTE_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(vertex_buffer.buffer)
-                .offset(0)
-                .size(vk::WHOLE_SIZE);
-            ctx.device.cmd_pipeline_barrier2(
-                command_buffer,
-                &vk::DependencyInfo::default().buffer_memory_barriers(slice::from_ref(&barrier)),
-            );
-            ctx.device.end_command_buffer(command_buffer)?;
-
-            let fence = ctx
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
-            ctx.device.queue_submit(
-                ctx.queue,
-                slice::from_ref(
-                    &vk::SubmitInfo::default().command_buffers(slice::from_ref(&command_buffer)),
-                ),
-                fence,
-            )?;
-            ctx.device
-                .wait_for_fences(slice::from_ref(&fence), true, u64::MAX)?;
-            ctx.device.destroy_fence(fence, None);
-        }
-        allocator.destroy_buffer(staging)?;
-        Ok(vertex_buffer)
-    }
-
-    /// Formato elegido para el swapchain.
     pub fn format(&self) -> vk::Format {
         self.format
     }
 
-    /// Extent actual del swapchain.
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
     }
 
-    /// Fuerza la recreación en el próximo frame (llamado desde `on_resize`).
     pub fn invalidate(&mut self) {
         self.needs_recreate = true;
         self.old_retired = false;
     }
 
-    /// Recrea el swapchain de forma inmediata con el nuevo tamaño.
+    /// Recrea swapchain, depth y (si cambia el formato) el pipeline.
     pub fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        // SAFETY: consulta de capabilities con superficie válida; mientras la
-        // ventana está minimizada el driver reporta extent 0 y no se puede
-        // crear un swapchain válido (VUID-07781). Lo diferimos.
+        // SAFETY: capabilities con superficie válida; minimizada ⇒ extent 0.
         let capabilities = unsafe {
             self.ctx
                 .surface_loader
@@ -247,12 +177,9 @@ impl Renderer {
             self.needs_recreate = true;
             return Ok(());
         }
-        // SAFETY: esperamos a que no haya trabajo en vuelo antes de destruir
-        // los objetos antiguos.
+        // SAFETY: sin trabajo en vuelo antes de destruir objetos antiguos.
         unsafe { self.ctx.device.device_wait_idle()? };
 
-        // Un swapchain retirado por el driver no vale como `old_swapchain`,
-        // pero SIEMPRE hay que destruir el handle actual, esté retirado o no.
         let old_for_create = if self.old_retired {
             vk::SwapchainKHR::null()
         } else {
@@ -273,16 +200,27 @@ impl Renderer {
             for view in &self.bundle.views {
                 self.ctx.device.destroy_image_view(*view, None);
             }
-            // SAFETY: el handle viejo se pasó (o no) como `old_swapchain` al
-            // crear `new` y ya no hay trabajo en vuelo.
             self.swapchain_loader
                 .destroy_swapchain(old_to_destroy, None);
         }
+
+        // Depth: se recrea siempre con el nuevo extent.
+        for depth in self.depths.drain(..) {
+            destroy_depth(&self.ctx, &mut self.allocator, depth)?;
+        }
+        for _ in 0..FRAMES_IN_FLIGHT {
+            self.depths.push(create_depth(
+                &self.ctx,
+                &mut self.allocator,
+                self.depth_format,
+                new.extent,
+            )?);
+        }
+
         if new.format != self.format {
-            // SAFETY: sin trabajo en vuelo; el pipeline viejo se destruye
-            // antes de crear el nuevo con el formato del attachment.
+            // SAFETY: sin trabajo en vuelo; pipeline viejo fuera de uso.
             unsafe { self.pipeline.destroy(&self.ctx.device) };
-            self.pipeline = TrianglePipeline::new(&self.ctx, new.format)?;
+            self.pipeline = CubePipeline::new(&self.ctx, new.format, self.depth_format, false)?;
         }
         self.format = new.format;
         self.extent = new.extent;
@@ -292,13 +230,13 @@ impl Renderer {
         Ok(())
     }
 
-    /// Dibuja un frame. Si `capture` es true, copia la imagen adquirida a un
-    /// buffer de readback ANTES de presentarla y devuelve el PNG en RGBA8.
+    /// Dibuja un frame. `angle` en radianes (determinista en captura).
     pub fn render(
         &mut self,
         width: u32,
         height: u32,
         capture: bool,
+        angle: f32,
     ) -> Result<Option<CapturedImage>> {
         if width == 0 || height == 0 {
             return Ok(None);
@@ -320,8 +258,7 @@ impl Renderer {
             None
         };
 
-        // SAFETY: el fence se usa solo para este frame y ya fue esperado en
-        // el ciclo anterior; no hay submit pendiente que lo referencie.
+        // SAFETY: fence propio del frame, ya esperado en el ciclo anterior.
         unsafe { device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)? };
 
         let (image_index, suboptimal) = match unsafe {
@@ -354,7 +291,7 @@ impl Renderer {
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
-            self.record(frame, image_index, readback.as_ref(), row_pitch)?;
+            self.record(frame, image_index, readback.as_ref(), row_pitch, angle)?;
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -366,7 +303,7 @@ impl Renderer {
                 &self.bundle.render_finished[image_index as usize],
             ));
 
-        // SAFETY: semáforos y command buffer son válidos; el fence fue reseteado.
+        // SAFETY: semáforos y command buffer válidos; fence reseteado.
         unsafe {
             device.queue_submit(self.ctx.queue, slice::from_ref(&submit), self.fences[frame])?;
         }
@@ -410,27 +347,57 @@ impl Renderer {
         Ok(captured)
     }
 
-    /// Graba el clear, la copia opcional al readback y la barrera a PRESENT.
+    /// Graba barreras, push constants, draw indexado y copia opcional.
     unsafe fn record(
         &self,
         frame: usize,
         image_index: u32,
         readback: Option<&GpuBuffer>,
         row_pitch: u32,
+        angle: f32,
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
         let image = self.bundle.images[image_index as usize];
         let view = self.bundle.views[image_index as usize];
-        let subresource_range = vk::ImageSubresourceRange::default()
+        let depth = &self.depths[frame];
+        let color_range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(0)
             .level_count(1)
             .base_array_layer(0)
             .layer_count(1);
+        let depth_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
 
-        // SAFETY: command buffer recién reseteado y no en vuelo; image/view
-        // pertenecen al swapchain actual; synchronization2 está activo.
+        let view_matrix =
+            gn_math::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y);
+        let aspect = self.extent.width as f32 / self.extent.height as f32;
+        let proj = reverse_z_perspective(FOV_Y, aspect, NEAR, FAR);
+
+        // Modelos a dibujar. Con dos cubos, se separan en X para que el depth
+        // resuelva la visibilidad; `reverse_order` invierte el orden de dibujo.
+        let mut models: Vec<Mat4> = Vec::new();
+        if self.two_cubes {
+            let left = Mat4::from_euler(gn_math::EulerRot::YXZ, angle, 0.4, 0.0)
+                * Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0));
+            let right = Mat4::from_euler(gn_math::EulerRot::YXZ, -angle, 0.4, 0.0)
+                * Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0));
+            models.push(left);
+            models.push(right);
+        } else {
+            models.push(Mat4::from_euler(gn_math::EulerRot::YXZ, angle, 0.4, 0.0));
+        }
+        if self.reverse_order {
+            models.reverse();
+        }
+
+        // SAFETY: command buffer reseteado; imágenes del swapchain/depth actuales;
+        // synchronization2 activo.
         unsafe {
             device.begin_command_buffer(
                 command_buffer,
@@ -438,7 +405,7 @@ impl Renderer {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            let initial_barrier = vk::ImageMemoryBarrier2::default()
+            let color_barrier = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                 .src_access_mask(vk::AccessFlags2::NONE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -448,33 +415,107 @@ impl Renderer {
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
-                .subresource_range(subresource_range);
+                .subresource_range(color_range);
+            let depth_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS)
+                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(depth.image)
+                .subresource_range(depth_range);
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default()
-                    .image_memory_barriers(slice::from_ref(&initial_barrier)),
+                    .image_memory_barriers(&[color_barrier, depth_barrier]),
             );
 
-            let clear = vk::ClearValue {
+            let color_clear = vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [0.39, 0.58, 0.93, 1.0],
                 },
             };
-            let attachment = vk::RenderingAttachmentInfo::default()
+            let depth_clear = vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.0, // reverse-Z: lejos = 0
+                    stencil: 0,
+                },
+            };
+            let color_attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(clear);
+                .clear_value(color_clear);
+            let depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(depth.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(depth_clear);
             let rendering = vk::RenderingInfo::default()
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: self.extent,
                 })
                 .layer_count(1)
-                .color_attachments(slice::from_ref(&attachment));
+                .color_attachments(slice::from_ref(&color_attachment))
+                .depth_attachment(&depth_attachment);
             device.cmd_begin_rendering(command_buffer, &rendering);
-            self.draw_geometry(command_buffer, image, view, self.extent);
+
+            // Viewport de altura negativa: invierte Y (D28). Ocupa toda la ventana.
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(self.extent.height as f32)
+                .width(self.extent.width as f32)
+                .height(-(self.extent.height as f32))
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.pipeline,
+            );
+            for model in &models {
+                let push = PushConstants {
+                    model_view: view_matrix * *model,
+                    proj,
+                };
+                let bytes: &[u8] = slice::from_raw_parts(
+                    &push as *const PushConstants as *const u8,
+                    std::mem::size_of::<PushConstants>(),
+                );
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.pipeline.layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytes,
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    slice::from_ref(&self.vertex_buffer.as_ref().expect("vertex buffer").buffer),
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    self.index_buffer.as_ref().expect("index buffer").buffer,
+                    0,
+                    vk::IndexType::UINT16,
+                );
+                device.cmd_draw_indexed(command_buffer, cube_indices().len() as u32, 1, 0, 0, 0);
+            }
+
             device.cmd_end_rendering(command_buffer);
 
             let (source_stage, source_access, source_layout) = if let Some(buffer) = readback {
@@ -488,7 +529,7 @@ impl Renderer {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
-                    .subresource_range(subresource_range);
+                    .subresource_range(color_range);
                 device.cmd_pipeline_barrier2(
                     command_buffer,
                     &vk::DependencyInfo::default()
@@ -538,7 +579,7 @@ impl Renderer {
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
-                .subresource_range(subresource_range);
+                .subresource_range(color_range);
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default()
@@ -550,49 +591,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Dibuja la geometría sobre el attachment dado. No asume que el destino
-    /// es el swapchain: recibe la imagen, su view y su extent (para el editor).
-    /// El viewport cuadrado centrado evita que el triángulo se deforme al
-    /// redimensionar la ventana; el scissor cubre todo el attachment.
-    fn draw_geometry(
-        &self,
-        command_buffer: vk::CommandBuffer,
-        _image: vk::Image,
-        _view: vk::ImageView,
-        extent: vk::Extent2D,
-    ) {
-        let device = &self.ctx.device;
-        let side = extent.width.min(extent.height);
-        let viewport = vk::Viewport::default()
-            .x((extent.width - side) as f32 * 0.5)
-            .y((extent.height - side) as f32 * 0.5)
-            .width(side as f32)
-            .height(side as f32)
-            .min_depth(0.0)
-            .max_depth(1.0);
-        let scissor = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent,
-        };
-        unsafe {
-            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
-            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
-            device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.pipeline,
-            );
-            device.cmd_bind_vertex_buffers(
-                command_buffer,
-                0,
-                slice::from_ref(&self.vertex_buffer.as_ref().expect("vertex buffer").buffer),
-                &[0],
-            );
-            device.cmd_draw(command_buffer, TRIANGLE_VERTICES.len() as u32, 1, 0, 0);
-        }
-    }
-
-    /// Los bytes ya están en sRGB: solo reordenamos BGR→RGB y quitamos padding.
+    /// BGR→RGB y quita padding. Los bytes ya están en sRGB.
     fn convert_capture(&self, raw: Vec<u8>, row_pitch: u32) -> CapturedImage {
         let width = self.extent.width;
         let height = self.extent.height;
@@ -632,26 +631,33 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let device = &self.ctx.device;
-        // SAFETY: esperamos a que terminen los submits antes de liberar sus
-        // semáforos, fences y command buffers.
+        // SAFETY: sin submits en vuelo tras device_wait_idle.
         unsafe {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
-            // Orden: pipeline → layout → buffers → allocator → dispositivo.
-            self.pipeline.destroy(device);
+            // Orden: depth → buffers → pipeline → allocator → device.
+            for depth in self.depths.drain(..) {
+                destroy_depth(&self.ctx, &mut self.allocator, depth)
+                    .expect("no se pudo liberar el depth");
+            }
+            if let Some(buffer) = self.index_buffer.take() {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el index buffer");
+            }
             if let Some(buffer) = self.vertex_buffer.take() {
                 self.allocator
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el vertex buffer");
             }
+            self.pipeline.destroy(device);
             for semaphore in &self.acquire_semaphores {
                 device.destroy_semaphore(*semaphore, None);
             }
             for fence in &self.fences {
                 device.destroy_fence(*fence, None);
             }
-            // Los command buffers se liberan con el pool.
             device.destroy_command_pool(self.command_pool, None);
             for semaphore in &self.bundle.render_finished {
                 device.destroy_semaphore(*semaphore, None);
@@ -664,6 +670,117 @@ impl Drop for Renderer {
         }
         // `allocator` se suelta aquí, antes de que `Context` destruya el device.
     }
+}
+
+/// Sube vértices: staging HOST_VISIBLE → buffer VERTEX_BUFFER en GpuOnly.
+fn upload_vertices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    vertices: &[Vertex],
+) -> Result<GpuBuffer> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
+    for vertex in vertices {
+        for value in [
+            vertex.position[0],
+            vertex.position[1],
+            vertex.position[2],
+            vertex.color[0],
+            vertex.color[1],
+            vertex.color[2],
+        ] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
+}
+
+/// Sube índices u16: staging → buffer INDEX_BUFFER en GpuOnly.
+fn upload_indices(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    indices: &[u16],
+) -> Result<GpuBuffer> {
+    let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::INDEX_BUFFER)
+}
+
+/// Copia genérica staging → buffer GpuOnly con barrera.
+fn upload(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    bytes: &[u8],
+    usage: vk::BufferUsageFlags,
+) -> Result<GpuBuffer> {
+    let mut staging = allocator.create_buffer(
+        bytes.len() as u64,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryLocation::CpuToGpu,
+    )?;
+    allocator.write_bytes(&mut staging, bytes)?;
+    let buffer = allocator.create_buffer(
+        bytes.len() as u64,
+        vk::BufferUsageFlags::TRANSFER_DST | usage,
+        MemoryLocation::GpuOnly,
+    )?;
+
+    // SAFETY: buffers vivos, sin trabajo en vuelo; barrera TRANSFER→uso.
+    unsafe {
+        let pool_info =
+            vk::CommandPoolCreateInfo::default().queue_family_index(ctx.queue_family_index);
+        let pool = ctx.device.create_command_pool(&pool_info, None)?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffer = ctx.device.allocate_command_buffers(&allocate)?[0];
+        ctx.device.begin_command_buffer(
+            command_buffer,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )?;
+        ctx.device.cmd_copy_buffer(
+            command_buffer,
+            staging.buffer,
+            buffer.buffer,
+            &[vk::BufferCopy::default().size(bytes.len() as u64)],
+        );
+        let dst_access = if usage.contains(vk::BufferUsageFlags::INDEX_BUFFER) {
+            vk::AccessFlags2::INDEX_READ
+        } else {
+            vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+        };
+        let barrier = vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT)
+            .dst_access_mask(dst_access)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer.buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        ctx.device.cmd_pipeline_barrier2(
+            command_buffer,
+            &vk::DependencyInfo::default().buffer_memory_barriers(slice::from_ref(&barrier)),
+        );
+        ctx.device.end_command_buffer(command_buffer)?;
+        let fence = ctx
+            .device
+            .create_fence(&vk::FenceCreateInfo::default(), None)?;
+        ctx.device.queue_submit(
+            ctx.queue,
+            slice::from_ref(
+                &vk::SubmitInfo::default().command_buffers(slice::from_ref(&command_buffer)),
+            ),
+            fence,
+        )?;
+        ctx.device
+            .wait_for_fences(slice::from_ref(&fence), true, u64::MAX)?;
+        ctx.device.destroy_fence(fence, None);
+        ctx.device.destroy_command_pool(pool, None);
+    }
+    allocator.destroy_buffer(staging)?;
+    Ok(buffer)
 }
 
 /// Crea swapchain, imágenes, views y un semáforo por imagen.
@@ -713,7 +830,7 @@ fn create_bundle(
     let present_mode = if present_modes.contains(&vk::PresentModeKHR::FIFO) {
         vk::PresentModeKHR::FIFO
     } else {
-        warn!("FIFO no disponible; se usa {:?}", present_modes[0]);
+        gn_log::warn!("FIFO no disponible; se usa {:?}", present_modes[0]);
         present_modes[0]
     };
 
@@ -722,9 +839,6 @@ fn create_bundle(
         image_count = capabilities.max_image_count;
     }
 
-    // `current_extent` es 0x0 mientras la ventana está minimizada y u32::MAX
-    // cuando el driver no impone un tamaño; en ambos casos usamos el de la
-    // ventana. Siempre se clampa a los límites y nunca es 0 (VUID-01689).
     let (raw_width, raw_height) = if capabilities.current_extent.width == u32::MAX
         || capabilities.current_extent.height == u32::MAX
         || capabilities.current_extent.width == 0
@@ -775,8 +889,7 @@ fn create_bundle(
         .clipped(true)
         .old_swapchain(old);
 
-    // SAFETY: superficie, dispositivo y parámetros consultados arriba; `old`
-    // sigue vivo hasta que el nuevo swapchain lo reemplaza.
+    // SAFETY: superficie, dispositivo y parámetros consultados; `old` vivo.
     let handle = unsafe { loader.create_swapchain(&create_info, None)? };
     let images = unsafe { loader.get_swapchain_images(handle)? };
 
@@ -800,7 +913,7 @@ fn create_bundle(
     let semaphore_info = vk::SemaphoreCreateInfo::default();
 
     for image in &images {
-        // SAFETY: imágenes y format salen del swapchain recién creado.
+        // SAFETY: imágenes y formato del swapchain recién creado.
         unsafe {
             match ctx.device.create_image_view(&view_info(*image), None) {
                 Ok(view) => views.push(view),
@@ -825,7 +938,7 @@ fn create_bundle(
         }
     }
 
-    info!(
+    gn_log::info!(
         "swapchain: format={:?}, color_space={:?}, present={:?}, imágenes={}, extent={}x{}",
         surface_format.format,
         surface_format.color_space,
