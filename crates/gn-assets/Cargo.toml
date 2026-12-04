@@ -1,0 +1,13 @@
+[package]
+name = "gn-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gn-log.workspace = true
+gn-math.workspace = true
+gltf.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"

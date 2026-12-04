@@ -38,6 +38,8 @@ pub struct Args {
     pub cam_pitch: Option<f32>,
     /// Escena de demostración (p. ej. `hierarchy`).
     pub scene: Option<String>,
+    /// Carga un modelo `.glb`/`.gltf` y lo muestra.
+    pub model: Option<std::path::PathBuf>,
 }
 
 const HELP: &str = "\
@@ -64,6 +66,7 @@ Opciones:
   --cam-yaw <rad>              Yaw inicial.
   --cam-pitch <rad>            Pitch inicial.
   --scene <nombre>             Escena de demostración (hierarchy).
+  --model <ruta>               Carga un modelo .glb/.gltf.
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -162,6 +165,12 @@ pub fn parse() -> Args {
                     .next()
                     .unwrap_or_else(|| die("--scene necesita un nombre"));
                 args.scene = Some(value.to_string_lossy().to_string());
+            }
+            "--model" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--model necesita una ruta"));
+                args.model = Some(std::path::PathBuf::from(value));
             }
             other if other.starts_with("--scene=") => {
                 args.scene = Some(other["--scene=".len()..].to_string());

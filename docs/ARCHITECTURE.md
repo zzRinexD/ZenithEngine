@@ -10,6 +10,7 @@ gn-app  ──► gn-platform ──► (winit)
    │  ──► gn-rhi ──► gn-log, gn-math(glam), ash, naga, gpu-allocator
    │  ──► gn-core (tiempo, cámara)
    │  ──► gn-scene ──► gn-math, hecs
+   │  ──► gn-assets ──► gn-math, gltf, image, base64
    └──► gn-log, gn-math
 ```
 
@@ -67,6 +68,12 @@ rotación, escala), `GlobalTransform` (Mat4), `Parent`/`Children`, `MeshRenderer
 (`GlobalTransform = padre * local`, iterativo hasta estabilizar). `models()`
 devuelve las matrices globales de las entidades con `MeshRenderer`.
 
+### `gn-assets`
+Carga de glTF en CPU (sin Vulkan). `load_gltf(path) -> Result<ModelData, AssetError>`;
+envuelve el crate `gltf` sin exponerlo (D49). Primitivas (pos+normal+uv, índices u32),
+materiales (factor + textura base RGBA8), imágenes RGBA8, nodos (TRS local + jerarquía)
+y AABB. Solo triángulos; `extensionsRequired` no soportado → error. Sin `unwrap`/`panic`.
+
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
 `main` (bucle `App`, captura y verificación). Construye la lista de modelos por
@@ -99,3 +106,9 @@ Tests en `tests/capture.rs`.
   CCW. `--no-helpers` solo apaga rejilla/gizmo; `--no-grid` apaga solo la rejilla.
 - **Present mode (D49):** `--no-vsync` usa MAILBOX/IMMEDIATE (con fallback FIFO y
   aviso). El render registra frame time medio y p99 en ventanas de 10 s.
+- **Malla/material (3b):** `Renderer::upload_mesh`/`upload_material` devuelven
+  handles (índice+generación); `render` recibe `DrawItem { mesh, material, model }`
+  y dibuja una instancia por ítem (push constants 80 B: modelo + color). Todo se
+  libera al cerrar (sin fugas); el gestor diferido llega en 3c.
+- **Modelo (3b):** `--model <ruta>` carga vía `gn-assets`, sube mallas/materiales a
+  GPU, crea la escena (`spawn_model`) y encuadra la cámara por AABB (near ∝ radio).

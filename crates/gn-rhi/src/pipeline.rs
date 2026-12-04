@@ -16,11 +16,13 @@ pub struct Vertex {
     pub uv: [f32; 2],
 }
 
-/// Push constants: matriz de modelo (64 B). La cámara va al UBO (D20/2b).
+/// Push constants: matriz de modelo (64 B) + factor de color RGBA (16 B) = 80 B.
+/// La cámara va al UBO (D20/2b).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {
     pub model: Mat4,
+    pub color: [f32; 4],
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -256,11 +258,11 @@ impl CubePipeline {
             .scissor_count(1);
 
         // Push constants: solo la matriz de modelo (64 B). La cámara va al UBO.
-        let model_size = std::mem::size_of::<Mat4>() as u32;
+        let push_size = required;
         let push_range = vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
-            .size(model_size);
+            .size(push_size);
 
         // Descriptor set layout: UBO de cámara en binding 0 (vertex).
         let descriptor_binding = vk::DescriptorSetLayoutBinding::default()

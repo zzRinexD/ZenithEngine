@@ -343,6 +343,15 @@ impl World {
             .collect()
     }
 
+    /// Instancias a dibujar: (global, índice de malla, índice de material).
+    pub fn instances(&self) -> Vec<(Mat4, u32, u32)> {
+        self.inner
+            .query::<(&GlobalTransform, &MeshRenderer)>()
+            .iter()
+            .map(|(_, (global, mesh))| (global.0, mesh.mesh as u32, mesh.material as u32))
+            .collect()
+    }
+
     /// Número de entidades vivas.
     pub fn len(&self) -> usize {
         self.to_hecs.len()

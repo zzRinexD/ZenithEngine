@@ -25,6 +25,7 @@ struct Camera {
 
 struct Push {
     model: mat4x4f,
+    color: vec4f,
 }
 
 var<immediate> push: Push;
@@ -39,5 +40,5 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
-    return textureSample(albedo, samp, input.uv);
+    return textureSample(albedo, samp, input.uv) * push.color;
 }
