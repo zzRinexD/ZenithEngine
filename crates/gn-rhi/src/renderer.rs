@@ -77,6 +77,8 @@ pub struct Renderer {
     needs_recreate: bool,
     old_retired: bool,
     no_helpers: bool,
+    no_grid: bool,
+    no_vsync: bool,
 }
 
 impl Renderer {
@@ -86,6 +88,8 @@ impl Renderer {
         height: u32,
         flip_winding: bool,
         no_helpers: bool,
+        no_grid: bool,
+        no_vsync: bool,
     ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
@@ -120,12 +124,13 @@ impl Renderer {
             width,
             height,
             vk::SwapchainKHR::null(),
+            no_vsync,
         )?;
         let format = bundle.format;
         let depth_format = choose_depth_format(&ctx)?;
         let extent = bundle.extent;
         let mut allocator = GpuAllocator::new(&ctx)?;
-        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding, no_helpers)?;
+        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
         let grid_pipeline =
             GridPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
         let line_pipeline =
@@ -283,6 +288,8 @@ impl Renderer {
             needs_recreate: false,
             old_retired: false,
             no_helpers,
+            no_grid,
+            no_vsync,
         })
     }
 
@@ -332,6 +339,7 @@ impl Renderer {
             width,
             height,
             old_for_create,
+            self.no_vsync,
         )?;
         unsafe {
             for semaphore in &self.bundle.render_finished {
@@ -360,13 +368,7 @@ impl Renderer {
         if new.format != self.format {
             // SAFETY: sin trabajo en vuelo; pipeline viejo fuera de uso.
             unsafe { self.pipeline.destroy(&self.ctx.device) };
-            self.pipeline = CubePipeline::new(
-                &self.ctx,
-                new.format,
-                self.depth_format,
-                false,
-                self.no_helpers,
-            )?;
+            self.pipeline = CubePipeline::new(&self.ctx, new.format, self.depth_format, false)?;
         }
         self.format = new.format;
         self.extent = new.extent;
@@ -398,12 +400,10 @@ impl Renderer {
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
         let view_matrix = camera.view();
         let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let proj = if self.no_helpers {
-            // Modo regresión: proyección Y-down (goldens 2c).
-            gn_math::camera::rh::proj::vulkan::perspective_infinite_reverse(FOV_Y, aspect, NEAR)
-        } else {
-            gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR)
-        };
+        // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
+        // + front_face CCW. `--no-helpers` NO cambia la proyección; solo apaga
+        // rejilla y gizmo.
+        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, NEAR);
         let view_proj = proj * view_matrix;
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
@@ -687,7 +687,9 @@ impl Renderer {
             }
 
             if !self.no_helpers {
-                self.draw_grid(command_buffer, camera);
+                if !self.no_grid {
+                    self.draw_grid(command_buffer, camera);
+                }
                 self.draw_lines(command_buffer);
             }
 
@@ -1117,6 +1119,7 @@ fn create_bundle(
     width: u32,
     height: u32,
     old: vk::SwapchainKHR,
+    no_vsync: bool,
 ) -> Result<Bundle> {
     // SAFETY: dispositivo físico y superficie válidos; consultas puras.
     let capabilities = unsafe {
@@ -1154,7 +1157,22 @@ fn create_bundle(
             .unwrap_or(formats[0])
     };
 
-    let present_mode = if present_modes.contains(&vk::PresentModeKHR::FIFO) {
+    // Selección de present mode. Sin vsync (--no-vsync) se prioriza MAILBOX y
+    // luego IMMEDIATE; si el driver no los ofrece, se avisa y se usa FIFO (D49).
+    let present_mode = if no_vsync {
+        if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            gn_log::info!("present mode: MAILBOX (sin vsync)");
+            vk::PresentModeKHR::MAILBOX
+        } else if present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            gn_log::info!("present mode: IMMEDIATE (sin vsync)");
+            vk::PresentModeKHR::IMMEDIATE
+        } else {
+            gn_log::warn!(
+                "MAILBOX/IMMEDIATE no disponibles; se usa FIFO (vsync) aunque se pidió --no-vsync"
+            );
+            vk::PresentModeKHR::FIFO
+        }
+    } else if present_modes.contains(&vk::PresentModeKHR::FIFO) {
         vk::PresentModeKHR::FIFO
     } else {
         gn_log::warn!("FIFO no disponible; se usa {:?}", present_modes[0]);

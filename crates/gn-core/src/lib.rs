@@ -50,8 +50,9 @@ impl Default for Time {
 }
 
 /// Matriz de proyección reverse-Z RH para Vulkan (near→1, far→0), Y-UP.
-/// Usamos la variante Y-up de glam para que +Y sea arriba y el viewport
-/// positivo no invierta la imagen (causa raíz de B1/B3).
+/// Convención ÚNICA del motor (D47): NDC Y-up (directx) + viewport positivo +
+/// front_face COUNTER_CLOCKWISE. Deja el gizmo Y arriba y la textura "F" en su
+/// orientación real (v crece hacia abajo, D37). `--no-helpers` no la cambia.
 pub fn reverse_z_perspective(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
     gn_math::camera::rh::proj::directx::perspective_infinite_reverse(fov_y, aspect, near)
 }

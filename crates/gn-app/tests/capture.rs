@@ -144,7 +144,7 @@ fn face_on_samples_f_and_checker() {
         &["--face-on", "0", "--no-helpers"],
     );
     let decoded = decode(&path);
-    let f = pixel(&decoded, 370, 240);
+    let f = pixel(&decoded, 368, 240);
     let checker = pixel(&decoded, 420, 280);
     assert_near(f, [220, 30, 30], 2, "píxel dentro de la F");
     assert_near(checker, [60, 60, 60], 2, "píxel de tablero fuera de la F");
@@ -474,4 +474,345 @@ fn hierarchy_scene_matches_golden() {
         "golden de jerarquía: diferencia {} (tol 3)",
         max_channel_diff(&decoded, &golden)
     );
+}
+
+/// Diferencia máxima del cubo (recorte superior-derecho, evitando el gizmo)
+/// entre dos imágenes. Ignora fondo y píxeles de color del gizmo.
+fn central_crop_diff(a: &Decoded, b: &Decoded) -> (u8, u32) {
+    let (w, h) = (a.width, a.height);
+    let (x0, x1) = (w / 2 + 12, w / 2 + 52);
+    let (y0, y1) = (h / 2 - 32, h / 2 - 2);
+    let is_gizmo = |[r, g, bl]: [u8; 3]| {
+        let (r, g, bl) = (r as i32, g as i32, bl as i32);
+        (r > 150 && r - g > 60 && r - bl > 60)
+            || (g > 150 && g - r > 60 && g - bl > 60)
+            || (bl > 200 && bl - r > 60 && bl - g > 60)
+    };
+    let is_bg = |[r, g, bl]: [u8; 3]| r == 167 && g == 200 && bl == 247;
+    let mut max = 0u8;
+    let mut compared = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pa = pixel(a, x, y);
+            let pb = pixel(b, x, y);
+            if is_bg(pa) || is_bg(pb) || is_gizmo(pa) {
+                continue;
+            }
+            compared += 1;
+            for k in 0..3 {
+                max = max.max(pa[k].abs_diff(pb[k]));
+            }
+        }
+    }
+    (max, compared)
+}
+
+#[test]
+fn same_cube_with_and_without_helpers() {
+    // Misma escena y ángulo fijo: la zona del cubo debe ser idéntica con y sin
+    // helpers (la rejilla/gizmo no la tocan). Una sola convención (D47).
+    let with = temp_png("cube_with");
+    run_capture(&with, 1, Some((900, 600)), &[]);
+    let without = temp_png("cube_without");
+    // Fijamos la cámara para que --no-helpers no active la órbita (2c).
+    run_capture(
+        &without,
+        1,
+        Some((900, 600)),
+        &["--no-helpers", "--cam-pos", "0,2,6", "--cam-pitch", "-0.3"],
+    );
+    let a = decode(&with);
+    let b = decode(&without);
+    let (diff, compared) = central_crop_diff(&a, &b);
+    assert!(
+        compared > 200,
+        "el recorte debe caer sobre el cubo (píxeles comparados {compared})"
+    );
+    assert!(
+        diff <= 3,
+        "la zona del cubo debe coincidir con/sin helpers: diff {diff} (tol 3)"
+    );
+}
+
+#[test]
+fn gizmo_y_extreme_is_above_projected_origin() {
+    // Test de orientación independiente: con --no-grid (solo gizmo), el píxel
+    // superior del eje Y (verde) debe estar en una fila MENOR que el origen
+    // proyectado con las matrices del renderer.
+    let path = temp_png("gizmo_up");
+    run_capture(&path, 1, Some((900, 600)), &["--no-grid"]);
+    let decoded = decode(&path);
+    let (width, height) = (decoded.width, decoded.height);
+    let aspect = width as f32 / height as f32;
+    let eye = Vec3::new(0.0, 2.0, 6.0);
+    let pitch = -0.3_f32;
+    let forward = Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let view = gn_math::camera::rh::view::look_at_mat4(eye, eye + forward, Vec3::Y);
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let origin = project(proj * view, width, height, Vec3::ZERO);
+
+    let mut green_top = height;
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b] = pixel(&decoded, x, y);
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            if g > 150 && g - r > 60 && g - b > 60 {
+                green_top = green_top.min(y);
+            }
+        }
+    }
+    assert!(
+        (green_top as f32) < origin.1 - 2.0,
+        "el extremo superior del eje Y (fila {green_top}) debe estar por encima del origen ({:.0})",
+        origin.1
+    );
+}
+
+#[test]
+fn axes_with_no_grid_are_oriented_and_inside_frame() {
+    // Cámara (3,3,3) mirando al origen, --no-grid: extremos rojo/verde/azul del
+    // gizmo. Ninguno en el borde. X a la derecha, Z a la izquierda, Y arriba.
+    let path = temp_png("axes_nogrid");
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "3,3,3",
+            "--cam-yaw",
+            "-0.7853982",
+            "--cam-pitch",
+            "-0.6154797",
+            "--no-grid",
+        ],
+    );
+    let decoded = decode(&path);
+    let (width, height) = (decoded.width, decoded.height);
+    let mut red: Option<(u32, u32)> = None;
+    let mut green: Option<(u32, u32)> = None;
+    let mut blue: Option<(u32, u32)> = None;
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b] = pixel(&decoded, x, y);
+            let (r, g, b) = (r as i32, g as i32, b as i32);
+            if r > 150 && r - g > 60 && r - b > 60 && red.is_none_or(|(rx, _)| x > rx) {
+                red = Some((x, y));
+            }
+            if g > 150 && g - r > 60 && g - b > 60 && green.is_none_or(|(_, gy)| y < gy) {
+                green = Some((x, y));
+            }
+            if b > 200 && b - r > 60 && b - g > 60 && blue.is_none_or(|(bx, _)| x < bx) {
+                blue = Some((x, y));
+            }
+        }
+    }
+    let (red, green, blue) = (
+        red.expect("eje X rojo"),
+        green.expect("eje Y verde"),
+        blue.expect("eje Z azul"),
+    );
+    // Ninguno en el borde.
+    for (name, (x, y)) in [("X", red), ("Y", green), ("Z", blue)] {
+        assert!(
+            x > 1 && x < width - 2 && y > 1 && y < height - 2,
+            "eje {name} en el borde: ({x},{y})"
+        );
+    }
+    assert!(red.0 > width / 2, "X a la derecha: {red:?}");
+    assert!(blue.0 < width / 2, "Z a la izquierda: {blue:?}");
+    assert!(
+        (green.1 as i64) < (height / 2) as i64,
+        "Y arriba: {green:?}"
+    );
+}
+
+#[test]
+fn grid_origin_row_matches_formula() {
+    // Fila esperada del origen desde FOV/pitch (fórmula explícita), cámara
+    // por defecto (0,2,6), yaw 0. Requiere ±3 px. Con y=4 la fila es estricta.
+    let fov = 1.2_f32;
+    let height = 600_f32;
+    let h = 1.0 / (0.5 * fov).tan();
+    let expected_row = |eye_y: f32, pitch: f32| -> f32 {
+        // d = origen - ojo = (0, -eye_y, -6). up=(0,cos p,sin p), fwd=(0,sin p,-cos p)
+        let view_y = -eye_y * pitch.cos() - 6.0 * pitch.sin();
+        let view_z = -eye_y * pitch.sin() + 6.0 * pitch.cos();
+        let ndc_y = h * view_y / view_z;
+        (0.5 - ndc_y * 0.5) * height
+    };
+    let pitch = -0.3_f32;
+    let expected = expected_row(2.0, pitch);
+
+    let path = temp_png("grid_formula");
+    run_capture(&path, 1, Some((900, 600)), &[]);
+    let measured = origin_row(&decode(&path)) as f32;
+    assert!(
+        (measured - expected).abs() <= 3.0,
+        "fila del origen: medida {measured} vs esperada {expected:.1} (±3)"
+    );
+
+    // Cámara en y=4: la fila debe ser ESTRICTAMENTE mayor.
+    let high_path = temp_png("grid_formula_high");
+    run_capture(
+        &high_path,
+        1,
+        Some((900, 600)),
+        &["--cam-pos", "0,4,6", "--cam-pitch", "-0.3"],
+    );
+    let high = origin_row(&decode(&high_path)) as f32;
+    assert!(
+        high > measured,
+        "subir la cámara debe bajar el origen: y=4 fila {high} vs y=2 {measured}"
+    );
+}
+
+/// Las 8 simetrías del cuadrado (4 rotaciones + 4 de su espejo) sobre (u,v)∈[0,1]².
+fn symmetry(u: f32, v: f32, kind: u8) -> (f32, f32) {
+    match kind {
+        0 => (u, v),
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        4 => (1.0 - u, v),
+        5 => (v, u),
+        6 => (u, 1.0 - v),
+        _ => (1.0 - v, 1.0 - u),
+    }
+}
+
+fn sample_ref(texture: &[u8], size: u32, u: f32, v: f32) -> [u8; 3] {
+    let x = (u.clamp(0.0, 1.0) * (size - 1) as f32).round() as u32;
+    let y = (v.clamp(0.0, 1.0) * (size - 1) as f32).round() as u32;
+    let i = ((y * size + x) * 4) as usize;
+    [texture[i], texture[i + 1], texture[i + 2]]
+}
+
+/// Diferencia media por canal entre la cara capturada y la textura bajo la
+/// simetría `kind`, PROMEDIANDO POR BLOQUES (8x8) para igualar el desenfoque
+/// del mip que muestrea la cara a distancia 3.
+fn face_diff(decoded: &Decoded, texture: &[u8], size: u32, kind: u8) -> f32 {
+    let (w, h) = (decoded.width, decoded.height);
+    let mut x0 = w;
+    let mut x1 = 0;
+    let mut y0 = h;
+    let mut y1 = 0;
+    for y in 0..h {
+        for x in 0..w {
+            if pixel(decoded, x, y) != [167, 200, 247] {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    let n = 16;
+    let mut sum = 0.0;
+    let mut red_blocks = 0.0;
+    for j in 0..n {
+        for i in 0..n {
+            // Bloque de captura.
+            let bx0 = x0 + (x1 - x0) * i / n;
+            let bx1 = x0 + (x1 - x0) * (i + 1) / n;
+            let by0 = y0 + (y1 - y0) * j / n;
+            let by1 = y0 + (y1 - y0) * (j + 1) / n;
+            let mut cap = [0.0f32; 3];
+            let mut cap_n = 0.0;
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let c = pixel(decoded, x, y);
+                    for k in 0..3 {
+                        cap[k] += c[k] as f32;
+                    }
+                    cap_n += 1.0;
+                }
+            }
+            // Bloque de referencia (coordenadas transformadas).
+            let (u0, v0) = symmetry(i as f32 / n as f32, j as f32 / n as f32, kind);
+            let (u1, v1) = symmetry((i + 1) as f32 / n as f32, (j + 1) as f32 / n as f32, kind);
+            let (ru0, ru1) = (u0.min(u1), u0.max(u1));
+            let (rv0, rv1) = (v0.min(v1), v0.max(v1));
+            let px0 = (ru0 * (size - 1) as f32) as u32;
+            let px1 = ((ru1 * (size - 1) as f32) as u32).max(px0 + 1);
+            let py0 = (rv0 * (size - 1) as f32) as u32;
+            let py1 = ((rv1 * (size - 1) as f32) as u32).max(py0 + 1);
+            let mut refr = [0.0f32; 3];
+            let mut ref_n = 0.0;
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    let c = sample_ref(
+                        texture,
+                        size,
+                        x as f32 / (size - 1) as f32,
+                        y as f32 / (size - 1) as f32,
+                    );
+                    for k in 0..3 {
+                        refr[k] += c[k] as f32;
+                    }
+                    ref_n += 1.0;
+                }
+            }
+            // Métrica centrada en la "F" roja: solo bloques de referencia rojos.
+            // Rompe la simetría del tablero (que es invariante rotación/espejo).
+            let is_red_ref = refr[0] > refr[1] + 30.0 && refr[0] > refr[2] + 30.0;
+            if is_red_ref {
+                for k in 0..3 {
+                    sum += (cap[k] / cap_n - refr[k] / ref_n).abs();
+                }
+                red_blocks += 3.0;
+            }
+        }
+    }
+    if red_blocks == 0.0 {
+        f32::MAX
+    } else {
+        sum / red_blocks
+    }
+}
+
+#[test]
+fn six_faces_match_a_rotation_and_no_mirror() {
+    // Para cada cara (--face-on 0..5, --no-helpers): debe coincidir con alguna
+    // de las 4 rotaciones y con NINGUNA de las 4 versiones espejadas.
+    let texture = gn_rhi::procedural_pixels(256);
+    let size = 256u32;
+    let tol = 45.0; // tolerancia de coincidencia (mean abs diff por canal)
+    let margin = 4.0; // separación mínima respecto al mejor espejo
+    let mut rotations = Vec::new();
+    for face in 0..6u32 {
+        let path = temp_png(&format!("face{face}"));
+        run_capture(
+            &path,
+            1,
+            Some((900, 600)),
+            &["--face-on", &face.to_string(), "--no-helpers"],
+        );
+        let decoded = decode(&path);
+        let rot: Vec<f32> = (0..4)
+            .map(|k| face_diff(&decoded, &texture, size, k))
+            .collect();
+        let mir: Vec<f32> = (4..8)
+            .map(|k| face_diff(&decoded, &texture, size, k))
+            .collect();
+        let best_rot = rot.iter().cloned().fold(f32::MAX, f32::min);
+        let best_mir = mir.iter().cloned().fold(f32::MAX, f32::min);
+        let best_kind = rot
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        rotations.push(best_kind as u32);
+        assert!(
+            best_rot < tol,
+            "cara {face}: ninguna rotación coincide (mejor {best_rot:.1} ≥ {tol})"
+        );
+        assert!(
+            best_mir > best_rot + margin,
+            "cara {face}: el espejo coincide demasiado (rot {best_rot:.1} vs espejo {best_mir:.1})"
+        );
+    }
+    // Documenta qué rotación sale en cada cara (0=+Z,1=-Z,2=+X,3=-X,4=+Y,5=-Y).
+    gn_log::info!("rotaciones por cara (0..5): {rotations:?}");
 }
