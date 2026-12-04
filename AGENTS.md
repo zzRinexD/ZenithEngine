@@ -66,7 +66,8 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
   compiten por el foco/GPU y la comparación con el golden se vuelve inestable.
 - El golden de referencia vive en `crates/gn-app/tests/golden/`:
   - `cube_900x600.png` es la regresión 2a (cámara fija, `--camera-fixed`).
-  - `orbit_900x600.png` es la vista orbital actual.
+  - `texture_900x600.png` es la vista orbital texturizada actual.
+  - `faceon_900x600.png` es la vista frontal para revisar la "F" (`--face-on`).
   Para regenerarlos tras un cambio legítimo del render:
-  `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/orbit_900x600.png --frames 1 --size 900x600`
-  (y con `--camera-fixed` para el de regresión). Revisar el diff antes de commitearlo.
+  `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/texture_900x600.png --frames 1 --size 900x600`
+  (con `--camera-fixed` / `--face-on` para los otros). Revisar el diff antes de commitearlo.

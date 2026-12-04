@@ -51,7 +51,8 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **0b-3** — Allocator `gpu-allocator`, captura PNG del último frame y verificación del píxel central.
 - [x] **0c** — Triángulo: shaders WGSL→SPIR-V (build.rs), pipeline con dynamic rendering, vertex buffer con staging y `vkCmdDraw`.
 - [x] **2a** — Cubo 3D: depth reverse-Z, index buffer, push constants.
-- [x] **2b** — UBO de cámara por frame, descriptor sets, cámara en órbita y regresión 2a verificada.
+- [x] **2b** — UBO de cámara, descriptor sets y cámara orbital.
+- [x] **2c** — Textura procedural con mipmaps, sampler y UV en el cubo.
 
 ### Hitos posteriores
 - [ ] **1** — Cámara + UBO + cubo 3D.

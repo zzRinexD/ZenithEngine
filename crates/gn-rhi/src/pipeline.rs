@@ -7,12 +7,13 @@ use gn_math::Mat4;
 
 use crate::{Context, Result, RhiError};
 
-/// Vértice entrelazado: posición vec3 + color vec3 (24 bytes).
+/// Vértice entrelazado: posición vec3 + normal vec3 + uv vec2 (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
     pub position: [f32; 3],
-    pub color: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
 }
 
 /// Push constants: matriz de modelo (64 B). La cámara va al UBO (D20/2b).
@@ -70,24 +71,28 @@ pub fn cube_vertices() -> [Vertex; 24] {
             [-0.5, -0.5, 0.5],
         ],
     ];
-    let colors: [[f32; 3]; 6] = [
-        [0.9, 0.2, 0.2], // rojo
-        [0.2, 0.9, 0.2], // verde
-        [0.2, 0.2, 0.9], // azul
-        [0.9, 0.9, 0.2], // amarillo
-        [0.2, 0.9, 0.9], // cian
-        [0.9, 0.2, 0.9], // magenta
+    let normals: [[f32; 3]; 6] = [
+        [0.0, 0.0, 1.0],  // +Z
+        [0.0, 0.0, -1.0], // -Z
+        [1.0, 0.0, 0.0],  // +X
+        [-1.0, 0.0, 0.0], // -X
+        [0.0, 1.0, 0.0],  // +Y
+        [0.0, -1.0, 0.0], // -Y
     ];
+    // UV con origen arriba-izquierda (D37).
+    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
     let mut vertices = [Vertex {
         position: [0.0; 3],
-        color: [0.0; 3],
+        normal: [0.0; 3],
+        uv: [0.0; 2],
     }; 24];
     for (face, corners) in faces.iter().enumerate() {
         for (corner, position) in corners.iter().enumerate() {
             vertices[face * 4 + corner] = Vertex {
                 position: *position,
-                color: colors[face],
+                normal: normals[face],
+                uv: uvs[corner],
             };
         }
     }
@@ -117,6 +122,7 @@ pub struct CubePipeline {
     pub pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) descriptor_layout: vk::DescriptorSetLayout,
+    pub(crate) material_layout: vk::DescriptorSetLayout,
 }
 
 fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -199,6 +205,11 @@ impl CubePipeline {
                 .binding(0)
                 .format(vk::Format::R32G32B32_SFLOAT)
                 .offset(12),
+            vk::VertexInputAttributeDescription::default()
+                .location(2)
+                .binding(0)
+                .format(vk::Format::R32G32_SFLOAT)
+                .offset(24),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
@@ -262,9 +273,29 @@ impl CubePipeline {
         let descriptor_layout =
             unsafe { device.create_descriptor_set_layout(&descriptor_info, None)? };
 
+        // Set 1: material. Naga WGSL no expresa combined image sampler, así que
+        // usamos SAMPLED_IMAGE (binding 0) + SAMPLER (binding 1) en el mismo set.
+        let material_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let material_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings);
+        // SAFETY: estructura válida; el binding apunta a una variable viva.
+        let material_layout = unsafe { device.create_descriptor_set_layout(&material_info, None)? };
+
+        let layouts = [descriptor_layout, material_layout];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .push_constant_ranges(slice::from_ref(&push_range))
-            .set_layouts(slice::from_ref(&descriptor_layout));
+            .set_layouts(&layouts);
         // SAFETY: estructuras válidas; layouts vivos.
         let layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
 
@@ -311,6 +342,7 @@ impl CubePipeline {
             pipeline,
             layout,
             descriptor_layout,
+            material_layout,
         })
     }
 
@@ -322,6 +354,7 @@ impl CubePipeline {
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.material_layout, None);
             device.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }

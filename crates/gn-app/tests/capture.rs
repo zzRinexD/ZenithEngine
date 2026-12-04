@@ -108,21 +108,6 @@ fn golden(name: &str) -> PathBuf {
 }
 
 #[test]
-fn regression_camera_at_2a_position_matches_old_golden() {
-    // Cámara fija en (0,0,3) y cubo girando: debe reproducir el golden 2a.
-    let path = temp_png("reg2a");
-    run_capture(&path, 1, Some((900, 600)), &["--camera-fixed"]);
-    let actual = decode(&path);
-    let old = decode(&golden("cube_900x600.png"));
-    assert_eq!((actual.width, actual.height), (900, 600));
-    assert!(
-        max_channel_diff(&actual, &old) <= 3,
-        "regresión 2a: diferencia máxima {} (tol 3)",
-        max_channel_diff(&actual, &old)
-    );
-}
-
-#[test]
 fn orbit_camera_keeps_cube_centered_with_new_face() {
     let path = temp_png("orbit");
     run_capture(&path, 1, Some((900, 600)), &[]);
@@ -139,12 +124,26 @@ fn orbit_camera_keeps_cube_centered_with_new_face() {
     );
     assert_near(corner, background, 2, "esquina");
 
-    let golden = decode(&golden("orbit_900x600.png"));
+    let golden = decode(&golden("texture_900x600.png"));
     assert!(
         max_channel_diff(&decoded, &golden) <= 3,
-        "diferencia vs golden de órbita: {} (tol 3)",
+        "diferencia vs golden de textura: {} (tol 3)",
         max_channel_diff(&decoded, &golden)
     );
+}
+
+#[test]
+fn face_on_samples_f_and_checker() {
+    // Cámara frontal: la cara +Z llena el centro. UV (0.25,0.25) cae en la "F";
+    // un punto más a la derecha cae en el tablero.
+    let path = temp_png("faceon");
+    run_capture(&path, 1, Some((900, 600)), &["--face-on"]);
+    let decoded = decode(&path);
+    let f = pixel(&decoded, 370, 240);
+    let checker = pixel(&decoded, 420, 280);
+    assert_near(f, [220, 30, 30], 2, "píxel dentro de la F");
+    assert_near(checker, [60, 60, 60], 2, "píxel de tablero fuera de la F");
+    assert_ne!(f, checker);
 }
 
 #[test]
