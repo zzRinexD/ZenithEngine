@@ -1,19 +1,35 @@
-//! Punto de entrada del motor. Subhito 0b-2: swapchain y frame loop.
+//! Punto de entrada del motor. Subhito 0b-3: captura PNG del framebuffer.
 
 mod cli;
+mod pixel;
 
-use std::sync::Arc;
+use std::{
+    fs::File,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use gn_log::{assert_clean, error, info, log_file_path, trace, warn};
+use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_platform::{App, WindowDesc};
-use gn_rhi::{Context, Renderer};
+use gn_rhi::{CapturedImage, Context, Renderer};
+use pixel::expected_clear_pixel;
+use png::{BitDepth, ColorType, Compression, Encoder};
 use winit::{event::WindowEvent, window::Window};
+
+static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 
 struct DemoApp {
     // El renderer se declara antes que el contexto para que se destruya primero.
     renderer: Option<Renderer>,
     context: Option<Arc<Context>>,
-    frames: u32,
+    screenshot: Option<std::path::PathBuf>,
+    target_frames: Option<u32>,
+    rendered_frames: u32,
+    captured: bool,
+    exit_requested: bool,
     frames_since_log: u32,
     fps_timer: f32,
     current_size: (u32, u32),
@@ -51,7 +67,6 @@ impl App for DemoApp {
     }
 
     fn on_update(&mut self, dt: f32) {
-        self.frames += 1;
         self.frames_since_log += 1;
         self.fps_timer += dt;
         if self.fps_timer >= 2.0 {
@@ -68,18 +83,29 @@ impl App for DemoApp {
     fn on_render(&mut self, window: &Window) {
         let (width, height) = self.current_size;
         if self.minimized || width == 0 || height == 0 {
-            // D19: sin render y sin pedir otro frame mientras esté minimizada.
             return;
         }
 
-        if let Some(renderer) = self.renderer.as_mut()
-            && let Err(err) = renderer.render(width, height)
-        {
-            error!("error al renderizar: {err}");
+        let target = self.target_frames.unwrap_or(1);
+        let capture_now =
+            self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
+
+        let mut captured_image = None;
+        if let Some(renderer) = self.renderer.as_mut() {
+            match renderer.render(width, height, capture_now) {
+                Ok(image) => captured_image = image,
+                Err(err) => error!("error al renderizar: {err}"),
+            }
         }
-        // FIFO/vsync limita el ritmo; `vkAcquireNextImageKHR` espera al
-        // siguiente intervalo de presentación, así que la CPU no gira libre.
-        window.request_redraw();
+        self.rendered_frames += 1;
+
+        if let Some(image) = captured_image {
+            self.handle_captured(image);
+        }
+
+        if !self.exit_requested {
+            window.request_redraw();
+        }
     }
 
     fn on_occlusion(&mut self, occluded: bool) {
@@ -89,6 +115,10 @@ impl App for DemoApp {
         } else {
             info!("ventana visible: reanudando render");
         }
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit_requested
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
@@ -114,12 +144,64 @@ impl App for DemoApp {
     }
 
     fn on_exit(&mut self) {
-        info!("saliendo después de {} frames", self.frames);
-        // Orden inverso: renderer (swapchain y recursos) y luego contexto.
+        info!("saliendo después de {} frames", self.rendered_frames);
+        // Orden inverso: renderer (swapchain, allocator) y luego contexto.
         self.renderer = None;
         self.context = None;
         assert_clean("salida del Motor");
     }
+}
+
+impl DemoApp {
+    /// Escribe el PNG y verifica el píxel central de la imagen capturada.
+    fn handle_captured(&mut self, image: CapturedImage) {
+        info!(
+            "píxel central capturado: RGB=({}, {}, {}), A={}",
+            image.center[0], image.center[1], image.center[2], image.center[3]
+        );
+        let expected = expected_clear_pixel();
+        let ok = image.center[..3]
+            .iter()
+            .zip(expected[..3].iter())
+            .all(|(actual, expected)| actual.abs_diff(*expected) <= 2);
+        if ok {
+            info!("color del clear verificado contra conversión lineal→sRGB");
+        } else {
+            error!(
+                "color inesperado: obtenido {:?}, esperado {:?}",
+                &image.center[..3],
+                &expected[..3]
+            );
+            CAPTURE_FAILED.store(true, Ordering::Relaxed);
+        }
+
+        if let Some(path) = self.screenshot.as_ref() {
+            match write_png(path, &image) {
+                Ok(()) => info!("captura escrita: {}", path.display()),
+                Err(err) => {
+                    error!("no se pudo escribir {}: {err}", path.display());
+                    CAPTURE_FAILED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.captured = true;
+        self.exit_requested = true;
+    }
+}
+
+/// Escribe RGBA8 tal cual: los bytes ya están en sRGB, sin reconversión.
+fn write_png(path: &Path, image: &CapturedImage) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    let mut encoder = Encoder::new(file, image.width, image.height);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_compression(Compression::Fast);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    writer
+        .write_image_data(&image.rgba)
+        .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
 fn main() {
@@ -130,20 +212,32 @@ fn main() {
     info!("log: {}", log_file_path().display());
 
     if args.screenshot.is_some() {
-        warn!("el modo --screenshot se implementa en el subhito 0b-3");
+        info!(
+            "modo captura: {} frames",
+            args.frames
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "1".into())
+        );
     }
-    if let Some(frames) = args.frames {
-        info!("objetivo de frames: {frames}");
+    if let Some((width, height)) = args.size {
+        info!("tamaño solicitado: {width}x{height}");
     }
 
+    let (width, height) = args.size.unwrap_or((1280, 720));
     let desc = WindowDesc {
-        title: "GameNgine — 0b-2: swapchain".into(),
+        title: "GameNgine — 0b-3: captura".into(),
+        width,
+        height,
         ..WindowDesc::default()
     };
     let app = DemoApp {
         renderer: None,
         context: None,
-        frames: 0,
+        screenshot: args.screenshot,
+        target_frames: args.frames,
+        rendered_frames: 0,
+        captured: false,
+        exit_requested: false,
         frames_since_log: 0,
         fps_timer: 0.0,
         current_size: (0, 0),
@@ -155,4 +249,10 @@ fn main() {
         std::process::exit(1);
     }
     assert_clean("cierre del Motor");
+
+    if validation_failed() || CAPTURE_FAILED.load(Ordering::Relaxed) {
+        error!("la ejecución terminó con errores");
+        std::process::exit(1);
+    }
+    info!("ejecución terminada correctamente");
 }

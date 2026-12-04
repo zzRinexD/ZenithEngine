@@ -47,6 +47,10 @@ pub trait App: 'static {
     fn on_resize(&mut self, width: u32, height: u32);
     /// La ventana pasó a estar oculta/minimizada (`true`) o visible (`false`).
     fn on_occlusion(&mut self, _occluded: bool) {}
+    /// El app pide terminar el bucle (por ejemplo, tras la captura).
+    fn should_exit(&self) -> bool {
+        false
+    }
     /// El bucle va a terminar.
     fn on_exit(&mut self);
 }
@@ -129,6 +133,10 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::RedrawRequested => {
                 self.app.on_render(window);
+                if self.app.should_exit() {
+                    self.app.on_exit();
+                    event_loop.exit();
+                }
             }
             _ => self.app.on_event(&event, window),
         }

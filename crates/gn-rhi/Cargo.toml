@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 gn-log.workspace = true
+gpu-allocator.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 raw-window-handle.workspace = true
