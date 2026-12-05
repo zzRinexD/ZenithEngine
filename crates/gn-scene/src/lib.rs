@@ -11,6 +11,7 @@
 
 use std::{collections::HashMap, fmt};
 
+use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_math::{Mat4, Quat, Vec3};
 use hecs::Entity as HecsEntity;
 
@@ -59,19 +60,15 @@ pub struct Parent(pub Entity);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Children(pub Vec<Entity>);
 
-/// Renderizador de malla: índices a la malla y al material.
-///
-/// NOTA (2f): el renderer actual **no** consume estos índices todavía. Solo
-/// existen una malla (el cubo) y un material (la textura procedural), y
-/// `World::models()` devuelve únicamente la `GlobalTransform` de cada entidad
-/// con `MeshRenderer`. Los índices son marcadores para la fase de assets
-/// (glTF/mallas/materiales reales); cuando exista un gestor de recursos, el
-/// renderer recibirá `(modelo, malla, material)` por objeto. Se documenta en
-/// D48 en lugar de pasarlos ahora para no inventar un registro de mallas vacío.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Renderizador de malla: handles generacionales (índice + generación) a la
+/// malla y al material. Un slot reutilizado ya no puede aliasarse en silencio:
+/// `Store::get` devuelve `None` para un handle de generación anterior (D55).
+/// Los marcadores viven en `gn-core`, así que `gn-scene` no depende de
+/// `gn-rhi` ni de Vulkan.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshRenderer {
-    pub mesh: usize,
-    pub material: usize,
+    pub mesh: Handle<MeshTag>,
+    pub material: Handle<MaterialTag>,
 }
 
 /// Nombre legible.
@@ -343,12 +340,14 @@ impl World {
             .collect()
     }
 
-    /// Instancias a dibujar: (global, índice de malla, índice de material).
-    pub fn instances(&self) -> Vec<(Mat4, u32, u32)> {
+    /// Instancias a dibujar: (global, handle de malla, handle de material).
+    /// Se devuelven clones fuertes: el renderer puede usarlos aunque la escena
+    /// cambie a mitad de frame.
+    pub fn instances(&self) -> Vec<(Mat4, Handle<MeshTag>, Handle<MaterialTag>)> {
         self.inner
             .query::<(&GlobalTransform, &MeshRenderer)>()
             .iter()
-            .map(|(_, (global, mesh))| (global.0, mesh.mesh as u32, mesh.material as u32))
+            .map(|(_, (global, mesh))| (global.0, mesh.mesh.clone(), mesh.material.clone()))
             .collect()
     }
 
@@ -368,6 +367,35 @@ mod tests {
 
     fn approx(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-4
+    }
+
+    #[test]
+    fn mesh_renderer_stale_handle_does_not_alias_reused_slot() {
+        use gn_core::store::Store;
+
+        let mut meshes: Store<MeshTag> = Store::new(2);
+        let mut materials: Store<MaterialTag> = Store::new(2);
+        let old_mesh = meshes.insert(MeshTag, 0);
+        let old_material = materials.insert(MaterialTag, 0);
+        let renderer = MeshRenderer {
+            mesh: old_mesh.clone(),
+            material: old_material.clone(),
+        };
+        drop(old_mesh);
+        drop(old_material);
+        let _ = meshes.collect_all();
+        let _ = materials.collect_all();
+        let new_mesh = meshes.insert(MeshTag, 3);
+        let new_material = materials.insert(MaterialTag, 3);
+        assert_eq!(new_mesh.index(), renderer.mesh.index());
+        assert_ne!(new_mesh.generation(), renderer.mesh.generation());
+        assert!(
+            meshes.get(&renderer.mesh).is_none(),
+            "un handle viejo no debe resolver a la malla nueva"
+        );
+        assert!(materials.get(&renderer.material).is_none());
+        assert_eq!(meshes.get(&new_mesh), Some(&MeshTag));
+        assert_eq!(materials.get(&new_material), Some(&MaterialTag));
     }
 
     #[test]

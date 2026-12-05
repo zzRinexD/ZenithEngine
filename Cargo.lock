@@ -658,6 +658,7 @@ dependencies = [
 name = "gn-scene"
 version = "0.1.0"
 dependencies = [
+ "gn-core",
  "gn-math",
  "hecs",
 ]
