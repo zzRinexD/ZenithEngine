@@ -10,6 +10,9 @@ pub use camera::{Camera, CameraInput};
 pub mod fps;
 pub use fps::FpsCounter;
 
+pub mod store;
+pub use store::{Cache, Handle, Store, StoreStats, can_destroy};
+
 /// Reloj de la aplicación.
 #[derive(Debug)]
 pub struct Time {
