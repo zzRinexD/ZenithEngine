@@ -28,6 +28,8 @@ pub struct Args {
     pub no_grid: bool,
     /// Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO con aviso).
     pub no_vsync: bool,
+    /// Política de fondo: `N` fps, `0` pausa, `off` a tope.
+    pub background_fps: Option<String>,
     /// Órbita automática (goldens antiguos).
     pub orbit: bool,
     /// Posición inicial de la cámara.
@@ -61,6 +63,7 @@ Opciones:
   --no-helpers                 Desactiva rejilla y gizmo.
   --no-grid                    Desactiva solo la rejilla (gizmo visible).
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
+  --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --orbit                      Órbita automática de la cámara.
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
@@ -159,6 +162,12 @@ pub fn parse() -> Args {
             "--no-helpers" => args.no_helpers = true,
             "--no-grid" => args.no_grid = true,
             "--no-vsync" => args.no_vsync = true,
+            "--background-fps" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--background-fps necesita N|0|off"));
+                args.background_fps = Some(value.to_string_lossy().to_string());
+            }
             "--orbit" => args.orbit = true,
             "--scene" => {
                 let value = iter
@@ -234,7 +243,7 @@ fn parse_vec3(text: &str) -> (f32, f32, f32) {
     (parse(parts[0]), parse(parts[1]), parse(parts[2]))
 }
 
-fn die(message: &str) -> ! {
+pub fn die(message: &str) -> ! {
     eprintln!("error: {message}\n");
     eprint!("{HELP}");
     process::exit(2);

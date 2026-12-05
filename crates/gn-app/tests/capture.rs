@@ -485,6 +485,107 @@ fn hierarchy_scene_matches_golden() {
 }
 
 #[test]
+fn gltf_hierarchy_world_position_matches_hand_calc() {
+    // Padre T(1,0,0) → hijo T(0,1,0)·Rz(90)·S(2) → quad T(1,0,0).
+    // Mundo del quad = (1,0,0)+(0,1,0)+Rz90·(2,0,0) = (1,3,0).
+    // Cámara fija (0,0,6) mirando -Z. Proyectamos (1,3,0) y muestreamos el quad.
+    let dir = std::env::temp_dir().join(format!("gn_hier_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let positions = [
+        [-0.5f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ];
+    let normals = [[0.0f32, 0.0, 1.0]; 4];
+    let uvs = [[0.0f32, 0.0]; 4];
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let mut bin = Vec::new();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for t in uvs {
+        for v in t {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    write_synced(&dir.join("buf.bin"), &bin);
+    let gltf = r#"{"asset":{"version":"2.0"},
+      "buffers":[{"uri":"buf.bin","byteLength":140}],
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":48,"target":34962},
+        {"buffer":0,"byteOffset":48,"byteLength":48,"target":34962},
+        {"buffer":0,"byteOffset":96,"byteLength":32,"target":34962},
+        {"buffer":0,"byteOffset":128,"byteLength":12,"target":34963}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0],"max":[0.5,0.5,0]},
+        {"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"},
+        {"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"},
+        {"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}
+      ],
+      "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,1]}}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+      "nodes":[
+        {"name":"padre","translation":[1,0,0],"children":[1]},
+        {"name":"hijo","translation":[0,1,0],"rotation":[0,0,0.7071068,0.7071068],"scale":[2,2,2],"children":[2]},
+        {"name":"quad","translation":[1,0,0],"mesh":0}
+      ],"scenes":[{"nodes":[0]}],"scene":0}"#;
+    write_synced(&dir.join("model.gltf"), gltf.as_bytes());
+    let model_path = dir.join("model.gltf").to_string_lossy().to_string();
+
+    let shot = temp_png("gltf_hier");
+    run_capture(
+        &shot,
+        1,
+        Some((900, 600)),
+        &[
+            "--model",
+            &model_path,
+            "--cam-pos",
+            "0,0,6",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "0",
+        ],
+    );
+    let decoded = decode(&shot);
+    let (width, height) = (decoded.width, decoded.height);
+    let aspect = width as f32 / height as f32;
+    let view = gn_math::camera::rh::view::look_at_mat4(
+        Vec3::new(0.0, 0.0, 6.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::Y,
+    );
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let vp = proj * view;
+    let world = Vec3::new(1.0, 3.0, 0.0);
+    let clip = vp * Vec4::new(world.x, world.y, world.z, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    let sx = (ndc.x * 0.5 + 0.5) * width as f32;
+    let sy = (0.5 - ndc.y * 0.5) * height as f32;
+    let color = pixel(&decoded, sx as u32, sy as u32);
+    assert!(
+        color[1] > 150 && color[0] < 120 && color[2] < 120,
+        "el quad verde debe estar en ({sx:.1},{sy:.1}), color={color:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn gltf_quad_with_f_texture_is_upright() {
     // Quad .gltf con la textura "F" procedural embebida (archivos externos).
     // Demuestra que la V no está volteada (mejor coincidencia = rotación 0).

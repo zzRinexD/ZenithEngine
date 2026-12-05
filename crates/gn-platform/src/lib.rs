@@ -102,6 +102,42 @@ impl CaptureState {
     }
 }
 
+/// Política de renderizado según el foco de la ventana (basada en TIEMPO).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FocusPolicy {
+    /// Renderiza siempre (a tope).
+    Always,
+    /// Limita a `fps` frames por segundo.
+    Throttle(f32),
+    /// No renderiza (0 % CPU).
+    Pause,
+}
+
+/// Calcula la próxima hora límite de render.
+/// - `Always` → `Some(now)` (ahora).
+/// - `Pause` → `None`.
+/// - `Throttle(fps)` → `Some(now)` si ya pasó el intervalo, si no `Some(last+intervalle)`
+///   (un único deadline; tras un retraso largo no se acumulan frames atrasados).
+pub fn next_render_deadline(
+    policy: FocusPolicy,
+    last_render: Instant,
+    now: Instant,
+) -> Option<Instant> {
+    match policy {
+        FocusPolicy::Always => Some(now),
+        FocusPolicy::Pause => None,
+        FocusPolicy::Throttle(fps) => {
+            let interval = std::time::Duration::from_secs_f32(1.0 / fps.max(1e-3));
+            let deadline = last_render + interval;
+            if now >= deadline {
+                Some(now)
+            } else {
+                Some(deadline)
+            }
+        }
+    }
+}
+
 /// Configuración inicial de la ventana.
 #[derive(Debug, Clone)]
 pub struct WindowDesc {
@@ -109,6 +145,10 @@ pub struct WindowDesc {
     pub width: u32,
     pub height: u32,
     pub resizable: bool,
+    /// Política de fondo: `None` = a tope, `Some(0.0)` = pausa, `Some(n)` = throttle n fps.
+    pub background_fps: Option<f32>,
+    /// Fuerza render Always (captura/frames/tests).
+    pub force_always: bool,
 }
 
 impl Default for WindowDesc {
@@ -118,6 +158,8 @@ impl Default for WindowDesc {
             width: 1280,
             height: 720,
             resizable: true,
+            background_fps: None,
+            force_always: false,
         }
     }
 }
@@ -146,6 +188,8 @@ struct Host<A: App> {
     capture: CaptureState,
     cursor_pos: Option<winit::dpi::PhysicalPosition<i32>>,
     last_frame: Option<Instant>,
+    last_render: Option<Instant>,
+    minimized: bool,
 }
 
 impl<A: App> Host<A> {
@@ -159,6 +203,22 @@ impl<A: App> Host<A> {
             capture: CaptureState::default(),
             cursor_pos: None,
             last_frame: None,
+            last_render: None,
+            minimized: false,
+        }
+    }
+
+    fn current_policy(&self) -> FocusPolicy {
+        if self.desc.force_always || self.focused {
+            return FocusPolicy::Always;
+        }
+        if self.minimized {
+            return FocusPolicy::Pause;
+        }
+        match self.desc.background_fps {
+            None => FocusPolicy::Always,
+            Some(0.0) => FocusPolicy::Pause,
+            Some(n) => FocusPolicy::Throttle(n),
         }
     }
 
@@ -300,14 +360,20 @@ impl<A: App> ApplicationHandler for Host<A> {
                 }
             }
             WindowEvent::Occluded(true) => {
+                self.minimized = true;
                 self.release_all();
                 self.app.on_occlusion(true);
             }
-            WindowEvent::Occluded(false) => self.app.on_occlusion(false),
+            WindowEvent::Occluded(false) => {
+                self.minimized = false;
+                self.app.on_occlusion(false);
+            }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
+                    self.minimized = true;
                     self.release_all();
                 } else {
+                    self.minimized = false;
                     self.app.on_resize(size.width, size.height);
                 }
                 if let Some(window) = self.window.as_ref() {
@@ -317,6 +383,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             WindowEvent::RedrawRequested => {
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_render(window);
+                    self.last_render = Some(Instant::now());
                     if self.app.should_exit() {
                         self.app.on_exit();
                         event_loop.exit();
@@ -351,7 +418,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -363,6 +430,13 @@ impl<A: App> ApplicationHandler for Host<A> {
         // Consumimos deltas de ratón/rueda una vez por frame.
         self.input.take_delta();
         self.input.take_wheel();
+        // Ajusta el ritmo de render según la política de foco (D50).
+        let policy = self.current_policy();
+        let last = self.last_render.unwrap_or(now);
+        match next_render_deadline(policy, last, now) {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }
 
@@ -410,7 +484,87 @@ pub mod input {
 
 #[cfg(test)]
 mod tests {
-    use super::CaptureState;
+    use super::{CaptureState, FocusPolicy, next_render_deadline};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn always_returns_now() {
+        let t = Instant::now();
+        assert_eq!(next_render_deadline(FocusPolicy::Always, t, t), Some(t));
+    }
+
+    #[test]
+    fn throttle15_blocks_before_66ms_and_allows_after() {
+        let last = Instant::now();
+        // 10 ms después: aún no toca → deadline = last + 66.7 ms.
+        let now = last + Duration::from_millis(10);
+        let d = next_render_deadline(FocusPolicy::Throttle(15.0), last, now).unwrap();
+        assert!(
+            d > now,
+            "no debe permitir render antes de 66 ms: deadline {d:?} vs now {now:?}"
+        );
+        // 70 ms después: ya toca → deadline = now.
+        let now2 = last + Duration::from_millis(70);
+        assert_eq!(
+            next_render_deadline(FocusPolicy::Throttle(15.0), last, now2),
+            Some(now2)
+        );
+    }
+
+    #[test]
+    fn pause_returns_none() {
+        let t = Instant::now();
+        assert_eq!(next_render_deadline(FocusPolicy::Pause, t, t), None);
+    }
+
+    #[test]
+    fn long_delay_does_not_accumulate() {
+        // Tras un retraso largo, un único deadline = now (no se acumulan atrasados).
+        let last = Instant::now();
+        let now = last + Duration::from_secs(10);
+        assert_eq!(
+            next_render_deadline(FocusPolicy::Throttle(15.0), last, now),
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn throttle_vs_always_5s_simulation() {
+        // Simula el bucle 5 s (Always modela 1 ms/frame; Throttle usa el deadline).
+        let count = |policy: FocusPolicy| -> u32 {
+            let base = Instant::now();
+            let mut now = base;
+            let mut last = base;
+            let mut n = 0u32;
+            loop {
+                if now.duration_since(base).as_secs_f32() >= 5.0 {
+                    break;
+                }
+                match policy {
+                    FocusPolicy::Always => {
+                        now += Duration::from_millis(1);
+                        last = now;
+                        n += 1;
+                    }
+                    FocusPolicy::Pause => break,
+                    FocusPolicy::Throttle(_) => {
+                        now = next_render_deadline(policy, last, now).unwrap();
+                        if now.duration_since(base).as_secs_f32() >= 5.0 {
+                            break;
+                        }
+                        last = now;
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let always = count(FocusPolicy::Always);
+        let throttle = count(FocusPolicy::Throttle(15.0));
+        eprintln!("SIM 5s: Always={always} frames, Throttle(15)={throttle} frames");
+        assert!(throttle <= 80 && throttle >= 70, "Throttle(15) ~75 frames: {throttle}");
+        assert!(always > throttle * 3, "Always >> Throttle: {always} vs {throttle}");
+    }
 
     #[test]
     fn left_button_only_does_not_capture() {

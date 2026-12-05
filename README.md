@@ -56,7 +56,8 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **2d** — Input, cámara libre, rejilla y gizmo, FPS en el título.
 - [x] **2e** — Correcciones de usabilidad: cámara sobre la rejilla, Espacio sube, captura solo con botón derecho, rejilla por shader "infinita".
 - [x] **3a** — ECS (`gn-scene` sobre `hecs` heredado) y escena de jerarquía.
-- [x] **3b** — Carga de glTF (`gn-assets`) con textura, jerarquía y encuadre automático.
+- [x] **3b** — Carga de glTF (`gn-assets`).
+- [x] **3b.1** — Cierre 3b: política de foco (D50), encuadre por caja, mips no-potencia-de-2, robustez.
 - [x] **2f** — Deuda técnica: convención de proyección única, `--no-grid`/`--no-vsync`, Entity con generación, test de 6 caras.
 
 ### Hitos posteriores

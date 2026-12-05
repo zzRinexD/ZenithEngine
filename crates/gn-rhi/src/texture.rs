@@ -24,6 +24,11 @@ pub fn mip_level_count(width: u32, height: u32) -> u32 {
     32 - max.leading_zeros()
 }
 
+/// Dimensiones del nivel `level` (mitad por nivel, mínimo 1). El último es 1x1.
+pub fn mip_dimensions(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
 /// Comprueba que el formato soporte blit lineal (src/dst + filter lineal).
 pub fn supports_linear_blit(properties: vk::FormatProperties) -> bool {
     properties
@@ -414,6 +419,15 @@ mod tests {
         assert_eq!(mip_level_count(900, 600), 10); // max=900 -> floor(log2 900)+1 = 10
         assert_eq!(mip_level_count(100, 100), 7); // floor(log2 100)+1 = 7
         assert_eq!(mip_level_count(3, 5), 3); // max=5 -> 3
+        // No potencia de 2 (pedido 3b.1): 100x60, 5x3, 1x7.
+        assert_eq!(mip_level_count(100, 60), 7); // max=100 -> 7
+        assert_eq!(mip_level_count(5, 3), 3); // max=5 -> 3
+        assert_eq!(mip_level_count(1, 7), 3); // max=7 -> 3
+        // El último nivel siempre es 1x1.
+        for (w, h) in [(100u32, 60u32), (5, 3), (1, 7), (256, 256)] {
+            let last = mip_level_count(w, h) - 1;
+            assert_eq!(mip_dimensions(w, h, last), (1, 1), "último nivel {w}x{h}");
+        }
     }
 
     #[test]

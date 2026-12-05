@@ -56,6 +56,8 @@ pub struct ModelData {
     pub nodes: Vec<NodeData>,
     /// AABB en espacio de mundo (min, max).
     pub aabb: (Vec3, Vec3),
+    /// Tiempo (ms) de conversión/decodificación de imágenes a RGBA8.
+    pub image_decode_ms: f32,
 }
 
 /// Errores de carga.
@@ -99,14 +101,18 @@ impl std::error::Error for AssetError {}
 
 const MAX_TEXTURE_SIDE: u32 = 8192;
 
+/// Valida el límite de tamaño de textura (8192 px/lado). Pura y testeable.
+pub fn validate_texture_size(width: u32, height: u32) -> Result<(), AssetError> {
+    if width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
+        Err(AssetError::TextureTooLarge { width, height })
+    } else {
+        Ok(())
+    }
+}
+
 /// Convierte `gltf::image::Data` a RGBA8.
 fn to_rgba8(data: &gltf::image::Data) -> Result<ImageData, AssetError> {
-    if data.width > MAX_TEXTURE_SIDE || data.height > MAX_TEXTURE_SIDE {
-        return Err(AssetError::TextureTooLarge {
-            width: data.width,
-            height: data.height,
-        });
-    }
+    validate_texture_size(data.width, data.height)?;
     let rgba = match data.format {
         gltf::image::Format::R8G8B8A8 => data.pixels.clone(),
         gltf::image::Format::R8G8B8 => {
@@ -149,10 +155,12 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     let get_buffer = |buffer: gltf::Buffer| buffers.get(buffer.index()).copied();
 
     // Imágenes RGBA8.
+    let t_img = std::time::Instant::now();
     let mut images = Vec::new();
     for data in &image_data {
         images.push(to_rgba8(data)?);
     }
+    let image_decode_ms = t_img.elapsed().as_secs_f32() * 1000.0;
 
     // Materiales.
     let mut materials = Vec::new();
@@ -340,6 +348,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
             })
             .collect(),
         aabb: (min, max),
+        image_decode_ms,
     })
 }
 
@@ -347,6 +356,9 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
 fn flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut normals = vec![[0.0f32; 3]; positions.len()];
     for tri in indices.chunks(3) {
+        if tri.len() < 3 {
+            continue;
+        }
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if a >= positions.len() || b >= positions.len() || c >= positions.len() {
             continue;
@@ -587,5 +599,134 @@ mod tests {
     fn nonexistent_path_errors() {
         let path = std::env::temp_dir().join("no_existe_123.gltf");
         assert!(matches!(load_gltf(&path), Err(AssetError::Parse(_))));
+    }
+
+    #[test]
+    fn texture_size_limit() {
+        // 8192 aceptado; 8193 rechazado (límite 8192 px/lado).
+        assert!(validate_texture_size(8192, 8192).is_ok());
+        assert!(matches!(
+            validate_texture_size(8193, 1),
+            Err(AssetError::TextureTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn non_triangle_mode_is_skipped() {
+        // Malla con 2 primitivas: una LINES (mode 1) y una de triángulos.
+        // La de líneas se omite; la de triángulos carga.
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[
+              {"attributes":{"POSITION":0},"mode":1},
+              {"attributes":{"POSITION":0}}
+            ]}],
+            "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("lines", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(
+            model.primitives.len(),
+            1,
+            "la primitiva LINES debe omitirse"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn negative_determinant_scale_loads() {
+        // Nodo con escala de determinante negativo: carga (con aviso en el log).
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"mesh":0,"scale":[-1,1,1]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("negscale", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn root_scale_applies_to_aabb() {
+        // Nodo raíz con escala 2 sobre un quad de tamaño 1 → AABB ±1.
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":48}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":48,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0],"max":[0.5,0.5,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"mesh":0,"scale":[2,2,2]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [
+            [-0.5f32, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+        ] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("rootscale", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert!(
+            (model.aabb.0.x + 1.0).abs() < 1e-4,
+            "aabb.min.x={}",
+            model.aabb.0.x
+        );
+        assert!(
+            (model.aabb.1.x - 1.0).abs() < 1e-4,
+            "aabb.max.x={}",
+            model.aabb.1.x
+        );
+        assert!(
+            (model.aabb.1.y - 1.0).abs() < 1e-4,
+            "aabb.max.y={}",
+            model.aabb.1.y
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ignored_features_load_with_single_summary() {
+        // Animación + cámara + vertex color + alphaMode BLEND: un único aviso
+        // resumido (se registra) y el modelo carga.
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":0}}]}],
+            "materials":[{"alphaMode":"BLEND"}],
+            "cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1}}],
+            "animations":[{"channels":[],"samplers":[]}],
+            "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("ignored", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        let _ = fs::remove_file(&path);
     }
 }
