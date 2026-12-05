@@ -616,6 +616,58 @@ mod tests {
     }
 
     #[test]
+    fn focus_regain_deadline_is_now() {
+        // Tras un periodo sin foco, el primer deadline con foco (Always) es "ahora".
+        let now = Instant::now();
+        let last = now - Duration::from_secs(5);
+        assert_eq!(
+            next_render_deadline(FocusPolicy::Always, last, now),
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn focus_simulation_5s_unfocused_3s_focused() {
+        // Simula 5 s sin foco (Throttle 15) y 3 s con foco (Always); cuenta renders
+        // por ventana de 250 ms.
+        let base = Instant::now();
+        let mut now = base;
+        let mut last = base;
+        let mut unfocused = 0u32;
+        while now.duration_since(base).as_secs_f32() < 5.0 {
+            now = next_render_deadline(FocusPolicy::Throttle(15.0), last, now).unwrap();
+            if now.duration_since(base).as_secs_f32() >= 5.0 {
+                break;
+            }
+            last = now;
+            unfocused += 1;
+        }
+        // Con foco: Always, un render por iteración (modela 16.7 ms).
+        let focus_start = now;
+        let mut focused = 0u32;
+        let mut per_250 = Vec::new();
+        let mut window_count = 0u32;
+        while now.duration_since(focus_start).as_secs_f32() < 3.0 {
+            now += Duration::from_millis(16);
+            focused += 1;
+            window_count += 1;
+            if window_count == 15 {
+                per_250.push(focused);
+                focused = 0;
+                window_count = 0;
+            }
+        }
+        eprintln!(
+            "SIM foco: 5 s sin foco (Throttle15) = {unfocused} renders; 3 s con foco = {} renders; por 250 ms = {per_250:?}",
+            per_250.iter().sum::<u32>() + focused
+        );
+        assert!(
+            unfocused <= 80,
+            "Throttle15 ~75 renders en 5 s: {unfocused}"
+        );
+    }
+
+    #[test]
     fn left_button_only_does_not_capture() {
         // Solo el botón izquierdo no tiene efecto en la máquina de captura.
         let mut state = CaptureState::default();

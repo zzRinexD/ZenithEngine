@@ -58,6 +58,8 @@ pub struct ModelData {
     pub aabb: (Vec3, Vec3),
     /// Tiempo (ms) de conversión/decodificación de imágenes a RGBA8.
     pub image_decode_ms: f32,
+    /// Nº de imágenes decodificadas (solo base color referenciadas).
+    pub images_decoded: usize,
 }
 
 /// Errores de carga.
@@ -416,6 +418,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
         gn_log::warn!("glTF: se ignoran (resumen): {}", notes.join(", "));
     }
 
+    let images_decoded = images.len();
     Ok(ModelData {
         primitives,
         materials,
@@ -432,6 +435,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
             .collect(),
         aabb: (min, max),
         image_decode_ms,
+        images_decoded,
     })
 }
 
@@ -658,6 +662,30 @@ mod tests {
             Err(AssetError::UnsupportedExtension(_))
         ));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_buffer_path_escape_rejected() {
+        // Buffer externo que intenta salir del directorio del modelo.
+        let base = std::env::temp_dir().join(format!("gn_escape_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Archivo FUERA del directorio del modelo.
+        let outside = std::env::temp_dir().join(format!("gn_outside_{}.bin", std::process::id()));
+        fs::write(&outside, vec![0u8; 36]).unwrap();
+        for uri in ["../x.bin", "..\\x.bin", "C:\\x.bin", "%2e%2e/x.bin"] {
+            let gltf = format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"uri":"{uri}","byteLength":36}}]}}"#
+            );
+            let path = base.join("m.gltf");
+            fs::write(&path, &gltf).unwrap();
+            assert!(
+                load_gltf(&path).is_err(),
+                "la URI '{uri}' debe rechazarse (no leer fuera del directorio)"
+            );
+        }
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

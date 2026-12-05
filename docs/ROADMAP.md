@@ -3,6 +3,13 @@
 Deuda técnica y trabajo futuro **planificado, no implementado**. Cada punto
 describe la forma objetivo y cómo se verificaría; no cambia el motor todavía.
 
+## 0. Almacén de handles (3c.2, HECHO en gn-core)
+
+`gn_core::store` ya existe (puro, sin GPU): `Handle<T>` (índice+generación, refcount
+atómico), `Store<T>` (slots, `can_destroy` pura, `collect`), `Cache<K,T>` (mapa débil,
+revive). **3c.3** lo cableará al renderer (creación/destrucción real de recursos GPU) sin
+exponer tipos de hecs/gltf. La destrucción diferida evita destruir recursos que la GPU aún lee.
+
 ## 1. Política de ventana sin foco (IMPLEMENTADA en 3b.1, D50)
 
 `gn_platform::next_render_deadline(policy, last_render, now) -> Option<Instant>` con

@@ -24,8 +24,16 @@ Logging (`tracing`) a consola y archivo, y contador de errores de validación.
 Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 
 ### `gn-core`
-Tiempo (`Time`), **cámara libre pura** (`camera::Camera`) y **contador de FPS puro**
-(`fps::FpsCounter`, reloj inyectado, fuente única para consola y título, D52). Sin ECS.
+Tiempo (`Time`), **cámara libre pura** (`camera::Camera`), **contador de FPS puro**
+(`fps::FpsCounter`, reloj inyectado, fuente única consola/título, D52) y **almacén de
+handles puro** (`store::{Handle,Store,Cache}`, generación + refcount + destrucción
+diferida, D54). Sin ECS.
+
+### `gn-assets`
+Carga manual de glTF en CPU (sin Vulkan, D53): `load_gltf` parsea GLB/JSON, resuelve
+buffers propios (blob/data-URI/archivo externo relativo) y decodifica imágenes base color
+bajo demanda (cabecera + límite 8192). `ModelData` con primitivas, materiales, imágenes,
+nodos, AABB e `images_decoded`.
 
 ### `gn-platform`
 Ventana, eventos e input (`winit`). Trait `App` (`on_start`, `on_event`,
