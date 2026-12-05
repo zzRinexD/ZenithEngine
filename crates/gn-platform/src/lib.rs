@@ -149,6 +149,8 @@ pub struct WindowDesc {
     pub background_fps: Option<f32>,
     /// Fuerza render Always (captura/frames/tests).
     pub force_always: bool,
+    /// Depuración: fuerza la política "sin foco" aunque la ventana tenga foco.
+    pub debug_unfocused: bool,
 }
 
 impl Default for WindowDesc {
@@ -160,6 +162,7 @@ impl Default for WindowDesc {
             resizable: true,
             background_fps: None,
             force_always: false,
+            debug_unfocused: false,
         }
     }
 }
@@ -209,7 +212,22 @@ impl<A: App> Host<A> {
     }
 
     fn current_policy(&self) -> FocusPolicy {
-        if self.desc.force_always || self.focused {
+        if self.desc.force_always {
+            return FocusPolicy::Always;
+        }
+        // Modo depuración: simula "sin foco" aunque la ventana lo tenga.
+        if self.desc.debug_unfocused {
+            return if self.minimized {
+                FocusPolicy::Pause
+            } else {
+                match self.desc.background_fps {
+                    None => FocusPolicy::Always,
+                    Some(0.0) => FocusPolicy::Pause,
+                    Some(n) => FocusPolicy::Throttle(n),
+                }
+            };
+        }
+        if self.focused {
             return FocusPolicy::Always;
         }
         if self.minimized {
@@ -430,11 +448,22 @@ impl<A: App> ApplicationHandler for Host<A> {
         // Consumimos deltas de ratón/rueda una vez por frame.
         self.input.take_delta();
         self.input.take_wheel();
-        // Ajusta el ritmo de render según la política de foco (D50).
+        // Ajusta el ritmo de render según la política de foco (D50). El Host
+        // decide cuándo redibujar (el App ya no pide redraw por su cuenta).
         let policy = self.current_policy();
         let last = self.last_render.unwrap_or(now);
         match next_render_deadline(policy, last, now) {
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            Some(deadline) => {
+                if now >= deadline {
+                    // Marca el render ahora para no pedir un segundo redraw en el
+                    // mismo intervalo (evita 2× la tasa objetivo).
+                    self.last_render = Some(now);
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
@@ -562,8 +591,14 @@ mod tests {
         let always = count(FocusPolicy::Always);
         let throttle = count(FocusPolicy::Throttle(15.0));
         eprintln!("SIM 5s: Always={always} frames, Throttle(15)={throttle} frames");
-        assert!(throttle <= 80 && throttle >= 70, "Throttle(15) ~75 frames: {throttle}");
-        assert!(always > throttle * 3, "Always >> Throttle: {always} vs {throttle}");
+        assert!(
+            (70..=80).contains(&throttle),
+            "Throttle(15) ~75 frames: {throttle}"
+        );
+        assert!(
+            always > throttle * 3,
+            "Always >> Throttle: {always} vs {throttle}"
+        );
     }
 
     #[test]

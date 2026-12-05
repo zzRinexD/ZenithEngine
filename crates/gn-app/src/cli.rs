@@ -30,6 +30,10 @@ pub struct Args {
     pub no_vsync: bool,
     /// Política de fondo: `N` fps, `0` pausa, `off` a tope.
     pub background_fps: Option<String>,
+    /// Depuración: oculta el modelo (mantiene helpers).
+    pub debug_no_model: bool,
+    /// Depuración: fuerza la política "sin foco" en el bucle real.
+    pub debug_unfocused: bool,
     /// Órbita automática (goldens antiguos).
     pub orbit: bool,
     /// Posición inicial de la cámara.
@@ -168,6 +172,8 @@ pub fn parse() -> Args {
                     .unwrap_or_else(|| die("--background-fps necesita N|0|off"));
                 args.background_fps = Some(value.to_string_lossy().to_string());
             }
+            "--debug-no-model" => args.debug_no_model = true,
+            "--debug-unfocused" => args.debug_unfocused = true,
             "--orbit" => args.orbit = true,
             "--scene" => {
                 let value = iter
