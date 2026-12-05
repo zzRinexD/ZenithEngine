@@ -605,6 +605,8 @@ dependencies = [
  "gn-log",
  "gn-math",
  "image",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
