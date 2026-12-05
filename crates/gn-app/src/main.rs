@@ -52,11 +52,11 @@ struct DemoApp {
     rendered_frames: u32,
     captured: bool,
     exit_requested: bool,
-    frames_since_log: u32,
-    fps_timer: f32,
+    fps_counter: gn_core::FpsCounter,
     current_size: (u32, u32),
     minimized: bool,
     frame_times: std::collections::VecDeque<f32>,
+    cpu_times: std::collections::VecDeque<f32>,
     stats_timer: f32,
     last_elapsed: f32,
 }
@@ -241,17 +241,6 @@ impl App for DemoApp {
             );
             scene.propagate();
         }
-
-        self.fps_timer += dt;
-        if self.fps_timer >= 2.0 {
-            let fps = self.frames_since_log as f32 / self.fps_timer;
-            info!(
-                "FPS: {fps:.1} ({} renders en {:.1}s)",
-                self.frames_since_log, self.fps_timer
-            );
-            self.frames_since_log = 0;
-            self.fps_timer = 0.0;
-        }
     }
 
     fn on_render(&mut self, window: &Window) {
@@ -265,25 +254,31 @@ impl App for DemoApp {
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
         let draw_items = self.draw_items();
         let mut captured_image = None;
+        let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
             match renderer.render(width, height, capture_now, &self.camera, &draw_items) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
             }
         }
+        let cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
         self.rendered_frames += 1;
-        self.frames_since_log += 1;
 
         if let Some(image) = captured_image {
             self.handle_captured(image);
         }
 
-        // FPS/frame time en el título, ~cada 30 frames.
+        // FPS: fuente única (FpsCounter). Consola y título usan el mismo valor.
+        if let Some(fps) = self.fps_counter.tick(std::time::Instant::now()) {
+            info!("FPS: {fps:.1}");
+        }
+        // El título usa el último FPS de la consola (misma fuente de verdad).
         if self.rendered_frames.is_multiple_of(30) {
-            let elapsed = self.time.elapsed().max(0.001);
-            let fps = self.rendered_frames as f32 / elapsed;
-            let frame_ms = 1000.0 / fps.max(0.001);
-            window.set_title(&format!("GameNgine — {:.1} FPS ({:.2} ms)", fps, frame_ms));
+            let fps = self.fps_counter.fps();
+            if fps > 0.0 {
+                let frame_ms = 1000.0 / fps;
+                window.set_title(&format!("GameNgine — {fps:.1} FPS ({frame_ms:.2} ms)"));
+            }
         }
 
         // Estadística de frame time (media y p99) en ventanas de 10 s (2f).
@@ -292,6 +287,7 @@ impl App for DemoApp {
         self.last_elapsed = elapsed;
         if dt > 0.0 && !self.minimized {
             self.frame_times.push_back(dt);
+            self.cpu_times.push_back(cpu_ms);
             self.stats_timer += dt;
         }
         if self.stats_timer >= 10.0 && !self.frame_times.is_empty() {
@@ -299,14 +295,21 @@ impl App for DemoApp {
             samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let mean = samples.iter().sum::<f32>() / samples.len() as f32;
             let p99 = samples[((samples.len() - 1) as f32 * 0.99) as usize];
+            let mut cpu: Vec<f32> = self.cpu_times.iter().copied().collect();
+            cpu.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let cpu_mean = cpu.iter().sum::<f32>() / cpu.len() as f32;
+            let cpu_p99 = cpu[((cpu.len() - 1) as f32 * 0.99) as usize];
             info!(
-                "FRAME mean={:.2} ms p99={:.2} ms ({} frames en {:.1}s)",
+                "FRAME periodo mean={:.2} ms p99={:.2} ms | cpu mean={:.3} ms p99={:.3} ms ({} frames en {:.1}s)",
                 mean * 1000.0,
                 p99 * 1000.0,
+                cpu_mean,
+                cpu_p99,
                 samples.len(),
                 self.stats_timer
             );
             self.frame_times.clear();
+            self.cpu_times.clear();
             self.stats_timer = 0.0;
         }
 
@@ -731,11 +734,11 @@ fn main() {
         rendered_frames: 0,
         captured: false,
         exit_requested: false,
-        frames_since_log: 0,
-        fps_timer: 0.0,
+        fps_counter: gn_core::FpsCounter::new(std::time::Duration::from_secs(2)),
         current_size: (0, 0),
         minimized: false,
         frame_times: std::collections::VecDeque::new(),
+        cpu_times: std::collections::VecDeque::new(),
         stats_timer: 0.0,
         last_elapsed: 0.0,
     };
