@@ -7,6 +7,9 @@ use gn_math::Mat4;
 pub mod camera;
 pub use camera::{Camera, CameraInput};
 
+pub mod fps;
+pub use fps::FpsCounter;
+
 /// Reloj de la aplicación.
 #[derive(Debug)]
 pub struct Time {

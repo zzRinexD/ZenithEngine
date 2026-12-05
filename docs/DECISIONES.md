@@ -64,6 +64,8 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D50 | **Política de foco basada en tiempo (3b.1/3b.2)** | `gn_platform::next_render_deadline(policy, last_render, now) -> Option<Instant>` con `FocusPolicy { Always, Throttle(fps), Pause }`. Por defecto: foco=Always, sin foco=Throttle(15), minimizada=Pause (0 CPU). El **Host** decide el redraw (el App ya no pide `request_redraw`): en `about_to_wait` pide redraw al vencer el deadline y usa `WaitUntil`/`Wait`; así el throttle limita de verdad (medido: Throttle(15)≈14-15 renders/s, Always≈60). Eventos del SO (resize/RedrawRequested) siempre se atienden; al recuperar foco se renderiza de inmediato. CLI `--background-fps N|0|off` + `--debug-unfocused` (depuración). `--screenshot`/`--frames`/tests fuerzan Always. Tras pausa, el dt debe limitarse (física futura). | Basar el throttle en nº de frame; dejar que el App pida redraw (rompe el throttle); no limitar dt tras pausa. |
 
+| D52 | **FPS de fuente única (3c, PASO 0i)** | `gn_core::FpsCounter` (reloj inyectado) cuenta renders en una ventana (2 s) y es la **única fuente de verdad**: consola y título usan el mismo valor (antes el título usaba media acumulada desde el inicio → 20-30 vs 14.6). Log de foco INFO ("foco: ganado/perdido" + "primer frame tras recuperar foco: X ms"). `[Loader Message]` pasó a DEBUG. FRAME separa periodo entre frames y coste de CPU por frame (on_redraw→present). | Mantener dos contadores (consola vs título); `[Loader Message]` en INFO (ruido). |
+
 ## Estado de las validation layers
 
 Instaladas el 2026-12-03 tras instalar el Vulkan SDK 1.4.363.1 en

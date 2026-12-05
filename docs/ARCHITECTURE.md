@@ -24,10 +24,8 @@ Logging (`tracing`) a consola y archivo, y contador de errores de validación.
 Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 
 ### `gn-core`
-Tiempo (`Time` con `delta()` y `elapsed()`) y **cámara libre pura**
-(`camera::Camera` + `camera::CameraInput`): posición, yaw, pitch (sin roll),
-`update(input, dt)` testeable sin ventana ni GPU. Convención D27/D40: yaw 0 mira
-a -Z, ratón derecha gira a la derecha, arriba mira arriba, pitch ±89°. Sin ECS.
+Tiempo (`Time`), **cámara libre pura** (`camera::Camera`) y **contador de FPS puro**
+(`fps::FpsCounter`, reloj inyectado, fuente única para consola y título, D52). Sin ECS.
 
 ### `gn-platform`
 Ventana, eventos e input (`winit`). Trait `App` (`on_start`, `on_event`,

@@ -193,6 +193,7 @@ struct Host<A: App> {
     last_frame: Option<Instant>,
     last_render: Option<Instant>,
     minimized: bool,
+    focus_gained_at: Option<Instant>,
 }
 
 impl<A: App> Host<A> {
@@ -208,6 +209,7 @@ impl<A: App> Host<A> {
             last_frame: None,
             last_render: None,
             minimized: false,
+            focus_gained_at: None,
         }
     }
 
@@ -368,9 +370,15 @@ impl<A: App> ApplicationHandler for Host<A> {
             WindowEvent::Focused(focused) => {
                 self.focused = *focused;
                 let changed = self.capture.focus(*focused);
-                if !focused {
+                if *focused {
+                    gn_log::info!("foco: ganado");
+                    self.focus_gained_at = Some(Instant::now());
+                } else {
+                    gn_log::info!("foco: perdido");
+                    self.focus_gained_at = None;
                     self.release_all();
-                } else if changed {
+                }
+                if *focused && changed {
                     self.set_mouse_captured(self.capture.is_captured());
                 }
                 if let Some(window) = self.window.as_ref() {
@@ -400,6 +408,12 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(window) = self.window.as_ref() {
+                    if let Some(at) = self.focus_gained_at.take() {
+                        gn_log::info!(
+                            "primer frame tras recuperar foco: {:.1} ms",
+                            at.elapsed().as_secs_f32() * 1000.0
+                        );
+                    }
                     self.app.on_render(window);
                     self.last_render = Some(Instant::now());
                     if self.app.should_exit() {

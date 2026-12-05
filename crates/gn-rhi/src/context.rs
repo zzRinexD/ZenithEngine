@@ -505,7 +505,11 @@ unsafe extern "system" fn debug_callback(
     } else if is_warning {
         warn!("{text}");
     } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
-        info!("{text}");
+        if text.contains("[Loader Message]") {
+            debug!("{text}");
+        } else {
+            info!("{text}");
+        }
     } else {
         debug!("{text}");
     }
