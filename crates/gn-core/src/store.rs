@@ -230,6 +230,17 @@ impl<T> Store<T> {
         slot.value.as_ref()
     }
 
+    /// Consulta por clave `(índice, generación)` de un handle de OTRO tipo
+    /// marcador. Útil cuando la escena y el renderer usan marcadores distintos
+    /// para el mismo recurso (D55): no cuenta como usuario fuerte.
+    pub fn get_by_key<U>(&self, handle: &Handle<U>) -> Option<&T> {
+        let slot = self.slots.get(handle.index as usize)?;
+        if slot.generation != handle.generation {
+            return None;
+        }
+        slot.value.as_ref()
+    }
+
     pub fn get_mut(&mut self, handle: &Handle<T>) -> Option<&mut T> {
         let slot = self.slots.get_mut(handle.index as usize)?;
         if slot.generation != handle.generation {
