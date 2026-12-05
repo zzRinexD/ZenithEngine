@@ -2,6 +2,10 @@
 members = ["crates/*"]
 resolver = "2"
 
+# 3c.1: optimiza dependencias en dev (medido: mejora el parseo/decode de imágenes).
+[profile.dev.package."*"]
+opt-level = 3
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -27,7 +31,7 @@ bytemuck = { version = "1.23", features = ["derive"] }
 hecs = "0.10"
 
 # Carga de glTF en CPU (gn-assets). Sin features por defecto; solo import + imágenes.
-gltf = { version = "1", default-features = false, features = ["import", "image", "names", "utils", "extensions", "guess_mime_type"] }
+gltf = { version = "1", default-features = false, features = ["names", "utils", "extensions"] }
 
 # Utilidades
 glam = "0.34"
