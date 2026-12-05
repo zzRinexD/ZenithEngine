@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use gn_core::{Camera, CameraInput, Time, store::Handle};
+use gn_core::{
+    Camera, CameraInput, Time,
+    store::{Handle, MaterialTag, MeshTag},
+};
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
@@ -55,8 +58,6 @@ struct DemoApp {
     scene_mode: bool,
     pending_model: Option<std::path::PathBuf>,
     debug_no_model: bool,
-    /// Mallas del modelo en GPU, indexadas por slot del `Store<Mesh>`.
-    mesh_handles: std::collections::HashMap<u32, Handle<Mesh>>,
     /// Handle fuerte del cubo integrado (slot 0 del almacén).
     cube_mesh: Option<Handle<Mesh>>,
     /// Materiales se suben una sola vez: en 3c.4 no se migran ni se recargan.
@@ -112,12 +113,6 @@ impl App for DemoApp {
         };
         self.renderer = Some(renderer);
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
-        if self.scene_mode
-            && self.pending_model.is_none()
-            && let Some(cube) = self.cube_mesh.clone()
-        {
-            self.mesh_handles.insert(0, cube);
-        }
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
 
@@ -394,21 +389,16 @@ impl DemoApp {
         }
         let mut world = gn_scene::World::new();
         spawn_model(&mut world, model, &prim_handles);
-        self.mesh_handles = prim_handles
-            .iter()
-            .map(|(mesh, _)| (mesh.index(), mesh.clone()))
-            .collect();
         self.scene = Some(world);
         self.scene_mode = true;
     }
 
     /// Suelta los handles de malla y la escena (los materiales permanecen).
     fn drop_model_meshes(&mut self) {
-        let dropped = self.mesh_handles.len();
+        let dropped = self.scene.as_ref().map(|scene| scene.len()).unwrap_or(0);
         self.scene = None;
         self.scene_parent = None;
-        self.mesh_handles.clear();
-        info!("modelo soltado: {dropped} handle(s) de malla");
+        info!("modelo soltado: {dropped} entidad(es) de escena");
     }
 
     /// Un paso de `--debug-reload`: alterna carga y suelta cada `reload_wait`
@@ -478,16 +468,13 @@ impl DemoApp {
             let mut items: Vec<DrawItem> = scene
                 .instances()
                 .into_iter()
-                .filter_map(|(model, mesh, material)| {
-                    let handle = self.mesh_handles.get(&mesh)?;
-                    Some(DrawItem {
-                        mesh: handle.clone(),
-                        material: MaterialHandle {
-                            index: material,
-                            generation: 0,
-                        },
-                        model,
-                    })
+                .map(|(model, mesh, material)| DrawItem {
+                    mesh: mesh.cast::<Mesh>(),
+                    material: MaterialHandle {
+                        index: material.index(),
+                        generation: material.generation(),
+                    },
+                    model,
                 })
                 .collect();
             if self.debug_stale_mesh {
@@ -643,8 +630,8 @@ fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
         .insert(
             parent,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();
@@ -665,8 +652,8 @@ fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
         .insert(
             child,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();
@@ -686,8 +673,8 @@ fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
         .insert(
             grandchild,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();
@@ -755,8 +742,8 @@ pub fn spawn_model(
                 .insert(
                     child,
                     MeshRenderer {
-                        mesh: mesh.index() as usize,
-                        material: material.index as usize,
+                        mesh: mesh.cast::<MeshTag>(),
+                        material: Handle::<MaterialTag>::stale(material.index, material.generation),
                     },
                 )
                 .ok();
@@ -865,7 +852,6 @@ fn main() {
         scene_mode,
         pending_model: args.model.clone(),
         debug_no_model: args.debug_no_model,
-        mesh_handles: std::collections::HashMap::new(),
         cube_mesh: None,
         material_handles: Vec::new(),
         model_data: None,

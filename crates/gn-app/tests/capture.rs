@@ -7,6 +7,7 @@ use std::{
     process::Command,
 };
 
+use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_math::{Mat4, Vec3, Vec4};
 use gn_scene::{MeshRenderer, Name, Transform, World};
 
@@ -428,8 +429,8 @@ fn build_hierarchy_scene() -> (World, Vec<Mat4>) {
         .insert(
             parent,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();
@@ -449,8 +450,8 @@ fn build_hierarchy_scene() -> (World, Vec<Mat4>) {
         .insert(
             child,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();
@@ -469,8 +470,8 @@ fn build_hierarchy_scene() -> (World, Vec<Mat4>) {
         .insert(
             grandchild,
             MeshRenderer {
-                mesh: 0,
-                material: 0,
+                mesh: Handle::<MeshTag>::stale(0, 0),
+                material: Handle::<MaterialTag>::stale(0, 0),
             },
         )
         .ok();

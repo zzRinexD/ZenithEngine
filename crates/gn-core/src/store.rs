@@ -15,6 +15,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// Marcadores sin datos para los recursos de la escena/renderer (D55).
+/// Viven en `gn-core` para que `gn-scene` pueda usar handles generacionales
+/// sin depender de `gn-rhi` ni de Vulkan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshTag;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MaterialTag;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureTag;
+
 /// Handle tipado a un recurso `T`. Fuerte (conteo de referencias atómico).
 pub struct Handle<T> {
     index: u32,
@@ -38,6 +48,20 @@ impl<T> Clone for Handle<T> {
 impl<T> Drop for Handle<T> {
     fn drop(&mut self) {
         self.strong.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl<T> PartialEq for Handle<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl<T> Eq for Handle<T> {}
+
+impl<T> std::hash::Hash for Handle<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 
@@ -69,6 +93,19 @@ impl<T> Handle<T> {
     /// Contador fuerte en el momento de la llamada (solo observación; D54).
     pub fn strong_count(&self) -> u64 {
         self.strong.load(Ordering::Relaxed)
+    }
+
+    /// Cambia el marcador de tipo compartiendo el MISMO contador fuerte.
+    /// Permite que `gn-scene` y `gn-rhi` usen tipos distintos para el mismo
+    /// recurso sin perder el conteo de referencias (D55).
+    pub fn cast<U>(&self) -> Handle<U> {
+        self.strong.fetch_add(1, Ordering::Relaxed);
+        Handle {
+            index: self.index,
+            generation: self.generation,
+            strong: self.strong.clone(),
+            _marker: PhantomData,
+        }
     }
 
     /// Handle artificialmente obsoleto, solo para pruebas/depuración: no
