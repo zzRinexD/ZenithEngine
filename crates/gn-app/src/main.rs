@@ -47,6 +47,7 @@ struct DemoApp {
     scene_parent: Option<gn_scene::Entity>,
     scene_mode: bool,
     pending_model: Option<std::path::PathBuf>,
+    debug_no_model: bool,
     time: Time,
     rendered_frames: u32,
     captured: bool,
@@ -177,6 +178,17 @@ impl App for DemoApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_near(near);
             }
+            info!(
+                "cámara efectiva: pos=({:.3},{:.3},{:.3}) yaw={:.3} pitch={:.3} near={:.4} fov=1.2 aspect={:.3} fixed_camera={}",
+                self.camera.position.x,
+                self.camera.position.y,
+                self.camera.position.z,
+                self.camera.yaw,
+                self.camera.pitch,
+                near,
+                aspect,
+                self.fixed_camera,
+            );
         }
     }
 
@@ -230,12 +242,11 @@ impl App for DemoApp {
             scene.propagate();
         }
 
-        self.frames_since_log += 1;
         self.fps_timer += dt;
         if self.fps_timer >= 2.0 {
             let fps = self.frames_since_log as f32 / self.fps_timer;
             info!(
-                "FPS: {fps:.1} ({} frames en {:.1}s)",
+                "FPS: {fps:.1} ({} renders en {:.1}s)",
                 self.frames_since_log, self.fps_timer
             );
             self.frames_since_log = 0;
@@ -261,6 +272,7 @@ impl App for DemoApp {
             }
         }
         self.rendered_frames += 1;
+        self.frames_since_log += 1;
 
         if let Some(image) = captured_image {
             self.handle_captured(image);
@@ -298,9 +310,7 @@ impl App for DemoApp {
             self.stats_timer = 0.0;
         }
 
-        if !self.exit_requested {
-            window.request_redraw();
-        }
+        // El bucle (Host) decide cuándo redibujar según la política de foco (D50).
     }
 
     fn on_occlusion(&mut self, occluded: bool) {
@@ -351,6 +361,9 @@ impl DemoApp {
     /// Lista de ítems de dibujo. En modo escena, las instancias (global, malla,
     /// material) de `gn-scene`; si no, la demo de siempre (uno/dos cubos).
     fn draw_items(&self) -> Vec<DrawItem> {
+        if self.debug_no_model {
+            return Vec::new();
+        }
         if let Some(scene) = self.scene.as_ref() {
             return scene
                 .instances()
@@ -653,6 +666,7 @@ fn main() {
         height,
         background_fps,
         force_always,
+        debug_unfocused: args.debug_unfocused,
         ..WindowDesc::default()
     };
 
@@ -712,6 +726,7 @@ fn main() {
         scene_parent,
         scene_mode,
         pending_model: args.model.clone(),
+        debug_no_model: args.debug_no_model,
         time: Time::new(),
         rendered_frames: 0,
         captured: false,

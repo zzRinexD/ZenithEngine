@@ -53,11 +53,11 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
     // de Z) en azul. Ancho CONSTANTE en píxeles (~1.5 px) vía fwidth, no en metros.
     let wx = max(fwidth(input.world.x), 1e-5);
     let wz = max(fwidth(input.world.z), 1e-5);
-    if (abs(input.world.z) < wz * 1.5) {
+    if (abs(input.world.z) < wz) {
         color = vec3f(1.0, 0.2, 0.2);
         alpha = 0.9 * fade;
     }
-    if (abs(input.world.x) < wx * 1.5) {
+    if (abs(input.world.x) < wx) {
         color = vec3f(0.2, 0.2, 1.0);
         alpha = 0.9 * fade;
     }
