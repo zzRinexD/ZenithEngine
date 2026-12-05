@@ -15,6 +15,17 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// Hash FNV-1a de 64 bits para claves de cachÃ© por contenido (D56).
+/// No es criptogrÃ¡fico: cambia con el contenido; una colisiÃ³n (improbable)
+/// reutilizarÃ­a un recurso equivocado, por eso se documenta.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 /// Marcadores sin datos para los recursos de la escena/renderer (D55).
 /// Viven en `gn-core` para que `gn-scene` pueda usar handles generacionales
 /// sin depender de `gn-rhi` ni de Vulkan.
@@ -140,6 +151,10 @@ pub struct StoreStats {
     pub retired: u64,
     pub total_inserted: u64,
     pub total_collected: u64,
+    /// Hits de cachÃ© que reutilizaron un recurso vivo.
+    pub reused: u64,
+    /// Hits de cachÃ© que revivieron un recurso retirado (contador 0).
+    pub revived: u64,
 }
 
 /// Almacén de recursos `T` con generación y destrucción diferida.
@@ -341,26 +356,45 @@ impl<K: Eq + Hash + Clone, T> Cache<K, T> {
         self.store.stats()
     }
 
-    /// Devuelve un handle al recurso de `key`, creándolo si no existe.
-    /// Si estaba retirado (contador 0, no recogido), se revive.
-    pub fn get_or_insert_with<F: FnOnce() -> T>(&mut self, key: K, frame: u64, f: F) -> Handle<T> {
-        if let Some((index, generation, weak)) = self.map.get(&key).cloned()
-            && let Some(strong) = weak.upgrade()
-        {
-            let handle = Handle {
-                index,
-                generation,
-                strong,
-                _marker: PhantomData,
-            };
-            if self.store.get(&handle).is_some() {
-                // Valor presente (vivo o retirado) → revive si hace falta.
-                self.store.revive(&handle);
-                return handle;
+    /// Consulta directa por handle (sin contar como hit de cachÃ©).
+    pub fn get(&self, handle: &Handle<T>) -> Option<&T> {
+        self.store.get(handle)
+    }
+
+    /// Consulta por clave de un handle de OTRO marcador (D55).
+    pub fn get_by_key<U>(&self, handle: &Handle<U>) -> Option<&T> {
+        self.store.get_by_key(handle)
+    }
+
+    fn handle_for_key(&self, key: &K) -> Option<Handle<T>> {
+        let (index, generation, weak) = self.map.get(key)?;
+        let strong = weak.upgrade()?;
+        Some(Handle {
+            index: *index,
+            generation: *generation,
+            strong,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Registra un hit: revive el recurso retirado o cuenta una reutilizaciÃ³n.
+    pub fn hit(&mut self, key: &K) -> Option<Handle<T>> {
+        let handle = self.handle_for_key(key)?;
+        if self.store.get(&handle).is_some() {
+            if self.store.revive(&handle) {
+                self.store.stats.revived += 1;
+            } else {
+                self.store.stats.reused += 1;
             }
-            // Valor recogido (None) → se recrea abajo.
+            Some(handle)
+        } else {
+            None
         }
-        let handle = self.store.insert(f(), frame);
+    }
+
+    /// Inserta un recurso nuevo y lo asocia a `key`.
+    pub fn insert(&mut self, key: K, value: T, frame: u64) -> Handle<T> {
+        let handle = self.store.insert(value, frame);
         self.map.insert(
             key,
             (
@@ -370,6 +404,39 @@ impl<K: Eq + Hash + Clone, T> Cache<K, T> {
             ),
         );
         handle
+    }
+
+    /// Devuelve un handle al recurso de `key`, creÃ¡ndolo si no existe.
+    /// Si estaba retirado (contador 0, no recogido), se revive.
+    pub fn get_or_insert_with<F: FnOnce() -> T>(&mut self, key: K, frame: u64, f: F) -> Handle<T> {
+        if let Some(handle) = self.hit(&key) {
+            return handle;
+        }
+        self.insert(key, f(), frame)
+    }
+
+    /// Igual que `get_or_insert_with`, pero la creaciÃ³n puede fallar.
+    pub fn try_get_or_insert_with<E, F: FnOnce() -> Result<T, E>>(
+        &mut self,
+        key: K,
+        frame: u64,
+        f: F,
+    ) -> Result<Handle<T>, E> {
+        if let Some(handle) = self.hit(&key) {
+            return Ok(handle);
+        }
+        let value = f()?;
+        Ok(self.insert(key, value, frame))
+    }
+
+    /// Recogida diferida delegada al `Store`.
+    pub fn collect(&mut self, current_frame: u64) -> Vec<T> {
+        self.store.collect(current_frame)
+    }
+
+    /// Recogida total para el cierre.
+    pub fn collect_all(&mut self) -> Vec<T> {
+        self.store.collect_all()
     }
 }
 
@@ -435,6 +502,51 @@ mod tests {
         assert!(store.get(&stale).is_none());
     }
 
+    #[test]
+    fn content_hash_same_content_same_key_and_different_content_differs() {
+        assert_eq!(content_hash(b"hello"), content_hash(b"hello"));
+        assert_ne!(content_hash(b"hello"), content_hash(b"hellp"));
+        assert_ne!(content_hash(b""), content_hash(b"\0"));
+    }
+
+    #[test]
+    fn cache_revives_retired_and_recreates_collected() {
+        let mut cache: Cache<String, i32> = Cache::new(2);
+        let first = cache.get_or_insert_with("k".into(), 0, || 7);
+        assert_eq!(cache.stats().total_inserted, 1);
+        drop(first);
+        let _ = cache.collect(0); // retira en 0
+        let revived = cache.get_or_insert_with("k".into(), 0, || 9);
+        assert_eq!(cache.stats().revived, 1);
+        assert_eq!(cache.stats().total_inserted, 1, "revive no recrea");
+        drop(revived);
+        let _ = cache.collect(0);
+        assert_eq!(cache.collect(3), vec![7]); // recogido tras FIF+1
+        let recreated = cache.get_or_insert_with("k".into(), 3, || 11);
+        assert_eq!(cache.stats().total_inserted, 2, "recogido â†’ recrea");
+        assert_eq!(cache.get(&recreated), Some(&11));
+    }
+    #[test]
+    fn texture_lives_while_material_holds_a_strong_handle() {
+        let mut textures: Cache<String, u32> = Cache::new(2);
+        let texture = textures.get_or_insert_with("t".into(), 0, || 1);
+        let material = texture.clone(); // el material sostiene la textura
+        drop(texture);
+        let _ = textures.collect(0);
+        assert_eq!(
+            textures.stats().retired,
+            0,
+            "no se retira con material vivo"
+        );
+        drop(material);
+        let _ = textures.collect(0);
+        assert_eq!(
+            textures.stats().retired,
+            1,
+            "se retira al recoger el material"
+        );
+        assert_eq!(textures.collect(3), vec![1]);
+    }
     #[test]
     fn can_destroy_table() {
         // frames_in_flight = 2, retired = 10.

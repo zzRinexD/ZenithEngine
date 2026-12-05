@@ -31,8 +31,9 @@ Convenciones y reglas del proyecto GameNgine. Léelas antes de tocar código.
 - Editor y runtime separados. El editor corre en PC; la exportación empieza
   por Windows.
 - No introducir dependencias que requieran un compilador C/C++ o CMake.
-- `gn-scene` usa handles generacionales de `gn-core` (`MeshTag`/`MaterialTag`);
-  `gn-rhi` almacena mallas, materiales y texturas en `Store` (D55).
+- gn-rhi usa Cache por contenido para mallas/materiales/texturas (D56); unload_model suelta escena y handles.
+- gn-scene usa handles generacionales de gn-core (MeshTag/MaterialTag);
+  `gn-rhi` almacena mallas, materiales y texturas en `Cache`/`Store` (D55/D56).
 
 ## Estilo
 

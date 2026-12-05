@@ -69,6 +69,10 @@ struct DemoApp {
     reload_phase: ReloadPhase,
     reload_wait: u32,
     debug_stale_mesh: bool,
+    debug_double_load: bool,
+    reload_fast: bool,
+    reload_wait_frames: u32,
+    image_cache: gn_assets::ImageCache,
     time: Time,
     rendered_frames: u32,
     captured: bool,
@@ -249,7 +253,7 @@ impl App for DemoApp {
                 self.reload_wait -= 1;
             } else {
                 self.reload_step();
-                self.reload_wait = 3;
+                self.reload_wait = self.reload_wait_frames;
             }
         }
 
@@ -306,7 +310,7 @@ impl DemoApp {
     /// sube/suelta desde el bucle de frames.
     fn load_model(&mut self, path: &Path) {
         let t0 = std::time::Instant::now();
-        let model = match gn_assets::load_gltf(path) {
+        let model = match gn_assets::load_gltf_cached(path, &mut self.image_cache) {
             Ok(model) => model,
             Err(err) => {
                 error!("no se pudo cargar el modelo {}: {err}", path.display());
@@ -338,8 +342,12 @@ impl DemoApp {
             self.reload_left = self.debug_reload;
             self.reload_phase = ReloadPhase::Hidden;
             self.reload_wait = 0;
+            self.reload_wait_frames = if self.reload_fast { 1 } else { 3 };
         } else {
             self.load_model_resources();
+            if self.debug_double_load {
+                self.cache_probe();
+            }
         }
     }
 
@@ -396,9 +404,39 @@ impl DemoApp {
         );
     }
 
+    /// Sube los recursos del modelo cacheado y los suelta: sirve para medir
+    /// hits de caché sin reemplazar la escena (los handles viejos siguen vivos).
+    fn cache_probe(&mut self) {
+        let Some(model) = self.model_data.as_ref() else {
+            return;
+        };
+        let renderer = self.renderer.as_mut().expect("renderer");
+        let mut count = 0usize;
+        for material in &model.materials {
+            let image = material.base_color_texture.map(|i| {
+                let img = &model.images[i];
+                (img.pixels.as_slice(), img.width, img.height)
+            });
+            if renderer
+                .upload_material(material.base_color_factor, image)
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        for prim in &model.primitives {
+            if renderer
+                .upload_mesh(&prim.positions, &prim.normals, &prim.uvs, &prim.indices)
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        info!("cache_probe: {count} handle(s) reutilizados");
+    }
     /// Suelta escena, mallas, materiales y texturas (el `ModelData` CPU sigue
     /// cacheado para la siguiente recarga).
-    fn drop_model_resources(&mut self) {
+    fn unload_model(&mut self) {
         let dropped = self.scene.as_ref().map(|scene| scene.len()).unwrap_or(0);
         self.scene = None;
         self.scene_parent = None;
@@ -414,7 +452,7 @@ impl DemoApp {
             self.reload_phase = ReloadPhase::Loaded;
             info!("RELOAD carga: quedan {} ciclo(s)", self.reload_left);
         } else {
-            self.drop_model_resources();
+            self.unload_model();
             self.reload_phase = ReloadPhase::Hidden;
             self.reload_left = self.reload_left.saturating_sub(1);
             info!("RELOAD suelta: quedan {} ciclo(s)", self.reload_left);
@@ -856,11 +894,15 @@ fn main() {
         cube_mesh: None,
         material_handles: Vec::new(),
         model_data: None,
-        debug_reload: args.debug_reload.unwrap_or(0),
+        debug_reload: args.debug_reload.or(args.debug_reload_fast).unwrap_or(0),
         reload_left: 0,
         reload_phase: ReloadPhase::Loaded,
         reload_wait: 0,
         debug_stale_mesh: args.debug_stale_mesh,
+        debug_double_load: args.debug_double_load,
+        reload_fast: args.debug_reload_fast.is_some(),
+        reload_wait_frames: 3,
+        image_cache: gn_assets::ImageCache::new(2),
         time: Time::new(),
         rendered_frames: 0,
         captured: false,

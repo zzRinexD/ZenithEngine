@@ -70,7 +70,7 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D54 | **Almacén de handles puro (3c.2, cableado al renderer en 3c.4/3c.5)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `get_by_key<U>` (consulta con handle de otro marcador), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye), `collect_all()` para el cierre. `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
 | D55 | **Handles generacionales en escena + texturas/materiales en `Store` (3c.5)** | `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>` (marcadores de `gn-core`; `gn-scene` no depende de `gn-rhi`/Vulkan) y `World::instances()` devuelve clones fuertes. `gn-rhi` almacena `GpuMesh`/`GpuMaterial`/`Texture` en `Store<…>` y resuelve por clave (`get_by_key`); `upload_texture`/`upload_material` dan handles fuertes y el material sostiene su textura. Recogida diferida FIF+1 para los tres almacenes; los materiales liberan su descriptor set (`FREE_DESCRIPTOR_SET`) y el pool no se agota. Logs base|carga|soltar|cierre + `cierre_final` (0 bytes); 100 recargas completas vuelven a bytes base. | Caché por contenido (3c.6); `unload_model`; destruir al llegar el contador a 0 (carrera con la GPU). |
-
+| D56 | **CachÃ© por contenido + `unload_model` (3c.6)** | `gn_core::Cache` con `hit`/`insert`/`collect`/`collect_all` y contadores `reused`/`revived`. Texturas: clave `(hash FNV-1a del RGBA, sRGB)`; materiales: `(clave textura, base_color_factor)`; mallas: hash de vÃ©rtices+Ã­ndices. `gn-assets::load_gltf_cached` evita re-decodificar (clave = bytes codificados + sRGB). `unload_model` suelta escena+materiales y despawnea; destrucciÃ³n diferida FIF+1. Logs con `reutilizados`/`revividos` en base|carga|soltar|cierre|cierre_final. | Hash no criptogrÃ¡fico (colisiÃ³n improbable reutilizarÃ­a recurso errÃ³neo); cachÃ© sin lÃ­mite de memoria; `unload_model` sÃ­ncrono. |
 ### D54 (ampliación 3c.4/3c.5): detección del contador a cero
 
 - **Qué se comprueba:** `Store::collect(current_frame)` recorre los slots; si el
@@ -113,6 +113,13 @@ indicando qué la reemplaza; no se borra el histórico.
   `GpuMaterial` sostiene un `Handle<Texture>` fuerte; texturas y materiales se
   recogen con FIF+1 y los sets se liberan con `FREE_DESCRIPTOR_SET`.
 
+### D56 (3c.6): funciÃ³n de hash y riesgo de colisiÃ³n
+
+- Hash: FNV-1a de 64 bits (`gn_core::content_hash`) sobre los bytes del recurso; para texturas se aÃ±ade el flag sRGB y para materiales el color empaquetado a bits.
+- No es criptogrÃ¡fico: dos contenidos distintos pueden colisionar (2^-64 por par, no verificado empÃ­ricamente); una colisiÃ³n reutilizarÃ­a un recurso equivocado.
+- MitigaciÃ³n: el hash cubre todo el contenido (no solo tamaÃ±o); si se necesita certeza, se compararÃ­an bytes o se usarÃ­a un hash de 128 bits.
+- La cachÃ© de CPU evita decodificar de nuevo; la de GPU evita re-subir y revive recursos retirados sin recrearlos.
+- `unload_model` no destruye inmediatamente: los handles caen y la destrucciÃ³n espera FIF+1 frames.
 ## Estado de las validation layers
 
 Instaladas el 2026-12-03 tras instalar el Vulkan SDK 1.4.363.1 en

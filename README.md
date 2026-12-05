@@ -2,7 +2,7 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **subhito 3c.5 completado** - mallas, materiales y texturas del
+> Estado: **subhito 3c.6 completado** - cache por contenido, unload_model y cierre del gestor.
 > renderer sobre `Store`, con destruccion diferida y handles generacionales.
 > con destrucción diferida; texturas y materiales siguen como hasta 3c.3.
 

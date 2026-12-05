@@ -57,7 +57,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.5 **mallas, materiales y texturas** viven en `Store<GpuMesh>`/`Store<GpuMaterial>`/`Store<Texture>` (D54/D55): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
+| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<â€¦>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
@@ -148,3 +148,12 @@ Tests en `tests/capture.rs`.
   vivas=… en_cola=… destruidas=… bytes=… inserted=… collected=…` (bytes = suma
   de asignaciones vivas de `gpu-allocator`; `cierre_final` = 0). `--debug-stale-mesh`
   inyecta un handle obsoleto y comprueba el aviso único.
+
+## CachÃ© por contenido y unload_model (3c.6)
+
+- `gn_core::Cache<K,T>` aÃ±ade `hit`, `insert`, `collect`, `collect_all` y contadores `reused`/`revived` (hits de cachÃ© y recursos retirados revividos).
+- Claves: textura = `(content_hash(RGBA), sRGB)`; material = `(clave textura, base_color_factor)`; malla = `content_hash(vÃ©rtices + Ã­ndices)`.
+- `gn-assets::load_gltf_cached(path, &mut ImageCache)` reutiliza imÃ¡genes decodificadas por hash del contenido codificado + sRGB; si no estÃ¡, decodifica; si estÃ¡ retirada, revive.
+- `Renderer::upload_texture/upload_material/upload_mesh` consultan la cachÃ© antes de crear; un hit no sube nada y no decodifica.
+- `DemoApp::unload_model` suelta escena y handles de material; la destrucciÃ³n GPU sigue diferida (FIF+1). `--debug-double-load`, `--debug-reload-fast N` y `--debug-reload N` ejercen reuse/revive/recreate.
+- Logs `mallas|materiales|texturas: evento=base|carga|soltar|cierre|cierre_final ... reutilizados=â€¦ revividos=â€¦`; `cierre_final` = 0 bytes.
