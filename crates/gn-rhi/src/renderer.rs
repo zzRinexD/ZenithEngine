@@ -5,7 +5,7 @@ use std::{collections::HashSet, slice, sync::Arc};
 use ash::{khr::swapchain, vk};
 use gn_core::{
     Camera,
-    store::{Handle, Store},
+    store::{Handle, MaterialTag, MeshTag, Store},
 };
 use gn_log::{error, info, warn};
 use gn_math::{Mat4, Vec3};
@@ -47,34 +47,37 @@ pub struct CapturedImage {
     pub center: [u8; 4],
 }
 
-/// Handle de material (índice + generación).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MaterialHandle {
-    pub index: u32,
-    pub generation: u32,
-}
+/// Tipos de marcador expuestos a `gn-scene` (D55): los handles son fuerte y
+/// generation-safe sin que la escena dependa de Vulkan.
+pub type Mesh = MeshTag;
+pub type Material = MaterialTag;
+/// Compatibilidad con el nombre usado antes de 3c.5.
+pub type MaterialHandle = Handle<Material>;
 
-/// Ítem de dibujo: malla + material + matriz de modelo. El handle de malla es
-/// fuerte (`Store<Mesh>`, D54); el material sigue con su handle actual (3c.4).
+/// Ítem de dibujo: malla + material + matriz de modelo. Ambos handles son
+/// fuertes y genéricos (`Store<GpuMesh>` / `Store<GpuMaterial>`).
 #[derive(Debug, Clone)]
 pub struct DrawItem {
     pub mesh: Handle<Mesh>,
-    pub material: MaterialHandle,
+    pub material: Handle<Material>,
     pub model: Mat4,
 }
 
-/// Malla en GPU: vive en `Store<Mesh>` y solo se destruye al recogerla.
-pub struct Mesh {
+/// Malla en GPU: valor del `Store<GpuMesh>`.
+pub struct GpuMesh {
     vertex: GpuBuffer,
     index: GpuBuffer,
     index_count: u32,
 }
 
-struct MaterialRecord {
+/// Material en GPU: set de descriptor + color + textura (handle fuerte que
+/// mantiene viva la imagen/vista mientras el material exista).
+pub struct GpuMaterial {
     set: vk::DescriptorSet,
     color: [f32; 4],
-    texture: Option<Texture>,
-    generation: u32,
+    /// Handle fuerte: mantiene viva la textura mientras el material exista.
+    #[allow(dead_code)]
+    texture: Handle<Texture>,
 }
 
 /// Renderer del cubo con depth reverse-Z.
@@ -93,17 +96,22 @@ pub struct Renderer {
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     uniform_buffers: Vec<GpuBuffer>,
-    /// Almacén de mallas (D54): generation y refcount viven aquí, no en la GPU.
-    meshes: Store<Mesh>,
-    /// Handle fuerte del cubo integrado (siempre vivo).
+    /// Almacenes de recursos GPU (D54/D55). Generation y refcount viven aquí.
+    meshes: Store<GpuMesh>,
+    materials: Store<GpuMaterial>,
+    textures: Store<Texture>,
+    /// Cubo, material y textura procedural de la demo (siempre vivos).
     cube_mesh: Handle<Mesh>,
-    /// Claves de handles inválidos ya avisados: un aviso por handle.
-    warned_invalid: HashSet<(u32, u32)>,
+    default_material: Handle<Material>,
+    /// Handle fuerte de la textura procedural (sostiene el slot).
+    #[allow(dead_code)]
+    default_texture: Handle<Texture>,
+    white_texture: Handle<Texture>,
+    /// Claves ya avisadas: un aviso por handle inválido y tipo.
+    warned_invalid: HashSet<(&'static str, u32, u32)>,
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
     frame_counter: u64,
-    materials: Vec<MaterialRecord>,
     sampler: vk::Sampler,
-    white_texture: Option<Texture>,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
     grid_vertex_buffer: Option<GpuBuffer>,
@@ -201,7 +209,9 @@ impl Renderer {
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets((FRAMES_IN_FLIGHT as u32) + MAX_MATERIALS)
-            .pool_sizes(&pool_sizes);
+            .pool_sizes(&pool_sizes)
+            // Necesario para liberar sets de materiales recogidos (3c.5).
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
         // SAFETY: estructura válida; el pool se destruye antes que el device.
         let descriptor_pool = unsafe { ctx.device.create_descriptor_pool(&pool_info, None)? };
 
@@ -255,15 +265,34 @@ impl Renderer {
         // SAFETY: sets y buffers vivos; la actualización es síncrona.
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
 
-        // Textura procedural 256x256 + sampler + update del set material.
-        let texture = create_texture(
-            &ctx,
-            &mut allocator,
-            256,
-            256,
-            &procedural_pixels(256),
-            vk::Format::R8G8B8A8_SRGB,
-        )?;
+        // Almacenes GPU (D54/D55): se crean antes de insertar los recursos.
+        let mut meshes: Store<GpuMesh> = Store::new(FRAMES_IN_FLIGHT as u64);
+        let mut materials: Store<GpuMaterial> = Store::new(FRAMES_IN_FLIGHT as u64);
+        let mut textures: Store<Texture> = Store::new(FRAMES_IN_FLIGHT as u64);
+
+        // Textura procedural 256x256 + textura blanca 1x1 + sampler.
+        let default_texture = textures.insert(
+            create_texture(
+                &ctx,
+                &mut allocator,
+                256,
+                256,
+                &procedural_pixels(256),
+                vk::Format::R8G8B8A8_SRGB,
+            )?,
+            0,
+        );
+        let white_texture = textures.insert(
+            create_texture(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                &[255, 255, 255, 255],
+                vk::Format::R8G8B8A8_SRGB,
+            )?,
+            0,
+        );
         let anisotropy = ctx.anisotropy_supported && ctx.anisotropy_enabled;
         let sampler = create_sampler(&ctx, anisotropy)?;
         info!(
@@ -271,7 +300,12 @@ impl Renderer {
             anisotropy
         );
         let image_info = vk::DescriptorImageInfo::default()
-            .image_view(texture.view)
+            .image_view(
+                textures
+                    .get(&default_texture)
+                    .expect("textura procedural")
+                    .view,
+            )
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let material_writes = [
@@ -298,21 +332,31 @@ impl Renderer {
             depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
         }
 
-        // El cubo de la demo también es una malla del almacén (handle fuerte).
-        let mut meshes = Store::new(FRAMES_IN_FLIGHT as u64);
-        let cube_mesh = meshes.insert(
-            Mesh {
-                vertex: vertex_buffer,
-                index: index_buffer,
-                index_count: cube_indices().len() as u32,
-            },
-            0,
-        );
-        let stats = meshes.stats();
+        // El cubo y el material procedural también viven en los almacenes.
+        let cube_mesh = meshes
+            .insert(
+                GpuMesh {
+                    vertex: vertex_buffer,
+                    index: index_buffer,
+                    index_count: cube_indices().len() as u32,
+                },
+                0,
+            )
+            .cast::<Mesh>();
+        let default_material = materials
+            .insert(
+                GpuMaterial {
+                    set: material_set,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    texture: default_texture.clone(),
+                },
+                0,
+            )
+            .cast::<Material>();
         info!(
             "mallas: evento=inicio vivas={} en_cola={} bytes={}",
-            stats.alive,
-            stats.retired,
+            meshes.stats().alive,
+            meshes.stats().retired,
             allocator.allocated_bytes()
         );
 
@@ -332,17 +376,15 @@ impl Renderer {
             descriptor_sets,
             uniform_buffers,
             meshes,
+            materials,
+            textures,
             cube_mesh,
+            default_material,
+            default_texture,
+            white_texture,
             warned_invalid: HashSet::new(),
             frame_counter: 0,
-            materials: vec![MaterialRecord {
-                set: material_set,
-                color: [1.0, 1.0, 1.0, 1.0],
-                texture: Some(texture),
-                generation: 0,
-            }],
             sampler,
-            white_texture: None,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
             grid_vertex_buffer: Some(grid_vertex_buffer),
@@ -375,73 +417,120 @@ impl Renderer {
         self.cube_mesh.clone()
     }
 
-    /// Log de la línea base de asignaciones (tras cargar materiales, antes de
-    /// subir mallas) para comparar con el cierre en el test de 100 recargas.
-    pub fn log_resource_baseline(&self) {
-        self.log_mesh_stats("base", 0);
+    /// Handle fuerte del material procedural por defecto.
+    pub fn default_material(&self) -> Handle<Material> {
+        self.default_material.clone()
     }
 
-    /// Resuelve los handles del frame. Los inválidos se omiten con un solo
-    /// aviso por handle (clave índice+generación), nunca con un panic.
-    fn resolve_meshes(&mut self, draw_items: &[DrawItem]) -> Vec<bool> {
+    /// Log de la línea base de asignaciones (antes de cargar el modelo) para
+    /// comparar con el cierre en el test de 100 recargas.
+    pub fn log_resource_baseline(&self) {
+        self.log_resource_stats("base", 0, 0, 0);
+    }
+
+    /// Resuelve malla y material del frame. Un handle inválido se omite con un
+    /// solo aviso por (tipo, índice, generación); nunca hay panic.
+    fn resolve_items(&mut self, draw_items: &[DrawItem]) -> Vec<(bool, bool)> {
         draw_items
             .iter()
             .map(|item| {
-                if self.meshes.get(&item.mesh).is_some() {
-                    true
-                } else {
-                    let key = item.mesh.key();
-                    if self.warned_invalid.insert(key) {
+                let mesh_ok = self.meshes.get_by_key(&item.mesh).is_some();
+                if !mesh_ok {
+                    let (index, generation) = item.mesh.key();
+                    if self.warned_invalid.insert(("malla", index, generation)) {
                         warn!(
-                            "malla inválida omitida: índice={} generación={} (handle soltado u obsoleto)",
-                            key.0, key.1
+                            "malla inválida omitida: índice={index} generación={generation} (handle soltado u obsoleto)"
                         );
                     }
-                    false
                 }
+                let material_ok = self.materials.get_by_key(&item.material).is_some();
+                if !material_ok {
+                    let (index, generation) = item.material.key();
+                    if self.warned_invalid.insert(("material", index, generation)) {
+                        warn!(
+                            "material inválido omitido: índice={index} generación={generation} (handle soltado u obsoleto)"
+                        );
+                    }
+                }
+                (mesh_ok, material_ok)
             })
             .collect()
     }
 
-    /// Marca retirados y destruye SOLO lo que `collect` devuelve. Nunca antes
-    /// de `FRAMES_IN_FLIGHT + 1` frames (D54); `device_wait_idle` refuerza la
-    /// seguridad antes de liberar buffers que pudo leer la GPU.
-    fn collect_meshes(&mut self, frame_actual: u64) -> Result<()> {
-        let before = self.meshes.stats();
-        let collected = self.meshes.collect(frame_actual);
-        if collected.is_empty() {
-            if self.meshes.stats().retired != before.retired {
-                self.log_mesh_stats("soltar", 0);
+    /// Recogida diferida de los tres almacenes. Nunca antes de FIF+1 frames;
+    /// `device_wait_idle` refuerza la seguridad. Los materiales liberan su
+    /// descriptor set (evita agotar el pool) y sueltan su textura, que se
+    /// retirará en el siguiente `collect` si ya no hay materiales vivos.
+    fn collect_resources(&mut self, frame_actual: u64) -> Result<()> {
+        let before_meshes = self.meshes.stats();
+        let before_materials = self.materials.stats();
+        let before_textures = self.textures.stats();
+        let meshes = self.meshes.collect(frame_actual);
+        let materials = self.materials.collect(frame_actual);
+        let textures = self.textures.collect(frame_actual);
+        let retired = self.meshes.stats().retired != before_meshes.retired
+            || self.materials.stats().retired != before_materials.retired
+            || self.textures.stats().retired != before_textures.retired;
+        let destroyed_meshes = meshes.len() as u64;
+        let destroyed_materials = materials.len() as u64;
+        let destroyed_textures = textures.len() as u64;
+        if destroyed_meshes + destroyed_materials + destroyed_textures == 0 {
+            if retired {
+                self.log_resource_stats("soltar", 0, 0, 0);
             }
             return Ok(());
         }
-        // SAFETY: la GPU ya no lee estos buffers (retiro + FIF + 1 frames) y
-        // esperamos a que termine todo el trabajo pendiente antes de liberar.
+        // SAFETY: retiro + FIF + 1 frames y wait_idle: ningún recurso recogido
+        // está en uso por la GPU.
         unsafe { self.ctx.device.device_wait_idle()? };
-        let destroyed = collected.len() as u64;
-        for mesh in collected {
+        for material in materials {
+            // SAFETY: set vivo, pool vivo, sin submits en vuelo.
+            if let Err(err) = unsafe {
+                self.ctx
+                    .device
+                    .free_descriptor_sets(self.descriptor_pool, &[material.set])
+            } {
+                error!("no se pudo liberar el descriptor set del material: {err}");
+            }
+            // Al caer `material`, suelta el handle fuerte de su textura.
+        }
+        for texture in textures {
+            if let Err(err) = destroy_texture(&self.ctx, &mut self.allocator, texture) {
+                error!("no se pudo liberar una textura recogida: {err}");
+            }
+        }
+        for mesh in meshes {
             let index_result = self.allocator.destroy_buffer(mesh.index);
             let vertex_result = self.allocator.destroy_buffer(mesh.vertex);
             if let Err(err) = index_result.and(vertex_result) {
                 error!("no se pudo liberar una malla recogida: {err}");
             }
         }
-        self.log_mesh_stats("soltar", destroyed);
+        self.log_resource_stats(
+            "soltar",
+            destroyed_meshes,
+            destroyed_materials,
+            destroyed_textures,
+        );
         Ok(())
     }
 
-    /// Contadores del almacén para logs: vivos, en cola (retirados), bytes GPU.
-    fn log_mesh_stats(&self, event: &str, destroyed: u64) {
-        let stats = self.meshes.stats();
-        info!(
-            "mallas: evento={event} vivas={} en_cola={} destruidas={} bytes={} inserted={} collected={}",
-            stats.alive,
-            stats.retired,
-            destroyed,
-            self.allocator.allocated_bytes(),
-            stats.total_inserted,
-            stats.total_collected,
-        );
+    /// Contadores de los tres almacenes y bytes del allocator.
+    fn log_resource_stats(&self, event: &str, dm: u64, dmat: u64, dtex: u64) {
+        for (name, stats, destroyed) in [
+            ("mallas", self.meshes.stats(), dm),
+            ("materiales", self.materials.stats(), dmat),
+            ("texturas", self.textures.stats(), dtex),
+        ] {
+            info!(
+                "{name}: evento={event} vivas={} en_cola={} destruidas={destroyed} bytes={} inserted={} collected={}",
+                stats.alive,
+                stats.retired,
+                self.allocator.allocated_bytes(),
+                stats.total_inserted,
+                stats.total_collected,
+            );
+        }
     }
 
     /// Sube una malla (pos+normal+uv, índices u32) y devuelve su handle fuerte.
@@ -473,51 +562,58 @@ impl Renderer {
                 return Err(err);
             }
         };
-        let handle = self.meshes.insert(
-            Mesh {
-                vertex,
-                index,
-                index_count: indices.len() as u32,
-            },
-            self.frame_counter,
-        );
-        self.log_mesh_stats("carga", 0);
+        let handle = self
+            .meshes
+            .insert(
+                GpuMesh {
+                    vertex,
+                    index,
+                    index_count: indices.len() as u32,
+                },
+                self.frame_counter,
+            )
+            .cast::<Mesh>();
+        self.log_resource_stats("carga", 0, 0, 0);
         Ok(handle)
     }
 
-    /// Sube un material (factor de color + textura base opcional RGBA8) y devuelve su handle.
-    /// Sin textura usa una textura blanca 1x1 compartida.
+    /// Sube una textura RGBA8 (con mipmaps) y devuelve su handle fuerte.
+    pub fn upload_texture(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Handle<Texture>> {
+        let texture = create_texture(
+            &self.ctx,
+            &mut self.allocator,
+            width,
+            height,
+            rgba,
+            vk::Format::R8G8B8A8_SRGB,
+        )?;
+        let handle = self.textures.insert(texture, self.frame_counter);
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
+    }
+
+    /// Sube un material (factor de color + textura base opcional RGBA8) y
+    /// devuelve su handle fuerte. El material guarda un handle fuerte a su
+    /// textura: la imagen/vista no se destruye mientras el material viva.
     pub fn upload_material(
         &mut self,
         color: [f32; 4],
         image: Option<(&[u8], u32, u32)>,
     ) -> Result<MaterialHandle> {
-        let texture = if let Some((rgba, w, h)) = image {
-            Some(create_texture(
-                &self.ctx,
-                &mut self.allocator,
-                w,
-                h,
-                rgba,
-                vk::Format::R8G8B8A8_SRGB,
-            )?)
-        } else {
-            if self.white_texture.is_none() {
-                self.white_texture = Some(create_texture(
-                    &self.ctx,
-                    &mut self.allocator,
-                    1,
-                    1,
-                    &[255, 255, 255, 255],
-                    vk::Format::R8G8B8A8_SRGB,
-                )?);
-            }
-            None
+        let texture = match image {
+            Some((rgba, width, height)) => self.upload_texture(rgba, width, height)?,
+            None => self.white_texture.clone(),
         };
-        let view = texture
-            .as_ref()
-            .map(|t| t.view)
-            .unwrap_or_else(|| self.white_texture.as_ref().expect("white texture").view);
+        let view = self
+            .textures
+            .get(&texture)
+            .expect("textura del material")
+            .view;
         let set_layouts = [self.pipeline.material_layout];
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
@@ -544,16 +640,19 @@ impl Renderer {
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
-        self.materials.push(MaterialRecord {
-            set,
-            color,
-            texture,
-            generation: 0,
-        });
-        Ok(MaterialHandle {
-            index: (self.materials.len() - 1) as u32,
-            generation: 0,
-        })
+        let handle = self
+            .materials
+            .insert(
+                GpuMaterial {
+                    set,
+                    color,
+                    texture,
+                },
+                self.frame_counter,
+            )
+            .cast::<Material>();
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
     }
 
     pub fn extent(&self) -> vk::Extent2D {
@@ -657,9 +756,9 @@ impl Renderer {
         // Destrucción diferida: un frame lógico monotóno por render (D54).
         self.frame_counter += 1;
         let frame_actual = self.frame_counter;
-        self.collect_meshes(frame_actual)?;
+        self.collect_resources(frame_actual)?;
         // Handles inválidos: aviso único y se omiten en el dibujo.
-        let valid_meshes = self.resolve_meshes(draw_items);
+        let valid_items = self.resolve_items(draw_items);
 
         let frame = self.frame_index;
 
@@ -733,7 +832,7 @@ impl Renderer {
                 row_pitch,
                 camera,
                 draw_items,
-                &valid_meshes,
+                &valid_items,
             )?;
         }
 
@@ -800,7 +899,7 @@ impl Renderer {
         row_pitch: u32,
         camera: &Camera,
         draw_items: &[DrawItem],
-        valid_meshes: &[bool],
+        valid_items: &[(bool, bool)],
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -919,17 +1018,19 @@ impl Renderer {
                 slice::from_ref(&self.descriptor_sets[frame]),
                 &[],
             );
-            for (item, valid) in draw_items.iter().zip(valid_meshes.iter()) {
-                if !valid {
+            for (item, (mesh_ok, material_ok)) in draw_items.iter().zip(valid_items.iter()) {
+                if !mesh_ok || !material_ok {
                     continue;
                 }
-                // `resolve_meshes` ya comprobó generación y avisó si era inválido.
-                let mesh = match self.meshes.get(&item.mesh) {
+                // `resolve_items` ya comprobó generación y avisó si era inválido.
+                let mesh = match self.meshes.get_by_key(&item.mesh) {
                     Some(mesh) => mesh,
                     None => continue,
                 };
-                let material = &self.materials[item.material.index as usize];
-                debug_assert_eq!(item.material.generation, material.generation);
+                let material = match self.materials.get_by_key(&item.material) {
+                    Some(material) => material,
+                    None => continue,
+                };
                 let push = PushConstants {
                     model: item.model,
                     color: material.color,
@@ -1208,21 +1309,32 @@ impl Drop for Renderer {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
-            // Todo lo que quede en el almacén se recoge tras el wait_idle.
-            let leftover = self.meshes.collect_all();
+            // Todo lo que quede en los almacenes se recoge tras el wait_idle.
+            let leftover_meshes = self.meshes.collect_all();
+            let leftover_materials = self.materials.collect_all();
+            let leftover_textures = self.textures.collect_all();
             // Medimos ANTES de liberar el resto de recursos (comparable a "base").
-            self.log_mesh_stats("cierre", leftover.len() as u64);
+            self.log_resource_stats(
+                "cierre",
+                leftover_meshes.len() as u64,
+                leftover_materials.len() as u64,
+                leftover_textures.len() as u64,
+            );
             // Orden: sampler → texturas → depth → buffers → descriptor pool → pipeline → allocator → device.
             device.destroy_sampler(self.sampler, None);
-            for material in self.materials.drain(..) {
-                if let Some(texture) = material.texture {
-                    destroy_texture(&self.ctx, &mut self.allocator, texture)
-                        .expect("no se pudo liberar la textura de material");
-                }
+            let material_sets: Vec<vk::DescriptorSet> = leftover_materials
+                .iter()
+                .map(|material| material.set)
+                .collect();
+            if !material_sets.is_empty() {
+                // SAFETY: sets vivos, pool vivo, sin submits en vuelo.
+                device
+                    .free_descriptor_sets(self.descriptor_pool, &material_sets)
+                    .expect("no se pudieron liberar los descriptor sets de materiales");
             }
-            if let Some(texture) = self.white_texture.take() {
+            for texture in leftover_textures {
                 destroy_texture(&self.ctx, &mut self.allocator, texture)
-                    .expect("no se pudo liberar la textura blanca");
+                    .expect("no se pudo liberar una textura");
             }
             for depth in self.depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
@@ -1246,7 +1358,7 @@ impl Drop for Renderer {
                     .expect("no se pudo liberar el line vertex buffer");
             }
             self.line_pipeline.destroy(device);
-            for mesh in leftover {
+            for mesh in leftover_meshes {
                 self.allocator
                     .destroy_buffer(mesh.index)
                     .expect("no se pudo liberar el index buffer");
@@ -1254,6 +1366,8 @@ impl Drop for Renderer {
                     .destroy_buffer(mesh.vertex)
                     .expect("no se pudo liberar el vertex buffer");
             }
+            // Log FINAL: después de destruir TODAS las asignaciones del allocator.
+            self.log_resource_stats("cierre_final", 0, 0, 0);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.pipeline.destroy(device);
             for semaphore in &self.acquire_semaphores {

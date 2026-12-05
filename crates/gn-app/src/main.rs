@@ -301,8 +301,9 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
-    /// Parsea el modelo y sube sus materiales una sola vez. En modo
-    /// `--debug-reload` las mallas se suben/sueltan desde el bucle de frames.
+    /// Parsea el modelo (CPU) y prepara la línea base. En modo
+    /// `--debug-reload` el modelo COMPLETO (malla+material+textura) se
+    /// sube/suelta desde el bucle de frames.
     fn load_model(&mut self, path: &Path) {
         let t0 = std::time::Instant::now();
         let model = match gn_assets::load_gltf(path) {
@@ -313,8 +314,45 @@ impl DemoApp {
             }
         };
         let t_parse = t0.elapsed();
-        let mut materials = Vec::with_capacity(model.materials.len());
+        let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
+        let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
+        info!(
+            "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms imágenes={:.1}ms",
+            path.display(),
+            model.primitives.len(),
+            verts,
+            tris,
+            model.materials.len(),
+            model.images.len(),
+            (t_parse.as_secs_f32() - model.image_decode_ms / 1000.0) * 1000.0,
+            model.image_decode_ms,
+        );
+        self.model_data = Some(model);
+        // Línea base: antes de subir materiales/texturas/mallas del modelo.
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.log_resource_baseline();
+        }
+        self.frame_model_view();
+
+        if self.debug_reload > 0 {
+            self.reload_left = self.debug_reload;
+            self.reload_phase = ReloadPhase::Hidden;
+            self.reload_wait = 0;
+        } else {
+            self.load_model_resources();
+        }
+    }
+
+    /// Sube materiales (con su textura) y mallas del modelo cacheado y
+    /// construye la escena. Los handles fuertes viven en la escena/materiales.
+    fn load_model_resources(&mut self) {
+        let t0 = std::time::Instant::now();
+        let mut materials = Vec::new();
+        let mut prim_handles = Vec::new();
         {
+            let Some(model) = self.model_data.as_ref() else {
+                return;
+            };
             let renderer = self.renderer.as_mut().expect("renderer");
             for material in &model.materials {
                 let image = material.base_color_texture.map(|i| {
@@ -329,47 +367,6 @@ impl DemoApp {
                     }
                 }
             }
-        }
-        let t_gpu = t0.elapsed() - t_parse;
-        let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
-        let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
-        info!(
-            "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms imágenes={:.1}ms subida_GPU={:.1}ms",
-            path.display(),
-            model.primitives.len(),
-            verts,
-            tris,
-            model.materials.len(),
-            model.images.len(),
-            (t_parse.as_secs_f32() - model.image_decode_ms / 1000.0) * 1000.0,
-            model.image_decode_ms,
-            t_gpu.as_secs_f32() * 1000.0,
-        );
-        self.material_handles = materials;
-        self.model_data = Some(model);
-        if let Some(renderer) = self.renderer.as_ref() {
-            renderer.log_resource_baseline();
-        }
-        self.frame_model_view();
-
-        if self.debug_reload > 0 {
-            self.reload_left = self.debug_reload;
-            self.reload_phase = ReloadPhase::Hidden;
-            self.reload_wait = 0;
-        } else {
-            self.upload_model_meshes();
-        }
-    }
-
-    /// Sube las mallas del modelo cacheado y construye la escena con handles
-    /// fuertes. Los materiales se reutilizan (no se migran en 3c.4).
-    fn upload_model_meshes(&mut self) {
-        let Some(model) = self.model_data.as_ref() else {
-            return;
-        };
-        let mut prim_handles = Vec::with_capacity(model.primitives.len());
-        {
-            let renderer = self.renderer.as_mut().expect("renderer");
             for prim in &model.primitives {
                 let mesh = match renderer.upload_mesh(
                     &prim.positions,
@@ -383,21 +380,29 @@ impl DemoApp {
                         std::process::exit(1);
                     }
                 };
-                let material = self.material_handles[prim.material];
-                prim_handles.push((mesh, material));
+                prim_handles.push((mesh, materials[prim.material].clone()));
             }
+            let mut world = gn_scene::World::new();
+            spawn_model(&mut world, model, &prim_handles);
+            self.material_handles = materials;
+            self.scene = Some(world);
+            self.scene_mode = true;
         }
-        let mut world = gn_scene::World::new();
-        spawn_model(&mut world, model, &prim_handles);
-        self.scene = Some(world);
-        self.scene_mode = true;
+        info!(
+            "modelo subido: mallas={} materiales={} | subida_GPU={:.1}ms",
+            prim_handles.len(),
+            self.material_handles.len(),
+            t0.elapsed().as_secs_f32() * 1000.0,
+        );
     }
 
-    /// Suelta los handles de malla y la escena (los materiales permanecen).
-    fn drop_model_meshes(&mut self) {
+    /// Suelta escena, mallas, materiales y texturas (el `ModelData` CPU sigue
+    /// cacheado para la siguiente recarga).
+    fn drop_model_resources(&mut self) {
         let dropped = self.scene.as_ref().map(|scene| scene.len()).unwrap_or(0);
         self.scene = None;
         self.scene_parent = None;
+        self.material_handles.clear();
         info!("modelo soltado: {dropped} entidad(es) de escena");
     }
 
@@ -405,11 +410,11 @@ impl DemoApp {
     /// frames, para que la destrucción diferida tenga frames en vuelo.
     fn reload_step(&mut self) {
         if self.reload_phase == ReloadPhase::Hidden {
-            self.upload_model_meshes();
+            self.load_model_resources();
             self.reload_phase = ReloadPhase::Loaded;
             info!("RELOAD carga: quedan {} ciclo(s)", self.reload_left);
         } else {
-            self.drop_model_meshes();
+            self.drop_model_resources();
             self.reload_phase = ReloadPhase::Hidden;
             self.reload_left = self.reload_left.saturating_sub(1);
             info!("RELOAD suelta: quedan {} ciclo(s)", self.reload_left);
@@ -458,6 +463,14 @@ impl DemoApp {
         );
     }
 
+    /// Material por defecto del renderer (o uno obsoleto si no hay renderer).
+    fn default_material(&self) -> MaterialHandle {
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.default_material())
+            .unwrap_or_else(|| Handle::stale(0, 0))
+    }
+
     /// Lista de ítems de dibujo. En modo escena, las instancias (global, malla,
     /// material) de `gn-scene`; si no, la demo de siempre (uno/dos cubos).
     fn draw_items(&self) -> Vec<DrawItem> {
@@ -469,11 +482,8 @@ impl DemoApp {
                 .instances()
                 .into_iter()
                 .map(|(model, mesh, material)| DrawItem {
-                    mesh: mesh.cast::<Mesh>(),
-                    material: MaterialHandle {
-                        index: material.index(),
-                        generation: material.generation(),
-                    },
+                    mesh,
+                    material,
                     model,
                 })
                 .collect();
@@ -481,10 +491,7 @@ impl DemoApp {
                 let stale: Handle<Mesh> = Handle::stale(0, u32::MAX);
                 items.push(DrawItem {
                     mesh: stale,
-                    material: MaterialHandle {
-                        index: 0,
-                        generation: 0,
-                    },
+                    material: self.default_material(),
                     model: Mat4::IDENTITY,
                 });
             }
@@ -507,10 +514,7 @@ impl DemoApp {
             .into_iter()
             .map(|model| DrawItem {
                 mesh: renderer.cube_mesh(),
-                material: MaterialHandle {
-                    index: 0,
-                    generation: 0,
-                },
+                material: renderer.default_material(),
                 model,
             })
             .collect();
@@ -518,10 +522,7 @@ impl DemoApp {
             let stale: Handle<Mesh> = Handle::stale(0, u32::MAX);
             items.push(DrawItem {
                 mesh: stale,
-                material: MaterialHandle {
-                    index: 0,
-                    generation: 0,
-                },
+                material: renderer.default_material(),
                 model: Mat4::IDENTITY,
             });
         }
@@ -742,8 +743,8 @@ pub fn spawn_model(
                 .insert(
                     child,
                     MeshRenderer {
-                        mesh: mesh.cast::<MeshTag>(),
-                        material: Handle::<MaterialTag>::stale(material.index, material.generation),
+                        mesh: mesh.clone(),
+                        material: material.clone(),
                     },
                 )
                 .ok();

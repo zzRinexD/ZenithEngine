@@ -78,6 +78,105 @@ fn triangle_model(label: &str) -> PathBuf {
     dir.join("model.gltf")
 }
 
+/// PNG RGBA8 sólido del tamaño pedido (bytes crudos).
+fn solid_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = (0..width * height).flat_map(|_| color).collect();
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().expect("cabecera PNG");
+    writer.write_image_data(&pixels).expect("datos PNG");
+    drop(writer);
+    out
+}
+
+/// GLB en memoria con un quad texturizado con un PNG sólido embebido.
+fn solid_textured_quad_glb(label: &str, width: u32, height: u32, color: [u8; 4]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gn_tex_{label}_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let png_data = solid_png(width, height, color);
+
+    let mut bin = Vec::new();
+    let positions = [
+        [-1.0f32, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let normals = [[0.0f32, 0.0, 1.0]; 4];
+    let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let indices = [0u32, 1, 2, 0, 2, 3];
+    let pos_off = bin.len();
+    for point in positions {
+        for value in point {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let norm_off = bin.len();
+    for normal in normals {
+        for value in normal {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let uv_off = bin.len();
+    for uv in uvs {
+        for value in uv {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let idx_off = bin.len();
+    for index in indices {
+        bin.extend_from_slice(&index.to_le_bytes());
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_data);
+    let bin_len = bin.len();
+
+    let json = format!(
+        concat!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
+            r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"#,
+            r#""materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"baseColorTexture":{{"index":0}}}}}}],"#,
+            r#""textures":[{{"source":0}}],"images":[{{"bufferView":4,"mimeType":"image/png"}}],"#,
+            r#""accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]}},"#,
+            r#"{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},"#,
+            r#"{{"bufferView":3,"componentType":5125,"count":6,"type":"SCALAR"}}],"#,
+            r#""bufferViews":[{{"buffer":0,"byteOffset":{pos_off},"byteLength":48,"target":34962}},"#,
+            r#"{{"buffer":0,"byteOffset":{norm_off},"byteLength":48,"target":34962}},{{"buffer":0,"byteOffset":{uv_off},"byteLength":32,"target":34962}},"#,
+            r#"{{"buffer":0,"byteOffset":{idx_off},"byteLength":24,"target":34963}},{{"buffer":0,"byteOffset":{img_off},"byteLength":{png_len}}}],"#,
+            r#""buffers":[{{"byteLength":{bin_len}}}]}}"#
+        ),
+        pos_off = pos_off,
+        norm_off = norm_off,
+        uv_off = uv_off,
+        idx_off = idx_off,
+        img_off = img_off,
+        png_len = png_data.len(),
+        bin_len = bin_len,
+    );
+    let mut json = json.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // glTF
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // JSON
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // BIN
+    glb.extend_from_slice(&bin);
+    write_synced(&dir.join("model.glb"), &glb);
+    dir.join("model.glb")
+}
+
 /// Extrae `bytes=` de la línea de log del evento indicado.
 fn logged_bytes(log: &str, event: &str) -> u64 {
     log.lines()
@@ -1162,4 +1261,88 @@ fn stale_mesh_handle_is_skipped_with_a_single_warning() {
         .filter(|line| line.contains("malla inválida omitida"))
         .count();
     assert_eq!(warnings, 1, "debe haber un solo aviso por handle:\n{log}");
+}
+
+#[test]
+fn hundred_full_model_reloads_with_texture_return_bytes_to_baseline() {
+    let model = solid_textured_quad_glb("reload", 32, 32, [200, 50, 30, 255]);
+    let shot = temp_png("reload_full");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload",
+        "100",
+        "--frames",
+        "900",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    let base = logged_bytes(&log, "base");
+    let close = logged_bytes(&log, "cierre");
+    let final_bytes = logged_bytes(&log, "cierre_final");
+    assert_eq!(base, close, "los bytes no volvieron a la línea base");
+    assert_eq!(final_bytes, 0, "tras destruir todo debería haber 0 bytes");
+    assert!(log.contains("materiales: evento=cierre"), "{log}");
+    assert!(log.contains("texturas: evento=cierre"), "{log}");
+    assert!(
+        log.contains("inserted=101"),
+        "faltaron ciclos de material: {log}"
+    );
+    assert!(
+        log.contains("inserted=102"),
+        "faltaron ciclos de textura: {log}"
+    );
+}
+
+#[test]
+fn material_dropped_with_frames_in_flight_has_no_validation_errors() {
+    let model = solid_textured_quad_glb("matflight", 16, 16, [20, 120, 220, 255]);
+    let shot = temp_png("mat_flight");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload",
+        "3",
+        "--frames",
+        "30",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    assert!(log.contains("materiales: evento=soltar"), "{log}");
+    assert!(log.contains("texturas: evento=soltar"), "{log}");
+    assert!(
+        log.contains("destruidas=1"),
+        "no se recogió el material: {log}"
+    );
+}
+
+#[test]
+fn solid_textures_5x3_and_100x60_render_expected_center() {
+    for (label, width, height, color) in [
+        ("tiny", 5u32, 3u32, [200u8, 50, 30, 255]),
+        ("large", 100, 60, [30, 180, 90, 255]),
+    ] {
+        let model = solid_textured_quad_glb(label, width, height, color);
+        let shot = temp_png(label);
+        run_capture(
+            &shot,
+            1,
+            Some((900, 600)),
+            &[
+                "--model",
+                &model.to_string_lossy(),
+                "--cam-pos",
+                "0,0,3",
+                "--cam-yaw",
+                "0",
+                "--cam-pitch",
+                "0",
+                "--no-helpers",
+            ],
+        );
+        let decoded = decode(&shot);
+        let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
+        let expected = [color[0], color[1], color[2]];
+        assert_near(center, expected, 2, &format!("textura {width}x{height}"));
+    }
 }
