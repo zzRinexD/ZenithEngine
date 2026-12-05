@@ -72,7 +72,7 @@ Opciones:
   --no-grid                    Desactiva solo la rejilla (gizmo visible).
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
-  --debug-reload <N>           Carga y suelta el modelo N veces (frames entre).
+  --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
   --orbit                      Órbita automática de la cámara.
   --cam-pos <x,y,z>            Posición inicial de la cámara.

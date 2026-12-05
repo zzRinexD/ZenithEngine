@@ -47,7 +47,7 @@ indicando qué la reemplaza; no se borra el histórico.
 | D39 | **Subida única con fence (2c)** | La textura se sube con un command buffer de un solo uso y fence. Aceptable en carga (una vez); no se haría por frame (coste de submit+wait). | Subir por frame (incorrecto y lento). |
 
 | D40 | **Cámara libre por encima de la rejilla y Espacio sube (2e)** | Causa raíz de B1/B3: la proyección **Y-down** de glam (D28) invertía la imagen, de modo que la cámara parecía estar bajo el suelo y el movimiento vertical se sentía invertido. Solución: para los helpers se usa la proyección **Y-up** `camera::rh::proj::directx::perspective_infinite_reverse` (front_face CCW); `--no-helpers` conserva la Y-down + CLOCKWISE para no romper los goldens 2c. Cámara inicial **(0,2,6)**, yaw 0 (mira -Z), pitch -0.3 rad. **Espacio = +Y (sube)**, **Ctrl/C = -Y (baja)**. El ratón sigue correcto: derecha gira a la derecha, arriba mira arriba. | Invertir un signo a ciegas (rompería el ratón o los ejes). Mantener Y-down y corregir con viewport negativo. |
-| D41 | **Captura de ratón solo con botón derecho + foco (2e)** | El botón izquierdo no hace nada en la cámara. Máquina de estado **pura** `gn_platform::CaptureState` (testeable): `capturado = botón_derecho_pulsado && foco`. En Windows se usa `CursorGrabMode::Confined` (con `Locked` como primer intento y fallback), cursor oculto y **delta raw** (`DeviceEvent::MouseMotion`); el delta solo se acumula cuando está capturado. Al soltar se restaura la posición previa del cursor (`set_cursor_position`; si falla se registra, no es error grave). Perder foco/minimizar libera y vacía teclas. Esc libera la captura si existe; si no, cierra. | Capturar con cualquier botón; usar `Locked` sin fallback; ignorar la pérdida de foco. |
+| D41 | **Captura de ratón solo con botón derecho + foco (2e)** | El botón izquierdo no hace nada en la cámara. Máquina de estado **pura** `gn_platform::CaptureState` (testeable): `capturado = botón_derecho_pulsado && foco`. En Windows se usa `CursorGrabMode::Confined` (con `Locked` como primer intento y fallback), cursor oculto y **delta raw** (`DeviceEvent::MouseMotion`); el delta solo se acumula cuando está capturado. Al soltar se restaura la posición previa del cursor (`set_cursor_position`; si falla se registra, no es error grave). Perder foco/minimizar libera y vacía teclas. Esc libera la captura si existe; si no, cierra. | Capturar con cualquier botón; usar `Locked` sin fallback; ignorar la pérdida del foco. |
 | D42 | **Rejilla por shader, "infinita" por desvanecimiento (2e)** | Reemplaza la rejilla LINE_LIST. Quad en Y=0 centrado en la XZ de la cámara con **snap a 10** (evita que las líneas "naden"), tamaño ±1000. El fragment calcula líneas menores (1 u) y mayores (10 u, más claras) con `fwidth` (AA ~1 px), ejes **X rojo / Z azul**, y **fade por distancia** hasta transparencia total (el borde del quad nunca se ve). Pipeline: alpha blending, depth test activo (reverse-Z) **sin escritura** de depth, culling desactivado. Se dibuja tras la opacidad y antes del gizmo. "Infinita" es una **ilusión por desvanecimiento** (documentado); `--no-helpers` la desactiva. El gizmo de ejes sigue siendo LINE_LIST. | Rejilla LINE_LIST finita (±20); quad sin snap (líneas que nadan); escribir depth (z-fighting con los cubos). |
 | D43 | **front_face según la dirección de la proyección (2e)** | `front_face = CLOCKWISE` si la proyección es Y-down **XOR** `flip_winding`, y `COUNTER_CLOCKWISE` en caso contrario (Y-up). Así conviven la regresión Y-down (`--no-helpers`, goldens 2c) y el render Y-up de los helpers sin recrear dos pipelines. `flip_winding` sigue invirtiendo el winding para el test de culling. | Un `front_face` fijo (rompe los goldens o el render de helpers). |
 
@@ -68,17 +68,17 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D53 | **Carga manual de glTF + opt-level en dev (3c.1)** | `gn-assets` ya **no** usa `gltf::import`: parsea el contenedor GLB/JSON, resuelve buffers propios (blob GLB, data-URI, archivo externo relativo sin salir del directorio del modelo) y decodifica imágenes **bajo demanda** (solo base color, con chequeo de cabecera `ImageReader::into_dimensions` y límite 8192). Medido (Avocado, 1280×720): antes (gltf::import) parseo≈606 ms/imágenes≈524; manual dev parseo 27/imágenes 1427; manual + `[profile.dev.package."*"] opt-level=3` parseo 18/imágenes 80.6/GPU 13.3. Se deja `opt-level=3` en el perfil dev por la gran mejora del decode. | `gltf::import` (decodifica todas las imágenes y acopla parseo+decode); dev sin optimizar (decode 18× más lento). |
 
-| D54 | **Almacén de handles puro (3c.2, cableado al renderer en 3c.4)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye), `collect_all()` para el cierre. `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
-| D55 | **Solo mallas sobre `Store<Mesh>` (3c.4)** | `upload_mesh` devuelve `Handle<Mesh>` fuerte y `DrawItem.mesh` es ese handle (clonable, no `Copy`). Un handle inválido se omite con **un** aviso por clave `(índice, generación)` (HashSet en el renderer), nunca con `panic`. `Renderer::collect_meshes` llama a `collect(frame_actual)` una vez por render con un contador monotóno; destruye con `gn-rhi` **solo** lo devuelto, tras `device_wait_idle`, y nunca antes de `FIF+1` frames. Al cerrar, `collect_all()` tras `device_wait_idle`. Los materiales/texturas siguen con su handle actual en este hito. Logs de vivos/en cola/bytes en base, carga, suelta y cierre; 100 recargas vuelven a los bytes base exactos. | Migrar también materiales y texturas (fuera de alcance); caché por contenido (3c.6); destruir en cuanto el contador llega a 0 (carrera con frames en vuelo). |
+| D54 | **Almacén de handles puro (3c.2, cableado al renderer en 3c.4/3c.5)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `get_by_key<U>` (consulta con handle de otro marcador), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye), `collect_all()` para el cierre. `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
+| D55 | **Handles generacionales en escena + texturas/materiales en `Store` (3c.5)** | `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>` (marcadores de `gn-core`; `gn-scene` no depende de `gn-rhi`/Vulkan) y `World::instances()` devuelve clones fuertes. `gn-rhi` almacena `GpuMesh`/`GpuMaterial`/`Texture` en `Store<…>` y resuelve por clave (`get_by_key`); `upload_texture`/`upload_material` dan handles fuertes y el material sostiene su textura. Recogida diferida FIF+1 para los tres almacenes; los materiales liberan su descriptor set (`FREE_DESCRIPTOR_SET`) y el pool no se agota. Logs base|carga|soltar|cierre + `cierre_final` (0 bytes); 100 recargas completas vuelven a bytes base. | Caché por contenido (3c.6); `unload_model`; destruir al llegar el contador a 0 (carrera con la GPU). |
 
-### D54 (ampliación 3c.4): detección del contador a cero
+### D54 (ampliación 3c.4/3c.5): detección del contador a cero
 
 - **Qué se comprueba:** `Store::collect(current_frame)` recorre los slots; si el
   slot tiene valor, no está retirado y `slot.strong.load(Ordering::Relaxed) == 0`,
   marca `retired_frame = Some(current_frame)`. El contador es el `Arc<AtomicU64>`
   compartido por el `Handle` y el slot; `clone` usa `fetch_add` y `drop` usa
   `fetch_sub` (ambos `Relaxed`, D54).
-- **Quién lo comprueba y cuándo:** `gn_rhi::Renderer::collect_meshes`, una vez al
+- **Quién lo comprueba y cuándo:** `gn_rhi::Renderer::collect_resources`, una vez al
   inicio de cada `render()`, con `frame_actual = frame_counter` (monotóno, **no**
   el `frame_index` del swapchain, que solo tiene 2 valores). Solo se destruye lo
   que `collect` devuelve, y `can_destroy` exige
@@ -95,6 +95,23 @@ indicando qué la reemplaza; no se borra el histórico.
   a `collect_all()`, que recoge TODO (incluso con contador > 0) para no filtrar
   asignaciones al destruir el dispositivo. `--debug-reload N` ejerce este camino
   con N cargas y N sueltas.
+
+### D55 (3c.5): handles generacionales sin depender de Vulkan
+
+- `gn-core::store` define los marcadores `MeshTag` y `MaterialTag` (y reserva
+  `TextureTag`); `Handle<T>` es `Send + Sync` y comparte un `Arc<AtomicU64>`.
+- `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>`;
+  `World::instances()` devuelve clones fuertes. Así `gn-scene` no depende de
+  `gn-rhi` ni de Vulkan (restricción del hito).
+- `gn-rhi` hace `pub type Mesh = MeshTag`, `pub type Material = MaterialTag` y
+  almacena `GpuMesh`/`GpuMaterial` en `Store<GpuMesh>`/`Store<GpuMaterial>`;
+  resuelve con `Store::get_by_key`, sin castear handles ni alterar contadores.
+- Un slot reutilizado sube la generación: un `MeshRenderer` con handle viejo
+  devuelve `None` y no puede aliasar la malla/material nuevos (test puro
+  `mesh_renderer_stale_handle_does_not_alias_reused_slot`).
+- `Texture` no necesita marcador: `Store<Texture>` guarda la textura y
+  `GpuMaterial` sostiene un `Handle<Texture>` fuerte; texturas y materiales se
+  recogen con FIF+1 y los sets se liberan con `FREE_DESCRIPTOR_SET`.
 
 ## Estado de las validation layers
 

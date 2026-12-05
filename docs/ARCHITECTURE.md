@@ -1,6 +1,6 @@
 # Arquitectura
 
-Mapa del motor a día de hoy (hito 3c.4). Cada crate tiene una responsabilidad
+Mapa del motor a día de hoy (hito 3c.5). Cada crate tiene una responsabilidad
 única y `unsafe` se confina a `gn-rhi`.
 
 ## Diagrama de dependencias
@@ -8,8 +8,8 @@ Mapa del motor a día de hoy (hito 3c.4). Cada crate tiene una responsabilidad
 ```
 gn-app  ──► gn-platform ──► (winit)
    │  ──► gn-rhi ──► gn-log, gn-math(glam), ash, naga, gpu-allocator
-   │  ──► gn-core (tiempo, cámara)
-   │  ──► gn-scene ──► gn-math, hecs
+   │  ──► gn-core (tiempo, cámara, handles)
+   │  ──► gn-scene ──► gn-core, gn-math, hecs
    │  ──► gn-assets ──► gn-math, gltf, image, base64
    └──► gn-log, gn-math
 ```
@@ -27,7 +27,8 @@ Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 Tiempo (`Time`), **cámara libre pura** (`camera::Camera`), **contador de FPS puro**
 (`fps::FpsCounter`, reloj inyectado, fuente única consola/título, D52) y **almacén de
 handles puro** (`store::{Handle,Store,Cache}`, generación + refcount + destrucción
-diferida, D54; en 3c.4 lo usa el renderer para las mallas). Sin ECS.
+diferida, D54). En 3c.5 también define los **marcadores** `MeshTag`/`MaterialTag`
+(handles tipados sin Vulkan) que usa `gn-scene` (D55). Sin ECS.
 
 ### `gn-assets`
 Carga manual de glTF en CPU (sin Vulkan, D53): `load_gltf` parsea GLB/JSON, resuelve
@@ -49,33 +50,34 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | Módulo | Responsabilidad |
 |---|---|
 | `context` | Loader, instancia, validation layers + messenger, superficie, selección de GPU, dispositivo lógico y cola. `Drop`: superficie → device → messenger → instancia. |
-| `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`. Se libera antes que el device. |
+| `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`, `allocated_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
 | `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). |
 | `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, textura, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.4 las mallas viven en `Store<Mesh>` (D54/D55): `upload_mesh` da `Handle<Mesh>`, `DrawItem` los consume, `collect_meshes` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
+| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.5 **mallas, materiales y texturas** viven en `Store<GpuMesh>`/`Store<GpuMaterial>`/`Store<Texture>` (D54/D55): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
-`sampler → textura → depth → buffers (index/vertex/UBO) → mallas recogidas en
-cierre → descriptor pool → pipeline → layout → descriptor set layouts →
-allocator → device → messenger → surface → instance`. Las mallas ya recogidas
-durante el frame se destruyen en cuanto `collect` las devuelve (tras
-`device_wait_idle` y ≥ FIF+1 frames); las que quedan se recogen con
-`collect_all()` en `Drop`.
+`sampler → texturas → depth → buffers (index/vertex/UBO) → mallas recogidas en
+cierre → descriptor sets de materiales → descriptor pool → pipeline → layout →
+descriptor set layouts → allocator → device → messenger → surface → instance`.
+Los recursos recogidos durante el frame se destruyen en cuanto `collect` los
+devuelve (tras `device_wait_idle` y ≥ FIF+1 frames); los que quedan se recogen con
+`collect_all()` en `Drop`. Tras destruir todo se emite `cierre_final` (0 bytes).
 
 ### `gn-scene`
 ECS y escena (3a). `World` envuelve `hecs` y **no expone ningún tipo de `hecs`**
 (D44): `Entity` es un newtype propio sobre `u32` con mapeo interno
 `HashMap<u32, hecs::Entity>`. Componentes: `Transform` (local: traslación,
 rotación, escala), `GlobalTransform` (Mat4), `Parent`/`Children`, `MeshRenderer`
-(índices de malla/material) y `Name`. Jerarquía con `set_parent`/`remove_parent`
-(rechaza ciclos y auto-parentesco), `despawn` recursivo y `propagate()`
-(`GlobalTransform = padre * local`, iterativo hasta estabilizar). `models()`
-devuelve las matrices globales de las entidades con `MeshRenderer`.
+(handles generacionales `Handle<MeshTag>`/`Handle<MaterialTag>`, D55) y `Name`.
+Jerarquía con `set_parent`/`remove_parent` (rechaza ciclos y auto-parentesco),
+`despawn` recursivo y `propagate()` (`GlobalTransform = padre * local`, iterativo
+hasta estabilizar). `models()` devuelve las matrices globales de las entidades con
+`MeshRenderer`; `instances()` devuelve `(Mat4, Handle<MeshTag>, Handle<MaterialTag>)`.
 
 ### `gn-assets`
 Carga de glTF en CPU (sin Vulkan). `load_gltf(path) -> Result<ModelData, AssetError>`;
@@ -87,6 +89,7 @@ y AABB. Solo triángulos; `extensionsRequired` no soportado → error. Sin `unwr
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
 `main` (bucle `App`, captura y verificación). Construye la lista de modelos por
 frame (desde `gn-scene` en modo `--scene hierarchy`, o la demo de un/dos cubos).
+`--debug-reload N` recarga el modelo COMPLETO (malla+material+textura) N veces.
 Tests en `tests/capture.rs`.
 
 ## Flujo de un frame
@@ -108,36 +111,40 @@ Tests en `tests/capture.rs`.
   Y=0 con snap a 10 y fade por distancia; `--no-helpers` desactiva rejilla y
   gizmo (regresión de goldens 2c con proyección Y-down, D43).
 - La escena (`gn-scene`) vive fuera del renderer: `gn-app` construye la lista de
-  matrices de modelo por frame y la pasa a `Renderer::render(..., models)`. El
+  matrices de modelo por frame y la pasa a `Renderer::render(..., draw_items)`. El
   renderer ya no tiene lista fija de objetos; dibuja una instancia por modelo con
   push constants. La cámara libre también queda fuera del ECS (D46).
 - **Convención única (D47):** proyección Y-up + viewport positivo + front_face
   CCW. `--no-helpers` solo apaga rejilla/gizmo; `--no-grid` apaga solo la rejilla.
 - **Present mode (D49):** `--no-vsync` usa MAILBOX/IMMEDIATE (con fallback FIFO y
   aviso). El render registra frame time medio y p99 en ventanas de 10 s.
-- **Malla/material (3b, mallas migradas en 3c.4):** `Renderer::upload_material`
-  sigue devolviendo su handle actual; `upload_mesh` devuelve un `Handle<Mesh>`
-  fuerte de `gn_core::store::Store`. `render` recibe `DrawItem { mesh, material,
-  model }` (handle de malla clonable) y dibuja una instancia por ítem (push
-  constants 80 B: modelo + color). Un handle inválido se omite con un aviso por
-  handle. La destrucción es diferida real: `collect_meshes(frame_actual)` por
-  frame y `collect_all()` al cerrar; los materiales/texturas no se tocan en 3c.4.
-- **Modelo (3b):** `--model <ruta>` carga vía `gn-assets`, sube mallas/materiales a
-  GPU, crea la escena (`spawn_model`) y encuadra la cámara por AABB (near ∝ radio).
-  En 3c.4 los materiales se suben una sola vez y las mallas se recargan con
-  `--debug-reload N` (carga → frames → suelta → frames).
+- **Malla/material/textura (3c.5):** `upload_mesh`/`upload_material`/
+  `upload_texture` devuelven handles fuertes de `Store`. `DrawItem { mesh,
+  material, model }` usa handles de malla y material; el material sostiene un
+  handle fuerte a su textura. Un handle inválido se omite con un aviso por clave.
+  La destrucción es diferida real para los tres almacenes: `collect_resources`
+  por frame y `collect_all()` al cerrar; los materiales liberan su descriptor set.
+- **Modelo (3b/3c.5):** `--model <ruta>` carga vía `gn-assets`, sube
+  mallas/materiales/texturas a GPU, crea la escena (`spawn_model`) y encuadra la
+  cámara por AABB (near ∝ radio). `--debug-reload N` repite el ciclo completo.
 
-## Mallas y destrucción diferida (3c.4)
+## Mallas, materiales y texturas: destrucción diferida (3c.5)
 
-- `Mesh { vertex, index, index_count }` vive en `Store<Mesh>` (FIF=2); el cubo de
-  la demo es el slot 0 con un handle fuerte que nunca se suelta.
-- `gn-app` guarda los handles por **slot del store** (`HashMap<u32, Handle<Mesh>>`):
-  `gn-scene::MeshRenderer.mesh` es ese índice, no un índice local del modelo.
+- `GpuMesh { vertex, index, index_count }`, `GpuMaterial { set, color, texture }`
+  y `Texture` viven en `Store<GpuMesh>`/`Store<GpuMaterial>`/`Store<Texture>`
+  (FIF=2). El cubo, el material y la textura procedural son slots 0 con handles
+  fuertes que nunca se sueltan.
+- `gn-scene::MeshRenderer` guarda handles de **marcador** (`MeshTag`/`MaterialTag`)
+  definidos en `gn-core`; `gn-rhi` los alias a `Mesh`/`Material` y resuelve con
+  `Store::get_by_key`, sin castear ni tocar contadores.
 - Cada `render()` incrementa `frame_counter`, marca retirados (`strong == 0`) y
   recoge con `collect(frame_actual)`. `can_destroy` exige retiro + FIF + 1 frames
   estrictos. Antes de liberar se hace `device_wait_idle()`; solo se destruye lo
   devuelto por `collect`. En `Drop`, `device_wait_idle()` + `collect_all()`.
-- Logs `mallas: evento=base|carga|soltar|cierre vivas=… en_cola=…
-  destruidas=… bytes=… inserted=… collected=…` (bytes = suma de asignaciones
-  vivas de `gpu-allocator`). `--debug-stale-mesh` inyecta un handle obsoleto y
-  comprueba el aviso único.
+- Los materiales recogidos liberan su descriptor set (`FREE_DESCRIPTOR_SET`) y
+  sueltan su textura; la textura se retira en el siguiente `collect` si ya no hay
+  materiales vivos. El pool no se agota tras 100 cargas/descargas.
+- Logs `mallas|materiales|texturas: evento=base|carga|soltar|cierre|cierre_final
+  vivas=… en_cola=… destruidas=… bytes=… inserted=… collected=…` (bytes = suma
+  de asignaciones vivas de `gpu-allocator`; `cierre_final` = 0). `--debug-stale-mesh`
+  inyecta un handle obsoleto y comprueba el aviso único.
