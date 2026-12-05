@@ -116,6 +116,21 @@ pub fn validate_texture_size(width: u32, height: u32) -> Result<(), AssetError> 
 /// dimensiones por la cabecera y rechazando > 8192 por lado sin reservar memoria.
 fn decode_image(raw: &[u8]) -> Result<ImageData, AssetError> {
     use std::io::Cursor;
+    // Chequeo de cabecera ANTES de decodificar (evita reservar memoria para
+    // texturas gigantes). PNG: IHDR en offset 16..24 (big-endian).
+    if raw.len() >= 24 && &raw[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let width = u32::from_be_bytes(
+            raw[16..20]
+                .try_into()
+                .map_err(|_| AssetError::Parse("PNG truncado".into()))?,
+        );
+        let height = u32::from_be_bytes(
+            raw[20..24]
+                .try_into()
+                .map_err(|_| AssetError::Parse("PNG truncado".into()))?,
+        );
+        validate_texture_size(width, height)?;
+    }
     let (width, height) = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| {
@@ -376,10 +391,14 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
     let mut warned_negative_scale = false;
+    let mut negative_scale_node = String::new();
     for i in 0..node_count {
         let (scale, _, _) = global[i].to_scale_rotation_translation();
         if scale.x * scale.y * scale.z < 0.0 {
             warned_negative_scale = true;
+            if negative_scale_node.is_empty() {
+                negative_scale_node = names[i].clone();
+            }
         }
         for &p in &node_prims[i] {
             let prim = &primitives[p];
@@ -392,27 +411,30 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     }
 
     // Un único aviso resumido.
-    let mut notes: Vec<&str> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     if document.animations().len() > 0 {
-        notes.push("animaciones");
+        notes.push("animaciones".into());
     }
     if document.skins().len() > 0 {
-        notes.push("skins");
+        notes.push("skins".into());
     }
     if document.cameras().len() > 0 {
-        notes.push("cámaras");
+        notes.push("cámaras".into());
     }
     if skipped_modes > 0 {
-        notes.push("primitivas no-triángulo");
+        notes.push("primitivas no-triángulo".into());
     }
     if warned_alpha {
-        notes.push("alphaMode!=OPAQUE");
+        notes.push("alphaMode!=OPAQUE".into());
     }
     if warned_double {
-        notes.push("doubleSided");
+        notes.push("doubleSided".into());
     }
     if warned_negative_scale {
-        notes.push("escala con determinante negativo");
+        notes.push(format!(
+            "escala con determinante negativo (nodo '{}')",
+            negative_scale_node
+        ));
     }
     if !notes.is_empty() {
         gn_log::warn!("glTF: se ignoran (resumen): {}", notes.join(", "));
@@ -686,6 +708,125 @@ mod tests {
         }
         let _ = fs::remove_file(&outside);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_image_rejects_8193_header_without_decoding() {
+        // PNG con IHDR 8193x1 y datos truncados: TextureTooLarge antes de decodificar.
+        let mut png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // firma
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR len + tipo
+            0x00, 0x00, 0x20, 0x01, // width = 8193
+            0x00, 0x00, 0x00, 0x01, // height = 1
+            0x08, 0x06, 0x00, 0x00, 0x00, // resto IHDR
+            0x00, 0x00, 0x00, 0x00, // CRC (dummy)
+        ];
+        png.truncate(33); // sin IDAT (datos truncados)
+        assert!(matches!(
+            decode_image(&png),
+            Err(AssetError::TextureTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn images_decoded_counts_only_referenced() {
+        // .glb en memoria con 3 imágenes y 1 referenciada como base color.
+        // Se construye como .gltf con 3 data-URIs; solo la base color se decodifica.
+        use std::io::Cursor;
+        let mk_png = |rgb: [u8; 3]| -> String {
+            let img =
+                image::RgbaImage::from_pixel(1, 1, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            let mut b = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut b, image::ImageFormat::Png)
+                .unwrap();
+            data_uri(&b.into_inner())
+        };
+        let img0 = mk_png([255, 0, 0]);
+        let img1 = mk_png([0, 255, 0]);
+        let img2 = mk_png([0, 0, 255]);
+        // Buffer de 36 bytes (3 vértices) data-URI.
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let buf = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"{buf}","byteLength":36}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"{img0}"}},{{"uri":"{img1}"}},{{"uri":"{img2}"}}],
+            "textures":[{{"source":0}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        );
+        let path = temp_file("3img", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.images_decoded, 1, "solo la base color se decodifica");
+        assert_eq!(model.images.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn log_captured_negative_scale_one_warn_with_node() {
+        use std::fmt::Debug;
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::layer::{Context, Layer};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl<S: Subscriber> Layer<S> for Capture {
+            fn on_event(&self, event: &Event, _ctx: Context<S>) {
+                if *event.metadata().level() == Level::WARN {
+                    let mut v = MsgVisitor(String::new());
+                    event.record(&mut v);
+                    self.0.lock().unwrap().push(v.0);
+                }
+            }
+        }
+
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"name":"padre","mesh":0,"scale":[-1,1,1]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("neglog", gltf.as_bytes());
+
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(cap.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = load_gltf(&path).unwrap();
+        });
+        let events = cap.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "exactamente 1 WARN: {events:?}");
+        assert!(
+            events[0].contains("padre"),
+            "el WARN debe incluir el nodo: {}",
+            events[0]
+        );
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
