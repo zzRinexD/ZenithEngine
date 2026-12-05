@@ -8,7 +8,11 @@
 
 use std::{fmt, path::Path};
 
+use gn_core::store::Cache;
 use gn_math::{Mat4, Vec3};
+
+/// CachÃ© de imÃ¡genes decodificadas por contenido codificado (D56).
+pub type ImageCache = Cache<(Vec<u8>, bool), ImageData>;
 
 /// Datos de una imagen RGBA8.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +116,20 @@ pub fn validate_texture_size(width: u32, height: u32) -> Result<(), AssetError> 
     }
 }
 
+/// Decodifica con cachÃ© opcional por contenido codificado + sRGB (D56).
+fn decode_cached(raw: &[u8], mut cache: Option<&mut ImageCache>) -> Result<ImageData, AssetError> {
+    match cache.as_mut() {
+        Some(cache) => {
+            let key = (raw.to_vec(), true);
+            let handle = cache.try_get_or_insert_with(key, 0, || decode_image(raw))?;
+            cache
+                .get(&handle)
+                .cloned()
+                .ok_or(AssetError::Parse("imagen de cachÃ© inexistente".into()))
+        }
+        None => decode_image(raw),
+    }
+}
 /// Decodifica una imagen (bytes crudos PNG/JPEG) a RGBA8, leyendo primero las
 /// dimensiones por la cabecera y rechazando > 8192 por lado sin reservar memoria.
 fn decode_image(raw: &[u8]) -> Result<ImageData, AssetError> {
@@ -184,6 +202,19 @@ fn resolve_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>, AssetError> {
 /// Carga manual (sin `gltf::import`): parseo del contenedor GLB/JSON, resolución
 /// propia de buffers y decodificación de imágenes bajo demanda (solo base color).
 pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
+    load_gltf_inner(path, None)
+}
+
+/// Igual que `load_gltf`, pero reutiliza imÃ¡genes ya decodificadas por hash
+/// del contenido codificado (PNG/JPEG) + sRGB. Evita decodificar de nuevo.
+pub fn load_gltf_cached(path: &Path, cache: &mut ImageCache) -> Result<ModelData, AssetError> {
+    load_gltf_inner(path, Some(cache))
+}
+
+fn load_gltf_inner(
+    path: &Path,
+    mut cache: Option<&mut ImageCache>,
+) -> Result<ModelData, AssetError> {
     let bytes = std::fs::read(path)
         .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
     // GLB (magic "glTF") vs JSON.
@@ -362,11 +393,13 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
                 let start = view.offset();
                 let end = start + view.length();
                 let raw = buf.get(start..end).ok_or(AssetError::IndexOutOfRange)?;
-                images.push(decode_image(raw)?);
+                let image = decode_cached(raw, cache.as_deref_mut())?;
+                images.push(image);
             }
             gltf::image::Source::Uri { uri, .. } => {
                 let data = resolve_uri(uri, base)?;
-                images.push(decode_image(&data)?);
+                let image = decode_cached(&data, cache.as_deref_mut())?;
+                images.push(image);
             }
         }
         image_map.insert(old_idx, new_idx);
@@ -987,6 +1020,72 @@ mod tests {
                 warns[0]
             );
         }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("gn_asset_{name}_{}.gltf", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn data_uri(bytes: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("data:application/octet-stream;base64,{b64}")
+    }
+
+    #[test]
+    #[allow(clippy::useless_format)]
+    fn image_cache_reuses_decoded_image_by_content() {
+        let mut png = Cursor::new(Vec::new());
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"BIN","byteLength":36}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"IMG"}}],
+            "textures":[{{"source":0}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        );
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let gltf = gltf
+            .replace("BIN", &data_uri(&bin))
+            .replace("IMG", &data_uri(&png));
+        let path = temp_file("cache", gltf.as_bytes());
+        let mut cache = ImageCache::new(2);
+        let first = load_gltf_cached(&path, &mut cache).unwrap();
+        assert_eq!(cache.stats().total_inserted, 1);
+        let second = load_gltf_cached(&path, &mut cache).unwrap();
+        assert_eq!(
+            cache.stats().total_inserted,
+            1,
+            "no debe decodificar de nuevo"
+        );
+        assert!(
+            cache.stats().reused + cache.stats().revived >= 1,
+            "debe contar un hit de caché"
+        );
+        assert_eq!(first.images[0].pixels, second.images[0].pixels);
         let _ = fs::remove_file(&path);
     }
 }

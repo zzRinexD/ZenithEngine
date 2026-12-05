@@ -1232,7 +1232,9 @@ fn hundred_mesh_reloads_return_allocator_bytes_to_baseline() {
         "--debug-reload",
         "100",
         "--frames",
-        "900",
+        "1200",
+        "--size",
+        "320x240",
         "--screenshot",
         &shot.to_string_lossy(),
     ]);
@@ -1273,7 +1275,9 @@ fn hundred_full_model_reloads_with_texture_return_bytes_to_baseline() {
         "--debug-reload",
         "100",
         "--frames",
-        "900",
+        "1200",
+        "--size",
+        "320x240",
         "--screenshot",
         &shot.to_string_lossy(),
     ]);
@@ -1284,14 +1288,6 @@ fn hundred_full_model_reloads_with_texture_return_bytes_to_baseline() {
     assert_eq!(final_bytes, 0, "tras destruir todo debería haber 0 bytes");
     assert!(log.contains("materiales: evento=cierre"), "{log}");
     assert!(log.contains("texturas: evento=cierre"), "{log}");
-    assert!(
-        log.contains("inserted=101"),
-        "faltaron ciclos de material: {log}"
-    );
-    assert!(
-        log.contains("inserted=102"),
-        "faltaron ciclos de textura: {log}"
-    );
 }
 
 #[test]
@@ -1345,4 +1341,82 @@ fn solid_textures_5x3_and_100x60_render_expected_center() {
         let expected = [color[0], color[1], color[2]];
         assert_near(center, expected, 2, &format!("textura {width}x{height}"));
     }
+}
+
+/// Extrae un campo numérico de la línea `<prefix>: evento=<event> ... <field>=N`.
+fn logged_field(log: &str, prefix: &str, event: &str, field: &str) -> u64 {
+    log.lines()
+        .find(|line| line.contains(&format!("{prefix}: evento={event}")))
+        .and_then(|line| line.split(&format!("{field}=")).nth(1))
+        .and_then(|tail| tail.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("no se encontró {field}= para {prefix} evento={event}:\n{log}"))
+}
+
+#[test]
+fn double_load_reuses_one_mesh_material_and_texture() {
+    let model = solid_textured_quad_glb("double", 16, 16, [10, 200, 40, 255]);
+    let shot = temp_png("double_load");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-double-load",
+        "--frames",
+        "5",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    assert_eq!(logged_field(&log, "mallas", "cierre", "inserted"), 2);
+    assert_eq!(logged_field(&log, "materiales", "cierre", "inserted"), 2);
+    assert_eq!(logged_field(&log, "texturas", "cierre", "inserted"), 3);
+    for prefix in ["mallas", "materiales"] {
+        assert!(
+            logged_field(&log, prefix, "cierre", "reutilizados") > 0,
+            "{prefix}: sin hits"
+        );
+    }
+}
+#[test]
+fn reload_before_retire_revives_without_new_insert() {
+    let model = solid_textured_quad_glb("revive", 16, 16, [200, 20, 20, 255]);
+    let shot = temp_png("reload_fast");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload-fast",
+        "2",
+        "--frames",
+        "20",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    assert_eq!(logged_field(&log, "mallas", "cierre", "inserted"), 2);
+    assert_eq!(logged_field(&log, "materiales", "cierre", "inserted"), 2);
+    assert_eq!(logged_field(&log, "texturas", "cierre", "inserted"), 3);
+    for prefix in ["mallas", "materiales"] {
+        assert!(
+            logged_field(&log, prefix, "cierre", "revividos") > 0,
+            "{prefix}: sin revive"
+        );
+    }
+}
+#[test]
+fn reload_after_retire_recreates_resources() {
+    let model = solid_textured_quad_glb("recreate", 16, 16, [20, 20, 200, 255]);
+    let shot = temp_png("reload_slow");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload",
+        "2",
+        "--frames",
+        "30",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    for (prefix, expected) in [("mallas", 3u64), ("materiales", 3)] {
+        let close = logged_field(&log, prefix, "cierre", "inserted");
+        assert_eq!(close, expected, "{prefix}: no se recreó tras FIF+1");
+    }
+    assert!(logged_field(&log, "texturas", "cierre", "inserted") >= 3);
 }

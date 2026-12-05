@@ -5,7 +5,7 @@ use std::{collections::HashSet, slice, sync::Arc};
 use ash::{khr::swapchain, vk};
 use gn_core::{
     Camera,
-    store::{Handle, MaterialTag, MeshTag, Store},
+    store::{Cache, Handle, MaterialTag, MeshTag, content_hash},
 };
 use gn_log::{error, info, warn};
 use gn_math::{Mat4, Vec3};
@@ -47,6 +47,50 @@ pub struct CapturedImage {
     pub center: [u8; 4],
 }
 
+/// Claves de cachÃ© por contenido (D56). El hash es FNV-1a de 64 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextureKey {
+    hash: u64,
+    srgb: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshKey {
+    hash: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MaterialKey {
+    texture: TextureKey,
+    color: [u32; 4],
+}
+
+fn cube_mesh_key() -> MeshKey {
+    let mut bytes = Vec::new();
+    for vertex in cube_vertices() {
+        for value in [
+            vertex.position[0],
+            vertex.position[1],
+            vertex.position[2],
+            vertex.normal[0],
+            vertex.normal[1],
+            vertex.normal[2],
+            vertex.uv[0],
+            vertex.uv[1],
+        ] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    MeshKey {
+        hash: content_hash(&bytes),
+    }
+}
+fn texture_key(rgba: &[u8]) -> TextureKey {
+    TextureKey {
+        hash: content_hash(rgba),
+        srgb: true,
+    }
+}
 /// Tipos de marcador expuestos a `gn-scene` (D55): los handles son fuerte y
 /// generation-safe sin que la escena dependa de Vulkan.
 pub type Mesh = MeshTag;
@@ -97,9 +141,9 @@ pub struct Renderer {
     descriptor_sets: Vec<vk::DescriptorSet>,
     uniform_buffers: Vec<GpuBuffer>,
     /// Almacenes de recursos GPU (D54/D55). Generation y refcount viven aquí.
-    meshes: Store<GpuMesh>,
-    materials: Store<GpuMaterial>,
-    textures: Store<Texture>,
+    meshes: Cache<MeshKey, GpuMesh>,
+    materials: Cache<MaterialKey, GpuMaterial>,
+    textures: Cache<TextureKey, Texture>,
     /// Cubo, material y textura procedural de la demo (siempre vivos).
     cube_mesh: Handle<Mesh>,
     default_material: Handle<Material>,
@@ -266,12 +310,16 @@ impl Renderer {
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
 
         // Almacenes GPU (D54/D55): se crean antes de insertar los recursos.
-        let mut meshes: Store<GpuMesh> = Store::new(FRAMES_IN_FLIGHT as u64);
-        let mut materials: Store<GpuMaterial> = Store::new(FRAMES_IN_FLIGHT as u64);
-        let mut textures: Store<Texture> = Store::new(FRAMES_IN_FLIGHT as u64);
+        let mut meshes: Cache<MeshKey, GpuMesh> = Cache::new(FRAMES_IN_FLIGHT as u64);
+        let mut materials: Cache<MaterialKey, GpuMaterial> = Cache::new(FRAMES_IN_FLIGHT as u64);
+        let mut textures: Cache<TextureKey, Texture> = Cache::new(FRAMES_IN_FLIGHT as u64);
 
         // Textura procedural 256x256 + textura blanca 1x1 + sampler.
         let default_texture = textures.insert(
+            TextureKey {
+                hash: content_hash(&procedural_pixels(256)),
+                srgb: true,
+            },
             create_texture(
                 &ctx,
                 &mut allocator,
@@ -283,6 +331,7 @@ impl Renderer {
             0,
         );
         let white_texture = textures.insert(
+            texture_key(&[255, 255, 255, 255]),
             create_texture(
                 &ctx,
                 &mut allocator,
@@ -335,6 +384,7 @@ impl Renderer {
         // El cubo y el material procedural también viven en los almacenes.
         let cube_mesh = meshes
             .insert(
+                cube_mesh_key(),
                 GpuMesh {
                     vertex: vertex_buffer,
                     index: index_buffer,
@@ -345,6 +395,18 @@ impl Renderer {
             .cast::<Mesh>();
         let default_material = materials
             .insert(
+                MaterialKey {
+                    texture: TextureKey {
+                        hash: content_hash(&procedural_pixels(256)),
+                        srgb: true,
+                    },
+                    color: [
+                        1.0f32.to_bits(),
+                        1.0f32.to_bits(),
+                        1.0f32.to_bits(),
+                        1.0f32.to_bits(),
+                    ],
+                },
                 GpuMaterial {
                     set: material_set,
                     color: [1.0, 1.0, 1.0, 1.0],
@@ -523,12 +585,14 @@ impl Renderer {
             ("texturas", self.textures.stats(), dtex),
         ] {
             info!(
-                "{name}: evento={event} vivas={} en_cola={} destruidas={destroyed} bytes={} inserted={} collected={}",
+                "{name}: evento={event} vivas={} en_cola={} destruidas={destroyed} bytes={} inserted={} collected={} reutilizados={} revividos={}",
                 stats.alive,
                 stats.retired,
                 self.allocator.allocated_bytes(),
                 stats.total_inserted,
                 stats.total_collected,
+                stats.reused,
+                stats.revived,
             );
         }
     }
@@ -553,7 +617,23 @@ impl Renderer {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let vertex = upload_mesh_vertices(&self.ctx, &mut self.allocator, &bytes)?;
+        let mut key_bytes = bytes;
+        for index in indices {
+            key_bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        let key = MeshKey {
+            hash: content_hash(&key_bytes),
+        };
+        if let Some(handle) = self.meshes.hit(&key) {
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle.cast::<Mesh>());
+        }
+        let vertex_bytes_len = key_bytes.len() - indices.len() * 4;
+        let vertex = upload_mesh_vertices(
+            &self.ctx,
+            &mut self.allocator,
+            &key_bytes[..vertex_bytes_len],
+        )?;
         let index = match upload_u32_indices(&self.ctx, &mut self.allocator, indices) {
             Ok(index) => index,
             Err(err) => {
@@ -565,6 +645,7 @@ impl Renderer {
         let handle = self
             .meshes
             .insert(
+                key,
                 GpuMesh {
                     vertex,
                     index,
@@ -584,6 +665,11 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Handle<Texture>> {
+        let key = texture_key(rgba);
+        if let Some(handle) = self.textures.hit(&key) {
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle);
+        }
         let texture = create_texture(
             &self.ctx,
             &mut self.allocator,
@@ -592,7 +678,7 @@ impl Renderer {
             rgba,
             vk::Format::R8G8B8A8_SRGB,
         )?;
-        let handle = self.textures.insert(texture, self.frame_counter);
+        let handle = self.textures.insert(key, texture, self.frame_counter);
         self.log_resource_stats("carga", 0, 0, 0);
         Ok(handle)
     }
@@ -605,6 +691,18 @@ impl Renderer {
         color: [f32; 4],
         image: Option<(&[u8], u32, u32)>,
     ) -> Result<MaterialHandle> {
+        let texture_key_value = match image {
+            Some((rgba, _, _)) => texture_key(rgba),
+            None => texture_key(&[255, 255, 255, 255]),
+        };
+        let key = MaterialKey {
+            texture: texture_key_value,
+            color: color.map(f32::to_bits),
+        };
+        if let Some(handle) = self.materials.hit(&key) {
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle.cast::<Material>());
+        }
         let texture = match image {
             Some((rgba, width, height)) => self.upload_texture(rgba, width, height)?,
             None => self.white_texture.clone(),
@@ -643,6 +741,7 @@ impl Renderer {
         let handle = self
             .materials
             .insert(
+                key,
                 GpuMaterial {
                     set,
                     color,

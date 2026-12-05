@@ -38,6 +38,10 @@ pub struct Args {
     pub debug_reload: Option<u32>,
     /// Depuración: añade un handle de malla obsoleto a la lista de dibujo.
     pub debug_stale_mesh: bool,
+    /// DepuraciÃ³n: carga el mismo modelo dos veces sin soltar (cachÃ©).
+    pub debug_double_load: bool,
+    /// DepuraciÃ³n: recarga el modelo completo N veces (retirada antes de FIF+1).
+    pub debug_reload_fast: Option<u32>,
     /// Órbita automática (goldens antiguos).
     pub orbit: bool,
     /// Posición inicial de la cámara.
@@ -199,6 +203,18 @@ pub fn parse() -> Args {
                 );
             }
             "--debug-stale-mesh" => args.debug_stale_mesh = true,
+            "--debug-double-load" => args.debug_double_load = true,
+            "--debug-reload-fast" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--debug-reload-fast necesita un nÃºmero"));
+                args.debug_reload_fast = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| die("--debug-reload-fast debe ser un entero â‰¥ 0")),
+                );
+            }
             "--orbit" => args.orbit = true,
             "--scene" => {
                 let value = iter
