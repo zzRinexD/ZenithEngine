@@ -2,7 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **subhito 3c.4 completado** — mallas del renderer sobre `Store<Mesh>`
+> Estado: **subhito 3c.5 completado** - mallas, materiales y texturas del
+> renderer sobre `Store`, con destruccion diferida y handles generacionales.
 > con destrucción diferida; texturas y materiales siguen como hasta 3c.3.
 
 ## Filosofía
@@ -60,7 +61,10 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **3b** — Carga de glTF (`gn-assets`).
 - [x] **3c.1/3c.2** — Carga manual glTF + almacén de handles puro (`gn-core`).
 - [x] **3c.3** — Deuda corta del cargador y del log (parcial, tag publicado).
-- [x] **3c.4** — Mallas del renderer en `Store<Mesh>`, destrucción diferida y
+- [x] **3c.4** - Mallas del renderer en `Store<Mesh>`, destruccion diferida y
+  `--debug-reload`.
+- [x] **3c.5** - Texturas/materiales en `Store`, `MeshRenderer` con handles
+  generacionales y recarga completa.
   `--debug-reload`.
 - [x] **3b.1** — Cierre 3b: política de foco (D50), encuadre por caja, mips no-potencia-de-2, robustez.
 - [x] **2f** — Deuda técnica: convención de proyección única, `--no-grid`/`--no-vsync`, Entity con generación, test de 6 caras.
