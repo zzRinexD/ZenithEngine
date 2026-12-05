@@ -66,6 +66,8 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D52 | **FPS de fuente única (3c, PASO 0i)** | `gn_core::FpsCounter` (reloj inyectado) cuenta renders en una ventana (2 s) y es la **única fuente de verdad**: consola y título usan el mismo valor (antes el título usaba media acumulada desde el inicio → 20-30 vs 14.6). Log de foco INFO ("foco: ganado/perdido" + "primer frame tras recuperar foco: X ms"). `[Loader Message]` pasó a DEBUG. FRAME separa periodo entre frames y coste de CPU por frame (on_redraw→present). | Mantener dos contadores (consola vs título); `[Loader Message]` en INFO (ruido). |
 
+| D53 | **Carga manual de glTF + opt-level en dev (3c.1)** | `gn-assets` ya **no** usa `gltf::import`: parsea el contenedor GLB/JSON, resuelve buffers propios (blob GLB, data-URI, archivo externo relativo sin salir del directorio del modelo) y decodifica imágenes **bajo demanda** (solo base color, con chequeo de cabecera `ImageReader::into_dimensions` y límite 8192). Medido (Avocado, 1280×720): antes (gltf::import) parseo≈606 ms/imágenes≈524; manual dev parseo 27/imágenes 1427; manual + `[profile.dev.package."*"] opt-level=3` parseo 18/imágenes 80.6/GPU 13.3. Se deja `opt-level=3` en el perfil dev por la gran mejora del decode. | `gltf::import` (decodifica todas las imágenes y acopla parseo+decode); dev sin optimizar (decode 18× más lento). |
+
 ## Estado de las validation layers
 
 Instaladas el 2026-12-03 tras instalar el Vulkan SDK 1.4.363.1 en

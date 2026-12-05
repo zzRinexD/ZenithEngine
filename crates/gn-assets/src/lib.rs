@@ -110,57 +110,97 @@ pub fn validate_texture_size(width: u32, height: u32) -> Result<(), AssetError> 
     }
 }
 
-/// Convierte `gltf::image::Data` a RGBA8.
-fn to_rgba8(data: &gltf::image::Data) -> Result<ImageData, AssetError> {
-    validate_texture_size(data.width, data.height)?;
-    let rgba = match data.format {
-        gltf::image::Format::R8G8B8A8 => data.pixels.clone(),
-        gltf::image::Format::R8G8B8 => {
-            let mut out = Vec::with_capacity(data.width as usize * data.height as usize * 4);
-            for px in data.pixels.chunks(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        }
-        gltf::image::Format::R8 => {
-            let mut out = Vec::with_capacity(data.width as usize * data.height as usize * 4);
-            for &v in &data.pixels {
-                out.extend_from_slice(&[v, v, v, 255]);
-            }
-            out
-        }
-        other => return Err(AssetError::UnsupportedImageFormat(format!("{other:?}"))),
-    };
+/// Decodifica una imagen (bytes crudos PNG/JPEG) a RGBA8, leyendo primero las
+/// dimensiones por la cabecera y rechazando > 8192 por lado sin reservar memoria.
+fn decode_image(raw: &[u8]) -> Result<ImageData, AssetError> {
+    use std::io::Cursor;
+    let (width, height) = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| {
+            AssetError::UnsupportedImageFormat(format!("cabecera de imagen inválida: {e}"))
+        })?
+        .into_dimensions()
+        .map_err(|e| {
+            AssetError::UnsupportedImageFormat(format!("cabecera de imagen inválida: {e}"))
+        })?;
+    validate_texture_size(width, height)?;
+    let decoded = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| AssetError::UnsupportedImageFormat(format!("no se pudo decodificar: {e}")))?
+        .decode()
+        .map_err(|e| AssetError::UnsupportedImageFormat(format!("no se pudo decodificar: {e}")))?;
     Ok(ImageData {
-        width: data.width,
-        height: data.height,
-        pixels: rgba,
+        width,
+        height,
+        pixels: decoded.to_rgba8().into_raw(),
     })
 }
 
-/// Carga un `.glb`/`.gltf` y devuelve `ModelData`.
-pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
-    let (document, buffer_data, image_data) = gltf::import(path).map_err(|e| {
-        let msg = e.to_string();
-        // `gltf` valida extensionsRequired y falla con el nombre; lo exponemos como error claro.
-        if msg.contains("Unsupported extension") {
-            AssetError::UnsupportedExtension(msg)
-        } else {
-            AssetError::Parse(msg)
-        }
-    })?;
-
-    // Buffers ya precargados por `gltf::import` (GLB blob, data-URI o archivo externo).
-    let buffers: Vec<&[u8]> = buffer_data.iter().map(|d| d.0.as_slice()).collect();
-    let get_buffer = |buffer: gltf::Buffer| buffers.get(buffer.index()).copied();
-
-    // Imágenes RGBA8.
-    let t_img = std::time::Instant::now();
-    let mut images = Vec::new();
-    for data in &image_data {
-        images.push(to_rgba8(data)?);
+/// Resuelve una URI de buffer (data-URI base64 o archivo externo relativo).
+/// No permite salir del directorio del modelo.
+fn resolve_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>, AssetError> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let b64 = rest.rsplit(',').next().unwrap_or(rest);
+        return base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+            .map_err(|e| AssetError::Parse(format!("data-URI base64 inválido: {e}")));
     }
-    let image_decode_ms = t_img.elapsed().as_secs_f32() * 1000.0;
+    let base =
+        base.ok_or_else(|| AssetError::Io("sin directorio base para buffer externo".into()))?;
+    let path = base.join(uri);
+    let canon_base = base
+        .canonicalize()
+        .map_err(|e| AssetError::Io(format!("directorio base no accesible: {e}")))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|e| AssetError::Io(format!("no se pudo resolver {}: {e}", path.display())))?;
+    if !canon.starts_with(&canon_base) {
+        return Err(AssetError::Io(format!(
+            "el buffer '{}' sale del directorio del modelo",
+            path.display()
+        )));
+    }
+    std::fs::read(&canon).map_err(|e| AssetError::Io(format!("{}: {e}", canon.display())))
+}
+
+/// Carga un `.glb`/`.gltf` y devuelve `ModelData`.
+///
+/// Carga manual (sin `gltf::import`): parseo del contenedor GLB/JSON, resolución
+/// propia de buffers y decodificación de imágenes bajo demanda (solo base color).
+pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
+    // GLB (magic "glTF") vs JSON.
+    let (json, bin): (Vec<u8>, Option<Vec<u8>>) = if bytes.len() >= 4 && &bytes[0..4] == b"glTF" {
+        let glb = gltf::binary::Glb::from_slice(&bytes)
+            .map_err(|e| AssetError::Parse(format!("GLB inválido: {e}")))?;
+        (glb.json.into_owned(), glb.bin.map(|b| b.into_owned()))
+    } else {
+        (bytes, None)
+    };
+    // extensiones requeridas no soportadas → error claro (escaneo del JSON antes
+    // de parsear, porque `gltf` valida y aborta con un error genérico).
+    let json_str = String::from_utf8_lossy(&json);
+    if let Some(pos) = json_str.find("\"extensionsRequired\"")
+        && let Some(name) = json_str[pos..].split('"').nth(3)
+        && !name.is_empty()
+    {
+        return Err(AssetError::UnsupportedExtension(name.to_string()));
+    }
+    let document = gltf::Gltf::from_slice(&json).map_err(|e| AssetError::Parse(e.to_string()))?;
+
+    // Resolución propia de buffers (GLB blob, data-URI, archivo externo relativo).
+    let base = path.parent();
+    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(document.buffers().len());
+    for buffer in document.buffers() {
+        let data = match buffer.source() {
+            gltf::buffer::Source::Bin => bin
+                .clone()
+                .ok_or_else(|| AssetError::Parse("falta el blob binario del GLB".into()))?,
+            gltf::buffer::Source::Uri(uri) => resolve_uri(uri, base)?,
+        };
+        buffers.push(data);
+    }
+    let get_buffer = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(|v| v.as_slice());
 
     // Materiales.
     let mut materials = Vec::new();
@@ -206,6 +246,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     let mut primitives: Vec<PrimitiveData> = Vec::new();
     let mut node_prims: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut skipped_modes = 0usize;
+    let mut used_materials: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     for node_idx in 0..node_count {
         let Some(mesh) = mesh_of[node_idx].clone() else {
             continue;
@@ -255,6 +296,9 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
                 return Err(AssetError::IndexOutOfRange);
             }
             let material = primitive.material().index().unwrap_or(0);
+            if let Some(m) = primitive.material().index() {
+                used_materials.insert(m);
+            }
             node_prims[node_idx].push(primitives.len());
             primitives.push(PrimitiveData {
                 positions,
@@ -268,6 +312,45 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
 
     if primitives.is_empty() {
         return Err(AssetError::EmptyModel);
+    }
+
+    // Decodificación de imágenes BAJO DEMANDA: solo las base color de materiales
+    // usados. Se leen las dimensiones por la cabecera antes de reservar memoria.
+    let t_img = std::time::Instant::now();
+    let mut used_images: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for &m in &used_materials {
+        if let Some(img) = materials[m].base_color_texture {
+            used_images.insert(img);
+        }
+    }
+    let mut image_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut images: Vec<ImageData> = Vec::new();
+    for (new_idx, &old_idx) in used_images.iter().enumerate() {
+        let image = document
+            .images()
+            .nth(old_idx)
+            .ok_or_else(|| AssetError::Parse("índice de imagen inexistente".into()))?;
+        match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                let buf = &buffers[view.buffer().index()];
+                let start = view.offset();
+                let end = start + view.length();
+                let raw = buf.get(start..end).ok_or(AssetError::IndexOutOfRange)?;
+                images.push(decode_image(raw)?);
+            }
+            gltf::image::Source::Uri { uri, .. } => {
+                let data = resolve_uri(uri, base)?;
+                images.push(decode_image(&data)?);
+            }
+        }
+        image_map.insert(old_idx, new_idx);
+    }
+    let image_decode_ms = t_img.elapsed().as_secs_f32() * 1000.0;
+    // Remapea los índices de imagen de los materiales al vector compacto.
+    for material in &mut materials {
+        if let Some(old) = material.base_color_texture {
+            material.base_color_texture = image_map.get(&old).copied();
+        }
     }
 
     // Transformaciones globales (propagación topológica iterativa).
@@ -536,29 +619,11 @@ mod tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut png_bytes, image::ImageFormat::Png)
             .unwrap();
-        let img_uri = data_uri(&png_bytes.into_inner());
-        let gltf = format!(
-            r#"{{"asset":{{"version":"2.0"}},
-            "buffers":[{{"uri":"DATA","byteLength":36}}],
-            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
-            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
-            "images":[{{"uri":"{img_uri}"}}],
-            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
-            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#
-        );
-        let mut bin = Vec::new();
-        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
-            for v in p {
-                bin.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let gltf = gltf.replace("DATA", &data_uri(&bin));
-        let path = temp_file("png", gltf.as_bytes());
-        let model = load_gltf(&path).unwrap();
-        assert_eq!(model.images.len(), 1);
-        assert_eq!((model.images[0].width, model.images[0].height), (1, 1));
-        assert_eq!(model.images[0].pixels.len(), 4);
-        let _ = fs::remove_file(&path);
+        let png = png_bytes.into_inner();
+        // Decodificación directa (cabecera + RGBA8).
+        let img = decode_image(&png).expect("decode de PNG 1x1");
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(img.pixels.len(), 4);
     }
 
     #[test]
@@ -598,7 +663,7 @@ mod tests {
     #[test]
     fn nonexistent_path_errors() {
         let path = std::env::temp_dir().join("no_existe_123.gltf");
-        assert!(matches!(load_gltf(&path), Err(AssetError::Parse(_))));
+        assert!(matches!(load_gltf(&path), Err(AssetError::Io(_))));
     }
 
     #[test]
