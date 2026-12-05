@@ -34,6 +34,10 @@ pub struct Args {
     pub debug_no_model: bool,
     /// Depuración: fuerza la política "sin foco" en el bucle real.
     pub debug_unfocused: bool,
+    /// Depuración: carga y suelta el modelo N veces con frames entre medias.
+    pub debug_reload: Option<u32>,
+    /// Depuración: añade un handle de malla obsoleto a la lista de dibujo.
+    pub debug_stale_mesh: bool,
     /// Órbita automática (goldens antiguos).
     pub orbit: bool,
     /// Posición inicial de la cámara.
@@ -68,6 +72,8 @@ Opciones:
   --no-grid                    Desactiva solo la rejilla (gizmo visible).
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
+  --debug-reload <N>           Carga y suelta el modelo N veces (frames entre).
+  --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
   --orbit                      Órbita automática de la cámara.
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
@@ -174,6 +180,25 @@ pub fn parse() -> Args {
             }
             "--debug-no-model" => args.debug_no_model = true,
             "--debug-unfocused" => args.debug_unfocused = true,
+            "--debug-reload" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--debug-reload necesita un número"));
+                args.debug_reload = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| die("--debug-reload debe ser un entero ≥ 0")),
+                );
+            }
+            other if other.starts_with("--debug-reload=") => {
+                args.debug_reload = Some(
+                    other["--debug-reload=".len()..]
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| die("--debug-reload debe ser un entero ≥ 0")),
+                );
+            }
+            "--debug-stale-mesh" => args.debug_stale_mesh = true,
             "--orbit" => args.orbit = true,
             "--scene" => {
                 let value = iter

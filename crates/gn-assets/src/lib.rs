@@ -221,7 +221,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
 
     // Materiales.
     let mut materials = Vec::new();
-    let mut warned_alpha = false;
+    let mut warned_alpha: Option<&'static str> = None;
     let mut warned_double = false;
     for material in document.materials() {
         let pbr = material.pbr_metallic_roughness();
@@ -229,7 +229,11 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
             .base_color_texture()
             .map(|info| info.texture().source().index());
         if material.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            warned_alpha = true;
+            warned_alpha = Some(match material.alpha_mode() {
+                gltf::material::AlphaMode::Mask => "MASK",
+                gltf::material::AlphaMode::Blend => "BLEND",
+                _ => "OPAQUE",
+            });
         }
         if material.double_sided() {
             warned_double = true;
@@ -263,6 +267,7 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     let mut primitives: Vec<PrimitiveData> = Vec::new();
     let mut node_prims: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut skipped_modes = 0usize;
+    let mut warned_vertex_color = false;
     let mut used_materials: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     for node_idx in 0..node_count {
         let Some(mesh) = mesh_of[node_idx].clone() else {
@@ -274,6 +279,10 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
                 continue;
             }
             let reader = primitive.reader(&get_buffer);
+            // COLOR_0 se ignora: el renderer solo usa color del material (D49).
+            if reader.read_colors(0).is_some() {
+                warned_vertex_color = true;
+            }
             let positions: Vec<[f32; 3]> = reader
                 .read_positions()
                 .map(|it| it.collect())
@@ -413,19 +422,22 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     // Un único aviso resumido.
     let mut notes: Vec<String> = Vec::new();
     if document.animations().len() > 0 {
-        notes.push("animaciones".into());
+        notes.push("animación".into());
     }
     if document.skins().len() > 0 {
         notes.push("skins".into());
     }
     if document.cameras().len() > 0 {
-        notes.push("cámaras".into());
+        notes.push("cámara".into());
     }
     if skipped_modes > 0 {
         notes.push("primitivas no-triángulo".into());
     }
-    if warned_alpha {
-        notes.push("alphaMode!=OPAQUE".into());
+    if warned_vertex_color {
+        notes.push("vertex color (COLOR_0)".into());
+    }
+    if let Some(mode) = warned_alpha {
+        notes.push(format!("alphaMode={mode}"));
     }
     if warned_double {
         notes.push("doubleSided".into());
@@ -507,6 +519,43 @@ mod tests {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         format!("data:application/octet-stream;base64,{b64}")
+    }
+
+    // Capturador de WARN con `with_default` + `Layer` (deuda 3c.4.1a).
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct WarnCapture(Arc<Mutex<Vec<String>>>);
+
+    struct MsgVisitor(String);
+
+    impl tracing::field::Visit for MsgVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for WarnCapture {
+        fn on_event(&self, event: &Event, _ctx: Context<S>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut visitor = MsgVisitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0);
+            }
+        }
+    }
+
+    fn captured_warns<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let capture = WarnCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let messages = capture.0.lock().unwrap().clone();
+        (value, messages)
     }
 
     /// glTF mínimo con un triángulo (posiciones + índices u16) y buffer embebido.
@@ -773,32 +822,6 @@ mod tests {
 
     #[test]
     fn log_captured_negative_scale_one_warn_with_node() {
-        use std::fmt::Debug;
-        use std::sync::{Arc, Mutex};
-        use tracing::{Event, Level, Subscriber};
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::layer::{Context, Layer};
-
-        #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<Vec<String>>>);
-        struct MsgVisitor(String);
-        impl tracing::field::Visit for MsgVisitor {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-        impl<S: Subscriber> Layer<S> for Capture {
-            fn on_event(&self, event: &Event, _ctx: Context<S>) {
-                if *event.metadata().level() == Level::WARN {
-                    let mut v = MsgVisitor(String::new());
-                    event.record(&mut v);
-                    self.0.lock().unwrap().push(v.0);
-                }
-            }
-        }
-
         let gltf = r#"{"asset":{"version":"2.0"},
             "buffers":[{"uri":"DATA","byteLength":36}],
             "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
@@ -814,12 +837,7 @@ mod tests {
         let gltf = gltf.replace("DATA", &data_uri(&bin));
         let path = temp_file("neglog", gltf.as_bytes());
 
-        let cap = Capture::default();
-        let subscriber = tracing_subscriber::registry().with(cap.clone());
-        tracing::subscriber::with_default(subscriber, || {
-            let _ = load_gltf(&path).unwrap();
-        });
-        let events = cap.0.lock().unwrap();
+        let (_, events) = captured_warns(|| load_gltf(&path).unwrap());
         assert_eq!(events.len(), 1, "exactamente 1 WARN: {events:?}");
         assert!(
             events[0].contains("padre"),
@@ -959,8 +977,16 @@ mod tests {
         }
         let gltf = gltf.replace("DATA", &data_uri(&bin));
         let path = temp_file("ignored", gltf.as_bytes());
-        let model = load_gltf(&path).unwrap();
+        let (model, warns) = captured_warns(|| load_gltf(&path).unwrap());
         assert_eq!(model.primitives.len(), 1);
+        assert_eq!(warns.len(), 1, "exactamente 1 WARN resumido: {warns:?}");
+        for feature in ["animación", "cámara", "vertex color", "alphaMode=BLEND"] {
+            assert!(
+                warns[0].contains(feature),
+                "el WARN debe mencionar '{feature}': {}",
+                warns[0]
+            );
+        }
         let _ = fs::remove_file(&path);
     }
 }

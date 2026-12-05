@@ -47,6 +47,12 @@ impl GpuAllocator {
         })
     }
 
+    /// Bytes de todas las asignaciones vivas (suma de `Allocation::size`).
+    /// Métrica para los logs del almacén y el test de 100 recargas.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocator.generate_report().total_allocated_bytes
+    }
+
     /// Crea un buffer de readback HOST_VISIBLE.
     pub fn create_readback_buffer(&mut self, size: u64) -> Result<GpuBuffer> {
         self.create_buffer(

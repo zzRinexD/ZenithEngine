@@ -53,6 +53,28 @@ La toolchain es `x86_64-pc-windows-msvc` con Visual Studio 2026 (D16). Para
 compilar desde una terminal que no tenga el entorno de VS cargado, invocar
 cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
 
+## Repositorio remoto y política de git
+
+- Remoto `origin = https://github.com/zzRinexD/ZenithEngine.git` (**privado**).
+  El nombre del repo (ZenithEngine) y del proyecto (GameNgine) no coinciden: es
+  intencionado por ahora; anotarlo, **no cambiarlo**.
+- `main` sigue a `origin/main`. Los 19 tags publicados (0a, 0b-1, 0b-2, 0b-3,
+  0c, 2a–2f, 3a, 3b, 3b.1, 3b.2, 3c.0, 3c.1, 3c.2, 3c.3) están en remoto.
+- **NO ejecutar `git push` ni `git push --tags`.** El usuario los sube después
+  de aprobar cada hito. El agente solo hace `commit` y `tag` en local.
+- **Prohibido reescribir historial ya subido**: nada de `rebase`,
+  `reset --hard`, `commit --amend` sobre commits publicados, `push --force` ni
+  `filter-branch`.
+- **Prohibido mover, borrar o recrear tags ya subidos.** Los errores se corrigen
+  con tags nuevos (p. ej. `3c.3` quedó como "parcial": se queda así). El tag
+  `3c` está reservado para el cierre del gestor de assets (3c.6).
+- Antes de cada commit, ejecutar `git status --short` y comprobar que no entran
+  `target/`, `logs/`, `assets_local/` ni binarios (`.exe`, `.dll`, `.lib`, `.glb`
+  de terceros).
+- Autor de los commits: **zzRinexD**. Antes de hacer público el repo hay que
+  decidir la licencia (MIT o Apache-2.0) y qué correo usar en los commits;
+  queda como pendiente en `docs/ROADMAP.md`.
+
 ## Referencias
 
 - `docs/DECISIONES.md`: decisiones técnicas y motivos.

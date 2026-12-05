@@ -1,10 +1,13 @@
 //! Swapchain, frame loop, depth, geometría del cubo y captura PNG.
 
-use std::{slice, sync::Arc};
+use std::{collections::HashSet, slice, sync::Arc};
 
 use ash::{khr::swapchain, vk};
-use gn_core::Camera;
-use gn_log::info;
+use gn_core::{
+    Camera,
+    store::{Handle, Store},
+};
+use gn_log::{error, info, warn};
 use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
@@ -44,13 +47,6 @@ pub struct CapturedImage {
     pub center: [u8; 4],
 }
 
-/// Handle de malla (índice + generación). El gestor definitivo llega en 3c.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MeshHandle {
-    pub index: u32,
-    pub generation: u32,
-}
-
 /// Handle de material (índice + generación).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MaterialHandle {
@@ -58,19 +54,20 @@ pub struct MaterialHandle {
     pub generation: u32,
 }
 
-/// Ítem de dibujo: malla + material + matriz de modelo.
-#[derive(Debug, Clone, Copy)]
+/// Ítem de dibujo: malla + material + matriz de modelo. El handle de malla es
+/// fuerte (`Store<Mesh>`, D54); el material sigue con su handle actual (3c.4).
+#[derive(Debug, Clone)]
 pub struct DrawItem {
-    pub mesh: MeshHandle,
+    pub mesh: Handle<Mesh>,
     pub material: MaterialHandle,
     pub model: Mat4,
 }
 
-struct MeshRecord {
+/// Malla en GPU: vive en `Store<Mesh>` y solo se destruye al recogerla.
+pub struct Mesh {
     vertex: GpuBuffer,
     index: GpuBuffer,
     index_count: u32,
-    generation: u32,
 }
 
 struct MaterialRecord {
@@ -96,7 +93,14 @@ pub struct Renderer {
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     uniform_buffers: Vec<GpuBuffer>,
-    meshes: Vec<MeshRecord>,
+    /// Almacén de mallas (D54): generation y refcount viven aquí, no en la GPU.
+    meshes: Store<Mesh>,
+    /// Handle fuerte del cubo integrado (siempre vivo).
+    cube_mesh: Handle<Mesh>,
+    /// Claves de handles inválidos ya avisados: un aviso por handle.
+    warned_invalid: HashSet<(u32, u32)>,
+    /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
+    frame_counter: u64,
     materials: Vec<MaterialRecord>,
     sampler: vk::Sampler,
     white_texture: Option<Texture>,
@@ -294,6 +298,24 @@ impl Renderer {
             depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
         }
 
+        // El cubo de la demo también es una malla del almacén (handle fuerte).
+        let mut meshes = Store::new(FRAMES_IN_FLIGHT as u64);
+        let cube_mesh = meshes.insert(
+            Mesh {
+                vertex: vertex_buffer,
+                index: index_buffer,
+                index_count: cube_indices().len() as u32,
+            },
+            0,
+        );
+        let stats = meshes.stats();
+        info!(
+            "mallas: evento=inicio vivas={} en_cola={} bytes={}",
+            stats.alive,
+            stats.retired,
+            allocator.allocated_bytes()
+        );
+
         Ok(Self {
             ctx,
             swapchain_loader,
@@ -309,12 +331,10 @@ impl Renderer {
             descriptor_pool,
             descriptor_sets,
             uniform_buffers,
-            meshes: vec![MeshRecord {
-                vertex: vertex_buffer,
-                index: index_buffer,
-                index_count: cube_indices().len() as u32,
-                generation: 0,
-            }],
+            meshes,
+            cube_mesh,
+            warned_invalid: HashSet::new(),
+            frame_counter: 0,
             materials: vec![MaterialRecord {
                 set: material_set,
                 color: [1.0, 1.0, 1.0, 1.0],
@@ -350,14 +370,88 @@ impl Renderer {
         self.near = near.max(1e-4);
     }
 
-    /// Sube una malla (pos+normal+uv, índices u32) y devuelve su handle.
+    /// Handle fuerte del cubo integrado (para la demo sin modelo).
+    pub fn cube_mesh(&self) -> Handle<Mesh> {
+        self.cube_mesh.clone()
+    }
+
+    /// Log de la línea base de asignaciones (tras cargar materiales, antes de
+    /// subir mallas) para comparar con el cierre en el test de 100 recargas.
+    pub fn log_resource_baseline(&self) {
+        self.log_mesh_stats("base", 0);
+    }
+
+    /// Resuelve los handles del frame. Los inválidos se omiten con un solo
+    /// aviso por handle (clave índice+generación), nunca con un panic.
+    fn resolve_meshes(&mut self, draw_items: &[DrawItem]) -> Vec<bool> {
+        draw_items
+            .iter()
+            .map(|item| {
+                if self.meshes.get(&item.mesh).is_some() {
+                    true
+                } else {
+                    let key = item.mesh.key();
+                    if self.warned_invalid.insert(key) {
+                        warn!(
+                            "malla inválida omitida: índice={} generación={} (handle soltado u obsoleto)",
+                            key.0, key.1
+                        );
+                    }
+                    false
+                }
+            })
+            .collect()
+    }
+
+    /// Marca retirados y destruye SOLO lo que `collect` devuelve. Nunca antes
+    /// de `FRAMES_IN_FLIGHT + 1` frames (D54); `device_wait_idle` refuerza la
+    /// seguridad antes de liberar buffers que pudo leer la GPU.
+    fn collect_meshes(&mut self, frame_actual: u64) -> Result<()> {
+        let before = self.meshes.stats();
+        let collected = self.meshes.collect(frame_actual);
+        if collected.is_empty() {
+            if self.meshes.stats().retired != before.retired {
+                self.log_mesh_stats("soltar", 0);
+            }
+            return Ok(());
+        }
+        // SAFETY: la GPU ya no lee estos buffers (retiro + FIF + 1 frames) y
+        // esperamos a que termine todo el trabajo pendiente antes de liberar.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        let destroyed = collected.len() as u64;
+        for mesh in collected {
+            let index_result = self.allocator.destroy_buffer(mesh.index);
+            let vertex_result = self.allocator.destroy_buffer(mesh.vertex);
+            if let Err(err) = index_result.and(vertex_result) {
+                error!("no se pudo liberar una malla recogida: {err}");
+            }
+        }
+        self.log_mesh_stats("soltar", destroyed);
+        Ok(())
+    }
+
+    /// Contadores del almacén para logs: vivos, en cola (retirados), bytes GPU.
+    fn log_mesh_stats(&self, event: &str, destroyed: u64) {
+        let stats = self.meshes.stats();
+        info!(
+            "mallas: evento={event} vivas={} en_cola={} destruidas={} bytes={} inserted={} collected={}",
+            stats.alive,
+            stats.retired,
+            destroyed,
+            self.allocator.allocated_bytes(),
+            stats.total_inserted,
+            stats.total_collected,
+        );
+    }
+
+    /// Sube una malla (pos+normal+uv, índices u32) y devuelve su handle fuerte.
     pub fn upload_mesh(
         &mut self,
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
         uvs: &[[f32; 2]],
         indices: &[u32],
-    ) -> Result<MeshHandle> {
+    ) -> Result<Handle<Mesh>> {
         let mut bytes = Vec::with_capacity(positions.len() * 32);
         for i in 0..positions.len() {
             for v in positions[i] {
@@ -371,18 +465,24 @@ impl Renderer {
             }
         }
         let vertex = upload_mesh_vertices(&self.ctx, &mut self.allocator, &bytes)?;
-        let index = upload_u32_indices(&self.ctx, &mut self.allocator, indices)?;
-        let index = MeshRecord {
-            vertex,
-            index,
-            index_count: indices.len() as u32,
-            generation: 0,
+        let index = match upload_u32_indices(&self.ctx, &mut self.allocator, indices) {
+            Ok(index) => index,
+            Err(err) => {
+                // Si falla el índice, no dejamos el vertex buffer colgado.
+                let _ = self.allocator.destroy_buffer(vertex);
+                return Err(err);
+            }
         };
-        self.meshes.push(index);
-        Ok(MeshHandle {
-            index: (self.meshes.len() - 1) as u32,
-            generation: 0,
-        })
+        let handle = self.meshes.insert(
+            Mesh {
+                vertex,
+                index,
+                index_count: indices.len() as u32,
+            },
+            self.frame_counter,
+        );
+        self.log_mesh_stats("carga", 0);
+        Ok(handle)
     }
 
     /// Sube un material (factor de color + textura base opcional RGBA8) y devuelve su handle.
@@ -554,6 +654,13 @@ impl Renderer {
             return Ok(None);
         }
 
+        // Destrucción diferida: un frame lógico monotóno por render (D54).
+        self.frame_counter += 1;
+        let frame_actual = self.frame_counter;
+        self.collect_meshes(frame_actual)?;
+        // Handles inválidos: aviso único y se omiten en el dibujo.
+        let valid_meshes = self.resolve_meshes(draw_items);
+
         let frame = self.frame_index;
 
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
@@ -626,6 +733,7 @@ impl Renderer {
                 row_pitch,
                 camera,
                 draw_items,
+                &valid_meshes,
             )?;
         }
 
@@ -683,6 +791,7 @@ impl Renderer {
     }
 
     /// Graba barreras, push constants, draw indexado y copia opcional.
+    #[allow(clippy::too_many_arguments)] // parámetros del frame + lista de validez
     unsafe fn record(
         &self,
         frame: usize,
@@ -691,6 +800,7 @@ impl Renderer {
         row_pitch: u32,
         camera: &Camera,
         draw_items: &[DrawItem],
+        valid_meshes: &[bool],
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
@@ -809,10 +919,16 @@ impl Renderer {
                 slice::from_ref(&self.descriptor_sets[frame]),
                 &[],
             );
-            for item in draw_items {
-                let mesh = &self.meshes[item.mesh.index as usize];
+            for (item, valid) in draw_items.iter().zip(valid_meshes.iter()) {
+                if !valid {
+                    continue;
+                }
+                // `resolve_meshes` ya comprobó generación y avisó si era inválido.
+                let mesh = match self.meshes.get(&item.mesh) {
+                    Some(mesh) => mesh,
+                    None => continue,
+                };
                 let material = &self.materials[item.material.index as usize];
-                debug_assert_eq!(item.mesh.generation, mesh.generation);
                 debug_assert_eq!(item.material.generation, material.generation);
                 let push = PushConstants {
                     model: item.model,
@@ -1092,6 +1208,10 @@ impl Drop for Renderer {
             device
                 .device_wait_idle()
                 .expect("device_wait_idle falló al cerrar");
+            // Todo lo que quede en el almacén se recoge tras el wait_idle.
+            let leftover = self.meshes.collect_all();
+            // Medimos ANTES de liberar el resto de recursos (comparable a "base").
+            self.log_mesh_stats("cierre", leftover.len() as u64);
             // Orden: sampler → texturas → depth → buffers → descriptor pool → pipeline → allocator → device.
             device.destroy_sampler(self.sampler, None);
             for material in self.materials.drain(..) {
@@ -1126,7 +1246,7 @@ impl Drop for Renderer {
                     .expect("no se pudo liberar el line vertex buffer");
             }
             self.line_pipeline.destroy(device);
-            for mesh in self.meshes.drain(..) {
+            for mesh in leftover {
                 self.allocator
                     .destroy_buffer(mesh.index)
                     .expect("no se pudo liberar el index buffer");

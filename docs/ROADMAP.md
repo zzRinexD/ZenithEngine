@@ -6,9 +6,12 @@ describe la forma objetivo y cómo se verificaría; no cambia el motor todavía.
 ## 0. Almacén de handles (3c.2, HECHO en gn-core)
 
 `gn_core::store` ya existe (puro, sin GPU): `Handle<T>` (índice+generación, refcount
-atómico), `Store<T>` (slots, `can_destroy` pura, `collect`), `Cache<K,T>` (mapa débil,
-revive). **3c.3** lo cableará al renderer (creación/destrucción real de recursos GPU) sin
-exponer tipos de hecs/gltf. La destrucción diferida evita destruir recursos que la GPU aún lee.
+atómico), `Store<T>` (slots, `can_destroy` pura, `collect`, `collect_all`), `Cache<K,T>`
+(mapa débil, revive). **HECHO en 3c.4 para mallas**: `Store<Mesh>` en el renderer,
+`upload_mesh -> Handle<Mesh>`, `DrawItem.mesh` fuerte, destrucción diferida real con
+`collect(frame_actual)` y aviso único por handle inválido. Texturas/materiales siguen
+con su handle actual (se migrarán en 3c.6). La destrucción diferida evita destruir
+recursos que la GPU aún lee.
 
 ## 1. Política de ventana sin foco (IMPLEMENTADA en 3b.1, D50)
 
@@ -51,3 +54,15 @@ Medir el coste real de GPU (no solo CPU) con `VkQueryPool` de tipo `TIMESTAMP`:
 
 Tampoco se implementa ahora (el overlay y el profiling de GPU llegan con el
 editor).
+
+## 4. Licencia y publicación del repositorio (PENDIENTE)
+
+El repo `zzRinexD/ZenithEngine` está **privado** y el nombre no coincide con el
+proyecto (GameNgine): intencionado por ahora. Antes de hacerlo público hay que
+decidir:
+
+- Licencia: **MIT o Apache-2.0** (el workspace declara `MIT OR Apache-2.0` de
+  forma provisional, pero no hay archivo `LICENSE`).
+- Qué correo usar en los commits (autor: zzRinexD).
+- Hasta entonces: **no** `git push` / `git push --tags`; el usuario sube cada
+  hito tras aprobarlo. Tampoco reescribir historial ni mover tags publicados.

@@ -1,6 +1,6 @@
 # Arquitectura
 
-Mapa del motor a día de hoy (hito 2e). Cada crate tiene una responsabilidad
+Mapa del motor a día de hoy (hito 3c.4). Cada crate tiene una responsabilidad
 única y `unsafe` se confina a `gn-rhi`.
 
 ## Diagrama de dependencias
@@ -27,7 +27,7 @@ Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 Tiempo (`Time`), **cámara libre pura** (`camera::Camera`), **contador de FPS puro**
 (`fps::FpsCounter`, reloj inyectado, fuente única consola/título, D52) y **almacén de
 handles puro** (`store::{Handle,Store,Cache}`, generación + refcount + destrucción
-diferida, D54). Sin ECS.
+diferida, D54; en 3c.4 lo usa el renderer para las mallas). Sin ECS.
 
 ### `gn-assets`
 Carga manual de glTF en CPU (sin Vulkan, D53): `load_gltf` parsea GLB/JSON, resuelve
@@ -56,13 +56,16 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, vertex/index/UBO buffers, descriptor pool/sets, textura, push constants, dibujo (cubo → rejilla → gizmo) y captura PNG. Usa `gn_core::camera::Camera` para la vista. |
+| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, textura, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.4 las mallas viven en `Store<Mesh>` (D54/D55): `upload_mesh` da `Handle<Mesh>`, `DrawItem` los consume, `collect_meshes` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
-`sampler → textura → depth → buffers (index/vertex/UBO) → descriptor pool →
-pipeline → layout → descriptor set layouts → allocator → device → messenger →
-surface → instance`.
+`sampler → textura → depth → buffers (index/vertex/UBO) → mallas recogidas en
+cierre → descriptor pool → pipeline → layout → descriptor set layouts →
+allocator → device → messenger → surface → instance`. Las mallas ya recogidas
+durante el frame se destruyen en cuanto `collect` las devuelve (tras
+`device_wait_idle` y ≥ FIF+1 frames); las que quedan se recogen con
+`collect_all()` en `Drop`.
 
 ### `gn-scene`
 ECS y escena (3a). `World` envuelve `hecs` y **no expone ningún tipo de `hecs`**
@@ -112,9 +115,29 @@ Tests en `tests/capture.rs`.
   CCW. `--no-helpers` solo apaga rejilla/gizmo; `--no-grid` apaga solo la rejilla.
 - **Present mode (D49):** `--no-vsync` usa MAILBOX/IMMEDIATE (con fallback FIFO y
   aviso). El render registra frame time medio y p99 en ventanas de 10 s.
-- **Malla/material (3b):** `Renderer::upload_mesh`/`upload_material` devuelven
-  handles (índice+generación); `render` recibe `DrawItem { mesh, material, model }`
-  y dibuja una instancia por ítem (push constants 80 B: modelo + color). Todo se
-  libera al cerrar (sin fugas); el gestor diferido llega en 3c.
+- **Malla/material (3b, mallas migradas en 3c.4):** `Renderer::upload_material`
+  sigue devolviendo su handle actual; `upload_mesh` devuelve un `Handle<Mesh>`
+  fuerte de `gn_core::store::Store`. `render` recibe `DrawItem { mesh, material,
+  model }` (handle de malla clonable) y dibuja una instancia por ítem (push
+  constants 80 B: modelo + color). Un handle inválido se omite con un aviso por
+  handle. La destrucción es diferida real: `collect_meshes(frame_actual)` por
+  frame y `collect_all()` al cerrar; los materiales/texturas no se tocan en 3c.4.
 - **Modelo (3b):** `--model <ruta>` carga vía `gn-assets`, sube mallas/materiales a
   GPU, crea la escena (`spawn_model`) y encuadra la cámara por AABB (near ∝ radio).
+  En 3c.4 los materiales se suben una sola vez y las mallas se recargan con
+  `--debug-reload N` (carga → frames → suelta → frames).
+
+## Mallas y destrucción diferida (3c.4)
+
+- `Mesh { vertex, index, index_count }` vive en `Store<Mesh>` (FIF=2); el cubo de
+  la demo es el slot 0 con un handle fuerte que nunca se suelta.
+- `gn-app` guarda los handles por **slot del store** (`HashMap<u32, Handle<Mesh>>`):
+  `gn-scene::MeshRenderer.mesh` es ese índice, no un índice local del modelo.
+- Cada `render()` incrementa `frame_counter`, marca retirados (`strong == 0`) y
+  recoge con `collect(frame_actual)`. `can_destroy` exige retiro + FIF + 1 frames
+  estrictos. Antes de liberar se hace `device_wait_idle()`; solo se destruye lo
+  devuelto por `collect`. En `Drop`, `device_wait_idle()` + `collect_all()`.
+- Logs `mallas: evento=base|carga|soltar|cierre vivas=… en_cola=…
+  destruidas=… bytes=… inserted=… collected=…` (bytes = suma de asignaciones
+  vivas de `gpu-allocator`). `--debug-stale-mesh` inyecta un handle obsoleto y
+  comprueba el aviso único.
