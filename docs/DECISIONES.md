@@ -68,7 +68,33 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D53 | **Carga manual de glTF + opt-level en dev (3c.1)** | `gn-assets` ya **no** usa `gltf::import`: parsea el contenedor GLB/JSON, resuelve buffers propios (blob GLB, data-URI, archivo externo relativo sin salir del directorio del modelo) y decodifica imágenes **bajo demanda** (solo base color, con chequeo de cabecera `ImageReader::into_dimensions` y límite 8192). Medido (Avocado, 1280×720): antes (gltf::import) parseo≈606 ms/imágenes≈524; manual dev parseo 27/imágenes 1427; manual + `[profile.dev.package."*"] opt-level=3` parseo 18/imágenes 80.6/GPU 13.3. Se deja `opt-level=3` en el perfil dev por la gran mejora del decode. | `gltf::import` (decodifica todas las imágenes y acopla parseo+decode); dev sin optimizar (decode 18× más lento). |
 
-| D54 | **Almacén de handles puro (3c.2)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye). `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. Aún no se usa en el renderer (3c.3). | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
+| D54 | **Almacén de handles puro (3c.2, cableado al renderer en 3c.4)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye), `collect_all()` para el cierre. `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
+| D55 | **Solo mallas sobre `Store<Mesh>` (3c.4)** | `upload_mesh` devuelve `Handle<Mesh>` fuerte y `DrawItem.mesh` es ese handle (clonable, no `Copy`). Un handle inválido se omite con **un** aviso por clave `(índice, generación)` (HashSet en el renderer), nunca con `panic`. `Renderer::collect_meshes` llama a `collect(frame_actual)` una vez por render con un contador monotóno; destruye con `gn-rhi` **solo** lo devuelto, tras `device_wait_idle`, y nunca antes de `FIF+1` frames. Al cerrar, `collect_all()` tras `device_wait_idle`. Los materiales/texturas siguen con su handle actual en este hito. Logs de vivos/en cola/bytes en base, carga, suelta y cierre; 100 recargas vuelven a los bytes base exactos. | Migrar también materiales y texturas (fuera de alcance); caché por contenido (3c.6); destruir en cuanto el contador llega a 0 (carrera con frames en vuelo). |
+
+### D54 (ampliación 3c.4): detección del contador a cero
+
+- **Qué se comprueba:** `Store::collect(current_frame)` recorre los slots; si el
+  slot tiene valor, no está retirado y `slot.strong.load(Ordering::Relaxed) == 0`,
+  marca `retired_frame = Some(current_frame)`. El contador es el `Arc<AtomicU64>`
+  compartido por el `Handle` y el slot; `clone` usa `fetch_add` y `drop` usa
+  `fetch_sub` (ambos `Relaxed`, D54).
+- **Quién lo comprueba y cuándo:** `gn_rhi::Renderer::collect_meshes`, una vez al
+  inicio de cada `render()`, con `frame_actual = frame_counter` (monotóno, **no**
+  el `frame_index` del swapchain, que solo tiene 2 valores). Solo se destruye lo
+  que `collect` devuelve, y `can_destroy` exige
+  `current_frame > retired_frame + FRAMES_IN_FLIGHT` (estricto): con 2 frames en
+  vuelo, como mínimo 3 frames después del retiro. Antes de liberar se llama a
+  `device_wait_idle()` para reforzar la seguridad. Si no hay retiro nuevo ni
+  valores recogidos, no se espera ni se destruye nada.
+- **Desde qué hilos puede soltarse:** `Handle<T>` es `Send + Sync` y su `Drop`
+  puede ejecutarse en **cualquier hilo** (decrementa solo el atómico). El `Store`
+  no es `Sync`: `insert`/`get`/`collect` se hacen siempre desde el hilo dueño
+  (en la práctica, el hilo de la app/render). Un handle soltado en otro hilo se
+  observa en el siguiente `collect` de ese hilo dueño.
+- **Cierre:** `Renderer::drop` espera el device con `device_wait_idle()` y llama
+  a `collect_all()`, que recoge TODO (incluso con contador > 0) para no filtrar
+  asignaciones al destruir el dispositivo. `--debug-reload N` ejerce este camino
+  con N cargas y N sueltas.
 
 ## Estado de las validation layers
 

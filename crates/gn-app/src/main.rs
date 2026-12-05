@@ -12,11 +12,11 @@ use std::{
     },
 };
 
-use gn_core::{Camera, CameraInput, Time};
+use gn_core::{Camera, CameraInput, Time, store::Handle};
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
-use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, MeshHandle, Renderer};
+use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
 use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
@@ -27,6 +27,13 @@ static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 const ROTATION_SPEED: f32 = 0.8;
 /// Ángulo fijo de órbita en captura (goldens 2c).
 const DETERMINISTIC_ANGLE: f32 = 0.6;
+
+/// Fase del bucle `--debug-reload N` (carga → frames → suelta → frames…).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadPhase {
+    Hidden,
+    Loaded,
+}
 
 struct DemoApp {
     // El renderer se declara antes que el contexto para que se destruya primero.
@@ -48,6 +55,19 @@ struct DemoApp {
     scene_mode: bool,
     pending_model: Option<std::path::PathBuf>,
     debug_no_model: bool,
+    /// Mallas del modelo en GPU, indexadas por slot del `Store<Mesh>`.
+    mesh_handles: std::collections::HashMap<u32, Handle<Mesh>>,
+    /// Handle fuerte del cubo integrado (slot 0 del almacén).
+    cube_mesh: Option<Handle<Mesh>>,
+    /// Materiales se suben una sola vez: en 3c.4 no se migran ni se recargan.
+    material_handles: Vec<MaterialHandle>,
+    /// Modelo en CPU, reutilizado por `--debug-reload` (sin reparsing).
+    model_data: Option<gn_assets::ModelData>,
+    debug_reload: u32,
+    reload_left: u32,
+    reload_phase: ReloadPhase,
+    reload_wait: u32,
+    debug_stale_mesh: bool,
     time: Time,
     rendered_frames: u32,
     captured: bool,
@@ -91,104 +111,19 @@ impl App for DemoApp {
             }
         };
         self.renderer = Some(renderer);
+        self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
+        if self.scene_mode
+            && self.pending_model.is_none()
+            && let Some(cube) = self.cube_mesh.clone()
+        {
+            self.mesh_handles.insert(0, cube);
+        }
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
 
-        // Carga de modelo (--model): parseo + subida a GPU + escena.
+        // Carga de modelo (--model): parseo, materiales y (si procede) mallas.
         if let Some(path) = self.pending_model.take() {
-            let t0 = std::time::Instant::now();
-            let model = match gn_assets::load_gltf(&path) {
-                Ok(model) => model,
-                Err(err) => {
-                    error!("no se pudo cargar el modelo {}: {err}", path.display());
-                    std::process::exit(1);
-                }
-            };
-            let t_parse = t0.elapsed();
-            let mut prim_handles = Vec::with_capacity(model.primitives.len());
-            let renderer = self.renderer.as_mut().expect("renderer");
-            for prim in &model.primitives {
-                let mesh = match renderer.upload_mesh(
-                    &prim.positions,
-                    &prim.normals,
-                    &prim.uvs,
-                    &prim.indices,
-                ) {
-                    Ok(handle) => handle,
-                    Err(err) => {
-                        error!("no se pudo subir la malla: {err}");
-                        std::process::exit(1);
-                    }
-                };
-                let material = &model.materials[prim.material];
-                let image = material.base_color_texture.map(|i| {
-                    let img = &model.images[i];
-                    (img.pixels.as_slice(), img.width, img.height)
-                });
-                let mat = match renderer.upload_material(material.base_color_factor, image) {
-                    Ok(handle) => handle,
-                    Err(err) => {
-                        error!("no se pudo subir el material: {err}");
-                        std::process::exit(1);
-                    }
-                };
-                prim_handles.push((mesh, mat));
-            }
-            let t_gpu = t0.elapsed() - t_parse;
-            let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
-            let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
-            let total_ms = t_parse.as_secs_f32() * 1000.0;
-            info!(
-                "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms imágenes={:.1}ms subida_GPU={:.1}ms",
-                path.display(),
-                model.primitives.len(),
-                verts,
-                tris,
-                model.materials.len(),
-                model.images.len(),
-                total_ms - model.image_decode_ms,
-                model.image_decode_ms,
-                t_gpu.as_secs_f32() * 1000.0,
-            );
-            let mut world = gn_scene::World::new();
-            spawn_model(&mut world, &model, &prim_handles);
-            self.scene = Some(world);
-            self.scene_mode = true;
-            // Encuadre automático y near proporcional al radio.
-            let aspect = size.width as f32 / size.height as f32;
-            let (position, yaw, pitch, near) = frame_model(model.aabb, 1.2, aspect);
-            let radius = (model.aabb.1 - model.aabb.0).length() * 0.5;
-            let distance = (position - (model.aabb.0 + model.aabb.1) * 0.5).length();
-            info!(
-                "encuadre: aabb_min=({:.3},{:.3},{:.3}) aabb_max=({:.3},{:.3},{:.3}) radio={:.3} distancia={:.3} near={:.4} fov=1.2 aspect={:.3}",
-                model.aabb.0.x,
-                model.aabb.0.y,
-                model.aabb.0.z,
-                model.aabb.1.x,
-                model.aabb.1.y,
-                model.aabb.1.z,
-                radius,
-                distance,
-                near,
-                aspect,
-            );
-            self.camera.position = position;
-            self.camera.yaw = yaw;
-            self.camera.pitch = pitch;
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.set_near(near);
-            }
-            info!(
-                "cámara efectiva: pos=({:.3},{:.3},{:.3}) yaw={:.3} pitch={:.3} near={:.4} fov=1.2 aspect={:.3} fixed_camera={}",
-                self.camera.position.x,
-                self.camera.position.y,
-                self.camera.position.z,
-                self.camera.yaw,
-                self.camera.pitch,
-                near,
-                aspect,
-                self.fixed_camera,
-            );
+            self.load_model(&path);
         }
     }
 
@@ -313,6 +248,16 @@ impl App for DemoApp {
             self.stats_timer = 0.0;
         }
 
+        // `--debug-reload N`: alterna carga/suelta con frames entre medias.
+        if self.reload_left > 0 {
+            if self.reload_wait > 0 {
+                self.reload_wait -= 1;
+            } else {
+                self.reload_step();
+                self.reload_wait = 3;
+            }
+        }
+
         // El bucle (Host) decide cuándo redibujar según la política de foco (D50).
     }
 
@@ -361,29 +306,206 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
+    /// Parsea el modelo y sube sus materiales una sola vez. En modo
+    /// `--debug-reload` las mallas se suben/sueltan desde el bucle de frames.
+    fn load_model(&mut self, path: &Path) {
+        let t0 = std::time::Instant::now();
+        let model = match gn_assets::load_gltf(path) {
+            Ok(model) => model,
+            Err(err) => {
+                error!("no se pudo cargar el modelo {}: {err}", path.display());
+                std::process::exit(1);
+            }
+        };
+        let t_parse = t0.elapsed();
+        let mut materials = Vec::with_capacity(model.materials.len());
+        {
+            let renderer = self.renderer.as_mut().expect("renderer");
+            for material in &model.materials {
+                let image = material.base_color_texture.map(|i| {
+                    let img = &model.images[i];
+                    (img.pixels.as_slice(), img.width, img.height)
+                });
+                match renderer.upload_material(material.base_color_factor, image) {
+                    Ok(handle) => materials.push(handle),
+                    Err(err) => {
+                        error!("no se pudo subir el material: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        let t_gpu = t0.elapsed() - t_parse;
+        let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
+        let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
+        info!(
+            "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms imágenes={:.1}ms subida_GPU={:.1}ms",
+            path.display(),
+            model.primitives.len(),
+            verts,
+            tris,
+            model.materials.len(),
+            model.images.len(),
+            (t_parse.as_secs_f32() - model.image_decode_ms / 1000.0) * 1000.0,
+            model.image_decode_ms,
+            t_gpu.as_secs_f32() * 1000.0,
+        );
+        self.material_handles = materials;
+        self.model_data = Some(model);
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.log_resource_baseline();
+        }
+        self.frame_model_view();
+
+        if self.debug_reload > 0 {
+            self.reload_left = self.debug_reload;
+            self.reload_phase = ReloadPhase::Hidden;
+            self.reload_wait = 0;
+        } else {
+            self.upload_model_meshes();
+        }
+    }
+
+    /// Sube las mallas del modelo cacheado y construye la escena con handles
+    /// fuertes. Los materiales se reutilizan (no se migran en 3c.4).
+    fn upload_model_meshes(&mut self) {
+        let Some(model) = self.model_data.as_ref() else {
+            return;
+        };
+        let mut prim_handles = Vec::with_capacity(model.primitives.len());
+        {
+            let renderer = self.renderer.as_mut().expect("renderer");
+            for prim in &model.primitives {
+                let mesh = match renderer.upload_mesh(
+                    &prim.positions,
+                    &prim.normals,
+                    &prim.uvs,
+                    &prim.indices,
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        error!("no se pudo subir la malla: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                let material = self.material_handles[prim.material];
+                prim_handles.push((mesh, material));
+            }
+        }
+        let mut world = gn_scene::World::new();
+        spawn_model(&mut world, model, &prim_handles);
+        self.mesh_handles = prim_handles
+            .iter()
+            .map(|(mesh, _)| (mesh.index(), mesh.clone()))
+            .collect();
+        self.scene = Some(world);
+        self.scene_mode = true;
+    }
+
+    /// Suelta los handles de malla y la escena (los materiales permanecen).
+    fn drop_model_meshes(&mut self) {
+        let dropped = self.mesh_handles.len();
+        self.scene = None;
+        self.scene_parent = None;
+        self.mesh_handles.clear();
+        info!("modelo soltado: {dropped} handle(s) de malla");
+    }
+
+    /// Un paso de `--debug-reload`: alterna carga y suelta cada `reload_wait`
+    /// frames, para que la destrucción diferida tenga frames en vuelo.
+    fn reload_step(&mut self) {
+        if self.reload_phase == ReloadPhase::Hidden {
+            self.upload_model_meshes();
+            self.reload_phase = ReloadPhase::Loaded;
+            info!("RELOAD carga: quedan {} ciclo(s)", self.reload_left);
+        } else {
+            self.drop_model_meshes();
+            self.reload_phase = ReloadPhase::Hidden;
+            self.reload_left = self.reload_left.saturating_sub(1);
+            info!("RELOAD suelta: quedan {} ciclo(s)", self.reload_left);
+        }
+    }
+
+    /// Encuadre automático y near proporcional al radio (se hace una vez).
+    fn frame_model_view(&mut self) {
+        let Some(model) = self.model_data.as_ref() else {
+            return;
+        };
+        let (width, height) = self.current_size;
+        let aspect = width as f32 / height.max(1) as f32;
+        let (position, yaw, pitch, near) = frame_model(model.aabb, 1.2, aspect);
+        let radius = (model.aabb.1 - model.aabb.0).length() * 0.5;
+        let distance = (position - (model.aabb.0 + model.aabb.1) * 0.5).length();
+        info!(
+            "encuadre: aabb_min=({:.3},{:.3},{:.3}) aabb_max=({:.3},{:.3},{:.3}) radio={:.3} distancia={:.3} near={:.4} fov=1.2 aspect={:.3}",
+            model.aabb.0.x,
+            model.aabb.0.y,
+            model.aabb.0.z,
+            model.aabb.1.x,
+            model.aabb.1.y,
+            model.aabb.1.z,
+            radius,
+            distance,
+            near,
+            aspect,
+        );
+        self.camera.position = position;
+        self.camera.yaw = yaw;
+        self.camera.pitch = pitch;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_near(near);
+        }
+        info!(
+            "cámara efectiva: pos=({:.3},{:.3},{:.3}) yaw={:.3} pitch={:.3} near={:.4} fov=1.2 aspect={:.3} fixed_camera={}",
+            self.camera.position.x,
+            self.camera.position.y,
+            self.camera.position.z,
+            self.camera.yaw,
+            self.camera.pitch,
+            near,
+            aspect,
+            self.fixed_camera,
+        );
+    }
+
     /// Lista de ítems de dibujo. En modo escena, las instancias (global, malla,
     /// material) de `gn-scene`; si no, la demo de siempre (uno/dos cubos).
     fn draw_items(&self) -> Vec<DrawItem> {
-        if self.debug_no_model {
+        if self.debug_no_model || self.reload_phase == ReloadPhase::Hidden {
             return Vec::new();
         }
         if let Some(scene) = self.scene.as_ref() {
-            return scene
+            let mut items: Vec<DrawItem> = scene
                 .instances()
                 .into_iter()
-                .map(|(model, mesh, material)| DrawItem {
-                    mesh: MeshHandle {
-                        index: mesh,
-                        generation: 0,
-                    },
-                    material: MaterialHandle {
-                        index: material,
-                        generation: 0,
-                    },
-                    model,
+                .filter_map(|(model, mesh, material)| {
+                    let handle = self.mesh_handles.get(&mesh)?;
+                    Some(DrawItem {
+                        mesh: handle.clone(),
+                        material: MaterialHandle {
+                            index: material,
+                            generation: 0,
+                        },
+                        model,
+                    })
                 })
                 .collect();
+            if self.debug_stale_mesh {
+                let stale: Handle<Mesh> = Handle::stale(0, u32::MAX);
+                items.push(DrawItem {
+                    mesh: stale,
+                    material: MaterialHandle {
+                        index: 0,
+                        generation: 0,
+                    },
+                    model: Mat4::IDENTITY,
+                });
+            }
+            return items;
         }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return Vec::new();
+        };
         let mut models = Vec::new();
         if self.two_cubes {
             models.push(Mat4::from_translation(Vec3::new(-0.3, 0.0, 0.4)));
@@ -394,20 +516,29 @@ impl DemoApp {
         if self.reverse_order {
             models.reverse();
         }
-        models
+        let mut items: Vec<DrawItem> = models
             .into_iter()
             .map(|model| DrawItem {
-                mesh: MeshHandle {
-                    index: 0,
-                    generation: 0,
-                },
+                mesh: renderer.cube_mesh(),
                 material: MaterialHandle {
                     index: 0,
                     generation: 0,
                 },
                 model,
             })
-            .collect()
+            .collect();
+        if self.debug_stale_mesh {
+            let stale: Handle<Mesh> = Handle::stale(0, u32::MAX);
+            items.push(DrawItem {
+                mesh: stale,
+                material: MaterialHandle {
+                    index: 0,
+                    generation: 0,
+                },
+                model: Mat4::IDENTITY,
+            });
+        }
+        items
     }
 
     /// Escribe el PNG y verifica centro (cubo) y esquina (fondo).
@@ -433,7 +564,11 @@ impl DemoApp {
             .zip(background.iter())
             .all(|(actual, expected)| actual.abs_diff(*expected) <= 2);
 
-        if self.two_cubes || self.flip_winding {
+        if self.debug_reload > 0 {
+            // En recarga el modelo puede estar soltado al capturar: verificar
+            // el píxel central no tiene sentido aquí (modo de depuración).
+            info!("modo debug-reload: verificación de píxel omitida");
+        } else if self.two_cubes || self.flip_winding {
             // Modos de test: la verificación la hace el test comparando PNGs.
             info!("modo de test (two_cubes/flip_winding): verificación en el test");
         } else if center_differs && corner_is_background {
@@ -588,7 +723,7 @@ pub fn frame_model(aabb: (Vec3, Vec3), fov_y: f32, aspect: f32) -> (Vec3, f32, f
 pub fn spawn_model(
     world: &mut gn_scene::World,
     model: &gn_assets::ModelData,
-    prim_handles: &[(MeshHandle, MaterialHandle)],
+    prim_handles: &[(Handle<Mesh>, MaterialHandle)],
 ) {
     use gn_scene::{MeshRenderer, Transform};
     let mut node_entities = Vec::with_capacity(model.nodes.len());
@@ -614,13 +749,13 @@ pub fn spawn_model(
                 .ok();
         }
         for &p in &node.primitives {
-            let (mesh, material) = prim_handles[p];
+            let (mesh, material) = &prim_handles[p];
             let child = world.spawn();
             world
                 .insert(
                     child,
                     MeshRenderer {
-                        mesh: mesh.index as usize,
+                        mesh: mesh.index() as usize,
                         material: material.index as usize,
                     },
                 )
@@ -730,6 +865,15 @@ fn main() {
         scene_mode,
         pending_model: args.model.clone(),
         debug_no_model: args.debug_no_model,
+        mesh_handles: std::collections::HashMap::new(),
+        cube_mesh: None,
+        material_handles: Vec::new(),
+        model_data: None,
+        debug_reload: args.debug_reload.unwrap_or(0),
+        reload_left: 0,
+        reload_phase: ReloadPhase::Loaded,
+        reload_wait: 0,
+        debug_stale_mesh: args.debug_stale_mesh,
         time: Time::new(),
         rendered_frames: 0,
         captured: false,

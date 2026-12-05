@@ -50,6 +50,39 @@ impl<T> std::fmt::Debug for Handle<T> {
     }
 }
 
+impl<T> Handle<T> {
+    /// Índice del slot (para logs y claves de aviso).
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Generación del slot (para detectar handles obsoletos).
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Clave `(índice, generación)`: identifica un handle aunque se suelte.
+    pub fn key(&self) -> (u32, u32) {
+        (self.index, self.generation)
+    }
+
+    /// Contador fuerte en el momento de la llamada (solo observación; D54).
+    pub fn strong_count(&self) -> u64 {
+        self.strong.load(Ordering::Relaxed)
+    }
+
+    /// Handle artificialmente obsoleto, solo para pruebas/depuración: no
+    /// corresponde a ningún valor insertado, así que `Store::get` da `None`.
+    pub fn stale(index: u32, generation: u32) -> Self {
+        Self {
+            index,
+            generation,
+            strong: Arc::new(AtomicU64::new(0)),
+            _marker: PhantomData,
+        }
+    }
+}
+
 struct Slot<T> {
     value: Option<T>,
     generation: u32,
@@ -221,6 +254,23 @@ impl<T> Store<T> {
         self.recompute_alive();
         out
     }
+
+    /// Recoge TODO lo que quede (cierre del proceso, tras `device_wait_idle`).
+    /// A diferencia de `collect`, no aplica el retardo: ya no hay GPU leyendo.
+    pub fn collect_all(&mut self) -> Vec<T> {
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(value) = slot.value.take() {
+                out.push(value);
+            }
+            slot.retired_frame = None;
+        }
+        self.free.clear();
+        self.free.extend(0..self.slots.len() as u32);
+        self.stats.total_collected += out.len() as u64;
+        self.recompute_alive();
+        out
+    }
 }
 
 /// Caché por clave sobre un `Store<T>`. El mapa guarda una referencia DÉBIL al
@@ -313,6 +363,28 @@ mod tests {
         drop(h);
         let c = store.collect(0);
         assert!(c.is_empty()); // retirado en 0, no destruible aún
+    }
+
+    #[test]
+    fn handle_key_and_collect_all_on_close() {
+        let mut store = Store::new(2);
+        let a = store.insert(10, 4);
+        let b = a.clone();
+        assert_eq!(a.key(), (0, 0));
+        assert_eq!(a.strong_count(), 2);
+        assert_eq!(a.index(), 0);
+        assert_eq!(a.generation(), 0);
+        drop(a);
+        assert_eq!(b.strong_count(), 1);
+        // El cierre recoge todo aunque queden handles vivos.
+        let all = store.collect_all();
+        assert_eq!(all, vec![10]);
+        assert!(store.get(&b).is_none());
+        assert_eq!(store.stats().alive, 0);
+        assert_eq!(store.free_len(), 1);
+        let stale = Handle::<i32>::stale(9, 7);
+        assert_eq!(stale.key(), (9, 7));
+        assert!(store.get(&stale).is_none());
     }
 
     #[test]

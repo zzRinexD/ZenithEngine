@@ -1,6 +1,11 @@
 //! Tests end-to-end del cubo con helpers (2d): escena, ejes, regresión sin helpers.
 
-use std::{fs::File, io::BufReader, path::PathBuf, process::Command};
+use std::{
+    fs::{self, File},
+    io::BufReader,
+    path::PathBuf,
+    process::Command,
+};
 
 use gn_math::{Mat4, Vec3, Vec4};
 use gn_scene::{MeshRenderer, Name, Transform, World};
@@ -29,6 +34,57 @@ fn run_capture(path: &PathBuf, frames: u32, size: Option<(u32, u32)>, extra: &[&
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(path.exists(), "no se generó el PNG en {}", path.display());
+}
+
+/// Ejecuta `gn-app` con argumentos arbitrarios y devuelve su salida (logs).
+/// El llamador debe pasar `--screenshot` y `--frames` para que termine.
+fn run_app_logs(extra: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
+        .args(extra)
+        .output()
+        .expect("no se pudo ejecutar gn-app");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "gn-app terminó con error (extra={extra:?}):\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("error(es) de validación"),
+        "hubo errores de validación de Vulkan:\n{stdout}"
+    );
+    stdout
+}
+
+/// Modelo mínimo con un triángulo y un material, external buffer, sin imágenes.
+fn triangle_model(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gn_mesh_{label}_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let mut bin = Vec::new();
+    for point in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for value in point {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    write_synced(&dir.join("buf.bin"), &bin);
+    let gltf = r#"{"asset":{"version":"2.0"},
+        "buffers":[{"uri":"buf.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+        "materials":[{}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+        "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+    write_synced(&dir.join("model.gltf"), gltf.as_bytes());
+    dir.join("model.gltf")
+}
+
+/// Extrae `bytes=` de la línea de log del evento indicado.
+fn logged_bytes(log: &str, event: &str) -> u64 {
+    log.lines()
+        .find(|line| line.contains(&format!("evento={event}")))
+        .and_then(|line| line.split("bytes=").nth(1))
+        .and_then(|tail| tail.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("no se encontró bytes= para evento={event}:\n{log}"))
 }
 
 struct Decoded {
@@ -1042,4 +1098,67 @@ fn six_faces_match_a_rotation_and_no_mirror() {
     }
     // Documenta qué rotación sale en cada cara (0=+Z,1=-Z,2=+X,3=-X,4=+Y,5=-Y).
     gn_log::info!("rotaciones por cara (0..5): {rotations:?}");
+}
+
+#[test]
+fn mesh_dropped_with_frames_in_flight_has_no_validation_errors() {
+    let model = triangle_model("inflight");
+    let shot = temp_png("mesh_inflight");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload",
+        "3",
+        "--frames",
+        "20",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    assert!(log.contains("mallas: evento=soltar"), "{log}");
+    assert!(
+        log.contains("destruidas=1"),
+        "no se recogió ninguna malla: {log}"
+    );
+    assert!(log.contains("RELOAD suelta: quedan 0"), "{log}");
+}
+
+#[test]
+fn hundred_mesh_reloads_return_allocator_bytes_to_baseline() {
+    let model = triangle_model("stress");
+    let shot = temp_png("mesh_reload100");
+    let log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--debug-reload",
+        "100",
+        "--frames",
+        "900",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    let base = logged_bytes(&log, "base");
+    let close = logged_bytes(&log, "cierre");
+    assert_eq!(base, close, "los bytes no volvieron a la línea base");
+    assert!(log.contains("RELOAD suelta: quedan 0"), "{log}");
+    assert!(
+        log.contains("inserted=101"),
+        "faltaron ciclos de carga: {log}"
+    );
+}
+
+#[test]
+fn stale_mesh_handle_is_skipped_with_a_single_warning() {
+    let shot = temp_png("stale_mesh");
+    let log = run_app_logs(&[
+        "--debug-stale-mesh",
+        "--frames",
+        "3",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    let warnings = log
+        .lines()
+        .filter(|line| line.contains("malla inválida omitida"))
+        .count();
+    assert_eq!(warnings, 1, "debe haber un solo aviso por handle:\n{log}");
 }
