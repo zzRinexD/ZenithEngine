@@ -3,25 +3,18 @@
 Deuda técnica y trabajo futuro **planificado, no implementado**. Cada punto
 describe la forma objetivo y cómo se verificaría; no cambia el motor todavía.
 
-## 1. Política de ventana sin foco (función pura testeable)
+## 1. Política de ventana sin foco (IMPLEMENTADA en 3b.1, D50)
 
-Cuando la ventana pierde el foco, decidir qué hacer con el bucle de render. Se
-modela como una **función pura** (sin winit ni GPU) para poder testearla:
+`gn_platform::next_render_deadline(policy, last_render, now) -> Option<Instant>` con
+`FocusPolicy { Always, Throttle(fps), Pause }`, basada en TIEMPO. Por defecto:
+con foco = Always, sin foco = Throttle(15), minimizada = Pause (0 CPU). El bucle
+usa `ControlFlow::WaitUntil`/`Wait`; los eventos del SO (resize, RedrawRequested)
+se atienden siempre; al recuperar el foco se renderiza de inmediato. CLI
+`--background-fps N|0|off`. `--screenshot`/`--frames`/tests fuerzan Always.
 
-```rust
-// gn-platform (futuro)
-pub enum FocusPolicy { Always, Throttle(u32), Pause }
-
-/// Decide si se renderiza el frame `n` con la ventana sin foco.
-pub fn should_render(policy: FocusPolicy, frame: u32) -> bool;
-```
-
-- `Always` → `true` (render libre; útil para capturas/offscreen).
-- `Throttle(n)` → `frame % n == 0` (limita el ritmo sin pausar del todo).
-- `Pause` → `false` (0 % CPU, como D19 al minimizar).
-
-Tests: tabla de verdad de `should_render` para cada política y varios `frame`.
-El `Host` consultaría la función en `RedrawRequested`/`about_to_wait`.
+**Nota para física futura:** tras una pausa (Pause/Throttle largo), el `dt` del
+siguiente frame puede ser enorme; con física (Rapier, paso fijo) debe limitarse
+el dt (p. ej. máx 0.1 s) para no acumular pasos atrasados.
 
 ## 2. Física con Rapier detrás de `gn-physics`
 

@@ -50,12 +50,14 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
         alpha = major * 0.6 * fade;
     }
     // Eje X (z=0, línea a lo largo de X) en rojo; eje Z (x=0, línea a lo largo
-    // de Z) en azul. Coincide con el gizmo de ejes.
-    if (abs(input.world.z) < 0.02) {
+    // de Z) en azul. Ancho CONSTANTE en píxeles (~1.5 px) vía fwidth, no en metros.
+    let wx = max(fwidth(input.world.x), 1e-5);
+    let wz = max(fwidth(input.world.z), 1e-5);
+    if (abs(input.world.z) < wz * 1.5) {
         color = vec3f(1.0, 0.2, 0.2);
         alpha = 0.9 * fade;
     }
-    if (abs(input.world.x) < 0.02) {
+    if (abs(input.world.x) < wx * 1.5) {
         color = vec3f(0.2, 0.2, 1.0);
         alpha = 0.9 * fade;
     }

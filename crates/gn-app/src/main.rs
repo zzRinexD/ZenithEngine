@@ -136,15 +136,17 @@ impl App for DemoApp {
             let t_gpu = t0.elapsed() - t_parse;
             let verts: usize = model.primitives.iter().map(|p| p.positions.len()).sum();
             let tris: usize = model.primitives.iter().map(|p| p.indices.len() / 3).sum();
+            let total_ms = t_parse.as_secs_f32() * 1000.0;
             info!(
-                "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms subida_GPU={:.1}ms",
+                "modelo {}: primitivas={} vértices={} triángulos={} materiales={} imágenes={} | parseo={:.1}ms imágenes={:.1}ms subida_GPU={:.1}ms",
                 path.display(),
                 model.primitives.len(),
                 verts,
                 tris,
                 model.materials.len(),
                 model.images.len(),
-                t_parse.as_secs_f32() * 1000.0,
+                total_ms - model.image_decode_ms,
+                model.image_decode_ms,
                 t_gpu.as_secs_f32() * 1000.0,
             );
             let mut world = gn_scene::World::new();
@@ -154,6 +156,21 @@ impl App for DemoApp {
             // Encuadre automático y near proporcional al radio.
             let aspect = size.width as f32 / size.height as f32;
             let (position, yaw, pitch, near) = frame_model(model.aabb, 1.2, aspect);
+            let radius = (model.aabb.1 - model.aabb.0).length() * 0.5;
+            let distance = (position - (model.aabb.0 + model.aabb.1) * 0.5).length();
+            info!(
+                "encuadre: aabb_min=({:.3},{:.3},{:.3}) aabb_max=({:.3},{:.3},{:.3}) radio={:.3} distancia={:.3} near={:.4} fov=1.2 aspect={:.3}",
+                model.aabb.0.x,
+                model.aabb.0.y,
+                model.aabb.0.z,
+                model.aabb.1.x,
+                model.aabb.1.y,
+                model.aabb.1.z,
+                radius,
+                distance,
+                near,
+                aspect,
+            );
             self.camera.position = position;
             self.camera.yaw = yaw;
             self.camera.pitch = pitch;
@@ -530,19 +547,22 @@ fn build_hierarchy_scene() -> (gn_scene::World, gn_scene::Entity) {
     (world, parent)
 }
 
-/// Auto-encuadre puro: coloca la cámara mirando al centro del AABB a una
-/// distancia calculada desde el radio y el FOV. Devuelve (posición, yaw, pitch, near).
+/// Auto-encuadre puro: coloca la cámara mirando al centro del AABB y calcula la
+/// distancia para que la CAJA (no una esfera diagonal) quepa en el frustum.
+/// Devuelve (posición, yaw, pitch, near).
 pub fn frame_model(aabb: (Vec3, Vec3), fov_y: f32, aspect: f32) -> (Vec3, f32, f32, f32) {
     let center = (aabb.0 + aabb.1) * 0.5;
-    let radius = (aabb.1 - aabb.0).length() * 0.5;
-    let radius = radius.max(1e-3);
-    // Distancia para que la esfera del modelo quepa en el frustum vertical/horizontal.
-    let vfit = radius / (0.5 * fov_y).sin();
-    let hfov = 2.0 * (0.5 * fov_y).tan().max(1e-4) * aspect;
-    let hfit = radius / (0.5 * hfov).sin();
-    let distance = vfit.max(hfit);
+    let ext = aabb.1 - aabb.0; // tamaño total de la caja
+    let half = ext * 0.5;
+    let tan = (0.5 * fov_y).tan().max(1e-4);
+    // Ajuste vertical y horizontal por separado (no diagonal).
+    let dist_v = half.y / tan;
+    let dist_h = half.x / (tan * aspect);
+    // Suma la mitad de la profundidad para que la parte más cercana también quepa,
+    // y un 10 % de margen para que ningún vértice quede en el borde del NDC.
+    let distance = (dist_v.max(dist_h) + half.z) * 1.1;
     let position = center + Vec3::new(0.0, 0.0, distance);
-    let near = (radius * 0.01).max(1e-4);
+    let near = (half.x.min(half.y).min(half.z) * 0.01).max(1e-4);
     (position, 0.0, 0.0, near)
 }
 
@@ -615,10 +635,24 @@ fn main() {
     }
 
     let (width, height) = args.size.unwrap_or((1280, 720));
+    // Política de fondo (D50): por defecto Throttle(15); `off` = a tope, `0` = pausa.
+    let background_fps = match args.background_fps.as_deref() {
+        Some("off") => None,
+        Some("0") => Some(0.0),
+        Some(other) => Some(
+            other
+                .parse::<f32>()
+                .unwrap_or_else(|_| cli::die("--background-fps debe ser N|0|off")),
+        ),
+        None => Some(15.0),
+    };
+    let force_always = args.screenshot.is_some() || args.frames.is_some();
     let desc = WindowDesc {
         title: "GameNgine — 2d: cámara libre".into(),
         width,
         height,
+        background_fps,
+        force_always,
         ..WindowDesc::default()
     };
 
