@@ -45,6 +45,10 @@ pub struct Args {
     pub debug_redraw_trace: bool,
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
+    pub light_dir: Option<(f32, f32, f32)>,
+    pub light_intensity: Option<f32>,
+    pub ambient: Option<f32>,
+    pub no_light: bool,
     /// DepuraciÃ³n: carga el mismo modelo dos veces sin soltar (cachÃ©).
     pub debug_double_load: bool,
     /// DepuraciÃ³n: recarga el modelo completo N veces (retirada antes de FIF+1).
@@ -213,6 +217,31 @@ pub fn parse() -> Args {
             "--debug-redraw-trace" => args.debug_redraw_trace = true,
             "--debug-fake-mouse" => args.debug_fake_mouse = true,
             "--debug-force-capture" => args.debug_force_capture = true,
+            "--light-dir" => {
+                let v = iter
+                    .next()
+                    .unwrap_or_else(|| die("--light-dir necesita x,y,z"));
+                args.light_dir = Some(parse_vec3(&v.to_string_lossy()));
+            }
+            "--light-intensity" => {
+                let v = iter
+                    .next()
+                    .unwrap_or_else(|| die("--light-intensity necesita f"));
+                args.light_intensity = Some(
+                    v.to_string_lossy()
+                        .parse()
+                        .unwrap_or_else(|_| die("--light-intensity inválido")),
+                );
+            }
+            "--ambient" => {
+                let v = iter.next().unwrap_or_else(|| die("--ambient necesita f"));
+                args.ambient = Some(
+                    v.to_string_lossy()
+                        .parse()
+                        .unwrap_or_else(|_| die("--ambient inválido")),
+                );
+            }
+            "--no-light" => args.no_light = true,
             "--debug-exit-after-ms" => {
                 let value = iter
                     .next()

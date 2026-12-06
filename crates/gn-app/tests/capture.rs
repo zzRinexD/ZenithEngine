@@ -27,6 +27,7 @@ fn run_capture(path: &PathBuf, frames: u32, size: Option<(u32, u32)>, extra: &[&
     if let Some((width, height)) = size {
         command.arg("--size").arg(format!("{width}x{height}"));
     }
+    command.arg("--no-light");
     command.args(extra);
     let output = command.output().expect("no se pudo ejecutar gn-app");
     assert!(

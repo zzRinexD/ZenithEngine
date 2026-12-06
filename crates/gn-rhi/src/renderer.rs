@@ -180,6 +180,11 @@ pub struct Renderer {
     no_vsync: bool,
     near: f32,
     last_acquire_ms: f32,
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+    ambient: f32,
+    intensity: f32,
+    light_enabled: bool,
 }
 
 impl Renderer {
@@ -472,7 +477,27 @@ impl Renderer {
             no_vsync,
             near: NEAR,
             last_acquire_ms: 0.0,
+            light_dir: [0.4, -1.0, 0.3, 0.0],
+            light_color: [1.0, 1.0, 1.0, 1.0],
+            ambient: 0.15,
+            intensity: 0.85,
+            light_enabled: true,
         })
+    }
+
+    pub fn set_light(
+        &mut self,
+        dir: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        ambient: f32,
+        enabled: bool,
+    ) {
+        self.light_dir = [dir[0], dir[1], dir[2], 0.0];
+        self.light_color = [color[0], color[1], color[2], 1.0];
+        self.intensity = intensity;
+        self.ambient = ambient;
+        self.light_enabled = enabled;
     }
 
     pub fn last_acquire_ms(&self) -> f32 {
@@ -895,6 +920,14 @@ impl Renderer {
             proj: proj.to_cols_array(),
             view_proj: view_proj.to_cols_array(),
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            light_dir: self.light_dir,
+            light_color: self.light_color,
+            ambient_intensity: [
+                self.ambient,
+                self.intensity,
+                if self.light_enabled { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
