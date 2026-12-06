@@ -245,6 +245,11 @@ struct Host<A: App> {
 }
 
 impl<A: App> Host<A> {
+    fn exit(&mut self, event_loop: &ActiveEventLoop) {
+        gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
+        self.app.on_exit();
+        event_loop.exit();
+    }
     fn new(desc: WindowDesc, app: A) -> Self {
         let redraw = RedrawState::new(desc.redraw);
         Self {
@@ -375,8 +380,7 @@ impl<A: App> ApplicationHandler for Host<A> {
 
         match &event {
             WindowEvent::CloseRequested => {
-                self.app.on_exit();
-                event_loop.exit();
+                self.exit(event_loop);
             }
             WindowEvent::KeyboardInput { event: key, .. } => {
                 if let winit::keyboard::PhysicalKey::Code(code) = key.physical_key {
@@ -396,8 +400,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                         // Esc libera el ratón, no cierra la app.
                         self.set_mouse_captured(false);
                     } else {
-                        self.app.on_exit();
-                        event_loop.exit();
+                        self.exit(event_loop);
                     }
                 }
                 if let Some(window) = self.window.as_ref() {
@@ -476,8 +479,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                     self.last_render = Some(Instant::now());
                     if self.app.should_exit() {
                         gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
-                        self.app.on_exit();
-                        event_loop.exit();
+                        self.exit(event_loop);
                     }
                 }
             }
@@ -524,8 +526,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         };
         self.app.on_update(dt, &self.input);
         if self.app.should_exit() {
-            self.app.on_exit();
-            event_loop.exit();
+            self.exit(event_loop);
             return;
         }
         // Consumimos deltas de ratón/rueda una vez por frame.
