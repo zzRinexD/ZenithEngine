@@ -114,6 +114,19 @@ pub fn lambert(
     out
 }
 
+/// Decide el motivo de redibujado ante un cambio de escena (D59/4a.3).
+/// `model_event`: Some(true)=cargado, Some(false)=descargado.
+pub fn scene_change_reason(
+    prev_light: Option<LightData>,
+    new_light: Option<LightData>,
+    model_event: Option<bool>,
+) -> Option<gn_core::redraw::RedrawReason> {
+    if prev_light != new_light || model_event.is_some() {
+        Some(gn_core::redraw::RedrawReason::SceneChanged)
+    } else {
+        None
+    }
+}
 /// Matriz normal 3x3 (inversa traspuesta) del modelo, para escala no uniforme.
 pub fn normal_matrix(model: Mat4) -> Mat4 {
     let upper = Mat4::from_cols(
@@ -408,15 +421,29 @@ impl World {
     /// entidad; si no tiene Transform se usa (0,0,-1). Con varias luces se
     /// toma la primera; sin luces devuelve None.
     pub fn directional_light(&self) -> Option<LightData> {
-        let (global, light) = self
+        let (global, light) = match self
             .inner
             .query::<(&GlobalTransform, &DirectionalLight)>()
             .iter()
             .next()
-            .map(|(_, (global, light))| (global.0, *light))?;
-        let direction = (global * Vec4::new(0.0, 0.0, -1.0, 0.0))
-            .truncate()
-            .normalize_or_zero();
+        {
+            Some((_, (global, light))) => (Some(global.0), *light),
+            None => (
+                None,
+                self.inner
+                    .query::<&DirectionalLight>()
+                    .iter()
+                    .next()
+                    .map(|(_, l)| *l)?,
+            ),
+        };
+        let direction = global
+            .map(|g| {
+                (g * Vec4::new(0.0, 0.0, -1.0, 0.0))
+                    .truncate()
+                    .normalize_or_zero()
+            })
+            .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
         Some(LightData {
             direction: direction.into(),
             color: light.color,
@@ -688,6 +715,52 @@ mod light_world_tests {
         e
     }
 
+    #[test]
+    fn scene_change_reason_cases() {
+        use gn_core::redraw::RedrawReason;
+        let a = Some(LightData {
+            direction: [0.0, 0.0, -1.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+        });
+        let b = Some(LightData {
+            direction: [1.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+        });
+        assert_eq!(scene_change_reason(a, a, None), None);
+        assert_eq!(
+            scene_change_reason(a, b, None),
+            Some(RedrawReason::SceneChanged)
+        );
+        assert_eq!(
+            scene_change_reason(a, a, Some(true)),
+            Some(RedrawReason::SceneChanged)
+        );
+        assert_eq!(
+            scene_change_reason(a, a, Some(false)),
+            Some(RedrawReason::SceneChanged)
+        );
+    }
+
+    #[test]
+    fn light_without_transform_uses_minus_z() {
+        let mut world = World::new();
+        let e = world.spawn();
+        world
+            .insert(
+                e,
+                DirectionalLight {
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.5,
+                },
+            )
+            .ok();
+        world.propagate();
+        let l = world.directional_light().unwrap();
+        assert!((Vec3::from(l.direction) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
+        assert_eq!(l.intensity, 0.5);
+    }
     #[test]
     fn no_light_returns_none() {
         let world = World::new();

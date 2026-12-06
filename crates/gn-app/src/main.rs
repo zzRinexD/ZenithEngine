@@ -104,6 +104,30 @@ struct DemoApp {
     last_elapsed: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LightConfig {
+    direction: [f32; 3],
+    color: [f32; 3],
+    intensity: f32,
+    ambient: f32,
+    enabled: bool,
+}
+
+fn light_from_flags(
+    dir: Option<(f32, f32, f32)>,
+    intensity: Option<f32>,
+    ambient: Option<f32>,
+    no_light: bool,
+) -> LightConfig {
+    let d = dir.unwrap_or((0.4, -1.0, 0.3));
+    LightConfig {
+        direction: [d.0, d.1, d.2],
+        color: [1.0, 1.0, 1.0],
+        intensity: intensity.unwrap_or(0.85),
+        ambient: ambient.unwrap_or(0.15),
+        enabled: !no_light,
+    }
+}
 impl App for DemoApp {
     fn on_start(&mut self, window: &Window) {
         let size = window.inner_size();
@@ -1018,6 +1042,12 @@ fn main() {
         (None, None)
     };
 
+    let light_config = light_from_flags(
+        args.light_dir,
+        args.light_intensity,
+        args.ambient,
+        args.no_light,
+    );
     let app = DemoApp {
         renderer: None,
         context: None,
@@ -1053,9 +1083,9 @@ fn main() {
             [d.0, d.1, d.2]
         },
         light_color: [1.0, 1.0, 1.0],
-        light_intensity: args.light_intensity.unwrap_or(0.85),
-        ambient: args.ambient.unwrap_or(0.15),
-        light_enabled: !args.no_light,
+        light_intensity: light_config.intensity,
+        ambient: light_config.ambient,
+        light_enabled: light_config.enabled,
         light_world: gn_scene::World::new(),
         light_entity: None,
         trace_frames_left: 0,
@@ -1134,5 +1164,24 @@ mod tests {
         let (position, _, _, near) = frame_model((Vec3::ZERO, Vec3::ZERO), 1.2, 1.5);
         assert!(near.is_finite() && near > 0.0);
         assert!(position.is_finite());
+    }
+}
+
+#[cfg(test)]
+mod light_config_tests {
+    use super::light_from_flags;
+
+    #[test]
+    fn defaults_and_flags() {
+        let d = light_from_flags(None, None, None, false);
+        assert_eq!(d.direction, [0.4, -1.0, 0.3]);
+        assert_eq!(d.intensity, 0.85);
+        assert_eq!(d.ambient, 0.15);
+        assert!(d.enabled);
+        let l = light_from_flags(Some((1.0, 2.0, 3.0)), Some(0.5), Some(0.2), false);
+        assert_eq!(l.direction, [1.0, 2.0, 3.0]);
+        assert_eq!(l.intensity, 0.5);
+        assert_eq!(l.ambient, 0.2);
+        assert!(!light_from_flags(None, None, None, true).enabled);
     }
 }
