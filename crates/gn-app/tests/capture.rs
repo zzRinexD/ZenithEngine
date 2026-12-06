@@ -1415,3 +1415,139 @@ fn reload_after_retire_recreates_resources() {
     }
     assert!(logged_field(&log, "texturas", "cierre", "inserted") >= 3);
 }
+
+/// GLB con quad texturizado blanco (PNG 1x1) y base_color_factor lineal 0.5.
+fn white_quad_glb(label: &str, rotate_y_deg: f32) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gn_lit_{label}_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let png_data = solid_png(1, 1, [255, 255, 255, 255]);
+    let mut bin = Vec::new();
+    let positions = [
+        [-1.0f32, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let normals = [[0.0f32, 0.0, 1.0]; 4];
+    let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let indices = [0u32, 1, 2, 0, 2, 3];
+    let pos_off = bin.len();
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let norm_off = bin.len();
+    for n in normals {
+        for v in n {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let uv_off = bin.len();
+    for uv in uvs {
+        for v in uv {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let idx_off = bin.len();
+    for i in indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_data);
+    let bin_len = bin.len();
+    let json = format!(
+        concat!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"rotation":[0,{},{},0]}}],"#,
+            r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"#,
+            r#""materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[0.5,0.5,0.5,1],"baseColorTexture":{{"index":0}}}}}}],"#,
+            r#""textures":[{{"source":0}}],"images":[{{"bufferView":4,"mimeType":"image/png"}}],"#,
+            r#""accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]}},"#,
+            r#"{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":3,"componentType":5125,"count":6,"type":"SCALAR"}}],"#,
+            r#""bufferViews":[{{"buffer":0,"byteOffset":{pos_off},"byteLength":48,"target":34962}},{{"buffer":0,"byteOffset":{norm_off},"byteLength":48,"target":34962}},{{"buffer":0,"byteOffset":{uv_off},"byteLength":32,"target":34962}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":24,"target":34963}},{{"buffer":0,"byteOffset":{img_off},"byteLength":{png_len}}}],"#,
+            r#""buffers":[{{"byteLength":{bin_len}}}]}}"#
+        ),
+        (rotate_y_deg.to_radians() / 2.0).sin(),
+        (rotate_y_deg.to_radians() / 2.0).cos(),
+        pos_off = pos_off,
+        norm_off = norm_off,
+        uv_off = uv_off,
+        idx_off = idx_off,
+        img_off = img_off,
+        png_len = png_data.len(),
+        bin_len = bin_len
+    );
+    let mut json = json.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    write_synced(&dir.join("model.glb"), &glb);
+    dir.join("model.glb")
+}
+
+#[test]
+fn lit_quad_matches_lambert_values() {
+    for (label, deg, expected) in [("front", 0.0f32, 196u8), ("sixty", 60.0, 149)] {
+        let model = white_quad_glb(label, deg);
+        let shot = temp_png(label);
+        let _log = run_app_logs(&[
+            "--model",
+            &model.to_string_lossy(),
+            "--light-dir",
+            "0,0,-1",
+            "--light-intensity",
+            "1",
+            "--ambient",
+            "0.1",
+            "--no-helpers",
+            "--cam-pos",
+            "0,0,3",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "0",
+            "--frames",
+            "1",
+            "--screenshot",
+            &shot.to_string_lossy(),
+        ]);
+        let decoded = decode(&shot);
+        let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
+        let expected3 = [expected, expected, expected];
+        assert_near(center, expected3, 2, &format!("luz {label}"));
+    }
+}
+
+#[test]
+fn lit_cube_matches_golden() {
+    let path = temp_png("lit_cube");
+    run_app_logs(&[
+        "--frames",
+        "1",
+        "--size",
+        "900x600",
+        "--screenshot",
+        &path.to_string_lossy(),
+    ]);
+    let decoded = decode(&path);
+    let golden = decode(&golden("lit_cube_900x600.png"));
+    assert!(
+        max_channel_diff(&decoded, &golden) <= 3,
+        "dif lit cube: {}",
+        max_channel_diff(&decoded, &golden)
+    );
+}

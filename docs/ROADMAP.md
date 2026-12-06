@@ -70,3 +70,8 @@ decidir:
 
 - Pool de descriptores: 258 sets (2 frame + 256 materiales). Agotarlo devuelve `RhiError` y `gn-app` sale con codigo 1; pendiente pool dinamico.
 - Consola: ~30 `[Loader Message]` por arranque; pendiente moverlos solo al fichero de log o tras flag.
+## 6. Pendientes 4a.1
+
+- Micro salto de cámara tras reposo en OnDemand: sin verificar tras 3e.2 (candidato pendiente: frames en ráfaga con dt minúsculo tras despertar).
+- Sombras: cache de shadow maps con invalidacion al mover luz o casters (4c); densidad constante por paginas y descarte de zonas sin receptores (Fase 8, tipo Virtual Shadow Maps).
+- Luces puntuales y focales: hito 4a.1 posterior, UBO de N luces.
