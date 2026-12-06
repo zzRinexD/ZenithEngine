@@ -363,6 +363,11 @@ impl<A: App> ApplicationHandler for Host<A> {
             .create_window(attrs)
             .expect("no se pudo crear la ventana");
         self.app.on_start(&window);
+        gn_log::info!(
+            "redraw: modo={:?} grace={}ms",
+            self.desc.redraw,
+            self.desc.redraw_grace_ms
+        );
         if self.desc.debug_force_capture {
             self.input.mouse_captured = true;
         }
@@ -540,7 +545,11 @@ impl<A: App> ApplicationHandler for Host<A> {
         // Ajusta el ritmo de render según la política de foco (D50). El Host
         // decide cuándo redibujar (el App ya no pide redraw por su cuenta).
         if let Some((reason, frames)) = self.app.redraw_request() {
-            self.redraw.request(reason, frames);
+            if reason == gn_core::redraw::RedrawReason::Input {
+                self.redraw.request_input(frames, now);
+            } else {
+                self.redraw.request(reason, frames);
+            }
         }
         if self.minimized {
             self.redraw.observe(false, now);
@@ -549,7 +558,9 @@ impl<A: App> ApplicationHandler for Host<A> {
         }
         let policy = self.current_policy();
         let last = self.last_render.unwrap_or(now);
-        let active = self.redraw.pending() > 0 || self.redraw.next_wakeup().is_some();
+        let active = self.redraw.pending() > 0
+            || self.redraw.grace_active(now)
+            || self.redraw.next_wakeup().is_some();
         let mut rendered = false;
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {

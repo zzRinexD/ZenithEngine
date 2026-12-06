@@ -138,3 +138,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 
 - `RedrawState` guarda `grace` (defecto 250 ms, `--redraw-grace-ms N`, 0=actual) y `grace_end`. Tras un motivo Input se sigue pidiendo frames hasta `last_input + grace`; cada input extiende. Solo Input; Resize/OsRepaint/SceneChanged/FocusRegained piden su frame y nada más.
 - `redraw: reposo` solo al expirar el margen; `redraw: activo` solo al salir de reposo real. FocusPolicy/minimizada/Continuous sin cambios. `next_wakeup` devuelve el final del margen.
+### D60 (3e.4): el Host no aplicaba el margen
+
+- Los tests puros no cubrían el orden del Host: `active` se calculaba sin `grace_active` y `request` no anclaba `last_input` en el hilo real. Ahora `Host::about_to_wait` usa `request_input` y `active = pending || grace_active || wakeup`; un único INFO de modo al arrancar.
+- Regla: la decisión vive en una función pura (`RedrawState`/`RedrawDriver`) que el Host solo llama; el Host no decide reposo por su cuenta.
