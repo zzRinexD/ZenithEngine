@@ -1,6 +1,6 @@
 # Arquitectura
 
-Mapa del motor a día de hoy (hito 3c.5). Cada crate tiene una responsabilidad
+Mapa del motor a día de hoy (hito 3d). Cada crate tiene una responsabilidad
 única y `unsafe` se confina a `gn-rhi`.
 
 ## Diagrama de dependencias
@@ -10,7 +10,7 @@ gn-app  ──► gn-platform ──► (winit)
    │  ──► gn-rhi ──► gn-log, gn-math(glam), ash, naga, gpu-allocator
    │  ──► gn-core (tiempo, cámara, handles)
    │  ──► gn-scene ──► gn-core, gn-math, hecs
-   │  ──► gn-assets ──► gn-math, gltf, image, base64
+   │  ──► gn-assets ──► gn-core, gn-math, gltf, image, base64
    └──► gn-log, gn-math
 ```
 
@@ -27,14 +27,16 @@ Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
 Tiempo (`Time`), **cámara libre pura** (`camera::Camera`), **contador de FPS puro**
 (`fps::FpsCounter`, reloj inyectado, fuente única consola/título, D52) y **almacén de
 handles puro** (`store::{Handle,Store,Cache}`, generación + refcount + destrucción
-diferida, D54). En 3c.5 también define los **marcadores** `MeshTag`/`MaterialTag`
-(handles tipados sin Vulkan) que usa `gn-scene` (D55). Sin ECS.
+diferida, D54; en 3c.6 `Cache` añade hits/revive y contadores). También define los
+**marcadores** `MeshTag`/`MaterialTag` (handles tipados sin Vulkan) que usa `gn-scene`
+(D55). Sin ECS.
 
 ### `gn-assets`
 Carga manual de glTF en CPU (sin Vulkan, D53): `load_gltf` parsea GLB/JSON, resuelve
 buffers propios (blob/data-URI/archivo externo relativo) y decodifica imágenes base color
 bajo demanda (cabecera + límite 8192). `ModelData` con primitivas, materiales, imágenes,
-nodos, AABB e `images_decoded`.
+nodos, AABB e `images_decoded`. `load_gltf_cached` reutiliza imágenes decodificadas por
+hash del contenido codificado + sRGB (D56).
 
 ### `gn-platform`
 Ventana, eventos e input (`winit`). Trait `App` (`on_start`, `on_event`,
@@ -42,7 +44,8 @@ Ventana, eventos e input (`winit`). Trait `App` (`on_start`, `on_event`,
 `on_exit`). `ControlFlow::Wait`. `InputState` usa teclas **físicas** (`KeyCode`),
 delta de ratón **raw** y rueda; al perder foco/minimizar se vacía el estado y se
 libera el ratón. **Máquina de captura pura** `CaptureState` (D41): solo captura
-con **botón derecho + foco**.
+con **botón derecho + foco**. `movement_axes(&keys, captured)` es la única fuente
+de ejes de cámara (D57).
 
 ### `gn-rhi`
 Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
@@ -57,7 +60,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
-| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<â€¦>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
+| `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<…>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
 Orden de destrucción global (de dentro hacia fuera):
@@ -118,8 +121,8 @@ Tests en `tests/capture.rs`.
   CCW. `--no-helpers` solo apaga rejilla/gizmo; `--no-grid` apaga solo la rejilla.
 - **Present mode (D49):** `--no-vsync` usa MAILBOX/IMMEDIATE (con fallback FIFO y
   aviso). El render registra frame time medio y p99 en ventanas de 10 s.
-- **Malla/material/textura (3c.5):** `upload_mesh`/`upload_material`/
-  `upload_texture` devuelven handles fuertes de `Store`. `DrawItem { mesh,
+- **Malla/material/textura (3c.5/3c.6):** `upload_mesh`/`upload_material`/
+  `upload_texture` devuelven handles fuertes de `Cache`/`Store`. `DrawItem { mesh,
   material, model }` usa handles de malla y material; el material sostiene un
   handle fuerte a su textura. Un handle inválido se omite con un aviso por clave.
   La destrucción es diferida real para los tres almacenes: `collect_resources`
@@ -128,12 +131,11 @@ Tests en `tests/capture.rs`.
   mallas/materiales/texturas a GPU, crea la escena (`spawn_model`) y encuadra la
   cámara por AABB (near ∝ radio). `--debug-reload N` repite el ciclo completo.
 
-## Mallas, materiales y texturas: destrucción diferida (3c.5)
+## Mallas, materiales y texturas: destrucción diferida (3c.5/3c.6)
 
 - `GpuMesh { vertex, index, index_count }`, `GpuMaterial { set, color, texture }`
-  y `Texture` viven en `Store<GpuMesh>`/`Store<GpuMaterial>`/`Store<Texture>`
-  (FIF=2). El cubo, el material y la textura procedural son slots 0 con handles
-  fuertes que nunca se sueltan.
+  y `Texture` viven en `Cache<…>` sobre `Store` (FIF=2). El cubo, el material y la
+  textura procedural son slots 0 con handles fuertes que nunca se sueltan.
 - `gn-scene::MeshRenderer` guarda handles de **marcador** (`MeshTag`/`MaterialTag`)
   definidos en `gn-core`; `gn-rhi` los alias a `Mesh`/`Material` y resuelve con
   `Store::get_by_key`, sin castear ni tocar contadores.
@@ -143,17 +145,39 @@ Tests en `tests/capture.rs`.
   devuelto por `collect`. En `Drop`, `device_wait_idle()` + `collect_all()`.
 - Los materiales recogidos liberan su descriptor set (`FREE_DESCRIPTOR_SET`) y
   sueltan su textura; la textura se retira en el siguiente `collect` si ya no hay
-  materiales vivos. El pool no se agota tras 100 cargas/descargas.
+  materiales vivos. El pool no se agota tras 1000 cargas/descargas.
 - Logs `mallas|materiales|texturas: evento=base|carga|soltar|cierre|cierre_final
-  vivas=… en_cola=… destruidas=… bytes=… inserted=… collected=…` (bytes = suma
-  de asignaciones vivas de `gpu-allocator`; `cierre_final` = 0). `--debug-stale-mesh`
-  inyecta un handle obsoleto y comprueba el aviso único.
+  vivas=… en_cola=… destruidas=… bytes=… inserted=… collected=… reutilizados=…
+  revividos=…` (bytes = suma de asignaciones vivas de `gpu-allocator`;
+  `cierre_final` = 0). `--debug-stale-mesh` inyecta un handle obsoleto y comprueba
+  el aviso único.
 
-## CachÃ© por contenido y unload_model (3c.6)
+## Caché por contenido y unload_model (3c.6)
 
-- `gn_core::Cache<K,T>` aÃ±ade `hit`, `insert`, `collect`, `collect_all` y contadores `reused`/`revived` (hits de cachÃ© y recursos retirados revividos).
-- Claves: textura = `(content_hash(RGBA), sRGB)`; material = `(clave textura, base_color_factor)`; malla = `content_hash(vÃ©rtices + Ã­ndices)`.
-- `gn-assets::load_gltf_cached(path, &mut ImageCache)` reutiliza imÃ¡genes decodificadas por hash del contenido codificado + sRGB; si no estÃ¡, decodifica; si estÃ¡ retirada, revive.
-- `Renderer::upload_texture/upload_material/upload_mesh` consultan la cachÃ© antes de crear; un hit no sube nada y no decodifica.
-- `DemoApp::unload_model` suelta escena y handles de material; la destrucciÃ³n GPU sigue diferida (FIF+1). `--debug-double-load`, `--debug-reload-fast N` y `--debug-reload N` ejercen reuse/revive/recreate.
-- Logs `mallas|materiales|texturas: evento=base|carga|soltar|cierre|cierre_final ... reutilizados=â€¦ revividos=â€¦`; `cierre_final` = 0 bytes.
+- `gn_core::Cache<K,T>` añade `hit`, `insert`, `collect`, `collect_all` y contadores
+  `reused`/`revived` (hits de caché y recursos retirados revividos).
+- Claves: textura = `(content_hash(RGBA), sRGB)`; material = `(clave textura,
+  base_color_factor)`; malla = `content_hash(vértices + índices)`.
+- `gn-assets::load_gltf_cached(path, &mut ImageCache)` reutiliza imágenes
+  decodificadas por hash del contenido codificado + sRGB; si no está, decodifica;
+  si está retirada, revive.
+- `Renderer::upload_texture/upload_material/upload_mesh` consultan la caché antes
+  de crear; un hit no sube nada y no decodifica.
+- `DemoApp::unload_model` suelta escena y handles de material; la destrucción GPU
+  sigue diferida (FIF+1). `--debug-double-load`, `--debug-reload-fast N` y
+  `--debug-reload N` ejercen reuse/revive/recreate.
+- Logs con `reutilizados`/`revividos`; `cierre_final` = 0 bytes.
+
+## Input y captura (3d)
+
+- `InputState.keys` se registra siempre (teclas físicas), para atajos futuros del
+  editor.
+- `gn_platform::movement_axes(&keys, captured)` es la única fuente de ejes de
+  cámara: con `captured=false` devuelve cero; con `true` mapea W/S, A/D,
+  Espacio/Ctrl/C y Shift.
+- La mirada con ratón solo acumula delta cuando `mouse_captured` (`device_event`),
+  así que ya estaba condicionada.
+- `release_all()` al perder foco/oclusión vacía `keys` y libera la captura; Esc
+  conserva su semántica.
+- `gn-app` usa `movement_axes` y construye `CameraInput`; no lee teclas
+  directamente.

@@ -53,6 +53,43 @@ impl InputState {
     }
 }
 
+/// Ejes de movimiento derivados del estado de teclas y la captura (D57).
+/// Si `captured` es `false`, devuelve movimiento cero: las teclas se siguen
+/// registrando para atajos futuros, pero no mueven la cámara.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MoveAxes {
+    pub forward: f32,
+    pub right: f32,
+    pub up: f32,
+    pub boost: bool,
+}
+
+pub fn movement_axes(keys: &HashSet<KeyCode>, captured: bool) -> MoveAxes {
+    if !captured {
+        return MoveAxes::default();
+    }
+    let mut axes = MoveAxes::default();
+    if keys.contains(&KeyCode::KeyW) {
+        axes.forward += 1.0;
+    }
+    if keys.contains(&KeyCode::KeyS) {
+        axes.forward -= 1.0;
+    }
+    if keys.contains(&KeyCode::KeyD) {
+        axes.right += 1.0;
+    }
+    if keys.contains(&KeyCode::KeyA) {
+        axes.right -= 1.0;
+    }
+    if keys.contains(&KeyCode::Space) {
+        axes.up += 1.0;
+    }
+    if keys.contains(&KeyCode::ControlLeft) || keys.contains(&KeyCode::KeyC) {
+        axes.up -= 1.0;
+    }
+    axes.boost = keys.contains(&KeyCode::ShiftLeft);
+    axes
+}
 /// Máquina de estado PURA de captura del ratón (testeable sin ventana).
 ///
 /// Regla: solo se captura con el botón **derecho** pulsado Y la ventana con
@@ -527,8 +564,66 @@ pub mod input {
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureState, FocusPolicy, next_render_deadline};
+    use super::{
+        CaptureState, FocusPolicy, InputState, MoveAxes, movement_axes, next_render_deadline,
+    };
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
+    use winit::keyboard::KeyCode;
+
+    fn keys(codes: &[KeyCode]) -> HashSet<KeyCode> {
+        codes.iter().copied().collect()
+    }
+
+    #[test]
+    fn no_capture_returns_zero_axes_for_all_movement_keys() {
+        let all = keys(&[
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::Space,
+            KeyCode::ControlLeft,
+            KeyCode::KeyC,
+            KeyCode::ShiftLeft,
+        ]);
+        assert_eq!(movement_axes(&all, false), MoveAxes::default());
+    }
+
+    #[test]
+    fn captured_returns_raw_axes_per_key() {
+        assert_eq!(movement_axes(&keys(&[KeyCode::KeyW]), true).forward, 1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::KeyS]), true).forward, -1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::KeyD]), true).right, 1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::KeyA]), true).right, -1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::Space]), true).up, 1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::ControlLeft]), true).up, -1.0);
+        assert_eq!(movement_axes(&keys(&[KeyCode::KeyC]), true).up, -1.0);
+        assert!(movement_axes(&keys(&[KeyCode::ShiftLeft]), true).boost);
+    }
+
+    #[test]
+    fn releasing_capture_stops_movement_on_next_evaluation() {
+        let held = keys(&[KeyCode::KeyW]);
+        assert_eq!(movement_axes(&held, true).forward, 1.0);
+        assert_eq!(movement_axes(&held, false), MoveAxes::default());
+    }
+
+    #[test]
+    fn focus_loss_clears_held_keys() {
+        let mut input = InputState::default();
+        input.keys.insert(KeyCode::KeyW);
+        input.clear();
+        assert!(input.keys.is_empty());
+    }
+
+    #[test]
+    fn key_held_before_capture_applies_when_capture_starts() {
+        // Comportamiento elegido (D57): el movimiento es de nivel, no de flanco.
+        let held = keys(&[KeyCode::KeyW]);
+        assert_eq!(movement_axes(&held, false), MoveAxes::default());
+        assert_eq!(movement_axes(&held, true).forward, 1.0);
+    }
 
     #[test]
     fn always_returns_now() {

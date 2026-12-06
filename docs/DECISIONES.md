@@ -70,56 +70,40 @@ indicando qué la reemplaza; no se borra el histórico.
 
 | D54 | **Almacén de handles puro (3c.2, cableado al renderer en 3c.4/3c.5)** | `gn_core::store` (sin `unsafe`, sin GPU): `Handle<T>` (índice+generación, `PhantomData<fn()->T>`), fuerte con `Arc<AtomicU64>` (clone/drop thread-safe; el `Store` es de un hilo). `Store<T>`: slots con generación, `insert(value, frame)`, `get/get_mut` (None si obsoleto), `get_by_key<U>` (consulta con handle de otro marcador), `can_destroy(retired, cur, FIF) = cur > retired+FIF` (pura), `collect(cur)` devuelve valores destruibles (el llamador destruye), `collect_all()` para el cierre. `Cache<K,T>` con mapa DÉBIL (revive sin recrear). Contadores: vivos/retirados/total_insertados/total_recogidos. | `Handle` no tipado; destrucción inmediata (carrera con la GPU); exponer tipos de hecs/gltf. |
 | D55 | **Handles generacionales en escena + texturas/materiales en `Store` (3c.5)** | `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>` (marcadores de `gn-core`; `gn-scene` no depende de `gn-rhi`/Vulkan) y `World::instances()` devuelve clones fuertes. `gn-rhi` almacena `GpuMesh`/`GpuMaterial`/`Texture` en `Store<…>` y resuelve por clave (`get_by_key`); `upload_texture`/`upload_material` dan handles fuertes y el material sostiene su textura. Recogida diferida FIF+1 para los tres almacenes; los materiales liberan su descriptor set (`FREE_DESCRIPTOR_SET`) y el pool no se agota. Logs base|carga|soltar|cierre + `cierre_final` (0 bytes); 100 recargas completas vuelven a bytes base. | Caché por contenido (3c.6); `unload_model`; destruir al llegar el contador a 0 (carrera con la GPU). |
-| D56 | **CachÃ© por contenido + `unload_model` (3c.6)** | `gn_core::Cache` con `hit`/`insert`/`collect`/`collect_all` y contadores `reused`/`revived`. Texturas: clave `(hash FNV-1a del RGBA, sRGB)`; materiales: `(clave textura, base_color_factor)`; mallas: hash de vÃ©rtices+Ã­ndices. `gn-assets::load_gltf_cached` evita re-decodificar (clave = bytes codificados + sRGB). `unload_model` suelta escena+materiales y despawnea; destrucciÃ³n diferida FIF+1. Logs con `reutilizados`/`revividos` en base|carga|soltar|cierre|cierre_final. | Hash no criptogrÃ¡fico (colisiÃ³n improbable reutilizarÃ­a recurso errÃ³neo); cachÃ© sin lÃ­mite de memoria; `unload_model` sÃ­ncrono. |
+| D56 | **Caché por contenido + `unload_model` (3c.6)** | `gn_core::Cache` con `hit`/`insert`/`collect`/`collect_all` y contadores `reused`/`revived`. Texturas: clave `(hash FNV-1a del RGBA, sRGB)`; materiales: `(clave textura, base_color_factor)`; mallas: hash de vértices+índices. `gn-assets::load_gltf_cached` evita re-decodificar (clave = bytes codificados + sRGB). `unload_model` suelta escena+materiales y despawnea; destrucción diferida FIF+1. Logs con `reutilizados`/`revividos` en base|carga|soltar|cierre|cierre_final. | Hash no criptográfico (colisión improbable reutilizaría un recurso erróneo); caché sin límite de memoria; `unload_model` síncrono. |
+| D57 | **Movimiento de cámara solo con captura (3d)** | `gn_platform::movement_axes(&keys, captured)` es la única fuente de ejes: si `captured=false` devuelve cero. Las teclas se siguen registrando (`InputState.keys`) para atajos futuros; solo cambia quién las lee. La mirada ya solo acumulaba delta con captura. Al perder foco `release_all()` vacía teclas. Esc conserva su semántica (libera captura o cierra). | Movimiento por flanco (latchear teclas); leer teclas directamente en gn-app; borrar teclas al soltar captura (rompería atajos). |
+
 ### D54 (ampliación 3c.4/3c.5): detección del contador a cero
 
-- **Qué se comprueba:** `Store::collect(current_frame)` recorre los slots; si el
-  slot tiene valor, no está retirado y `slot.strong.load(Ordering::Relaxed) == 0`,
-  marca `retired_frame = Some(current_frame)`. El contador es el `Arc<AtomicU64>`
-  compartido por el `Handle` y el slot; `clone` usa `fetch_add` y `drop` usa
-  `fetch_sub` (ambos `Relaxed`, D54).
-- **Quién lo comprueba y cuándo:** `gn_rhi::Renderer::collect_resources`, una vez al
-  inicio de cada `render()`, con `frame_actual = frame_counter` (monotóno, **no**
-  el `frame_index` del swapchain, que solo tiene 2 valores). Solo se destruye lo
-  que `collect` devuelve, y `can_destroy` exige
-  `current_frame > retired_frame + FRAMES_IN_FLIGHT` (estricto): con 2 frames en
-  vuelo, como mínimo 3 frames después del retiro. Antes de liberar se llama a
-  `device_wait_idle()` para reforzar la seguridad. Si no hay retiro nuevo ni
-  valores recogidos, no se espera ni se destruye nada.
-- **Desde qué hilos puede soltarse:** `Handle<T>` es `Send + Sync` y su `Drop`
-  puede ejecutarse en **cualquier hilo** (decrementa solo el atómico). El `Store`
-  no es `Sync`: `insert`/`get`/`collect` se hacen siempre desde el hilo dueño
-  (en la práctica, el hilo de la app/render). Un handle soltado en otro hilo se
-  observa en el siguiente `collect` de ese hilo dueño.
-- **Cierre:** `Renderer::drop` espera el device con `device_wait_idle()` y llama
-  a `collect_all()`, que recoge TODO (incluso con contador > 0) para no filtrar
-  asignaciones al destruir el dispositivo. `--debug-reload N` ejerce este camino
-  con N cargas y N sueltas.
+- **Qué se comprueba:** `Store::collect(current_frame)` recorre los slots; si el slot tiene valor, no está retirado y `slot.strong.load(Ordering::Relaxed) == 0`, marca `retired_frame = Some(current_frame)`. El contador es el `Arc<AtomicU64>` compartido por el `Handle` y el slot; `clone` usa `fetch_add` y `drop` usa `fetch_sub` (ambos `Relaxed`, D54).
+- **Quién lo comprueba y cuándo:** `gn_rhi::Renderer::collect_resources`, una vez al inicio de cada `render()`, con `frame_actual = frame_counter` (monotóno, **no** el `frame_index` del swapchain, que solo tiene 2 valores). Solo se destruye lo que `collect` devuelve, y `can_destroy` exige `current_frame > retired_frame + FRAMES_IN_FLIGHT` (estricto): con 2 frames en vuelo, como mínimo 3 frames después del retiro. Antes de liberar se llama a `device_wait_idle()` para reforzar la seguridad. Si no hay retiro nuevo ni valores recogidos, no se espera ni se destruye nada.
+- **Desde qué hilos puede soltarse:** `Handle<T>` es `Send + Sync` y su `Drop` puede ejecutarse en **cualquier hilo** (decrementa solo el atómico). El `Store` no es `Sync`: `insert`/`get`/`collect` se hacen siempre desde el hilo dueño (en la práctica, el hilo de la app/render). Un handle soltado en otro hilo se observa en el siguiente `collect` de ese hilo dueño.
+- **Cierre:** `Renderer::drop` espera el device con `device_wait_idle()` y llama a `collect_all()`, que recoge TODO (incluso con contador > 0) para no filtrar asignaciones al destruir el dispositivo. `--debug-reload N` ejerce este camino con N cargas y N sueltas.
 
 ### D55 (3c.5): handles generacionales sin depender de Vulkan
 
-- `gn-core::store` define los marcadores `MeshTag` y `MaterialTag` (y reserva
-  `TextureTag`); `Handle<T>` es `Send + Sync` y comparte un `Arc<AtomicU64>`.
-- `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>`;
-  `World::instances()` devuelve clones fuertes. Así `gn-scene` no depende de
-  `gn-rhi` ni de Vulkan (restricción del hito).
-- `gn-rhi` hace `pub type Mesh = MeshTag`, `pub type Material = MaterialTag` y
-  almacena `GpuMesh`/`GpuMaterial` en `Store<GpuMesh>`/`Store<GpuMaterial>`;
-  resuelve con `Store::get_by_key`, sin castear handles ni alterar contadores.
-- Un slot reutilizado sube la generación: un `MeshRenderer` con handle viejo
-  devuelve `None` y no puede aliasar la malla/material nuevos (test puro
-  `mesh_renderer_stale_handle_does_not_alias_reused_slot`).
-- `Texture` no necesita marcador: `Store<Texture>` guarda la textura y
-  `GpuMaterial` sostiene un `Handle<Texture>` fuerte; texturas y materiales se
-  recogen con FIF+1 y los sets se liberan con `FREE_DESCRIPTOR_SET`.
+- `gn-core::store` define los marcadores `MeshTag` y `MaterialTag` (y reserva `TextureTag`); `Handle<T>` es `Send + Sync` y comparte un `Arc<AtomicU64>`.
+- `gn-scene::MeshRenderer` guarda `Handle<MeshTag>`/`Handle<MaterialTag>`; `World::instances()` devuelve clones fuertes. Así `gn-scene` no depende de `gn-rhi` ni de Vulkan (restricción del hito).
+- `gn-rhi` hace `pub type Mesh = MeshTag`, `pub type Material = MaterialTag` y almacena `GpuMesh`/`GpuMaterial` en `Store<GpuMesh>`/`Store<GpuMaterial>`; resuelve con `Store::get_by_key`, sin castear handles ni alterar contadores.
+- Un slot reutilizado sube la generación: un `MeshRenderer` con handle viejo devuelve `None` y no puede aliasar la malla/material nuevos (test puro `mesh_renderer_stale_handle_does_not_alias_reused_slot`).
+- `Texture` no necesita marcador: `Store<Texture>` guarda la textura y `GpuMaterial` sostiene un `Handle<Texture>` fuerte; texturas y materiales se recogen con FIF+1 y los sets se liberan con `FREE_DESCRIPTOR_SET`.
 
-### D56 (3c.6): funciÃ³n de hash y riesgo de colisiÃ³n
+### D56 (3c.6): función de hash y riesgo de colisión
 
-- Hash: FNV-1a de 64 bits (`gn_core::content_hash`) sobre los bytes del recurso; para texturas se aÃ±ade el flag sRGB y para materiales el color empaquetado a bits.
-- No es criptogrÃ¡fico: dos contenidos distintos pueden colisionar (2^-64 por par, no verificado empÃ­ricamente); una colisiÃ³n reutilizarÃ­a un recurso equivocado.
-- MitigaciÃ³n: el hash cubre todo el contenido (no solo tamaÃ±o); si se necesita certeza, se compararÃ­an bytes o se usarÃ­a un hash de 128 bits.
-- La cachÃ© de CPU evita decodificar de nuevo; la de GPU evita re-subir y revive recursos retirados sin recrearlos.
-- `unload_model` no destruye inmediatamente: los handles caen y la destrucciÃ³n espera FIF+1 frames.
+- Hash: FNV-1a de 64 bits (`gn_core::content_hash`) sobre los bytes del recurso; para texturas se añade el flag sRGB y para materiales el color empaquetado a bits.
+- No es criptográfico: dos contenidos distintos pueden colisionar (2^-64 por par, no verificado empíricamente); una colisión reutilizaría un recurso equivocado.
+- Mitigación: el hash cubre todo el contenido (no solo tamaño); si se necesita certeza, se compararían bytes o se usaría un hash de 128 bits.
+- La caché de CPU evita decodificar de nuevo; la de GPU evita re-subir y revive recursos retirados sin recrearlos.
+- `unload_model` no destruye inmediatamente: los handles caen y la destrucción espera FIF+1 frames.
+
+### D57 (3d): nivel vs flanco y captura
+
+- `movement_axes` es una función pura de nivel: los ejes dependen del estado actual de `keys` y de `captured`, no de transiciones.
+- Consecuencia: una tecla pulsada antes de capturar se aplica en cuanto `captured=true` (no se ignora hasta el siguiente frame); se eligió por simplicidad y porque la captura es un gesto explícito.
+- Al soltar la captura con una tecla pulsada, la siguiente evaluación da cero (mismo frame de render).
+- Perder el foco llama a `InputState::clear()`: no quedan teclas pegadas al volver.
+- Esc no cambia: con captura la libera; sin captura cierra.
+
 ## Estado de las validation layers
 
 Instaladas el 2026-12-03 tras instalar el Vulkan SDK 1.4.363.1 en
