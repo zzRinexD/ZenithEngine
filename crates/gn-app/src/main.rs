@@ -70,6 +70,8 @@ struct DemoApp {
     reload_phase: ReloadPhase,
     reload_wait: u32,
     debug_stale_mesh: bool,
+    debug_exit_after_ms: Option<u64>,
+    start_time: Option<std::time::Instant>,
     input_redraw_pending: bool,
     scene_redraw_pending: bool,
     debug_double_load: bool,
@@ -118,6 +120,7 @@ impl App for DemoApp {
                 std::process::exit(1);
             }
         };
+        self.start_time = Some(std::time::Instant::now());
         self.renderer = Some(renderer);
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
         self.context = Some(context);
@@ -192,6 +195,13 @@ impl App for DemoApp {
             return;
         }
 
+        if let Some(start) = self.start_time
+            && self
+                .debug_exit_after_ms
+                .is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms)
+        {
+            self.exit_requested = true;
+        }
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
@@ -292,6 +302,10 @@ impl App for DemoApp {
 
     fn should_exit(&self) -> bool {
         self.exit_requested
+            || self.debug_exit_after_ms.is_some_and(|ms| {
+                self.start_time
+                    .is_some_and(|start| start.elapsed().as_millis() as u64 >= ms)
+            })
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
@@ -311,7 +325,7 @@ impl App for DemoApp {
         info!("resize: {width}x{height}");
         self.current_size = (width, height);
         if let Some(renderer) = self.renderer.as_mut()
-            && let Err(err) = renderer.recreate(width, height)
+            && let Err(err) = renderer.recreate(width, height, false)
         {
             error!("no se pudo recrear el swapchain: {err}");
         }
@@ -938,6 +952,8 @@ fn main() {
         reload_phase: ReloadPhase::Loaded,
         reload_wait: 0,
         debug_stale_mesh: args.debug_stale_mesh,
+        debug_exit_after_ms: args.debug_exit_after_ms,
+        start_time: None,
         input_redraw_pending: false,
         scene_redraw_pending: false,
         debug_double_load: args.debug_double_load,

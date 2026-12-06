@@ -41,6 +41,7 @@ pub struct Args {
     /// Depuración: añade un handle de malla obsoleto a la lista de dibujo.
     pub debug_stale_mesh: bool,
     pub redraw_mode: RedrawMode,
+    pub debug_exit_after_ms: Option<u64>,
     /// DepuraciÃ³n: carga el mismo modelo dos veces sin soltar (cachÃ©).
     pub debug_double_load: bool,
     /// DepuraciÃ³n: recarga el modelo completo N veces (retirada antes de FIF+1).
@@ -206,6 +207,17 @@ pub fn parse() -> Args {
                 );
             }
             "--debug-stale-mesh" => args.debug_stale_mesh = true,
+            "--debug-exit-after-ms" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--debug-exit-after-ms necesita un número"));
+                args.debug_exit_after_ms = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<u64>()
+                        .unwrap_or_else(|_| die("--debug-exit-after-ms debe ser entero")),
+                );
+            }
             "--redraw" => {
                 let value = iter
                     .next()

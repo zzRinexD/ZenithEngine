@@ -23,6 +23,14 @@ const FRAMES_IN_FLIGHT: usize = 2;
 const FOV_Y: f32 = 1.2; // radianes (~69°)
 const NEAR: f32 = 0.1;
 
+/// ¿Hay que recrear la swapchain? No si el extent pedido es igual al actual y
+/// no hay OUT_OF_DATE/SUBOPTIMAL; 0x0 nunca recrea (ventana minimizada).
+pub fn should_recreate_swapchain(current: (u32, u32), requested: (u32, u32), force: bool) -> bool {
+    if requested.0 == 0 || requested.1 == 0 {
+        return false;
+    }
+    force || requested != current
+}
 /// Redondea al alineamiento pedido (row pitch del readback).
 fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
@@ -764,8 +772,15 @@ impl Renderer {
     }
 
     /// Recrea swapchain, depth y (si cambia el formato) el pipeline.
-    pub fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
+    pub fn recreate(&mut self, width: u32, height: u32, force: bool) -> Result<()> {
         if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if !should_recreate_swapchain(
+            (self.extent.width, self.extent.height),
+            (width, height),
+            force,
+        ) {
             return Ok(());
         }
         // SAFETY: capabilities con superficie válida; minimizada ⇒ extent 0.
@@ -848,7 +863,7 @@ impl Renderer {
             return Ok(None);
         }
         if self.needs_recreate {
-            self.recreate(width, height)?;
+            self.recreate(width, height, true)?;
             return Ok(None);
         }
 
@@ -1835,4 +1850,29 @@ fn create_bundle(
         views,
         render_finished,
     })
+}
+
+#[cfg(test)]
+mod swapchain_tests {
+    use super::should_recreate_swapchain;
+
+    #[test]
+    fn same_extent_no_recreate() {
+        assert!(!should_recreate_swapchain((1280, 720), (1280, 720), false));
+    }
+
+    #[test]
+    fn different_extent_recreates() {
+        assert!(should_recreate_swapchain((1280, 720), (1422, 693), false));
+    }
+
+    #[test]
+    fn out_of_date_or_suboptimal_forces() {
+        assert!(should_recreate_swapchain((1280, 720), (1280, 720), true));
+    }
+
+    #[test]
+    fn zero_extent_never_recreates() {
+        assert!(!should_recreate_swapchain((1280, 720), (0, 0), true));
+    }
 }
