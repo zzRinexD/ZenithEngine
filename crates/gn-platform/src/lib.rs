@@ -6,6 +6,8 @@
 
 use std::{collections::HashSet, time::Instant};
 
+use gn_core::redraw::{RedrawMode, RedrawReason, RedrawState, camera_dt};
+
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, ElementState, MouseButton, WindowEvent},
@@ -188,6 +190,7 @@ pub struct WindowDesc {
     pub force_always: bool,
     /// Depuración: fuerza la política "sin foco" aunque la ventana tenga foco.
     pub debug_unfocused: bool,
+    pub redraw: RedrawMode,
 }
 
 impl Default for WindowDesc {
@@ -200,6 +203,7 @@ impl Default for WindowDesc {
             background_fps: None,
             force_always: false,
             debug_unfocused: false,
+            redraw: RedrawMode::OnDemand,
         }
     }
 }
@@ -217,6 +221,9 @@ pub trait App: 'static {
         false
     }
     fn on_exit(&mut self);
+    fn redraw_request(&mut self) -> Option<(RedrawReason, u64)> {
+        None
+    }
 }
 
 struct Host<A: App> {
@@ -231,10 +238,13 @@ struct Host<A: App> {
     last_render: Option<Instant>,
     minimized: bool,
     focus_gained_at: Option<Instant>,
+    redraw: RedrawState,
+    was_resting: bool,
 }
 
 impl<A: App> Host<A> {
     fn new(desc: WindowDesc, app: A) -> Self {
+        let redraw = RedrawState::new(desc.redraw);
         Self {
             app,
             desc,
@@ -247,6 +257,8 @@ impl<A: App> Host<A> {
             last_render: None,
             minimized: false,
             focus_gained_at: None,
+            redraw,
+            was_resting: false,
         }
     }
 
@@ -340,6 +352,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             .expect("no se pudo crear la ventana");
         self.app.on_start(&window);
         self.last_frame = Some(Instant::now());
+        self.redraw.request(RedrawReason::Startup, 1);
         window.request_redraw();
         self.window = Some(window);
     }
@@ -408,6 +421,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                 self.focused = *focused;
                 let changed = self.capture.focus(*focused);
                 if *focused {
+                    self.redraw.request(RedrawReason::FocusRegained, 1);
                     gn_log::info!("foco: ganado");
                     self.focus_gained_at = Some(Instant::now());
                 } else {
@@ -429,6 +443,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::Occluded(false) => {
                 self.minimized = false;
+                self.redraw.request(RedrawReason::OsRepaint, 1);
                 self.app.on_occlusion(false);
             }
             WindowEvent::Resized(size) => {
@@ -439,6 +454,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                     self.minimized = false;
                     self.app.on_resize(size.width, size.height);
                 }
+                self.redraw.request(RedrawReason::Resize, 1);
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -454,6 +470,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                     self.app.on_render(window);
                     self.last_render = Some(Instant::now());
                     if self.app.should_exit() {
+                        gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
                         self.app.on_exit();
                         event_loop.exit();
                     }
@@ -495,28 +512,55 @@ impl<A: App> ApplicationHandler for Host<A> {
             .map(|last| now.duration_since(last).as_secs_f32())
             .unwrap_or(0.0)
             .min(0.1);
+        let dt = if self.was_resting {
+            camera_dt(dt, true)
+        } else {
+            dt
+        };
         self.app.on_update(dt, &self.input);
         // Consumimos deltas de ratón/rueda una vez por frame.
         self.input.take_delta();
         self.input.take_wheel();
         // Ajusta el ritmo de render según la política de foco (D50). El Host
         // decide cuándo redibujar (el App ya no pide redraw por su cuenta).
+        if let Some((reason, frames)) = self.app.redraw_request() {
+            self.redraw.request(reason, frames);
+        }
+        if self.minimized {
+            self.redraw.observe(false, now);
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         let policy = self.current_policy();
         let last = self.last_render.unwrap_or(now);
+        let active = self.redraw.pending() > 0 || self.redraw.next_wakeup().is_some();
+        let mut rendered = false;
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {
-                if now >= deadline {
-                    // Marca el render ahora para no pedir un segundo redraw en el
-                    // mismo intervalo (evita 2× la tasa objetivo).
+                if now >= deadline && active && self.redraw.should_render(now) {
                     self.last_render = Some(now);
+                    rendered = true;
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
                     }
                 }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                if active {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                }
             }
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
+        if rendered {
+            if self.was_resting {
+                gn_log::info!("redraw: activo ({:?})", self.redraw.last_reason());
+            }
+            self.redraw.observe(true, now);
+        } else if self.redraw.observe(false, now) {
+            gn_log::info!("redraw: reposo");
+        }
+        self.was_resting = self.redraw.is_resting();
     }
 }
 

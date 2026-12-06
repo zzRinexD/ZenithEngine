@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use gn_core::redraw::{RedrawMode, RedrawReason};
 use gn_core::{
     Camera, CameraInput, Time,
     store::{Handle, MaterialTag, MeshTag},
@@ -69,6 +70,8 @@ struct DemoApp {
     reload_phase: ReloadPhase,
     reload_wait: u32,
     debug_stale_mesh: bool,
+    input_redraw_pending: bool,
+    scene_redraw_pending: bool,
     debug_double_load: bool,
     reload_fast: bool,
     reload_wait_frames: u32,
@@ -156,6 +159,11 @@ impl App for DemoApp {
                 mouse_delta: (input.mouse_delta.0, input.mouse_delta.1),
                 wheel: input.wheel,
             };
+            if input.mouse_captured
+                && (axes != Default::default() || input.mouse_delta != (0.0, 0.0))
+            {
+                self.input_redraw_pending = true;
+            }
             self.camera.update(camera_input, dt);
         }
 
@@ -270,6 +278,18 @@ impl App for DemoApp {
         }
     }
 
+    fn redraw_request(&mut self) -> Option<(RedrawReason, u64)> {
+        if self.scene_redraw_pending {
+            self.scene_redraw_pending = false;
+            return Some((RedrawReason::SceneChanged, 1));
+        }
+        if self.input_redraw_pending {
+            self.input_redraw_pending = false;
+            return Some((RedrawReason::Input, 1));
+        }
+        None
+    }
+
     fn should_exit(&self) -> bool {
         self.exit_requested
     }
@@ -333,6 +353,7 @@ impl DemoApp {
             model.image_decode_ms,
         );
         self.model_data = Some(model);
+        self.scene_redraw_pending = true;
         // Línea base: antes de subir materiales/texturas/mallas del modelo.
         if let Some(renderer) = self.renderer.as_ref() {
             renderer.log_resource_baseline();
@@ -442,6 +463,7 @@ impl DemoApp {
         self.scene = None;
         self.scene_parent = None;
         self.material_handles.clear();
+        self.scene_redraw_pending = true;
         info!("modelo soltado: {dropped} entidad(es) de escena");
     }
 
@@ -825,6 +847,21 @@ fn main() {
         None => Some(15.0),
     };
     let force_always = args.screenshot.is_some() || args.frames.is_some();
+    let force_continuous = force_always
+        || args.debug_reload.is_some()
+        || args.debug_reload_fast.is_some()
+        || args.debug_double_load
+        || args.debug_stale_mesh
+        || args.debug_no_model
+        || args.debug_unfocused;
+    if force_continuous && args.redraw_mode == RedrawMode::OnDemand {
+        info!("redraw: continuous (forzado por flags de captura/depuraciÃ³n)");
+    }
+    let redraw_mode = if force_continuous {
+        RedrawMode::Continuous
+    } else {
+        args.redraw_mode
+    };
     let desc = WindowDesc {
         title: "GameNgine — 2d: cámara libre".into(),
         width,
@@ -832,6 +869,7 @@ fn main() {
         background_fps,
         force_always,
         debug_unfocused: args.debug_unfocused,
+        redraw: redraw_mode,
         ..WindowDesc::default()
     };
 
@@ -900,6 +938,8 @@ fn main() {
         reload_phase: ReloadPhase::Loaded,
         reload_wait: 0,
         debug_stale_mesh: args.debug_stale_mesh,
+        input_redraw_pending: false,
+        scene_redraw_pending: false,
         debug_double_load: args.debug_double_load,
         reload_fast: args.debug_reload_fast.is_some(),
         reload_wait_frames: 3,

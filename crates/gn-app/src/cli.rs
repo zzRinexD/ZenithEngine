@@ -2,6 +2,8 @@
 
 use std::{env, path::PathBuf, process};
 
+use gn_core::redraw::RedrawMode;
+
 #[derive(Debug, Default)]
 pub struct Args {
     /// Escribir una captura en esta ruta cuando se alcance `frames`.
@@ -38,6 +40,7 @@ pub struct Args {
     pub debug_reload: Option<u32>,
     /// Depuración: añade un handle de malla obsoleto a la lista de dibujo.
     pub debug_stale_mesh: bool,
+    pub redraw_mode: RedrawMode,
     /// DepuraciÃ³n: carga el mismo modelo dos veces sin soltar (cachÃ©).
     pub debug_double_load: bool,
     /// DepuraciÃ³n: recarga el modelo completo N veces (retirada antes de FIF+1).
@@ -203,6 +206,16 @@ pub fn parse() -> Args {
                 );
             }
             "--debug-stale-mesh" => args.debug_stale_mesh = true,
+            "--redraw" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--redraw necesita continuous|ondemand"));
+                args.redraw_mode = match value.to_string_lossy().as_ref() {
+                    "continuous" => RedrawMode::Continuous,
+                    "ondemand" => RedrawMode::OnDemand,
+                    _ => die("--redraw debe ser continuous|ondemand"),
+                };
+            }
             "--debug-double-load" => args.debug_double_load = true,
             "--debug-reload-fast" => {
                 let value = iter
