@@ -221,7 +221,7 @@ impl App for DemoApp {
         };
         let moving = axes != Default::default() || mouse_delta != (0.0, 0.0);
         if self.debug_redraw_trace && moving && !self.was_moving {
-            self.trace_frames_left = 8;
+            self.trace_frames_left = 20;
             self.trace_index = 0;
         }
         if self.debug_redraw_trace && self.trace_frames_left > 0 {
@@ -1001,6 +1001,7 @@ fn main() {
         debug_unfocused: args.debug_unfocused,
         redraw: redraw_mode,
         debug_force_capture: args.debug_force_capture,
+        redraw_grace_ms: args.redraw_grace_ms,
         ..WindowDesc::default()
     };
 

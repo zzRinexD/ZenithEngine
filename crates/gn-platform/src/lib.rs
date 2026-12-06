@@ -192,6 +192,7 @@ pub struct WindowDesc {
     pub debug_unfocused: bool,
     pub redraw: RedrawMode,
     pub debug_force_capture: bool,
+    pub redraw_grace_ms: u32,
 }
 
 impl Default for WindowDesc {
@@ -206,6 +207,7 @@ impl Default for WindowDesc {
             debug_unfocused: false,
             redraw: RedrawMode::OnDemand,
             debug_force_capture: false,
+            redraw_grace_ms: 250,
         }
     }
 }
@@ -251,7 +253,10 @@ impl<A: App> Host<A> {
         event_loop.exit();
     }
     fn new(desc: WindowDesc, app: A) -> Self {
-        let redraw = RedrawState::new(desc.redraw);
+        let mut redraw = RedrawState::new(desc.redraw);
+        redraw.set_grace(std::time::Duration::from_millis(
+            desc.redraw_grace_ms as u64,
+        ));
         Self {
             app,
             desc,
