@@ -119,7 +119,7 @@ impl RedrawState {
 
 pub fn camera_dt(dt: f32, resting: bool) -> f32 {
     if resting {
-        dt.clamp(0.0, 1.0 / 30.0)
+        dt.clamp(0.0, 1.0 / 60.0)
     } else {
         dt.clamp(0.0, 0.1)
     }
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn camera_dt_is_clamped_after_rest() {
-        assert_eq!(camera_dt(1.0, true), 1.0 / 30.0);
+        assert_eq!(camera_dt(1.0, true), 1.0 / 60.0);
         assert_eq!(camera_dt(0.05, false), 0.05);
         assert_eq!(camera_dt(1.0, false), 0.1);
     }
@@ -231,5 +231,22 @@ mod tests {
         let deadline = last + Duration::from_secs_f32(1.0 / 15.0);
         assert_eq!(state.pending(), 1);
         assert!(state.should_render(deadline));
+    }
+}
+
+#[cfg(test)]
+mod dt_sequence_tests {
+    use super::camera_dt;
+
+    #[test]
+    fn rest_then_first_second_and_normal_never_overshoot() {
+        // Valores crudos de la traza: reposo largo, primer frame, segundo, régimen.
+        let sequence = [(1.0f32, true), (0.001159, false), (0.0166, false)];
+        for (dt, resting) in sequence {
+            assert!(
+                camera_dt(dt, resting) <= 1.0 / 60.0,
+                "dt={dt} resting={resting}"
+            );
+        }
     }
 }

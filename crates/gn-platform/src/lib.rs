@@ -191,6 +191,7 @@ pub struct WindowDesc {
     /// Depuración: fuerza la política "sin foco" aunque la ventana tenga foco.
     pub debug_unfocused: bool,
     pub redraw: RedrawMode,
+    pub debug_force_capture: bool,
 }
 
 impl Default for WindowDesc {
@@ -204,6 +205,7 @@ impl Default for WindowDesc {
             force_always: false,
             debug_unfocused: false,
             redraw: RedrawMode::OnDemand,
+            debug_force_capture: false,
         }
     }
 }
@@ -351,6 +353,9 @@ impl<A: App> ApplicationHandler for Host<A> {
             .create_window(attrs)
             .expect("no se pudo crear la ventana");
         self.app.on_start(&window);
+        if self.desc.debug_force_capture {
+            self.input.mouse_captured = true;
+        }
         self.last_frame = Some(Instant::now());
         self.redraw.request(RedrawReason::Startup, 1);
         window.request_redraw();

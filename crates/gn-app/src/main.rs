@@ -71,6 +71,12 @@ struct DemoApp {
     reload_wait: u32,
     debug_stale_mesh: bool,
     debug_exit_after_ms: Option<u64>,
+    debug_redraw_trace: bool,
+    debug_fake_mouse: bool,
+    trace_frames_left: u8,
+    trace_index: u8,
+    was_moving: bool,
+    last_on_update: Option<std::time::Instant>,
     start_time: Option<std::time::Instant>,
     input_redraw_pending: bool,
     scene_redraw_pending: bool,
@@ -136,8 +142,49 @@ impl App for DemoApp {
         trace!("evento: {event:?}");
     }
 
-    fn on_update(&mut self, _dt: f32, input: &InputState) {
-        let dt = self.time.tick();
+    fn on_update(&mut self, dt_host: f32, input: &InputState) {
+        let _ = self.time.tick();
+        let dt = dt_host;
+        let now = std::time::Instant::now();
+        let real_ms = self
+            .last_on_update
+            .map(|last| now.duration_since(last).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        self.last_on_update = Some(now);
+        let axes = gn_platform::movement_axes(&input.keys, input.mouse_captured);
+        let fake_mouse = self.debug_fake_mouse
+            && self
+                .start_time
+                .is_some_and(|start| start.elapsed().as_secs() >= 2);
+        let mouse_delta = if fake_mouse {
+            (1.0, 0.0)
+        } else {
+            input.mouse_delta
+        };
+        let moving = axes != Default::default() || mouse_delta != (0.0, 0.0);
+        if self.debug_redraw_trace && moving && !self.was_moving {
+            self.trace_frames_left = 8;
+            self.trace_index = 0;
+        }
+        if self.debug_redraw_trace && self.trace_frames_left > 0 {
+            let acquire_ms = self
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.last_acquire_ms())
+                .unwrap_or(0.0);
+            info!(
+                "redraw-trace: frame={} dt_ms={:.3} real_ms={:.3} acquire_ms={:.3} axes={:?} mouse={:?}",
+                self.trace_index,
+                dt * 1000.0,
+                real_ms,
+                acquire_ms,
+                axes,
+                input.mouse_delta
+            );
+            self.trace_index += 1;
+            self.trace_frames_left -= 1;
+        }
+        self.was_moving = moving;
         if self.orbit {
             // Órbita automática. En captura usamos un ángulo fijo (goldens 2c).
             let a = if self.screenshot.is_some() {
@@ -159,7 +206,7 @@ impl App for DemoApp {
                 up: axes.up > 0.0,
                 down: axes.up < 0.0,
                 boost: axes.boost,
-                mouse_delta: (input.mouse_delta.0, input.mouse_delta.1),
+                mouse_delta,
                 wheel: input.wheel,
             };
             if input.mouse_captured
@@ -884,6 +931,7 @@ fn main() {
         force_always,
         debug_unfocused: args.debug_unfocused,
         redraw: redraw_mode,
+        debug_force_capture: args.debug_force_capture,
         ..WindowDesc::default()
     };
 
@@ -953,6 +1001,12 @@ fn main() {
         reload_wait: 0,
         debug_stale_mesh: args.debug_stale_mesh,
         debug_exit_after_ms: args.debug_exit_after_ms,
+        debug_redraw_trace: args.debug_redraw_trace,
+        debug_fake_mouse: args.debug_fake_mouse,
+        trace_frames_left: 0,
+        trace_index: 0,
+        was_moving: false,
+        last_on_update: None,
         start_time: None,
         input_redraw_pending: false,
         scene_redraw_pending: false,

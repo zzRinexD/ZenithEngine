@@ -179,6 +179,7 @@ pub struct Renderer {
     no_grid: bool,
     no_vsync: bool,
     near: f32,
+    last_acquire_ms: f32,
 }
 
 impl Renderer {
@@ -470,7 +471,12 @@ impl Renderer {
             no_grid,
             no_vsync,
             near: NEAR,
+            last_acquire_ms: 0.0,
         })
+    }
+
+    pub fn last_acquire_ms(&self) -> f32 {
+        self.last_acquire_ms
     }
 
     pub fn format(&self) -> vk::Format {
@@ -909,6 +915,7 @@ impl Renderer {
         // SAFETY: fence propio del frame, ya esperado en el ciclo anterior.
         unsafe { device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)? };
 
+        let acquire_start = std::time::Instant::now();
         let (image_index, suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.bundle.handle,
@@ -928,6 +935,7 @@ impl Renderer {
             }
             Err(err) => return Err(err.into()),
         };
+        self.last_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
         if suboptimal {
             self.needs_recreate = true;
             self.old_retired = true;
