@@ -71,6 +71,52 @@ pub struct MeshRenderer {
     pub material: Handle<MaterialTag>,
 }
 
+/// Luz direccional: color lineal e intensidad. La dirección de propagación es
+/// el -Z local de la entidad (estilo Unity, D59).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalLight {
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+        }
+    }
+}
+
+/// Referencia CPU Lambert (lineal): albedo * (ambient + color*intensity*max(0,dot(N,-L))).
+pub fn lambert(
+    normal: [f32; 3],
+    light_dir: [f32; 3],
+    albedo: [f32; 3],
+    ambient: f32,
+    color: [f32; 3],
+    intensity: f32,
+) -> [f32; 3] {
+    let n = Vec3::from(normal).normalize_or_zero();
+    let l = Vec3::from(light_dir).normalize_or_zero();
+    let ndotl = n.dot(-l).max(0.0);
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        out[i] = albedo[i] * (ambient + color[i] * intensity * ndotl);
+    }
+    out
+}
+
+/// Matriz normal 3x3 (inversa traspuesta) del modelo, para escala no uniforme.
+pub fn normal_matrix(model: Mat4) -> Mat4 {
+    let upper = Mat4::from_cols(
+        model.x_axis.truncate().extend(0.0),
+        model.y_axis.truncate().extend(0.0),
+        model.z_axis.truncate().extend(0.0),
+        Vec3::ZERO.extend(1.0),
+    );
+    upper.inverse().transpose()
+}
 /// Nombre legible.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Name(pub String);
@@ -551,5 +597,38 @@ mod tests {
             approx(position, Vec3::new(1.0, 5.0, 0.0)),
             "hijo creado antes que el padre debe propagar, salió {position:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        (Vec3::from(a) - Vec3::from(b)).length() < 1e-4
+    }
+
+    #[test]
+    fn lambert_facing_back_and_perpendicular() {
+        let albedo = [0.5, 0.25, 0.75];
+        let l = [0.0, 0.0, -1.0];
+        let facing = lambert([0.0, 0.0, 1.0], l, albedo, 0.1, [1.0, 1.0, 1.0], 0.9);
+        let back = lambert([0.0, 0.0, -1.0], l, albedo, 0.1, [1.0, 1.0, 1.0], 0.9);
+        let side = lambert([1.0, 0.0, 0.0], l, albedo, 0.1, [1.0, 1.0, 1.0], 0.9);
+        assert!(close(facing, [0.5, 0.25, 0.75]));
+        assert!(close(back, [0.05, 0.025, 0.075]));
+        assert!(close(side, [0.05, 0.025, 0.075]));
+    }
+
+    #[test]
+    fn normal_matrix_handles_nonuniform_scale_and_rotation() {
+        let model = Mat4::from_scale(Vec3::new(1.0, 1.0, 3.0)) * Mat4::from_rotation_y(0.7);
+        let nm = normal_matrix(model);
+        let n = nm.transform_vector3(Vec3::new(0.0, 0.0, 1.0)).normalize();
+        assert!((n.length() - 1.0).abs() < 1e-4);
+        let surface = model
+            .transform_vector3(Vec3::new(1.0, 0.0, 0.0))
+            .normalize();
+        assert!(n.dot(surface).abs() < 1e-4);
     }
 }

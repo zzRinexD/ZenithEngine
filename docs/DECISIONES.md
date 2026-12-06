@@ -123,3 +123,9 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - OnDemand decide SI se dibuja; FocusPolicy limita la frecuencia maxima. Minimizada no dibuja y conserva lo pendiente; al volver pide OsRepaint. Sin pendientes ni wakeup: ControlFlow::Wait sin timeout.
 - `camera_dt(dt, resting)`: tras un reposo limita el dt a 1/60 s (no 0.1) para que el primer frame con movimiento no salte; documentado aqui.
 - Esc no cambia; `--redraw continuous|ondemand` (defecto ondemand); screenshot/frames/debug fuerzan Continuous y lo loguean.
+### D59 (4a): luz direccional Lambert + ambiente
+
+- `gn-scene::DirectionalLight { color, intensity }` es un componente sobre una entidad con `Transform`; la dirección de propagación es el -Z local (estilo Unity). `World` no lo consume aún; `gn-app` lo pasa al renderer.
+- `gn-rhi::CameraUniform` se amplía a 256 B: light_dir@208, light_color@224, ambient_intensity@240 (x=ambiente, y=intensidad, z=habilitada). El shader calcula `albedo*(ambient+color*intensity*max(0,dot(N,-L)))` en lineal; el swapchain sRGB codifica al escribir.
+- Normal del mundo = inversa traspuesta del 3x3 del modelo; en WGSL se calcula con cofactores/determinante (sin `inverse`). `gn-scene::normal_matrix` y `lambert` son la referencia CPU testeada.
+- Rejilla y ejes no se iluminan. `--no-light` reproduce el comportamiento anterior (albedo*color). `--light-dir`, `--light-intensity`, `--ambient` ajustan la luz; cambiarla cuenta como SceneChanged.

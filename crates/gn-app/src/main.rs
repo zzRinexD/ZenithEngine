@@ -73,6 +73,11 @@ struct DemoApp {
     debug_exit_after_ms: Option<u64>,
     debug_redraw_trace: bool,
     debug_fake_mouse: bool,
+    light_dir: [f32; 3],
+    light_color: [f32; 3],
+    light_intensity: f32,
+    ambient: f32,
+    light_enabled: bool,
     trace_frames_left: u8,
     trace_index: u8,
     was_moving: bool,
@@ -256,6 +261,13 @@ impl App for DemoApp {
         let mut captured_image = None;
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_light(
+                self.light_dir,
+                self.light_color,
+                self.light_intensity,
+                self.ambient,
+                self.light_enabled,
+            );
             match renderer.render(width, height, capture_now, &self.camera, &draw_items) {
                 Ok(image) => captured_image = image,
                 Err(err) => error!("error al renderizar: {err}"),
@@ -1003,6 +1015,14 @@ fn main() {
         debug_exit_after_ms: args.debug_exit_after_ms,
         debug_redraw_trace: args.debug_redraw_trace,
         debug_fake_mouse: args.debug_fake_mouse,
+        light_dir: {
+            let d = args.light_dir.unwrap_or((0.4, -1.0, 0.3));
+            [d.0, d.1, d.2]
+        },
+        light_color: [1.0, 1.0, 1.0],
+        light_intensity: args.light_intensity.unwrap_or(0.85),
+        ambient: args.ambient.unwrap_or(0.15),
+        light_enabled: !args.no_light,
         trace_frames_left: 0,
         trace_index: 0,
         was_moving: false,

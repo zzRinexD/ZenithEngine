@@ -187,3 +187,8 @@ Tests en `tests/capture.rs`.
 - `gn-platform::Host` usa OnDemand por defecto: FocusPolicy limita frecuencia; minimizada conserva pendientes; al volver pide OsRepaint; sin pendientes usa Wait.
 - `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
 - `camera_dt` limita dt a 1/30 s al salir de reposo (D58).
+## Iluminación (4a)
+
+- `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
+- `CameraUniform` 256 B con luz; shader Lambert en lineal; texturas/materiales sin cambios.
+- `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
