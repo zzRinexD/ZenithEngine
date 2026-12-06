@@ -121,5 +121,5 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 
 - `gn_core::redraw` es puro: `RedrawMode { Continuous, OnDemand }`, `RedrawReason` (Input, Resize, OsRepaint, SceneChanged, FocusRegained, Manual, Startup), `RedrawState` con contador de frames pendientes, `request(reason, frames)`, `request_at(Instant)`, `should_render(now)`, `next_wakeup()` y contadores por motivo.
 - OnDemand decide SI se dibuja; FocusPolicy limita la frecuencia maxima. Minimizada no dibuja y conserva lo pendiente; al volver pide OsRepaint. Sin pendientes ni wakeup: ControlFlow::Wait sin timeout.
-- `camera_dt(dt, resting)`: tras un reposo limita el dt a 1/30 s (no 0.1) para que el primer frame con movimiento no salte; documentado aqui.
+- `camera_dt(dt, resting)`: tras un reposo limita el dt a 1/60 s (no 0.1) para que el primer frame con movimiento no salte; documentado aqui.
 - Esc no cambia; `--redraw continuous|ondemand` (defecto ondemand); screenshot/frames/debug fuerzan Continuous y lo loguean.
