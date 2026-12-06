@@ -12,7 +12,7 @@
 use std::{collections::HashMap, fmt};
 
 use gn_core::store::{Handle, MaterialTag, MeshTag};
-use gn_math::{Mat4, Quat, Vec3};
+use gn_math::{Mat4, Quat, Vec3, Vec4};
 use hecs::Entity as HecsEntity;
 
 /// Identificador de entidad propio (no expone `hecs`): índice + generación.
@@ -88,6 +88,13 @@ impl Default for DirectionalLight {
     }
 }
 
+/// Luz resuelta del mundo: dirección de propagación en espacio mundo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightData {
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
 /// Referencia CPU Lambert (lineal): albedo * (ambient + color*intensity*max(0,dot(N,-L))).
 pub fn lambert(
     normal: [f32; 3],
@@ -397,6 +404,25 @@ impl World {
             .collect()
     }
 
+    /// Primera luz direccional del mundo (D59). Dirección = -Z local de la
+    /// entidad; si no tiene Transform se usa (0,0,-1). Con varias luces se
+    /// toma la primera; sin luces devuelve None.
+    pub fn directional_light(&self) -> Option<LightData> {
+        let (global, light) = self
+            .inner
+            .query::<(&GlobalTransform, &DirectionalLight)>()
+            .iter()
+            .next()
+            .map(|(_, (global, light))| (global.0, *light))?;
+        let direction = (global * Vec4::new(0.0, 0.0, -1.0, 0.0))
+            .truncate()
+            .normalize_or_zero();
+        Some(LightData {
+            direction: direction.into(),
+            color: light.color,
+            intensity: light.intensity,
+        })
+    }
     /// Número de entidades vivas.
     pub fn len(&self) -> usize {
         self.to_hecs.len()
@@ -630,5 +656,80 @@ mod light_tests {
             .transform_vector3(Vec3::new(1.0, 0.0, 0.0))
             .normalize();
         assert!(n.dot(surface).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod light_world_tests {
+    use super::*;
+
+    fn light_entity(world: &mut World, pos: Vec3, rot: Quat) -> Entity {
+        let e = world.spawn();
+        world
+            .insert(
+                e,
+                Transform {
+                    translation: pos,
+                    rotation: rot,
+                    ..Default::default()
+                },
+            )
+            .ok();
+        world
+            .insert(
+                e,
+                DirectionalLight {
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.8,
+                },
+            )
+            .ok();
+        world.propagate();
+        e
+    }
+
+    #[test]
+    fn no_light_returns_none() {
+        let world = World::new();
+        assert!(world.directional_light().is_none());
+    }
+
+    #[test]
+    fn rotation_zero_direction_is_minus_z() {
+        let mut world = World::new();
+        light_entity(&mut world, Vec3::ZERO, Quat::IDENTITY);
+        let l = world.directional_light().unwrap();
+        assert!((Vec3::from(l.direction) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn known_rotation_direction_raw() {
+        let mut world = World::new();
+        light_entity(
+            &mut world,
+            Vec3::ZERO,
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        );
+        let l = world.directional_light().unwrap();
+        assert!((Vec3::from(l.direction) - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn two_lights_uses_first() {
+        let mut world = World::new();
+        light_entity(&mut world, Vec3::ZERO, Quat::IDENTITY);
+        let e2 = world.spawn();
+        world
+            .insert(
+                e2,
+                DirectionalLight {
+                    color: [0.0, 1.0, 0.0],
+                    intensity: 0.1,
+                },
+            )
+            .ok();
+        world.propagate();
+        let l = world.directional_light().unwrap();
+        assert_eq!(l.intensity, 0.8);
     }
 }
