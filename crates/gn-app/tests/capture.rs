@@ -1551,3 +1551,34 @@ fn lit_cube_matches_golden() {
         max_channel_diff(&decoded, &golden)
     );
 }
+
+#[test]
+fn lit_quad_back_matches_lambert_value() {
+    let model = white_quad_glb("back", 180.0);
+    let shot = temp_png("lit_back");
+    let _log = run_app_logs(&[
+        "--model",
+        &model.to_string_lossy(),
+        "--light-dir",
+        "0,0,-1",
+        "--light-intensity",
+        "1",
+        "--ambient",
+        "0.1",
+        "--no-helpers",
+        "--cam-pos",
+        "0,0,3",
+        "--cam-yaw",
+        "0",
+        "--cam-pitch",
+        "0",
+        "--flip-winding",
+        "--frames",
+        "1",
+        "--screenshot",
+        &shot.to_string_lossy(),
+    ]);
+    let decoded = decode(&shot);
+    let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
+    assert_near(center, [63, 63, 63], 2, "luz espalda");
+}

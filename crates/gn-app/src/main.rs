@@ -78,6 +78,8 @@ struct DemoApp {
     light_intensity: f32,
     ambient: f32,
     light_enabled: bool,
+    light_world: gn_scene::World,
+    light_entity: Option<gn_scene::Entity>,
     trace_frames_left: u8,
     trace_index: u8,
     was_moving: bool,
@@ -133,6 +135,33 @@ impl App for DemoApp {
         };
         self.start_time = Some(std::time::Instant::now());
         self.renderer = Some(renderer);
+        if self.light_enabled {
+            let dir = self.light_dir;
+            let yaw = (-dir[0]).atan2(-dir[2]);
+            let pitch = dir[1].asin();
+            let e = self.light_world.spawn();
+            self.light_world
+                .insert(
+                    e,
+                    gn_scene::Transform {
+                        rotation: gn_math::Quat::from_rotation_y(yaw)
+                            * gn_math::Quat::from_rotation_x(pitch),
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            self.light_world
+                .insert(
+                    e,
+                    gn_scene::DirectionalLight {
+                        color: self.light_color,
+                        intensity: self.light_intensity,
+                    },
+                )
+                .ok();
+            self.light_world.propagate();
+            self.light_entity = Some(e);
+        }
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
@@ -261,12 +290,16 @@ impl App for DemoApp {
         let mut captured_image = None;
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
+            let light = self.light_world.directional_light();
+            let (dir, color, intensity) = light
+                .map(|l| (l.direction, l.color, l.intensity))
+                .unwrap_or((self.light_dir, self.light_color, self.light_intensity));
             renderer.set_light(
-                self.light_dir,
-                self.light_color,
-                self.light_intensity,
+                dir,
+                color,
+                intensity,
                 self.ambient,
-                self.light_enabled,
+                self.light_enabled && light.is_some(),
             );
             match renderer.render(width, height, capture_now, &self.camera, &draw_items) {
                 Ok(image) => captured_image = image,
@@ -1023,6 +1056,8 @@ fn main() {
         light_intensity: args.light_intensity.unwrap_or(0.85),
         ambient: args.ambient.unwrap_or(0.15),
         light_enabled: !args.no_light,
+        light_world: gn_scene::World::new(),
+        light_entity: None,
         trace_frames_left: 0,
         trace_index: 0,
         was_moving: false,

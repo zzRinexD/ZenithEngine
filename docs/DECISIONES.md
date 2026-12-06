@@ -129,3 +129,8 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - `gn-rhi::CameraUniform` se amplía a 256 B: light_dir@208, light_color@224, ambient_intensity@240 (x=ambiente, y=intensidad, z=habilitada). El shader calcula `albedo*(ambient+color*intensity*max(0,dot(N,-L)))` en lineal; el swapchain sRGB codifica al escribir.
 - Normal del mundo = inversa traspuesta del 3x3 del modelo; en WGSL se calcula con cofactores/determinante (sin `inverse`). `gn-scene::normal_matrix` y `lambert` son la referencia CPU testeada.
 - Rejilla y ejes no se iluminan. `--no-light` reproduce el comportamiento anterior (albedo*color). `--light-dir`, `--light-intensity`, `--ambient` ajustan la luz; cambiarla cuenta como SceneChanged.
+### D59 (4a.2): entidad de luz y UBO
+
+- gn-app crea una entidad con `Transform` + `DirectionalLight` en `gn_scene::World`; `World::directional_light()` devuelve `LightData { direction, color, intensity }` con dirección = -Z local (mundo). Rotación 0 -> (0,0,-1); rotación Y 90° -> (-1,0,0). Sin Transform se usa (0,0,-1); con varias luces se toma la primera; sin luz, None.
+- UBO 256 B: view@0 64, proj@64 64, view_proj@128 64, camera_pos@192 16, light_dir@208 16, light_color@224 16, ambient_intensity@240 16. Dirección en mundo; normal del mundo = inversa traspuesta 3x3; cálculo lineal, swapchain sRGB.
+- `--no-light` no crea entidad ni sube luz; `--light-dir/--light-intensity/--ambient` modifican la entidad.
