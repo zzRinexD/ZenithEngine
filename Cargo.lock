@@ -636,6 +636,7 @@ dependencies = [
 name = "gn-platform"
 version = "0.1.0"
 dependencies = [
+ "gn-core",
  "gn-log",
  "winit",
 ]

@@ -100,3 +100,4 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
   Para regenerarlos tras un cambio legítimo del render:
   `cargo run -p gn-app -- --screenshot crates/gn-app/tests/golden/texture_900x600.png --frames 1 --size 900x600`
   (con `--camera-fixed` / `--face-on` para los otros). Revisar el diff antes de commitearlo.
+- Redibujado: OnDemand por defecto; Continuous para captura/tests/debug (`--redraw`, D58).

@@ -181,3 +181,9 @@ Tests en `tests/capture.rs`.
   conserva su semántica.
 - `gn-app` usa `movement_axes` y construye `CameraInput`; no lee teclas
   directamente.
+## Redibujado bajo demanda (3e)
+
+- `gn_core::redraw::RedrawState` acumula frames pendientes por motivo; `should_render` consume uno; `request_at` programa wakeup.
+- `gn-platform::Host` usa OnDemand por defecto: FocusPolicy limita frecuencia; minimizada conserva pendientes; al volver pide OsRepaint; sin pendientes usa Wait.
+- `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
+- `camera_dt` limita dt a 1/30 s al salir de reposo (D58).
