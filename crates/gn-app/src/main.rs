@@ -80,6 +80,8 @@ struct DemoApp {
     light_enabled: bool,
     light_world: gn_scene::World,
     light_entity: Option<gn_scene::Entity>,
+    input_script: Option<(u64, u64, u64)>,
+    last_script_ms: u64,
     trace_frames_left: u8,
     trace_index: u8,
     was_moving: bool,
@@ -405,6 +407,13 @@ impl App for DemoApp {
     }
 
     fn redraw_request(&mut self) -> Option<(RedrawReason, u64)> {
+        if let (Some(start), Some((a, b, p))) = (self.start_time, self.input_script) {
+            let ms = start.elapsed().as_millis() as u64;
+            if ms >= a && ms <= b && ms - self.last_script_ms >= p {
+                self.last_script_ms = ms;
+                return Some((RedrawReason::Input, 1));
+            }
+        }
         if self.scene_redraw_pending {
             self.scene_redraw_pending = false;
             return Some((RedrawReason::SceneChanged, 1));
@@ -1001,7 +1010,7 @@ fn main() {
         debug_unfocused: args.debug_unfocused,
         redraw: redraw_mode,
         debug_force_capture: args.debug_force_capture,
-        redraw_grace_ms: args.redraw_grace_ms,
+        redraw_grace_ms: args.redraw_grace_ms.unwrap_or(250),
         ..WindowDesc::default()
     };
 
@@ -1089,7 +1098,19 @@ fn main() {
         light_enabled: light_config.enabled,
         light_world: gn_scene::World::new(),
         light_entity: None,
-        trace_frames_left: 0,
+        input_script: args.debug_input_script.as_deref().and_then(|s| {
+            let p: Vec<u64> = s
+                .split(":")
+                .map(|x| x.parse::<u64>().unwrap_or(u64::MAX))
+                .collect();
+            if p.len() == 3 {
+                Some((p[0], p[1], p[2]))
+            } else {
+                None
+            }
+        }),
+        last_script_ms: 0,
+        trace_frames_left: 20,
         trace_index: 0,
         was_moving: false,
         last_on_update: None,

@@ -75,3 +75,4 @@ decidir:
 - Micro salto de cámara tras reposo en OnDemand: sin verificar tras 3e.2 (candidato pendiente: frames en ráfaga con dt minúsculo tras despertar).
 - Sombras: cache de shadow maps con invalidacion al mover luz o casters (4c); densidad constante por paginas y descarte de zonas sin receptores (Fase 8, tipo Virtual Shadow Maps).
 - Luces puntuales y focales: hito posterior, UBO de N luces (nombre pendiente).
+- Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.

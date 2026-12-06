@@ -85,6 +85,18 @@ impl RedrawState {
         self.last_reason = Some(reason);
     }
 
+    /// Pide frames por input y ancla el margen de gracia.
+    pub fn request_input(&mut self, frames: u64, now: Instant) {
+        self.request(RedrawReason::Input, frames);
+        self.last_input = Some(now);
+        self.grace_end = Some(now + self.grace);
+    }
+
+    /// Â¿Dentro del margen de gracia del Ãºltimo input?
+    pub fn grace_active(&self, now: Instant) -> bool {
+        self.last_reason == Some(RedrawReason::Input)
+            && self.last_input.is_some_and(|last| now < last + self.grace)
+    }
     pub fn request_at(&mut self, when: Instant) {
         self.wakeup = Some(match self.wakeup {
             Some(current) => current.min(when),
@@ -348,5 +360,30 @@ mod grace_tests {
         assert!(s.should_render(t0));
         assert_eq!(s.next_wakeup(), Some(t0 + Duration::from_millis(250)));
         assert!(!s.should_render(t0 + Duration::from_millis(251)));
+    }
+}
+
+#[cfg(test)]
+mod grace_sequence_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn input_every_16ms_has_no_reposo_until_grace() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t0 = Instant::now();
+        let mut rests = 0;
+        for i in 0..313u64 {
+            let now = t0 + Duration::from_millis(16 * i);
+            s.request_input(1, now);
+            assert!(s.should_render(now));
+            if s.observe(false, now) {
+                rests += 1;
+            }
+        }
+        assert_eq!(rests, 0);
+        let last = t0 + Duration::from_millis(16 * 312);
+        assert!(!s.observe(false, last + Duration::from_millis(249)));
+        assert!(s.observe(false, last + Duration::from_millis(251)));
     }
 }
