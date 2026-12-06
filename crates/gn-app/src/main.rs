@@ -22,7 +22,7 @@ use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
-use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
+use winit::{event::WindowEvent, window::Window};
 
 static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -144,14 +144,15 @@ impl App for DemoApp {
             self.camera.yaw = dir.x.atan2(-dir.z);
             self.camera.pitch = dir.y.asin();
         } else if !self.fixed_camera {
+            let axes = gn_platform::movement_axes(&input.keys, input.mouse_captured);
             let camera_input = CameraInput {
-                forward: input.is_down(KeyCode::KeyW),
-                back: input.is_down(KeyCode::KeyS),
-                left: input.is_down(KeyCode::KeyA),
-                right: input.is_down(KeyCode::KeyD),
-                up: input.is_down(KeyCode::Space),
-                down: input.is_down(KeyCode::ControlLeft) || input.is_down(KeyCode::KeyC),
-                boost: input.is_down(KeyCode::ShiftLeft),
+                forward: axes.forward > 0.0,
+                back: axes.forward < 0.0,
+                left: axes.right < 0.0,
+                right: axes.right > 0.0,
+                up: axes.up > 0.0,
+                down: axes.up < 0.0,
+                boost: axes.boost,
                 mouse_delta: (input.mouse_delta.0, input.mouse_delta.1),
                 wheel: input.wheel,
             };

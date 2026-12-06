@@ -2,9 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **subhito 3c.6 completado** - cache por contenido, unload_model y cierre del gestor.
-> renderer sobre `Store`, con destruccion diferida y handles generacionales.
-> con destrucción diferida; texturas y materiales siguen como hasta 3c.3.
+> Estado: **subhito 3d completado** — la cámara solo mueve ejes con captura;
+> mallas, materiales y texturas viven en `Cache`/`Store` con destrucción diferida.
 
 ## Filosofía
 
@@ -34,8 +33,11 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 |---|---|
 | `gn-log` | Logging y contador de errores de validación |
 | `gn-math` | Reexportación de `glam` |
+| `gn-core` | Tiempo, cámara, FPS y almacén de handles |
 | `gn-platform` | Ventana, eventos e input |
 | `gn-rhi` | Interfaz de render sobre Vulkan |
+| `gn-scene` | ECS y escena |
+| `gn-assets` | Carga glTF en CPU |
 | `gn-app` | Punto de entrada y demos |
 
 ## Hoja de ruta
@@ -43,12 +45,6 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 ### Hito 0 — Cimientos
 - [x] **0a** — Workspace + logging + ventana.
 - [x] **0b-1** — Instancia Vulkan, validation layers, messenger, selección de GPU y log de hardware. Sin swapchain.
-  - [x] Validation layers activas en debug; cualquier error de validación = fallo.
-  - [x] Selección de GPU: **dedicada > integrada**.
-  - [x] Detectar memoria unificada (tipos `DEVICE_LOCAL | HOST_VISIBLE`).
-  - [x] Comprobar las features antes de usarlas; fallo claro si falta alguna.
-  - [x] Registrar en el log: nombre de la GPU, tipo, versión del driver y versión de la API.
-  - [x] Bucle limitado con `ControlFlow::Wait` (D18).
 - [x] **0b-2** — Superficie, swapchain, 2 frames en vuelo, dynamic rendering y clear a cornflower blue.
 - [x] **0b-3** — Allocator `gpu-allocator`, captura PNG del último frame y verificación del píxel central.
 - [x] **0c** — Triángulo: shaders WGSL→SPIR-V (build.rs), pipeline con dynamic rendering, vertex buffer con staging y `vkCmdDraw`.
@@ -60,14 +56,13 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **3a** — ECS (`gn-scene` sobre `hecs` heredado) y escena de jerarquía.
 - [x] **3b** — Carga de glTF (`gn-assets`).
 - [x] **3c.1/3c.2** — Carga manual glTF + almacén de handles puro (`gn-core`).
-- [x] **3c.3** — Deuda corta del cargador y del log (parcial, tag publicado).
-- [x] **3c.4** - Mallas del renderer en `Store<Mesh>`, destruccion diferida y
-  `--debug-reload`.
-- [x] **3c.5** - Texturas/materiales en `Store`, `MeshRenderer` con handles
-  generacionales y recarga completa.
-  `--debug-reload`.
 - [x] **3b.1** — Cierre 3b: política de foco (D50), encuadre por caja, mips no-potencia-de-2, robustez.
 - [x] **2f** — Deuda técnica: convención de proyección única, `--no-grid`/`--no-vsync`, Entity con generación, test de 6 caras.
+- [x] **3c.3** — Deuda corta del cargador y del log (parcial, tag publicado).
+- [x] **3c.4** — Mallas del renderer en `Store<Mesh>`, destrucción diferida y `--debug-reload`.
+- [x] **3c.5** — Texturas/materiales en `Store`, `MeshRenderer` con handles generacionales y recarga completa.
+- [x] **3c.6** — Caché por contenido, `unload_model` y cierre del gestor.
+- [x] **3d** — Movimiento de cámara solo con captura (`movement_axes`, D57).
 
 ### Hitos posteriores
 - [ ] **1** — Cámara + UBO + cubo 3D.
