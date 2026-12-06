@@ -134,3 +134,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - gn-app crea una entidad con `Transform` + `DirectionalLight` en `gn_scene::World`; `World::directional_light()` devuelve `LightData { direction, color, intensity }` con dirección = -Z local (mundo). Rotación 0 -> (0,0,-1); rotación Y 90° -> (-1,0,0). Sin Transform se usa (0,0,-1); con varias luces se toma la primera; sin luz, None.
 - UBO 256 B: view@0 64, proj@64 64, view_proj@128 64, camera_pos@192 16, light_dir@208 16, light_color@224 16, ambient_intensity@240 16. Dirección en mundo; normal del mundo = inversa traspuesta 3x3; cálculo lineal, swapchain sRGB.
 - `--no-light` no crea entidad ni sube luz; `--light-dir/--light-intensity/--ambient` modifican la entidad.
+### D60 (3e.3): margen de gracia Input
+
+- `RedrawState` guarda `grace` (defecto 250 ms, `--redraw-grace-ms N`, 0=actual) y `grace_end`. Tras un motivo Input se sigue pidiendo frames hasta `last_input + grace`; cada input extiende. Solo Input; Resize/OsRepaint/SceneChanged/FocusRegained piden su frame y nada más.
+- `redraw: reposo` solo al expirar el margen; `redraw: activo` solo al salir de reposo real. FocusPolicy/minimizada/Continuous sin cambios. `next_wakeup` devuelve el final del margen.

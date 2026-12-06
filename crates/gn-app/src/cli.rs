@@ -45,6 +45,7 @@ pub struct Args {
     pub debug_redraw_trace: bool,
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
+    pub redraw_grace_ms: u32,
     pub light_dir: Option<(f32, f32, f32)>,
     pub light_intensity: Option<f32>,
     pub ambient: Option<f32>,
@@ -217,6 +218,15 @@ pub fn parse() -> Args {
             "--debug-redraw-trace" => args.debug_redraw_trace = true,
             "--debug-fake-mouse" => args.debug_fake_mouse = true,
             "--debug-force-capture" => args.debug_force_capture = true,
+            "--redraw-grace-ms" => {
+                let v = iter
+                    .next()
+                    .unwrap_or_else(|| die("--redraw-grace-ms necesita número"));
+                args.redraw_grace_ms = v
+                    .to_string_lossy()
+                    .parse()
+                    .unwrap_or_else(|_| die("--redraw-grace-ms entero"));
+            }
             "--light-dir" => {
                 let v = iter
                     .next()
