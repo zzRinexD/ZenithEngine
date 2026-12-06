@@ -66,3 +66,7 @@ decidir:
 - Qué correo usar en los commits (autor: zzRinexD).
 - Hasta entonces: **no** `git push` / `git push --tags`; el usuario sube cada
   hito tras aprobarlo. Tampoco reescribir historial ni mover tags publicados.
+## 5. Limites conocidos (3e.1)
+
+- Pool de descriptores: 258 sets (2 frame + 256 materiales). Agotarlo devuelve `RhiError` y `gn-app` sale con codigo 1; pendiente pool dinamico.
+- Consola: ~30 `[Loader Message]` por arranque; pendiente moverlos solo al fichero de log o tras flag.

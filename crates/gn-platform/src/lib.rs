@@ -518,6 +518,11 @@ impl<A: App> ApplicationHandler for Host<A> {
             dt
         };
         self.app.on_update(dt, &self.input);
+        if self.app.should_exit() {
+            self.app.on_exit();
+            event_loop.exit();
+            return;
+        }
         // Consumimos deltas de ratón/rueda una vez por frame.
         self.input.take_delta();
         self.input.take_wheel();
