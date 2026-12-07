@@ -2,6 +2,8 @@
 
 use std::{env, path::PathBuf, process};
 
+use gn_core::redraw::parse_input_script;
+
 use gn_core::redraw::RedrawMode;
 
 #[derive(Debug, Default)]
@@ -46,7 +48,7 @@ pub struct Args {
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
     pub redraw_grace_ms: Option<u32>,
-    pub debug_input_script: Option<String>,
+    pub debug_input_script: Option<gn_core::redraw::InputScript>,
     pub light_dir: Option<(f32, f32, f32)>,
     pub light_intensity: Option<f32>,
     pub ambient: Option<f32>,
@@ -223,7 +225,10 @@ pub fn parse() -> Args {
                 let v = iter
                     .next()
                     .unwrap_or_else(|| die("--debug-input-script necesita a:b:p"));
-                args.debug_input_script = Some(v.to_string_lossy().to_string());
+                args.debug_input_script = Some(match parse_input_script(&v.to_string_lossy()) {
+                    Ok(s) => s,
+                    Err(e) => die(&format!("--debug-input-script: {e}")),
+                });
             }
             "--redraw-grace-ms" => {
                 let v = iter

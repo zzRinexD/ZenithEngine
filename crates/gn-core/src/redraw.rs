@@ -576,6 +576,18 @@ impl InputScript {
         true
     }
 
+    /// Variante para el evaluador legado de on_render con último tick externo.
+    pub fn due_at(&self, now_ms: u64, last_ms: &mut u64) -> bool {
+        if self.period_ms == 0 || now_ms < self.start_ms || now_ms > self.end_ms {
+            return false;
+        }
+        if now_ms.saturating_sub(*last_ms) < self.period_ms {
+            return false;
+        }
+        *last_ms = now_ms;
+        true
+    }
+
     /// Regla de fin: el último tick permitido es <= end_ms; cuando el siguiente
     /// programado pasa de end_ms no quedan ticks.
     pub fn next_tick_ms(&self) -> Option<u64> {

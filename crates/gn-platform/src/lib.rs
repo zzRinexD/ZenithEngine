@@ -6,7 +6,7 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use gn_core::redraw::{RedrawMode, RedrawReason, RedrawState, camera_dt};
+use gn_core::redraw::{InputScript, RedrawMode, RedrawReason, RedrawState, camera_dt};
 
 use winit::{
     application::ApplicationHandler,
@@ -192,6 +192,7 @@ pub struct WindowDesc {
     pub debug_unfocused: bool,
     pub redraw: RedrawMode,
     pub debug_force_capture: bool,
+    pub script: Option<InputScript>,
     pub redraw_grace_ms: u32,
 }
 
@@ -207,6 +208,7 @@ impl Default for WindowDesc {
             debug_unfocused: false,
             redraw: RedrawMode::OnDemand,
             debug_force_capture: false,
+            script: None,
             redraw_grace_ms: 250,
         }
     }
