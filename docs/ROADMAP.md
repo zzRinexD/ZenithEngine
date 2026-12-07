@@ -79,3 +79,4 @@ decidir:
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
 - Validacion en ventana real: el agente pierde el foco; las pruebas de reposo/plazos las valida el usuario.
+- Validacion en ventana real: el agente pierde el foco; las pruebas de reposo/plazos las valida el usuario.

@@ -160,3 +160,8 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Bug 2: `Host::exit` se ejecutaba dos veces por la via del plazo (flag `exiting` idempotente).
 - RedrawDriver eliminado: duplicaba RedrawState y nadie lo usaba; sus 5 escenarios viven ahora como tests sobre RedrawState.
 - Datos reales del usuario: 6ddb404 (2 activo / 3 reposo / Input 221 / 268 frames) y d3afd19 (script: reposo +6.264 s, Input 300, 325 frames; raton: 1 activo / 1 reposo, Input 378, 419 frames).
+### D61 (3e.6 continuación): bug 1 real del plazo de salida
+
+- La versión anterior afirmó falsamente que el plazo estaba arreglado. Datos reales del usuario en 82d860d: salida a +18.92 s y +31.89 s en vez de +9 y +3 s.
+- Causa: `about_to_wait` fijaba `ControlFlow::Wait` en OnDemand en reposo y no incluía `exit_at`; el plazo solo se miraba dentro de la rama activa. `plan_wakeup` (gn-core) decide ahora `Poll/Wait/Until` de forma pura e incluye `exit_at` aunque no haya actividad; `exit_due` se evalúa antes de cualquier rama.
+- Bug 2 (exit duplicado) sí quedó arreglado en 82d860d (una sola línea contadores/saliendo).

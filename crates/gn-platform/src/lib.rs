@@ -610,6 +610,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms)
         });
         let active = active || script_at.is_some();
+        #[allow(clippy::single_match)]
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {
                 let deadline =
