@@ -252,11 +252,16 @@ struct Host<A: App> {
     redraw: RedrawState,
     script: Option<InputScript>,
     exit_at: Option<Instant>,
+    exiting: bool,
     was_resting: bool,
 }
 
 impl<A: App> Host<A> {
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
         gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
         self.app.on_exit();
         event_loop.exit();
@@ -283,6 +288,7 @@ impl<A: App> Host<A> {
             redraw,
             script,
             exit_at: None,
+            exiting: false,
             was_resting: false,
         }
     }
@@ -385,10 +391,9 @@ impl<A: App> ApplicationHandler for Host<A> {
             self.input.mouse_captured = true;
         }
         self.host_start = Some(Instant::now());
-        self.exit_at = self
-            .desc
-            .debug_exit_after_ms
-            .map(|ms| self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms));
+        self.exit_at = self.desc.debug_exit_after_ms.map(|ms| {
+            self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms)
+        });
         self.last_frame = Some(Instant::now());
         self.redraw.request(RedrawReason::Startup, 1);
         window.request_redraw();
@@ -586,10 +591,9 @@ impl<A: App> ApplicationHandler for Host<A> {
             || self.redraw.grace_active(now)
             || self.redraw.next_wakeup_at(now).is_some();
         let mut rendered = false;
-        let script_at = self
-            .script
-            .and_then(|s| s.next_tick_ms())
-            .map(|ms| self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms));
+        let script_at = self.script.and_then(|s| s.next_tick_ms()).map(|ms| {
+            self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms)
+        });
         let active = active || script_at.is_some();
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {
