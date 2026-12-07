@@ -3,6 +3,11 @@
 Mapa del motor a día de hoy (hito 3d). Cada crate tiene una responsabilidad
 única y `unsafe` se confina a `gn-rhi`.
 
+Nombres (D65): Zenith Engine es el conjunto (motor, herramientas y repo);
+GameNgine es el runtime (`gn-app`, `gn-player` en Fase 7); GameDitor es el
+editor (`gn-editor`) y GameXplorer el gestor de proyectos. Los crates conservan
+el prefijo `gn-`.
+
 ## Diagrama de dependencias
 
 ```
@@ -193,6 +198,7 @@ Tests en `tests/capture.rs`.
 - `gn-platform::Host` usa OnDemand por defecto: FocusPolicy limita frecuencia; minimizada conserva pendientes; al volver pide OsRepaint; sin pendientes usa Wait.
 - `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
 - `camera_dt` limita dt a 1/30 s al salir de reposo (D58).
+- Acción sostenida (D67): **previsto, no implementado**. Mientras se sostenga una acción de usuario (hoy navegar con click derecho) se renderiza de forma continua; al soltar, 250 ms de margen y reposo. La regla entrará en `plan_from_host_state` como conjunto de sostenedores con nombre.
 ## Iluminación (4a)
 
 - `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
