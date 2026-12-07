@@ -121,6 +121,43 @@ pub fn cube_indices() -> [u16; 36] {
     indices
 }
 
+/// Plano XZ en y=0, centrado en el origen, normal +Y.
+///
+/// Winding CCW visto desde arriba (+Y), igual que las caras del cubo vistas
+/// desde fuera, para que el back-face culling del pipeline no lo descarte.
+/// UV de 0 a `uv_tiles` para que la textura se repita sin estirarse.
+/// Devuelve `None` si algún tamaño o tile no es finito o no es positivo.
+pub fn plane_mesh(
+    size_x: f32,
+    size_z: f32,
+    uv_tiles_x: f32,
+    uv_tiles_z: f32,
+) -> Option<(Vec<Vertex>, Vec<u16>)> {
+    if [size_x, size_z, uv_tiles_x, uv_tiles_z]
+        .iter()
+        .any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return None;
+    }
+    let (hx, hz) = (size_x * 0.5, size_z * 0.5);
+    // Esquinas en orden CCW visto desde +Y (producto e1 x e2 apunta a +Y).
+    let corners = [
+        (-hx, -hz, 0.0, 0.0),
+        (-hx, hz, 0.0, uv_tiles_z),
+        (hx, hz, uv_tiles_x, uv_tiles_z),
+        (hx, -hz, uv_tiles_x, 0.0),
+    ];
+    let vertices = corners
+        .iter()
+        .map(|(x, z, u, v)| Vertex {
+            position: [*x, 0.0, *z],
+            normal: [0.0, 1.0, 0.0],
+            uv: [*u, *v],
+        })
+        .collect();
+    Some((vertices, vec![0, 1, 2, 0, 2, 3]))
+}
+
 /// Pipeline + layout. El layout se destruye después del pipeline.
 pub struct CubePipeline {
     pub pipeline: vk::Pipeline,
@@ -360,5 +397,54 @@ impl CubePipeline {
             device.destroy_descriptor_set_layout(self.material_layout, None);
             device.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    fn cross_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        e1[2] * e2[0] - e1[0] * e2[2]
+    }
+
+    #[test]
+    fn plane_has_four_vertices_and_six_indices() {
+        let (vertices, indices) = plane_mesh(10.0, 10.0, 10.0, 10.0).unwrap();
+        assert_eq!(vertices.len(), 4);
+        assert_eq!(indices.len(), 6);
+        assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
+        assert!(vertices.iter().all(|v| v.normal == [0.0, 1.0, 0.0]));
+        for v in &vertices {
+            assert!(v.position[0].abs() <= 5.0);
+            assert!(v.position[2].abs() <= 5.0);
+            assert_eq!(v.position[1], 0.0);
+        }
+        let us: Vec<f32> = vertices.iter().map(|v| v.uv[0]).collect();
+        let vs: Vec<f32> = vertices.iter().map(|v| v.uv[1]).collect();
+        assert_eq!(us.iter().fold(f32::MAX, |a, b| a.min(*b)), 0.0);
+        assert_eq!(us.iter().fold(f32::MIN, |a, b| a.max(*b)), 10.0);
+        assert_eq!(vs.iter().fold(f32::MAX, |a, b| a.min(*b)), 0.0);
+        assert_eq!(vs.iter().fold(f32::MIN, |a, b| a.max(*b)), 10.0);
+    }
+
+    #[test]
+    fn plane_triangles_are_ccw_from_above() {
+        let (vertices, indices) = plane_mesh(4.0, 6.0, 1.0, 1.0).unwrap();
+        for tri in indices.chunks(3) {
+            let p = |i: u16| vertices[i as usize].position;
+            let y = cross_y(p(tri[0]), p(tri[1]), p(tri[2]));
+            assert!(y > 0.0, "triángulo {tri:?} con normal -Y: {y}");
+        }
+    }
+
+    #[test]
+    fn plane_rejects_invalid_sizes() {
+        assert!(plane_mesh(0.0, 1.0, 1.0, 1.0).is_none());
+        assert!(plane_mesh(1.0, -1.0, 1.0, 1.0).is_none());
+        assert!(plane_mesh(1.0, 1.0, f32::NAN, 1.0).is_none());
+        assert!(plane_mesh(1.0, 1.0, 1.0, f32::INFINITY).is_none());
     }
 }

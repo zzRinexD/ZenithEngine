@@ -23,7 +23,7 @@ pub use grid_pipeline::{GridPipeline, GridVertex, grid_indices, grid_vertices};
 pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };
-pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices};
+pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
 pub use renderer::{CapturedImage, DrawItem, Material, MaterialHandle, Mesh, Renderer};
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
