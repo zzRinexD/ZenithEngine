@@ -1002,6 +1002,7 @@ fn main() {
         redraw: redraw_mode,
         debug_force_capture: args.debug_force_capture,
         script: args.debug_input_script,
+        debug_exit_after_ms: args.debug_exit_after_ms,
         redraw_grace_ms: args.redraw_grace_ms.unwrap_or(250),
         ..WindowDesc::default()
     };
