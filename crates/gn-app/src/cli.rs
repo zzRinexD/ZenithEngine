@@ -98,7 +98,7 @@ Opciones:
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
   --cam-pitch <rad>            Pitch inicial.
-  --scene <nombre>             Escena de demostración (hierarchy).
+  --scene <nombre>             Escena de demostración (hierarchy|shadows).
   --model <ruta>               Carga un modelo .glb/.gltf.
   -h, --help                   Muestra esta ayuda.
 
