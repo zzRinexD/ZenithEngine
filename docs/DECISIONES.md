@@ -203,4 +203,53 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Causa: casillas demasiado pequeñas en pantalla. No es anisotropía: con ella desactivada el patrón no cambia (20516 px distintos, mismo aspecto). Se encontró además un bug latente del sampler: `max_lod` queda en 0.0 (ash `SamplerCreateInfo` default; `texture.rs::create_sampler` no lo fija) aunque la textura 256x256 genera 9 mips por blit (`texture.rs:186-250`); los mips nunca se muestrean. Su arreglo (max_lod = LOD_CLAMP_NONE) cambió 5 goldens existentes (`hierarchy`, `lit_cube`, `face_on`, `texture`, `scene`; `dif lit cube: 95`) y se revirtió según la regla: queda como pendiente para un hito propio con regeneración de goldens.
 - Arreglo aplicado: SOLO `uv_tiles` de la escena shadows, de 10 a 1 (`main.rs` `plane_mesh(10.0, 10.0, 1.0, 1.0)`). Casilla = 0.625 unidades de mundo; en pantalla 24.5/26.3 px en el borde cercano y 17.5/13.4 px en el lejano. No se bajó a 0.8 (16.75 px) porque el "F" rojo de la textura procedural ocupa 1/uv_tiles del lado del plano: con 1 ya son 1316 px rojizos en la esquina lejana; con 0.8 sería el 31% del plano.
 - Test del criterio: `shadows_scene_checker_is_resolved_on_ground` (capture.rs) elige 5 filas con tramo de suelo ≥300 px usando la view_proj real y exige transiciones (>0.25) ≤ casillas esperadas + 2, con casilla fija de 0.625 (la del arreglo, no la del binario en ejecución; así detecta una regresión a uv_tiles alto). Con la configuración vieja sale ROJO: `fila 251: transiciones=159 casillas esperadas=16.0`. Con la nueva: verde.
-- Golden `shadows_900x600.png` regenerado tras el arreglo: 49841 bytes (antes 217868). Capturas de referencia `assets_local\sombras\shadows_lit.png` y `shadows_nolight.png` regeneradas; 0 validaciones, 0 errores. Ratios de los bloques del 4c tras el cambio: S_A 0.9111, S_B 0.9107, LIT 0.9124 (f≈0.9103, sin sombras todavía)."
+- Golden `shadows_900x600.png` regenerado tras el arreglo: 49841 bytes (antes 217868). Capturas de referencia `assets_local\sombras\shadows_lit.png` y `shadows_nolight.png` regeneradas; 0 validaciones, 0 errores. Ratios de los bloques del 4c tras el cambio: S_A 0.9111, S_B 0.9107, LIT 0.9124 (f≈0.9103, sin sombras todavía).
+
+### D65 (docs.1, 2026-12-07): nombres del proyecto y del producto
+
+- **DECIDIDO por el usuario** (tomado tras el 3e.6, registrado en docs.1):
+  - **Zenith Engine**: el conjunto (motor, herramientas y repositorio). El repo se llama `ZenithEngine`.
+  - **GameNgine**: el runtime, la ventana del mundo 3D y el Modo Juego. Hoy es `gn-app`; en Fase 7 será `gn-player`.
+  - **GameDitor**: el editor, crate `gn-editor` (Fase 5).
+  - **GameXplorer**: el gestor de proyectos (crear y abrir), sin fecha, después del editor.
+- Regla de nombres: "Game" + una palabra que empieza por E, compartiendo la E (Game+(E)ngine, Game+(E)ditor, Game+(E)xplorer). **GameHub queda descartado** por romper la regla.
+- El prefijo de crates `gn-` **no cambia**: encaja con GameNgine, cambiarlo es cosmético y las librerías son compartidas.
+- El panel "Explorador" del editor conserva ese nombre (ver `docs/EDITOR_DESIGN.md`).
+- No son varias ventanas dentro de una: GameDitor es una ventana con paneles y su Viewport 3D es un panel dibujado en un render target offscreen; la ventana de GameNgine aparece aparte al pulsar Jugar; GameXplorer es otra ventana; el motor compartido va debajo de las tres.
+- `gn-app` sigue siendo el banco de pruebas con título "GameNgine"; el juego exportado llevará el título del juego.
+- Pendiente antes de publicar el repo (no verificado): buscar si ya existe otro proyecto llamado "Zenith Engine", elegir licencia y decidir el correo de los commits.
+
+### D66 (docs.1, 2026-12-07): internacionalización del editor
+
+- **DECIDIDO por el usuario el principio**: la interfaz de GameDitor no hardcodea ningún idioma.
+- Alcance:
+  - Interfaz de GameDitor (menús, paneles, botones, tooltips, errores al usuario): i18n obligatorio, nada hardcodeado.
+  - **Logs y errores de CLI: un solo idioma, SIN i18n.** Los filtros de prueba (`saliendo`, `reposo`) y probablemente `stress.ps1` dependen del texto en español; pasarlos a inglés sería un hito propio.
+  - Documentación y comentarios: decisión aparte antes de hacer público el repo.
+  - Datos del usuario (nombres de entidades y archivos): no se traducen.
+- Reglas **PROPUESTAS** (tal como están en las notas; no son todavía decisión cerrada):
+  1. Las librerías no producen texto para el usuario: devuelven errores tipados (enums) o datos estructurados; solo la capa de interfaz traduce.
+  2. Claves, no frases: `t("panel.hierarchy.title")`, con un catálogo por idioma.
+  3. Nada de concatenar frases: cada mensaje es una plantilla completa con parámetros y soporte de plurales.
+  4. Idioma de respaldo: si falta una clave se usa el idioma por defecto y se registra un warning; nunca se muestra la clave cruda sin avisar.
+  5. Cambio de idioma en caliente = un motivo más de repintado.
+  6. Crate propio **`gn-i18n`**, usado por GameDitor y por GameNgine, para que los juegos exportados también puedan traducir sus textos.
+- Tests previstos: todas las claves existen en todos los catálogos y no hay claves huérfanas; un test que falle si encuentra literales visibles en el código de UI.
+- Límites y riesgos conocidos: las fuentes por defecto de egui no cubren chino/japonés/coreano (harán falta fuentes de respaldo y afecta al tamaño del binario); formato de números y fechas por idioma; idiomas de derecha a izquierda fuera de alcance al inicio.
+- **SIN ELEGIR: la biblioteca concreta** (Fluent, gettext o TOML/JSON propio). Se decide con una prueba pequeña en la máquina del usuario, como con mlua.
+- Cuándo: el hito `gn-i18n` va justo antes del primer panel de la Fase 5.
+- **PREGUNTAS ABIERTAS** (no decididas): idiomas iniciales (propuesta: español e inglés) y si la documentación y los comentarios pasan a inglés al hacer público el repo.
+
+### D67 (docs.1, 2026-12-07): acciones sostenidas (previsto para 3e.7)
+
+- **DECIDIDO por el usuario**: mientras haya una acción de usuario sostenida se renderiza de forma continua. Hoy: navegar con click derecho. En el futuro: mover, orbitar, transformar, pintar, arrastrar gizmos y cualquier función 3D sostenida. Al soltar queda el margen de 250 ms y luego el reposo.
+- Diseño **previsto** (no implementado):
+  - No es un booleano `capture_active`: es un conjunto de "sostenedores" con nombre (`HeldAction::CameraNav`; más adelante `GizmoDrag`, etc.). Si hay dos a la vez y se suelta uno, el otro sigue activo.
+  - Seguridad: perder el foco, cerrar la ventana o un fallo de captura liberan todos los sostenedores, con tests, para que no quede renderizando a 60 FPS sin que nadie sostenga nada.
+  - La regla es pura en `gn-core` y entra en `plan_from_host_state`, tratando el estado como modo continuo mientras haya algún sostenedor.
+  - Tests con los tipos reales (lección del 3e.6): `plan_from_host_state` en reposo con un sostenedor debe dar `Poll` o el ritmo continuo, no `Wait`; una simulación del bucle del Host mide los frames durante la acción y comprueba la vuelta a reposo; `--debug-force-capture` sirve para comprobarlo en el binario.
+  - Medición del micro salto: un flag de comparación (p. ej. `--debug-no-hold`) y un log con dt y desplazamiento de cámara de los primeros 30 frames tras la primera tecla, con y sin la regla.
+  - Validación del usuario en ventana real: click derecho sostenido ~5 s sin mover nada y después una tecla, con el flag y sin él. Esperado: ~300 frames con un solo `activo`, `reposo` ~250 ms tras soltar, y que el salto no se note.
+- **Estado: NO implementado.** La implementación es el hito **3e.7** (cambio de comportamiento, no bug).
+- Hipótesis **NO medida** sobre el micro salto de cámara: viene de despertar de un reposo real con dt fijo de 1/60 (D58) y la ráfaga de frames a ~6,5 ms al despertar; se medirá en el 3e.7.
+- Coste: 60 FPS mientras se mantiene el click, aunque la imagen no cambie.
