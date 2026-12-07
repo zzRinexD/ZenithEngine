@@ -197,6 +197,7 @@ pub struct WindowDesc {
     pub debug_force_capture: bool,
     pub script: Option<InputScript>,
     pub debug_exit_after_ms: Option<u64>,
+    pub debug_redraw_trace: bool,
     pub redraw_grace_ms: u32,
 }
 
@@ -214,6 +215,7 @@ impl Default for WindowDesc {
             debug_force_capture: false,
             script: None,
             debug_exit_after_ms: None,
+            debug_redraw_trace: false,
             redraw_grace_ms: 250,
         }
     }
@@ -254,6 +256,7 @@ struct Host<A: App> {
     script: Option<InputScript>,
     exit_at: Option<Instant>,
     exiting: bool,
+    last_wake: Option<Wake>,
     was_resting: bool,
 }
 
@@ -290,6 +293,7 @@ impl<A: App> Host<A> {
             script,
             exit_at: None,
             exiting: false,
+            last_wake: None,
             was_resting: false,
         }
     }
@@ -619,6 +623,13 @@ impl<A: App> ApplicationHandler for Host<A> {
                 }
             }
             None => {}
+        }
+        if self.desc.debug_redraw_trace && self.last_wake != Some(wake) {
+            let rel = self
+                .host_start
+                .map_or(0, |s| now.duration_since(s).as_millis());
+            gn_log::info!("wake: {:?} (+{}ms)", wake, rel);
+            self.last_wake = Some(wake);
         }
         match wake {
             Wake::Poll => event_loop.set_control_flow(ControlFlow::Poll),

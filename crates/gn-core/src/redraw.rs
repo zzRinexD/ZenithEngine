@@ -559,10 +559,12 @@ pub fn plan_wakeup(
     if continuous {
         return Wake::Poll;
     }
-    if active {
-        return earliest_wakeup(&[policy_deadline, exit_at]).map_or(Wake::Wait, Wake::Until);
-    }
-    Wake::Wait
+    let deadline = if active {
+        earliest_wakeup(&[policy_deadline, exit_at])
+    } else {
+        exit_at
+    };
+    deadline.map_or(Wake::Wait, Wake::Until)
 }
 /// Menor instantes de despertar entre todos los candidatos.
 pub fn earliest_wakeup(candidates: &[Option<Instant>]) -> Option<Instant> {
@@ -667,5 +669,63 @@ mod redraw_state_scenarios {
         s.request_input(1, t0 + Duration::from_millis(300));
         assert!(s.should_render(t0 + Duration::from_millis(300)));
         assert!(!s.observe(false, t0 + Duration::from_millis(300)));
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_with_focus_only_exit_at_wakes_at_deadline() {
+        let now = Instant::now();
+        let exit_at = now + Duration::from_millis(3000);
+        assert_eq!(
+            plan_wakeup(false, false, None, Some(exit_at)),
+            Wake::Until(exit_at)
+        );
+    }
+
+    #[test]
+    fn idle_script_and_exit_picks_min() {
+        let now = Instant::now();
+        let script = now + Duration::from_millis(1000);
+        let exit_at = now + Duration::from_millis(3000);
+        assert_eq!(
+            plan_wakeup(false, true, Some(script), Some(exit_at)),
+            Wake::Until(script)
+        );
+    }
+
+    #[test]
+    fn idle_without_any_wakeup_waits() {
+        assert_eq!(plan_wakeup(false, false, None, None), Wake::Wait);
+    }
+
+    #[test]
+    fn continuous_with_exit_polls() {
+        let now = Instant::now();
+        assert_eq!(plan_wakeup(true, false, None, Some(now)), Wake::Poll);
+    }
+
+    #[test]
+    fn active_picks_min_of_margins_and_exit() {
+        let now = Instant::now();
+        let margin = now + Duration::from_millis(250);
+        let exit_at = now + Duration::from_millis(3000);
+        assert_eq!(
+            plan_wakeup(false, true, Some(margin), Some(exit_at)),
+            Wake::Until(margin)
+        );
+    }
+
+    #[test]
+    fn exit_due_at_deadline() {
+        let now = Instant::now();
+        assert!(exit_due(
+            now + Duration::from_millis(3000),
+            Some(now + Duration::from_millis(3000))
+        ));
     }
 }
