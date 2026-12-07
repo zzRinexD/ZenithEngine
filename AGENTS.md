@@ -102,3 +102,4 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
   (con `--camera-fixed` / `--face-on` para los otros). Revisar el diff antes de commitearlo.
 - Redibujado: OnDemand por defecto; Continuous para captura/tests/debug (`--redraw`, D58).
 - Iluminación: una luz direccional Lambert + ambiente (D59); `--no-light` para regresión.
+- La decision vive en funcion pura que el Host solo llama; la integracion se demuestra en la ventana real o con script que use la misma ruta; las pruebas con ventana deben controlar el foco/segundo plano.
