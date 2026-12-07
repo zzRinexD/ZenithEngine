@@ -197,7 +197,7 @@ Tests en `tests/capture.rs`.
 - `gn_core::redraw::RedrawState` acumula frames pendientes por motivo; `should_render` consume uno; `request_at` programa wakeup.
 - `gn-platform::Host` usa OnDemand por defecto: FocusPolicy limita frecuencia; minimizada conserva pendientes; al volver pide OsRepaint; sin pendientes usa Wait.
 - `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
-- `camera_dt` limita dt a 1/30 s al salir de reposo (D58).
+- `camera_dt` limita dt a 1/60 s al salir de reposo (D58; `crates/gn-core/src/redraw.rs`, `camera_dt` clampea a `1.0 / 60.0`).
 - Acción sostenida (D67): **previsto, no implementado**. Mientras se sostenga una acción de usuario (hoy navegar con click derecho) se renderiza de forma continua; al soltar, 250 ms de margen y reposo. La regla entrará en `plan_from_host_state` como conjunto de sostenedores con nombre.
 ## Iluminación (4a)
 

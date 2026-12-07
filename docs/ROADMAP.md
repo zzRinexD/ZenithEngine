@@ -84,8 +84,8 @@ decidir:
 
 1. Mini-hito de documentación (este `docs.1`): D65, D66, D67, README,
    ARCHITECTURE, EDITOR_DESIGN y ROADMAP.
-2. **4a.6**: arreglar `max_lod = 0.0` del sampler (los mips se generan pero no se
-   muestrean) con revisión visual de cada golden antes de regenerarlo.
+2. ~~4a.6: arreglar `max_lod = 0.0` del sampler~~ **HECHO** (mips muestreados,
+   `sampler_lod_range`, goldens revisados uno a uno; D68).
 3. **3e.7**: acciones sostenidas (D67): render continuo mientras haya una acción
    sostenida, margen de 250 ms al soltar y luego reposo.
 4. Pendientes menores:
@@ -104,5 +104,5 @@ decidir:
 - En la escena `shadows` NO se ve el gizmo de ejes aunque el flag lo mantiene.
   Hipótesis NO verificada: los ejes X/Z están en y=0 y quedan tapados por el
   plano, y el eje Y queda dentro del cubo A.
-- Los cubos de esa escena muestran ruido fino (~2 px por casilla) por el mismo
-  `max_lod = 0.0`; a corregir en el 4a.6.
+- Los cubos de esa escena mostraban ruido fino (~2 px por casilla) por el mismo
+  `max_lod = 0.0`; **corregido en el 4a.6** (D68).
