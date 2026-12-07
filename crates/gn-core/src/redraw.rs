@@ -538,13 +538,13 @@ pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
 }
 /// Montaje del wakeup con los tipos reales del Host (reloj inyectado).
 ///
-/// Réplica del comportamiento de 82cf20e: el tick del script se calcula en el
-/// Host DESPUÉS de esta decisión, por lo que no participa en el despertar.
+/// Aquí se ensamblan TODOS los candidatos: el tick del script, el fin del
+/// margen de RedrawState, el plazo de salida y el deadline de la política.
 pub fn plan_from_host_state(
     continuous: bool,
     state: &RedrawState,
-    _script: Option<&InputScript>,
-    _script_origin: Instant,
+    script: Option<&InputScript>,
+    script_origin: Instant,
     policy_deadline: Option<Instant>,
     exit_at: Option<Instant>,
     now: Instant,
@@ -552,10 +552,20 @@ pub fn plan_from_host_state(
     if continuous {
         return Wake::Poll;
     }
-    let active =
-        state.pending() > 0 || state.grace_active(now) || state.next_wakeup_at(now).is_some();
+    let script_at = script
+        .and_then(|s| s.next_tick_ms())
+        .map(|ms| script_origin + std::time::Duration::from_millis(ms));
+    let active = state.pending() > 0
+        || state.grace_active(now)
+        || state.next_wakeup_at(now).is_some()
+        || script_at.is_some();
     let deadline = if active {
-        earliest_wakeup(&[policy_deadline, exit_at])
+        earliest_wakeup(&[
+            policy_deadline,
+            exit_at,
+            state.next_wakeup_at(now),
+            script_at,
+        ])
     } else {
         exit_at
     };
@@ -753,5 +763,140 @@ mod wake_tests {
             now + Duration::from_millis(3000),
             Some(now + Duration::from_millis(3000))
         ));
+    }
+}
+
+#[cfg(test)]
+mod host_wiring_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn script_tick_is_first_wakeup_when_idle() {
+        let origin = Instant::now();
+        let script = InputScript::new(1000, 6000, 16);
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = origin + Duration::from_millis(9000);
+        assert_eq!(
+            plan_from_host_state(
+                false,
+                &state,
+                Some(&script),
+                origin,
+                None,
+                Some(exit_at),
+                origin
+            ),
+            Wake::Until(origin + Duration::from_millis(1000))
+        );
+    }
+
+    #[test]
+    fn finished_script_leaves_only_exit_at() {
+        let origin = Instant::now();
+        let mut script = InputScript::new(1000, 6000, 16);
+        let mut tick_ms = 1000;
+        while script.due(tick_ms) {
+            tick_ms += 16;
+        }
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = origin + Duration::from_millis(9000);
+        assert_eq!(
+            plan_from_host_state(
+                false,
+                &state,
+                Some(&script),
+                origin,
+                None,
+                Some(exit_at),
+                origin + Duration::from_millis(6000)
+            ),
+            Wake::Until(exit_at)
+        );
+    }
+
+    #[test]
+    fn no_script_keeps_only_exit_at() {
+        let origin = Instant::now();
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = origin + Duration::from_millis(3000);
+        assert_eq!(
+            plan_from_host_state(false, &state, None, origin, None, Some(exit_at), origin),
+            Wake::Until(exit_at)
+        );
+    }
+
+    #[test]
+    fn running_script_wakes_at_next_tick() {
+        let origin = Instant::now();
+        let mut script = InputScript::new(1000, 6000, 16);
+        assert!(script.due(1000));
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = origin + Duration::from_millis(9000);
+        assert_eq!(
+            plan_from_host_state(
+                false,
+                &state,
+                Some(&script),
+                origin,
+                None,
+                Some(exit_at),
+                origin + Duration::from_millis(1008)
+            ),
+            Wake::Until(origin + Duration::from_millis(1016))
+        );
+    }
+
+    #[test]
+    fn idle_without_script_or_exit_waits() {
+        let origin = Instant::now();
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        assert_eq!(
+            plan_from_host_state(false, &state, None, origin, None, None, origin),
+            Wake::Wait
+        );
+    }
+
+    /// Simula N llamadas a about_to_wait con reloj inyectado: el Host decide
+    /// el despertar con plan_from_host_state y evalúa el script en ese instante.
+    #[test]
+    fn simulated_host_loop_emits_296_to_328_script_ticks() {
+        let origin = Instant::now();
+        let mut script = InputScript::new(1000, 6000, 16);
+        let mut state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = origin + Duration::from_millis(9000);
+        let mut now = origin;
+        let mut ticks = 0u64;
+        let mut guard = 0u64;
+        while now < exit_at && guard < 20_000 {
+            guard += 1;
+            let wake = plan_from_host_state(
+                false,
+                &state,
+                Some(&script),
+                origin,
+                None,
+                Some(exit_at),
+                now,
+            );
+            now = match wake {
+                Wake::Until(at) => at.max(now + Duration::from_millis(1)),
+                Wake::Wait | Wake::Poll => now + Duration::from_millis(1),
+            };
+            if now >= exit_at {
+                break;
+            }
+            let elapsed_ms = now.duration_since(origin).as_millis() as u64;
+            if script.due(elapsed_ms) {
+                state.request_input(1, now);
+                ticks += 1;
+            }
+            let _ = state.should_render(now);
+            let _ = state.observe(false, now);
+        }
+        assert!(
+            (296..=328).contains(&ticks),
+            "ticks simulados fuera de rango: {ticks}"
+        );
     }
 }
