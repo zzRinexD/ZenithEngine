@@ -5,6 +5,7 @@ use std::{env, path::PathBuf, process};
 use gn_core::redraw::parse_input_script;
 
 use gn_core::redraw::RedrawMode;
+use gn_math::Vec3;
 
 #[derive(Debug, Default)]
 pub struct Args {
@@ -244,7 +245,12 @@ pub fn parse() -> Args {
                 let v = iter
                     .next()
                     .unwrap_or_else(|| die("--light-dir necesita x,y,z"));
-                args.light_dir = Some(parse_vec3(&v.to_string_lossy()));
+                let d = parse_vec3(&v.to_string_lossy());
+                let vec = Vec3::new(d.0, d.1, d.2);
+                if vec == Vec3::ZERO || !vec.is_finite() {
+                    die("--light-dir debe ser un vector no nulo y finito");
+                }
+                args.light_dir = Some(d);
             }
             "--light-intensity" => {
                 let v = iter
