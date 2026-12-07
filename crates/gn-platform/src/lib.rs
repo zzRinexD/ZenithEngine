@@ -6,7 +6,9 @@
 
 use std::{collections::HashSet, time::Instant};
 
-use gn_core::redraw::{InputScript, RedrawMode, RedrawReason, RedrawState, camera_dt};
+use gn_core::redraw::{
+    InputScript, RedrawMode, RedrawReason, RedrawState, camera_dt, earliest_wakeup,
+};
 
 use winit::{
     application::ApplicationHandler,
@@ -193,6 +195,7 @@ pub struct WindowDesc {
     pub redraw: RedrawMode,
     pub debug_force_capture: bool,
     pub script: Option<InputScript>,
+    pub debug_exit_after_ms: Option<u64>,
     pub redraw_grace_ms: u32,
 }
 
@@ -209,6 +212,7 @@ impl Default for WindowDesc {
             redraw: RedrawMode::OnDemand,
             debug_force_capture: false,
             script: None,
+            debug_exit_after_ms: None,
             redraw_grace_ms: 250,
         }
     }
@@ -247,6 +251,7 @@ struct Host<A: App> {
     focus_gained_at: Option<Instant>,
     redraw: RedrawState,
     script: Option<InputScript>,
+    exit_at: Option<Instant>,
     was_resting: bool,
 }
 
@@ -277,6 +282,7 @@ impl<A: App> Host<A> {
             focus_gained_at: None,
             redraw,
             script,
+            exit_at: None,
             was_resting: false,
         }
     }
@@ -379,6 +385,10 @@ impl<A: App> ApplicationHandler for Host<A> {
             self.input.mouse_captured = true;
         }
         self.host_start = Some(Instant::now());
+        self.exit_at = self
+            .desc
+            .debug_exit_after_ms
+            .map(|ms| self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms));
         self.last_frame = Some(Instant::now());
         self.redraw.request(RedrawReason::Startup, 1);
         window.request_redraw();
@@ -579,11 +589,12 @@ impl<A: App> ApplicationHandler for Host<A> {
         let script_at = self
             .script
             .and_then(|s| s.next_tick_ms())
-            .map(|ms| self.host_start.unwrap_or(now) + std::time::Duration::from_millis(ms));
+            .map(|ms| self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms));
         let active = active || script_at.is_some();
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {
-                let deadline = script_at.map_or(deadline, |at| deadline.min(at));
+                let deadline =
+                    earliest_wakeup(&[Some(deadline), script_at, self.exit_at]).unwrap_or(deadline);
                 if now >= deadline && active && self.redraw.should_render(now) {
                     self.last_render = Some(now);
                     rendered = true;

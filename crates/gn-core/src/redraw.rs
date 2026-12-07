@@ -702,3 +702,32 @@ mod grace_wakeup_tests {
         assert!(s.observe(false, t + Duration::from_millis(251)));
     }
 }
+
+/// Menor instantes de despertar entre todos los candidatos.
+pub fn earliest_wakeup(candidates: &[Option<Instant>]) -> Option<Instant> {
+    candidates.iter().flatten().copied().min()
+}
+
+#[cfg(test)]
+mod earliest_wakeup_tests {
+    use super::earliest_wakeup;
+    use std::time::Instant;
+
+    #[test]
+    fn only_exit_deadline() {
+        let t = Instant::now();
+        assert_eq!(earliest_wakeup(&[None, None, Some(t)]), Some(t));
+    }
+
+    #[test]
+    fn exit_and_tick_picks_min() {
+        let t = Instant::now();
+        let tick = t + std::time::Duration::from_millis(16);
+        assert_eq!(earliest_wakeup(&[None, Some(tick), Some(t)]), Some(t));
+    }
+
+    #[test]
+    fn all_none() {
+        assert_eq!(earliest_wakeup(&[None, None, None]), None);
+    }
+}
