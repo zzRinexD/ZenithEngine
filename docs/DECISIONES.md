@@ -156,12 +156,19 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Bug encontrado: `next_wakeup` devolvia `grace_end` aunque ya hubiera vencido, asi que `active` quedaba siempre true y no se logueaba el reposo. Arreglo: `next_wakeup_at(now)` filtra despiertos futuros; el Host lo usa. RedrawDriver sigue sin integrar en el Host.
 ### D60 (3e.6): cierre de bugs
 
-- Bug 1: el plazo de `--debug-exit-after-ms` no entraba en el despertar; `earliest_wakeup` toma el minimo entre wakeup de redraw, tick del script y plazo de salida. Con el flag None no cambia nada.
+- Bug 1: el plazo de `--debug-exit-after-ms` no entraba en el despertar. Corrección parcial: `plan_wakeup` incluye `exit_at`; en esa versión todavía NO incluía el tick del script (ver D62). Con el flag None no cambia nada.
 - Bug 2: `Host::exit` se ejecutaba dos veces por la via del plazo (flag `exiting` idempotente).
 - RedrawDriver eliminado: duplicaba RedrawState y nadie lo usaba; sus 5 escenarios viven ahora como tests sobre RedrawState.
 - Datos reales del usuario: 6ddb404 (2 activo / 3 reposo / Input 221 / 268 frames) y d3afd19 (script: reposo +6.264 s, Input 300, 325 frames; raton: 1 activo / 1 reposo, Input 378, 419 frames).
 ### D61 (3e.6 continuación): bug 1 real del plazo de salida
 
 - La versión anterior afirmó falsamente que el plazo estaba arreglado. Datos reales del usuario en 82d860d: salida a +18.92 s y +31.89 s en vez de +9 y +3 s.
-- Causa: `about_to_wait` fijaba `ControlFlow::Wait` en OnDemand en reposo y no incluía `exit_at`; el plazo solo se miraba dentro de la rama activa. `plan_wakeup` (gn-core) decide ahora `Poll/Wait/Until` de forma pura e incluye `exit_at` aunque no haya actividad; `exit_due` se evalúa antes de cualquier rama.
+- Causa: `about_to_wait` fijaba `ControlFlow::Wait` en OnDemand en reposo y no incluía `exit_at`; el plazo solo se miraba dentro de la rama activa. `plan_wakeup` (gn-core) decide ahora `Poll/Wait/Until` de forma pura e incluye `exit_at` aunque no haya actividad. Corrección: `exit_due` no se llama en el Host; la salida la dispara `App::should_exit()` en cada despertar.
 - Bug 2 (exit duplicado) sí quedó arreglado en 82d860d (una sola línea contadores/saliendo).
+
+### D62 (3e.6 continuación): regresión del script en 82cf20e
+
+- Datos reales del usuario en 82cf20e con foco sostenido: el plazo ya llegaba a +9.0004 s y +3.0003 s (antes +18.92 s y +31.89 s), pero el script no emitió ticks: sin `activo`, sin reposo final, `Input` ausente, 5 frames. Uso normal sin flags: sin cambios. Bug 2 (salida duplicada) arreglado: una sola línea `contadores` y `saliendo`.
+- Causa real: en `about_to_wait` se llamaba a `plan_wakeup(...)` ANTES de calcular `script_at`; el Host pasaba `active` sin el tick del script y `policy_deadline = None` en reposo, así que el único candidato era `exit_at` y el bucle dormía hasta la salida. Los tests puros de `plan_wakeup` pasaban porque se les daba el tick a mano: no probaban el montaje de argumentos.
+- Arreglo: `plan_from_host_state(continuous, &RedrawState, Option<&InputScript>, script_origin, policy_deadline, exit_at, now) -> Wake` en gn-core ensambla TODOS los candidatos con los tipos reales del Host; el Host solo traduce `Wake` a `ControlFlow`. Test rojo: `script_tick_is_first_wakeup_when_idle` (`left: Until(+9000ms)`, `right: Until(+1000ms)`). Seis tests de montaje, incluida una simulación del bucle del Host con reloj inyectado que cuenta 296–328 ticks.
+- Regla: no basta con probar la función pura: el montaje de sus argumentos en el Host tiene que estar en una función probada con los tipos reales; la verificación del usuario en ventana real es la que cuenta para reposo y plazos.

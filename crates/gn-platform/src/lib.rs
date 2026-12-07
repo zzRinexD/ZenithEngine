@@ -8,7 +8,7 @@ use std::{collections::HashSet, time::Instant};
 
 use gn_core::redraw::{
     InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt, earliest_wakeup,
-    plan_from_host_state, plan_wakeup,
+    plan_from_host_state,
 };
 
 use winit::{
