@@ -80,8 +80,6 @@ struct DemoApp {
     light_enabled: bool,
     light_world: gn_scene::World,
     light_entity: Option<gn_scene::Entity>,
-    input_script: Option<gn_core::redraw::InputScript>,
-    last_script_ms: u64,
     trace_frames_left: u8,
     trace_index: u8,
     was_moving: bool,
@@ -407,12 +405,6 @@ impl App for DemoApp {
     }
 
     fn redraw_request(&mut self) -> Option<(RedrawReason, u64)> {
-        if let (Some(start), Some(script)) = (self.start_time, self.input_script) {
-            let ms = start.elapsed().as_millis() as u64;
-            if script.due_at(ms, &mut self.last_script_ms) {
-                return Some((RedrawReason::Input, 1));
-            }
-        }
         if self.scene_redraw_pending {
             self.scene_redraw_pending = false;
             return Some((RedrawReason::SceneChanged, 1));
@@ -1098,8 +1090,6 @@ fn main() {
         light_enabled: light_config.enabled,
         light_world: gn_scene::World::new(),
         light_entity: None,
-        input_script: args.debug_input_script,
-        last_script_ms: 0,
         trace_frames_left: 20,
         trace_index: 0,
         was_moving: false,
