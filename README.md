@@ -2,8 +2,21 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **subhito 3d completado** — la cámara solo mueve ejes con captura;
-> mallas, materiales y texturas viven en `Cache`/`Store` con destrucción diferida.
+> Estado: **último hito cerrado: 4a.5** (plano de pruebas y escena de sombras).
+> 36 tags publicados y 176 tests en verde.
+
+## Nombres (D65)
+
+| Nombre | Qué es | Dónde vive |
+|---|---|---|
+| Zenith Engine | El conjunto: motor, herramientas y repositorio | Repo `ZenithEngine` (privado) |
+| GameNgine | El runtime: ventana del mundo 3D y Modo Juego | `gn-app` hoy, `gn-player` en Fase 7 |
+| GameDitor | El editor | `gn-editor`, Fase 5 |
+| GameXplorer | El gestor de proyectos (crear y abrir) | Sin fecha, después del editor |
+
+Regla: "Game" + una palabra que empieza por E, compartiendo la E. El prefijo de
+crates `gn-` no cambia. El diseño del editor está en
+[`docs/EDITOR_DESIGN.md`](docs/EDITOR_DESIGN.md).
 
 ## Filosofía
 
