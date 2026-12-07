@@ -104,3 +104,4 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
 - Iluminación: una luz direccional Lambert + ambiente (D59); `--no-light` para regresión.
 - La decision vive en funcion pura que el Host solo llama; la integracion se demuestra en la ventana real o con un script que use la misma ruta; las fuentes de eventos de prueba viven en el Host, no en el callback de render.
 - No basta con probar la funcion pura: el montaje de sus argumentos en el Host tiene que estar en una funcion probada con los tipos reales; la verificacion del usuario en ventana real es la que cuenta para reposo y plazos; las pruebas con ventana controlan el foco.
+- Todo flag de CLI que alimenta la escena tiene un test de extremo a extremo con medicion de pixeles, no solo la funcion pura.
