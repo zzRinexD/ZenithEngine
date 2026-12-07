@@ -147,3 +147,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - `RedrawDriver` (gn-core/src/redraw.rs) es la decision pura: request/render/idle con reloj inyectado, transiciones ToActive/ToIdle, grace=0=comportamiento viejo. El Host no se modifico en 3e.5.
 - Dato real del usuario en ventana: 2 activo / 3 reposo / Input 221 / 268 frames (vs 364 pares y 370 frames en 3e.3).
 - Script `--debug-input-script`: en esta maquina no emite Input ni con `--background-fps off` (contadores {Startup:1, Resize:3}); no se confirmo la hipotesis de Throttle(15). No se toco next_redraw_at ni quien llama a request_redraw.
+### D60 (3e.5 final): cadencia real del script
+
+- Causa real de los 73 inputs: el script se evaluaba dentro de on_render; en OnDemand en reposo no hay frames y nunca avanzaba. En Continuous dio 238 porque el FPS real de esa ejecucion fue ~60 tras 2 s de calentamiento (FPS 14.8 -> 55.6 -> 60.0).
+- 3e.5: InputScript puro en gn-core y el Host lo evalua en about_to_wait; el mismo request_input que el input real. Medido: 312 inputs para 1000:6000:16, 1 activo. La decision de reposo sigue en RedrawState dentro del Host; RedrawDriver existe como logic pura testeada pero NO esta integrada en el Host.
