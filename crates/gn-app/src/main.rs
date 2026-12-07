@@ -890,10 +890,11 @@ fn build_shadows_scene(
     (world, [plane, cube_a, cube_b])
 }
 
-/// Cámara por defecto de `--scene shadows`: (0,7,12) mirando al origen
-/// (yaw 0, pitch ≈ -0.528 rad) para ver el plano 10x10 completo desde arriba.
+/// Cámara por defecto de `--scene shadows`: (0,12,6) mirando al origen
+/// (yaw 0, pitch ≈ -1.107 rad, vista elevada). Ve el plano 10x10 completo,
+/// ambos cubos y las sombras que caen hacia +X/+Z.
 fn shadows_camera() -> (Vec3, f32, f32) {
-    let position = Vec3::new(0.0, 7.0, 12.0);
+    let position = Vec3::new(0.0, 12.0, 6.0);
     let dir = (Vec3::ZERO - position).normalize();
     (position, dir.x.atan2(-dir.z), dir.y.asin())
 }
@@ -1343,6 +1344,86 @@ mod tests {
             .expect("cubo B");
         assert!((b.x - (a.x - 2.0)).abs() < 1e-5);
         assert!((b.z - (a.z - 1.0)).abs() < 1e-5);
+    }
+
+    /// Bloques 20x20 de suelo para el 4c, fijados con la matriz view_proj REAL
+    /// de la captura (misma cámara y proyección que el renderer).
+    /// S_A = parte visible de la sombra del cubo A (el centro exacto de la
+    /// sombra del tope, (0.4,0.3), queda bajo el propio cubo desde cualquier
+    /// cámara aérea: 229/400 px tapados); S_B = sombra del centro del cubo B;
+    /// LIT = suelo iluminado de control. Cada píxel se clasifica lanzando un
+    /// rayo desde la cámara: debe tocar y=0 antes que la caja de ningún cubo.
+    #[test]
+    fn shadows_measurement_blocks_are_ground() {
+        let (position, yaw, pitch) = shadows_camera();
+        let view = Camera::new(position, yaw, pitch).view();
+        let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+        let vp = proj * view;
+        let inv = vp.inverse();
+        let (w, h) = (900.0f32, 600.0f32);
+        let project = |p: Vec3| -> (f32, f32) {
+            let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+            let ndc = clip.truncate() / clip.w;
+            ((ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h)
+        };
+        let ray = |px: f32, py: f32| -> Vec3 {
+            let ndc_x = px / w * 2.0 - 1.0;
+            let ndc_y = 1.0 - py / h * 2.0;
+            let clip = Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
+            let world = inv * clip;
+            (world.truncate() / world.w - position).normalize()
+        };
+        let slab = |origin: Vec3, dir: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+            let mut t0 = 0.0f32;
+            let mut t1 = f32::INFINITY;
+            for axis in 0..3 {
+                let (o, d, lo, hi) = (origin[axis], dir[axis], min[axis], max[axis]);
+                if d.abs() < 1e-8 {
+                    if o < lo || o > hi {
+                        return None;
+                    }
+                    continue;
+                }
+                let (mut a, mut b) = ((lo - o) / d, (hi - o) / d);
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                t0 = t0.max(a);
+                t1 = t1.min(b);
+            }
+            (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+        };
+        let cube_a = (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5));
+        let cube_b = (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5));
+        let blocks = [
+            ("S_A", Vec3::new(0.9, 0.0, 0.5)),
+            ("S_B", Vec3::new(-1.0, 0.0, -0.25)),
+            ("LIT", Vec3::new(3.5, 0.0, 3.5)),
+        ];
+        for (name, center) in blocks {
+            let (px, py) = project(center);
+            let (x0, y0) = ((px - 10.0).round() as u32, (py - 10.0).round() as u32);
+            assert!(
+                x0 + 20 <= 900 && y0 + 20 <= 600,
+                "{name} fuera: ({px},{py})"
+            );
+            println!("{name} mundo={center:?} bloque=({x0},{y0}) 20x20");
+            for y in y0..y0 + 20 {
+                for x in x0..x0 + 20 {
+                    let dir = ray(x as f32 + 0.5, y as f32 + 0.5);
+                    let t_plane = -position.y / dir.y;
+                    assert!(t_plane > 0.0, "{name} ({x},{y}) no toca el plano");
+                    let t_cube = slab(position, dir, cube_a.0, cube_a.1)
+                        .into_iter()
+                        .chain(slab(position, dir, cube_b.0, cube_b.1))
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        t_plane < t_cube,
+                        "{name} ({x},{y}) cae sobre un cubo: plano={t_plane} cubo={t_cube}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -1627,6 +1627,58 @@ fn capture_light(label: &str, extra: &[&str]) -> Decoded {
     decode(&path)
 }
 
+fn capture_plain(label: &str, extra: &[&str]) -> Decoded {
+    let path = temp_png(label);
+    let path_s = path.to_string_lossy().to_string();
+    let mut args = vec![
+        "--frames",
+        "1",
+        "--size",
+        "900x600",
+        "--screenshot",
+        &path_s,
+    ];
+    args.extend_from_slice(extra);
+    run_app_logs(&args);
+    decode(&path)
+}
+
+/// Escena `--scene shadows`: los tres bloques de suelo fijados con la matriz
+/// view_proj real en `gn-app/src/main.rs::tests::shadows_measurement_blocks_are_ground`.
+/// Hoy no hay sombras: ratio ≈ f = 0.9103 en los tres (plano +Y). El 4c los bajará
+/// en S_A/S_B al proyectar sombras.
+#[test]
+fn shadows_scene_ground_blocks_match_lambert() {
+    let reference = capture_plain("shadows_nolight", &["--scene", "shadows", "--no-light"]);
+    let lit = capture_plain("shadows_lit", &["--scene", "shadows"]);
+    let blocks = [
+        ("S_A", 470u32, 305u32),
+        ("S_B", 408, 283),
+        ("LIT", 570, 406),
+    ];
+    let f = 0.15 + 0.85 * 1.0 / (0.4f32 * 0.4 + 1.0 + 0.3 * 0.3).sqrt();
+    assert!((f - 0.91026).abs() < 1e-4, "f inesperado: {f}");
+    for (name, x0, y0) in blocks {
+        let ratio = block_linear(&lit, x0, y0) / block_linear(&reference, x0, y0);
+        assert!(
+            (ratio - f).abs() <= 0.02,
+            "{name}: ratio={ratio:.4} f={f:.4} dif={:.4}",
+            (ratio - f).abs()
+        );
+    }
+}
+
+#[test]
+fn shadows_scene_matches_golden() {
+    let shot = capture_plain("shadows_golden", &["--scene", "shadows"]);
+    let golden = decode(&golden("shadows_900x600.png"));
+    assert!(
+        max_channel_diff(&shot, &golden) <= 3,
+        "shadows golden: {} (tol 3)",
+        max_channel_diff(&shot, &golden)
+    );
+}
+
 #[test]
 fn invalid_light_dir_is_rejected() {
     for dir in ["0,0,0", "NaN,0,0", "1,inf,0"] {
