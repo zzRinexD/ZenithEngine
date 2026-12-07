@@ -536,6 +536,32 @@ pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
     }
     Ok(InputScript::new(a, b, c))
 }
+/// Montaje del wakeup con los tipos reales del Host (reloj inyectado).
+///
+/// Réplica del comportamiento de 82cf20e: el tick del script se calcula en el
+/// Host DESPUÉS de esta decisión, por lo que no participa en el despertar.
+pub fn plan_from_host_state(
+    continuous: bool,
+    state: &RedrawState,
+    _script: Option<&InputScript>,
+    _script_origin: Instant,
+    policy_deadline: Option<Instant>,
+    exit_at: Option<Instant>,
+    now: Instant,
+) -> Wake {
+    if continuous {
+        return Wake::Poll;
+    }
+    let active =
+        state.pending() > 0 || state.grace_active(now) || state.next_wakeup_at(now).is_some();
+    let deadline = if active {
+        earliest_wakeup(&[policy_deadline, exit_at])
+    } else {
+        exit_at
+    };
+    deadline.map_or(Wake::Wait, Wake::Until)
+}
+
 /// Decisión de ControlFlow del Host, pura y con reloj inyectado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
