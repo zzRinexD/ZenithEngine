@@ -22,6 +22,62 @@ pub enum RedrawReason {
     Startup,
 }
 
+/// Acción de usuario sostenida (D67).
+///
+/// Es un conjunto con nombre, no un booleano: pueden coexistir varias (p. ej.
+/// navegar con click derecho y arrastrar un gizmo) y soltar una no libera la
+/// otra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeldAction {
+    CameraNav,
+    /// Solo en tests: hace de segunda acción sostenida.
+    #[cfg(test)]
+    TestDrag,
+}
+
+/// Conjunto de acciones sostenidas. Todas las operaciones son idempotentes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HeldActions {
+    held: Vec<HeldAction>,
+}
+
+impl HeldActions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Añade la acción; devuelve `true` si ha cambiado el conjunto.
+    pub fn acquire(&mut self, action: HeldAction) -> bool {
+        if self.held.contains(&action) {
+            return false;
+        }
+        self.held.push(action);
+        true
+    }
+
+    /// Quita la acción; devuelve `true` si estaba.
+    pub fn release(&mut self, action: HeldAction) -> bool {
+        let before = self.held.len();
+        self.held.retain(|held| *held != action);
+        self.held.len() != before
+    }
+
+    /// Quita todas; devuelve `true` si había alguna.
+    pub fn release_all(&mut self) -> bool {
+        let had = !self.held.is_empty();
+        self.held.clear();
+        had
+    }
+
+    pub fn is_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn contains(&self, action: HeldAction) -> bool {
+        self.held.contains(&action)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RedrawState {
     mode: RedrawMode,
@@ -898,5 +954,54 @@ mod host_wiring_tests {
             (296..=328).contains(&ticks),
             "ticks simulados fuera de rango: {ticks}"
         );
+    }
+}
+
+#[cfg(test)]
+mod held_action_tests {
+    use super::{HeldAction, HeldActions};
+
+    #[test]
+    fn acquire_and_release() {
+        let mut held = HeldActions::new();
+        assert!(!held.is_held());
+        assert!(held.acquire(HeldAction::CameraNav));
+        assert!(held.is_held());
+        assert!(held.contains(HeldAction::CameraNav));
+        assert!(held.release(HeldAction::CameraNav));
+        assert!(!held.is_held());
+        assert!(!held.contains(HeldAction::CameraNav));
+    }
+
+    #[test]
+    fn operations_are_idempotent() {
+        let mut held = HeldActions::new();
+        assert!(held.acquire(HeldAction::CameraNav));
+        assert!(!held.acquire(HeldAction::CameraNav));
+        assert!(!held.release(HeldAction::TestDrag));
+        assert!(held.release(HeldAction::CameraNav));
+        assert!(!held.release(HeldAction::CameraNav));
+        assert!(!held.is_held());
+    }
+
+    #[test]
+    fn releasing_one_keeps_the_other() {
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        held.acquire(HeldAction::TestDrag);
+        assert!(held.release(HeldAction::CameraNav));
+        assert!(held.is_held());
+        assert!(held.contains(HeldAction::TestDrag));
+        assert!(!held.contains(HeldAction::CameraNav));
+    }
+
+    #[test]
+    fn release_all_empties() {
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        held.acquire(HeldAction::TestDrag);
+        assert!(held.release_all());
+        assert!(!held.is_held());
+        assert!(!held.release_all());
     }
 }
