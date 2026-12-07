@@ -1,0 +1,70 @@
+# Diseño del editor (GameDitor)
+
+Resumen del diseño acordado con el usuario. No es todavía un compromiso de
+implementación: lo marcado como **DECIDIDO** viene del usuario y lo marcado como
+**PROPUESTA POR CONFIRMAR** o **PENDIENTE** puede cambiar.
+
+## Estructura
+
+- GameDitor es **una ventana con paneles** alrededor de un **Viewport 3D**; el
+  viewport es un panel dibujado en un render target offscreen (D65).
+- Tres paneles: **Jerarquía**, **Explorador** y **Componentes**.
+- Dos estados: **Editor** y **Modo Juego**.
+- Navegación 3D **solo con click derecho** + WASD; Espacio sube, C/Control baja,
+  Shift acelera (D57).
+- Renderizado **bajo demanda** (3e): sin acciones sostenidas no se redibuja.
+  Las acciones sostenidas (D67) están previstas, no implementadas.
+
+## Jerarquía vs Explorador (DECIDIDO: no son lo mismo)
+
+| Panel | Qué muestra | Origen | Equivalente en Unity |
+|---|---|---|---|
+| Jerarquía | Entidades de la escena abierta (hijos y sub-entidades Script) | El World en memoria (ECS) | Hierarchy |
+| Explorador | Archivos del proyecto en disco: escenas, modelos, texturas, scripts `.lua`, prefabs | Carpeta del proyecto | Project |
+
+Consecuencias de diseño de las notas (**PROPUESTA POR CONFIRMAR**, no decididas):
+
+1. La escena es un archivo: aparece en el Explorador y su contenido abierto en
+   la Jerarquía; guardar escribe el World en ese archivo.
+2. Arrastrar del Explorador a la Jerarquía o al Viewport crea una entidad; la
+   entidad guarda una referencia al archivo, no una copia.
+3. Las referencias necesitan un identificador estable (UUID por asset con un
+   `.meta` junto a cada recurso, o una base de assets) para que renombrar o
+   mover un archivo no rompa las escenas.
+4. Los prefabs primitivos (Cubo, Esfera, Cápsula, Plano) no son archivos: los
+   genera el código y en el Explorador serían una carpeta virtual
+   ("Primitivas"). Hoy Plano ya existe por código; Esfera y Cápsula siguen
+   pendientes (ROADMAP).
+5. El Explorador debe reaccionar a cambios externos del sistema de archivos;
+   ese evento es un motivo más de repintado (`RedrawReason` nuevo).
+6. Para evitar confusión con GameXplorer, el panel podría llamarse "Proyecto"
+   o "Assets" en la interfaz. **Sin decidir.**
+7. Si el Explorador oculta archivos internos (`.meta`, caché): **sin decidir**;
+   propuesta: ocultarlos, como Unity.
+
+## Decisiones abiertas
+
+1. **Transform** — PENDIENTE. Propuesta: guardar solo Local; Global = Paterno ∘
+   Local cacheado con marca sucia; Paterno solo lectura; editar Global reescribe
+   Local.
+2. **Scripts sin Transform** — PENDIENTE. Propuesta: heredan del ancestro
+   espacial más cercano.
+3. **Modo Juego** — PENDIENTE. Opción A: mismo proceso, segunda ventana y
+   swapchain sobre el mismo dispositivo, copia del mundo. Opción B: proceso
+   separado `gn-player`. B hará falta en la Fase 7.
+4. **Material como recurso** que referencia texturas, en vez de un "componente
+   Textura" — PENDIENTE; hay que decidirlo antes del 4b (PBR).
+5. **Scripts** — PENDIENTE. Propuesta: fases fijas `start/update/fixed_update/late_update`;
+   Lua 5.4 vía `mlua` (no verificado en esta máquina), con plan B Rhai.
+
+## Shift para acelerar la cámara: estado real
+
+Existe hoy: `crates/gn-platform/src/lib.rs:95` marca `axes.boost` con
+`ShiftLeft`, y `crates/gn-core/src/camera.rs:77` multiplica la velocidad por
+`BOOST`. Solo el Shift izquierdo; el derecho no acelera.
+
+## Regla futura (NO vigente todavía)
+
+Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en
+`gn-editor`; todo pasa por `gn-i18n`" (D66). Mientras no exista ese crate, la
+regla no se añade a `AGENTS.md`.
