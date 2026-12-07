@@ -192,3 +192,4 @@ Tests en `tests/capture.rs`.
 - `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
 - `CameraUniform` 256 B con luz; shader Lambert en lineal; texturas/materiales sin cambios.
 - `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
+- `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
