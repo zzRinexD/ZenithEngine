@@ -536,6 +536,34 @@ pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
     }
     Ok(InputScript::new(a, b, c))
 }
+/// Decisión de ControlFlow del Host, pura y con reloj inyectado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    Poll,
+    Wait,
+    Until(std::time::Instant),
+}
+
+pub fn exit_due(now: std::time::Instant, exit_at: Option<std::time::Instant>) -> bool {
+    exit_at.is_some_and(|at| now >= at)
+}
+
+/// Réplica del comportamiento actual (3e.6): el plazo de salida solo participa
+/// cuando hay actividad de render.
+pub fn plan_wakeup(
+    continuous: bool,
+    active: bool,
+    policy_deadline: Option<std::time::Instant>,
+    exit_at: Option<std::time::Instant>,
+) -> Wake {
+    if continuous {
+        return Wake::Poll;
+    }
+    if active {
+        return earliest_wakeup(&[policy_deadline, exit_at]).map_or(Wake::Wait, Wake::Until);
+    }
+    Wake::Wait
+}
 /// Menor instantes de despertar entre todos los candidatos.
 pub fn earliest_wakeup(candidates: &[Option<Instant>]) -> Option<Instant> {
     candidates.iter().flatten().copied().min()

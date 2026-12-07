@@ -7,7 +7,8 @@
 use std::{collections::HashSet, time::Instant};
 
 use gn_core::redraw::{
-    InputScript, RedrawMode, RedrawReason, RedrawState, camera_dt, earliest_wakeup,
+    InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt, earliest_wakeup,
+    plan_wakeup,
 };
 
 use winit::{
@@ -590,6 +591,16 @@ impl<A: App> ApplicationHandler for Host<A> {
         let active = self.redraw.pending() > 0
             || self.redraw.grace_active(now)
             || self.redraw.next_wakeup_at(now).is_some();
+        let wake = plan_wakeup(
+            self.desc.force_always || self.redraw.mode() == RedrawMode::Continuous,
+            active,
+            if active {
+                next_render_deadline(policy, last, now)
+            } else {
+                None
+            },
+            self.exit_at,
+        );
         let mut rendered = false;
         let script_at = self.script.and_then(|s| s.next_tick_ms()).map(|ms| {
             self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms)
@@ -606,13 +617,13 @@ impl<A: App> ApplicationHandler for Host<A> {
                         window.request_redraw();
                     }
                 }
-                if active {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                } else {
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                }
             }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            None => {}
+        }
+        match wake {
+            Wake::Poll => event_loop.set_control_flow(ControlFlow::Poll),
+            Wake::Wait => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Until(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
         }
         if rendered {
             if self.was_resting {
