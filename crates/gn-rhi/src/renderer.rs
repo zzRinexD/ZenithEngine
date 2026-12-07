@@ -16,7 +16,7 @@ use crate::{
     GridVertex, LinePipeline, LineVertex, PushConstants, Result, RhiError, Texture, Vertex,
     choose_depth_format, create_depth, create_sampler, create_texture, cube_indices, cube_vertices,
     destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
-    line_vertices_bytes, procedural_pixels,
+    line_vertices_bytes, mip_level_count, procedural_pixels,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -357,7 +357,11 @@ impl Renderer {
             0,
         );
         let anisotropy = ctx.anisotropy_supported && ctx.anisotropy_enabled;
-        let sampler = create_sampler(&ctx, anisotropy)?;
+        // Un único sampler para todas las texturas: max_lod cubre la textura
+        // máxima que admite el cargador (8192 px/lado -> 14 niveles,
+        // gn-assets MAX_TEXTURE_SIDE). Vulkan limita al último nivel existente
+        // de cada textura, así que la blanca 1x1 (1 nivel) no se ve afectada.
+        let sampler = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192))?;
         info!(
             "sampler: linear, mipmap_linear, repeat, anisotropía={}",
             anisotropy
