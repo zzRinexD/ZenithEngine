@@ -77,3 +77,4 @@ decidir:
 - Luces puntuales y focales: hito posterior, UBO de N luces (nombre pendiente).
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
+- Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
