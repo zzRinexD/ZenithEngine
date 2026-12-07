@@ -1786,6 +1786,84 @@ fn shadows_scene_checker_is_resolved_on_ground() {
     }
 }
 
+/// Escena `--scene shadows`: la cara superior del cubo A mide ~35 px (damero de
+/// 16 casillas -> ~2 px por casilla). Con mips muestreados la desviación típica
+/// de la luminancia (sRGB->lineal, 0.2126/0.7152/0.0722) baja: medido 0.2586 con
+/// max_lod=0 y 0.1907 con mips; umbral 0.225.
+#[test]
+fn shadows_cube_top_face_is_mip_filtered() {
+    let shot = capture_plain("shadows_top", &["--scene", "shadows", "--no-light"]);
+    // Misma cámara y proyección que shadows_camera() en gn-app/src/main.rs.
+    let position = Vec3::new(0.0, 12.0, 6.0);
+    let dir = (Vec3::ZERO - position).normalize();
+    let view = gn_core::Camera::new(position, dir.x.atan2(-dir.z), dir.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+    let inv = (proj * view).inverse();
+    let ray = |px: u32, py: u32| -> Vec3 {
+        let ndc = Vec3::new(
+            px as f32 / 900.0 * 2.0 - 1.0,
+            1.0 - py as f32 / 600.0 * 2.0,
+            0.5,
+        );
+        let world = inv * Vec4::new(ndc.x, ndc.y, ndc.z, 1.0);
+        (world.truncate() / world.w - position).normalize()
+    };
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    let mut values = Vec::new();
+    for y in 0..600 {
+        for x in 0..900 {
+            let d = ray(x, y);
+            if let Some(t) = slab(
+                position,
+                d,
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 1.0, 0.5),
+            ) {
+                let hit = position + d * t;
+                if hit.y > 0.999 {
+                    let [r, g, b] = pixel(&shot, x, y);
+                    values.push(
+                        0.2126 * srgb_to_linear(r)
+                            + 0.7152 * srgb_to_linear(g)
+                            + 0.0722 * srgb_to_linear(b),
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        values.len() >= 100,
+        "píxeles de la cara superior: {}",
+        values.len()
+    );
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    let std =
+        (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / values.len() as f32).sqrt();
+    assert!(
+        std <= 0.225,
+        "desviación típica en la cara superior: {std:.4} (umbral 0.225; sin mips era 0.2586)"
+    );
+}
+
 #[test]
 fn shadows_scene_matches_golden() {
     let shot = capture_plain("shadows_golden", &["--scene", "shadows"]);
