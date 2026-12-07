@@ -142,3 +142,8 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 
 - Los tests puros no cubrían el orden del Host: `active` se calculaba sin `grace_active` y `request` no anclaba `last_input` en el hilo real. Ahora `Host::about_to_wait` usa `request_input` y `active = pending || grace_active || wakeup`; un único INFO de modo al arrancar.
 - Regla: la decisión vive en una función pura (`RedrawState`/`RedrawDriver`) que el Host solo llama; el Host no decide reposo por su cuenta.
+### D60 (3e.5): RedrawDriver puro y cadencia del script
+
+- `RedrawDriver` (gn-core/src/redraw.rs) es la decision pura: request/render/idle con reloj inyectado, transiciones ToActive/ToIdle, grace=0=comportamiento viejo. El Host no se modifico en 3e.5.
+- Dato real del usuario en ventana: 2 activo / 3 reposo / Input 221 / 268 frames (vs 364 pares y 370 frames en 3e.3).
+- Script `--debug-input-script`: en esta maquina no emite Input ni con `--background-fps off` (contadores {Startup:1, Resize:3}); no se confirmo la hipotesis de Throttle(15). No se toco next_redraw_at ni quien llama a request_redraw.

@@ -387,3 +387,164 @@ mod grace_sequence_tests {
         assert!(s.observe(false, last + Duration::from_millis(251)));
     }
 }
+
+/// Transición observable del redibujado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedrawTransition {
+    ToActive(RedrawReason),
+    ToIdle,
+}
+
+/// Driver puro que decide render/wakeup/transiciones (reloj inyectado, D60).
+#[derive(Debug, Clone)]
+pub struct RedrawDriver {
+    state: RedrawState,
+    was_resting: bool,
+}
+
+impl RedrawDriver {
+    pub fn new(mode: RedrawMode) -> Self {
+        Self {
+            state: RedrawState::new(mode),
+            was_resting: false,
+        }
+    }
+
+    pub fn set_grace(&mut self, grace: Duration) {
+        self.state.set_grace(grace);
+    }
+
+    pub fn request(&mut self, reason: RedrawReason, frames: u64, now: Instant) {
+        if reason == RedrawReason::Input {
+            self.state.request_input(frames, now);
+        } else {
+            self.state.request(reason, frames);
+        }
+    }
+
+    pub fn request_at(&mut self, when: Instant) {
+        self.state.request_at(when);
+    }
+
+    pub fn should_render(&mut self, now: Instant) -> bool {
+        self.state.should_render(now)
+    }
+
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        self.state.next_wakeup()
+    }
+
+    pub fn pending(&self) -> u64 {
+        self.state.pending()
+    }
+
+    pub fn grace_active(&self, now: Instant) -> bool {
+        self.state.grace_active(now)
+    }
+
+    /// Registra un frame renderizado y devuelve ToActive si salía de reposo.
+    pub fn rendered(&mut self, now: Instant) -> Option<RedrawTransition> {
+        self.was_resting = false;
+        self.state.observe(true, now);
+        None
+    }
+
+    /// Sondea el reposo sin renderizar; devuelve ToIdle al entrar en reposo.
+    pub fn idle(&mut self, now: Instant) -> Option<RedrawTransition> {
+        if self.state.observe(false, now) {
+            self.was_resting = true;
+            Some(RedrawTransition::ToIdle)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_resting(&self) -> bool {
+        self.state.is_resting()
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn d() -> RedrawDriver {
+        let mut d = RedrawDriver::new(RedrawMode::OnDemand);
+        d.set_grace(Duration::from_millis(250));
+        d
+    }
+
+    #[test]
+    fn driver_input_16ms_one_active_zero_idle() {
+        let mut d = d();
+        let t0 = Instant::now();
+        let mut active = 0;
+        let mut idle = 0;
+        for i in 0..313u64 {
+            let now = t0 + Duration::from_millis(16 * i);
+            d.request(RedrawReason::Input, 1, now);
+            if d.should_render(now) {
+                active += 1;
+                d.rendered(now);
+            }
+            if d.idle(now).is_some() {
+                idle += 1;
+            }
+        }
+        assert_eq!(active, 313);
+        assert_eq!(idle, 0);
+        let last = t0 + Duration::from_millis(16 * 312);
+        assert!(d.idle(last + Duration::from_millis(251)).is_some());
+    }
+
+    #[test]
+    fn driver_burst_6_5ms_same_result() {
+        let mut d = d();
+        let t0 = Instant::now();
+        let mut idle = 0;
+        for i in 0..770u64 {
+            let now = t0 + Duration::from_micros(6500 * i);
+            d.request(RedrawReason::Input, 1, now);
+            if d.should_render(now) {
+                d.rendered(now);
+            }
+            if d.idle(now).is_some() {
+                idle += 1;
+            }
+        }
+        assert_eq!(idle, 0);
+    }
+
+    #[test]
+    fn driver_grace_zero_immediate_idle() {
+        let mut d = RedrawDriver::new(RedrawMode::OnDemand);
+        d.set_grace(Duration::ZERO);
+        let t0 = Instant::now();
+        d.request(RedrawReason::Input, 1, t0);
+        assert!(d.should_render(t0));
+        assert!(d.idle(t0).is_some());
+    }
+
+    #[test]
+    fn driver_input_inside_margin_cancels_idle() {
+        let mut d = d();
+        let t0 = Instant::now();
+        d.request(RedrawReason::Input, 1, t0);
+        assert!(d.should_render(t0));
+        d.request(RedrawReason::Input, 1, t0 + Duration::from_millis(100));
+        assert!(d.idle(t0 + Duration::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn driver_active_once_after_idle() {
+        let mut d = d();
+        let t0 = Instant::now();
+        d.request(RedrawReason::Input, 1, t0);
+        assert!(d.should_render(t0));
+        assert!(d.idle(t0 + Duration::from_millis(251)).is_some());
+        d.request(RedrawReason::Input, 1, t0 + Duration::from_millis(300));
+        assert!(d.should_render(t0 + Duration::from_millis(300)));
+        assert_eq!(d.idle(t0 + Duration::from_millis(300)), None);
+    }
+}
