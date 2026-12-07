@@ -161,15 +161,15 @@ impl App for DemoApp {
         self.renderer = Some(renderer);
         if self.light_enabled {
             let dir = self.light_dir;
-            let yaw = (-dir[0]).atan2(-dir[2]);
-            let pitch = dir[1].asin();
+            let rotation =
+                gn_math::light_rotation_from_dir(gn_math::Vec3::new(dir[0], dir[1], dir[2]))
+                    .unwrap_or(gn_math::Quat::IDENTITY);
             let e = self.light_world.spawn();
             self.light_world
                 .insert(
                     e,
                     gn_scene::Transform {
-                        rotation: gn_math::Quat::from_rotation_y(yaw)
-                            * gn_math::Quat::from_rotation_x(pitch),
+                        rotation,
                         ..Default::default()
                     },
                 )
