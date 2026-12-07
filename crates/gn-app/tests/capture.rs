@@ -1582,3 +1582,122 @@ fn lit_quad_back_matches_lambert_value() {
     let center = pixel(&decoded, decoded.width / 2, decoded.height / 2);
     assert_near(center, [63, 63, 63], 2, "luz espalda");
 }
+
+fn srgb_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Luminancia lineal media de un bloque 20x20, con decodificación sRGB por canal.
+fn block_linear(decoded: &Decoded, x0: u32, y0: u32) -> f32 {
+    let mut sum = 0.0;
+    for y in y0..y0 + 20 {
+        for x in x0..x0 + 20 {
+            let [r, g, b] = pixel(decoded, x, y);
+            sum += 0.2126 * srgb_to_linear(r)
+                + 0.7152 * srgb_to_linear(g)
+                + 0.0722 * srgb_to_linear(b);
+        }
+    }
+    sum / 400.0
+}
+
+fn capture_light(label: &str, extra: &[&str]) -> Decoded {
+    let path = temp_png(label);
+    let path_s = path.to_string_lossy().to_string();
+    let mut args = vec![
+        "--frames",
+        "1",
+        "--size",
+        "900x600",
+        "--cam-pos",
+        "2,2,3",
+        "--no-helpers",
+        "--time",
+        "0",
+        "--screenshot",
+        &path_s,
+    ];
+    args.extend_from_slice(extra);
+    run_app_logs(&args);
+    decode(&path)
+}
+
+#[test]
+fn invalid_light_dir_is_rejected() {
+    for dir in ["0,0,0", "NaN,0,0", "1,inf,0"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
+            .args(["--light-dir", dir, "--frames", "1"])
+            .output()
+            .expect("no se pudo ejecutar gn-app");
+        assert!(!output.status.success(), "--light-dir {dir} debía fallar");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--light-dir debe ser un vector no nulo y finito"),
+            "--light-dir {dir}: mensaje inesperado:\n{stderr}"
+        );
+    }
+}
+
+/// End-to-end: la dirección de `--light-dir` debe coincidir con el Lambert
+/// medido en tres caras. Constantes confirmadas en `main.rs:126-127`.
+#[test]
+fn light_dir_lambert_end_to_end() {
+    let reference = capture_light("lambert_no_light", &["--no-light"]);
+    let cases: &[(&str, &[&str], Vec3)] = &[
+        ("lambert_default", &[], Vec3::new(0.4, -1.0, 0.3)),
+        (
+            "lambert_p1",
+            &["--light-dir", "1,-1,0"],
+            Vec3::new(1.0, -1.0, 0.0),
+        ),
+        (
+            "lambert_m1",
+            &["--light-dir", "-1,-1,0"],
+            Vec3::new(-1.0, -1.0, 0.0),
+        ),
+        (
+            "lambert_x",
+            &["--light-dir", "-1,0,0"],
+            Vec3::new(-1.0, 0.0, 0.0),
+        ),
+        (
+            "lambert_up",
+            &["--light-dir", "0,1,-1"],
+            Vec3::new(0.0, 1.0, -1.0),
+        ),
+    ];
+    let faces = [
+        ("frontal +Z", 410u32, 310u32, Vec3::Z),
+        ("superior +Y", 440, 240, Vec3::Y),
+        ("lateral +X", 480, 310, Vec3::X),
+    ];
+    let mut failures = Vec::new();
+    let mut captures = Vec::new();
+    for (label, extra, dir) in cases {
+        let decoded = capture_light(label, extra);
+        for (face, x0, y0, normal) in faces {
+            let ratio = block_linear(&decoded, x0, y0) / block_linear(&reference, x0, y0);
+            let f = 0.15 + 0.85 * normal.dot(-dir.normalize()).max(0.0);
+            if (ratio - f).abs() > 0.02 {
+                failures.push(format!(
+                    "{label} {face}: ratio={ratio:.4} f={f:.4} dif={:.4}",
+                    (ratio - f).abs()
+                ));
+            }
+        }
+        captures.push(decoded);
+    }
+    if captures[0].rgba == captures[1].rgba || captures[0].rgba == captures[2].rgba {
+        failures.push("default es idéntica a 1,-1,0 o a -1,-1,0".into());
+    }
+    assert!(
+        failures.is_empty(),
+        "luz no coincide con Lambert: {}",
+        failures.join(" | ")
+    );
+}
