@@ -356,7 +356,17 @@ pub fn destroy_texture(
 }
 
 /// Crea el sampler del material (linear, mipmap linear, repeat).
-pub fn create_sampler(ctx: &Context, anisotropy: bool) -> Result<vk::Sampler> {
+/// Rango de LOD del sampler para una textura con `mip_levels` niveles.
+///
+/// `max_lod` es el último nivel existente (`mip_levels - 1`): fijarlo explícito
+/// no depende del clamp del driver y documenta la intención. Con 0 o 1 niveles
+/// el único nivel muestreable es el 0.
+pub fn sampler_lod_range(mip_levels: u32) -> (f32, f32) {
+    (0.0, mip_levels.saturating_sub(1) as f32)
+}
+
+pub fn create_sampler(ctx: &Context, anisotropy: bool, mip_levels: u32) -> Result<vk::Sampler> {
+    let (min_lod, max_lod) = sampler_lod_range(mip_levels);
     let info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
         .min_filter(vk::Filter::LINEAR)
@@ -365,7 +375,10 @@ pub fn create_sampler(ctx: &Context, anisotropy: bool) -> Result<vk::Sampler> {
         .address_mode_v(vk::SamplerAddressMode::REPEAT)
         .address_mode_w(vk::SamplerAddressMode::REPEAT)
         .anisotropy_enable(anisotropy)
-        .max_anisotropy(if anisotropy { 16.0 } else { 1.0 });
+        .max_anisotropy(if anisotropy { 16.0 } else { 1.0 })
+        .mip_lod_bias(0.0)
+        .min_lod(min_lod)
+        .max_lod(max_lod);
     // SAFETY: estructura válida; el sampler se guarda hasta su destrucción.
     Ok(unsafe { ctx.device.create_sampler(&info, None)? })
 }
@@ -410,6 +423,20 @@ pub fn procedural_pixels(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampler_lod_range_covers_existing_levels() {
+        // 9 niveles (256x256): se puede llegar al último, 8.
+        assert_eq!(sampler_lod_range(9), (0.0, 8.0));
+        // Un solo nivel: nunca se pide un mip inexistente.
+        assert_eq!(sampler_lod_range(1), (0.0, 0.0));
+        assert_eq!(sampler_lod_range(0), (0.0, 0.0));
+        // Rango válido para todos los tamaños posibles.
+        for levels in 0..=14 {
+            let (min, max) = sampler_lod_range(levels);
+            assert!(min <= max, "min {min} > max {max} con {levels} niveles");
+        }
+    }
 
     #[test]
     fn mip_levels_for_various_sizes() {

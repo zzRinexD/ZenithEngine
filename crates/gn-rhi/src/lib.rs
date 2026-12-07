@@ -27,7 +27,7 @@ pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_verti
 pub use renderer::{CapturedImage, DrawItem, Material, MaterialHandle, Mesh, Renderer};
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
-    procedural_pixels, supports_linear_blit,
+    procedural_pixels, sampler_lod_range, supports_linear_blit,
 };
 pub use uniform::CameraUniform;
 
