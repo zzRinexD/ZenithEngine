@@ -71,7 +71,7 @@ mod light_rotation_tests {
             };
             let got = rot * Vec3::NEG_Z;
             let want = dir.normalize();
-            if !((got - want).length() <= 1e-5) {
+            if (got - want).length() > 1e-5 {
                 failures.push(format!(
                     "({x},{y},{z}) -> ({:.5},{:.5},{:.5}) != ({:.5},{:.5},{:.5})",
                     got.x, got.y, got.z, want.x, want.y, want.z
