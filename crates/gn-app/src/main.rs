@@ -598,7 +598,7 @@ impl DemoApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 10.0, 10.0) else {
+        let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 1.0, 1.0) else {
             error!("plane_mesh: tamaño o tiles inválidos");
             return;
         };

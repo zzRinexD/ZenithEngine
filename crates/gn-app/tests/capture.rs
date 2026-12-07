@@ -1668,6 +1668,124 @@ fn shadows_scene_ground_blocks_match_lambert() {
     }
 }
 
+/// Escena `--scene shadows` (4a.5): el damero del suelo debe resolverse.
+/// Una casilla mide 0.625 unidades de mundo (plano 10x10, uv_tiles=1, textura
+/// de 16x16 casillas). Con uv_tiles=10 las casillas medían 1.3-2.6 px en
+/// pantalla y el patrón aliaseaba en "puntitos" (~160 transiciones por fila).
+#[test]
+fn shadows_scene_checker_is_resolved_on_ground() {
+    let path = temp_png("shadows_checker");
+    let path_s = path.to_string_lossy().to_string();
+    run_app_logs(&[
+        "--frames",
+        "1",
+        "--size",
+        "900x600",
+        "--screenshot",
+        &path_s,
+        "--scene",
+        "shadows",
+    ]);
+    let decoded = decode(&path);
+    assert_eq!((decoded.width, decoded.height), (900, 600));
+    // Misma cámara y proyección que shadows_camera() en gn-app/src/main.rs.
+    let position = Vec3::new(0.0, 12.0, 6.0);
+    let dir = (Vec3::ZERO - position).normalize();
+    let view = gn_core::Camera::new(position, dir.x.atan2(-dir.z), dir.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+    let inv = (proj * view).inverse();
+    let ray = |px: u32, py: u32| -> Vec3 {
+        let ndc = Vec3::new(
+            px as f32 / 900.0 * 2.0 - 1.0,
+            1.0 - py as f32 / 600.0 * 2.0,
+            0.5,
+        );
+        let world = inv * Vec4::new(ndc.x, ndc.y, ndc.z, 1.0);
+        (world.truncate() / world.w - position).normalize()
+    };
+    let cubes = [
+        (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+        (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+    ];
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    // Punto del plano y=0 (|x|,|z| <= 5) visible, sin cubo delante.
+    let ground = |px: u32, py: u32| -> Option<Vec3> {
+        let d = ray(px, py);
+        if d.y >= -1e-6 {
+            return None;
+        }
+        let t = -position.y / d.y;
+        let hit = position + d * t;
+        if hit.x.abs() > 5.0 || hit.z.abs() > 5.0 {
+            return None;
+        }
+        let cube = cubes
+            .iter()
+            .filter_map(|(lo, hi)| slab(position, d, *lo, *hi))
+            .fold(f32::INFINITY, f32::min);
+        (t < cube).then_some(hit)
+    };
+    let lum = |x: u32, y: u32| {
+        let [r, g, b] = pixel(&decoded, x, y);
+        0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+    };
+    let cell = 10.0 / 16.0;
+    let mut runs = Vec::new();
+    for y in 0..600 {
+        let mut x = 0;
+        while x < 900 {
+            if ground(x, y).is_none() {
+                x += 1;
+                continue;
+            }
+            let x0 = x;
+            while x < 900 && ground(x, y).is_some() {
+                x += 1;
+            }
+            if x - x0 >= 300 {
+                runs.push((y, x0, x));
+            }
+        }
+    }
+    assert!(
+        runs.len() >= 5,
+        "filas de suelo con tramo >=300px: {}",
+        runs.len()
+    );
+    for k in 0..5 {
+        let (y, x0, x1) = runs[k * (runs.len() - 1) / 4];
+        let transitions = (x0 + 1..x1)
+            .filter(|x| (lum(*x, y) - lum(x - 1, y)).abs() > 0.25)
+            .count();
+        let a = ground(x0, y).expect("inicio del tramo");
+        let b = ground(x1 - 1, y).expect("fin del tramo");
+        let expected = ((b.x - a.x).abs() + (b.z - a.z).abs()) / cell;
+        assert!(
+            transitions as f32 <= expected + 2.0,
+            "fila {y}: transiciones={transitions} casillas esperadas={expected:.1}"
+        );
+    }
+}
+
 #[test]
 fn shadows_scene_matches_golden() {
     let shot = capture_plain("shadows_golden", &["--scene", "shadows"]);
