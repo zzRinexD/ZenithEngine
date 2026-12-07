@@ -76,7 +76,5 @@ decidir:
 - Sombras: cache de shadow maps con invalidacion al mover luz o casters (4c); densidad constante por paginas y descarte de zonas sin receptores (Fase 8, tipo Virtual Shadow Maps).
 - Luces puntuales y focales: hito posterior, UBO de N luces (nombre pendiente).
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
-- Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
-- Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
 - Validacion en ventana real: el agente pierde el foco; las pruebas de reposo/plazos las valida el usuario.
-- Validacion en ventana real: el agente pierde el foco; las pruebas de reposo/plazos las valida el usuario.
+- Prefabs del editor: Plano ya existe por codigo (`gn_rhi::plane_mesh`, 4a.5); Esfera y Capsula siguen pendientes.

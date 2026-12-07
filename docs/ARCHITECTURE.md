@@ -55,7 +55,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `context` | Loader, instancia, validation layers + messenger, superficie, selección de GPU, dispositivo lógico y cola. `Drop`: superficie → device → messenger → instancia. |
 | `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`, `allocated_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
-| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). |
+| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). También genera mallas por código: `cube_vertices`/`cube_indices` y `plane_mesh` (plano XZ, CCW desde +Y, D64). |
 | `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
@@ -127,6 +127,12 @@ Tests en `tests/capture.rs`.
   handle fuerte a su textura. Un handle inválido se omite con un aviso por clave.
   La destrucción es diferida real para los tres almacenes: `collect_resources`
   por frame y `collect_all()` al cerrar; los materiales liberan su descriptor set.
+- **Escenas de demostración:** `--scene hierarchy` (3a) crea la jerarquía padre/hijo/nieto;
+  `--scene shadows` (4a.5) crea el plano 10x10 en y=0 (malla `plane_mesh`, material de
+  damero) más un cubo apoyado (base y=0) y otro flotante (base y=2, en (-2,·,-1)). En
+  `shadows` la rejilla del visor se apaga (z-fighting con el plano en y=0) y el gizmo se
+  mantiene; cámara por defecto (0,12,6), yaw 0, pitch ≈ -1.107. Sin sombras todavía: el
+  4c las añade. Golden `shadows_900x600.png` y bloques de medición en D64.
 - **Modelo (3b/3c.5):** `--model <ruta>` carga vía `gn-assets`, sube
   mallas/materiales/texturas a GPU, crea la escena (`spawn_model`) y encuadra la
   cámara por AABB (near ∝ radio). `--debug-reload N` repite el ciclo completo.
@@ -193,3 +199,4 @@ Tests en `tests/capture.rs`.
 - `CameraUniform` 256 B con luz; shader Lambert en lineal; texturas/materiales sin cambios.
 - `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
+- El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
