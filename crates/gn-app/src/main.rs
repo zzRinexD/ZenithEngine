@@ -1003,6 +1003,7 @@ fn main() {
         debug_force_capture: args.debug_force_capture,
         script: args.debug_input_script,
         debug_exit_after_ms: args.debug_exit_after_ms,
+        debug_redraw_trace: args.debug_redraw_trace,
         redraw_grace_ms: args.redraw_grace_ms.unwrap_or(250),
         ..WindowDesc::default()
     };
@@ -1079,8 +1080,8 @@ fn main() {
         reload_wait: 0,
         debug_stale_mesh: args.debug_stale_mesh,
         debug_exit_after_ms: args.debug_exit_after_ms,
-        debug_redraw_trace: args.debug_redraw_trace,
         debug_fake_mouse: args.debug_fake_mouse,
+        debug_redraw_trace: args.debug_redraw_trace,
         light_dir: {
             let d = args.light_dir.unwrap_or((0.4, -1.0, 0.3));
             [d.0, d.1, d.2]
