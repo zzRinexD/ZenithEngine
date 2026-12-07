@@ -151,3 +151,6 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 
 - Causa real de los 73 inputs: el script se evaluaba dentro de on_render; en OnDemand en reposo no hay frames y nunca avanzaba. En Continuous dio 238 porque el FPS real de esa ejecucion fue ~60 tras 2 s de calentamiento (FPS 14.8 -> 55.6 -> 60.0).
 - 3e.5: InputScript puro en gn-core y el Host lo evalua en about_to_wait; el mismo request_input que el input real. Medido: 312 inputs para 1000:6000:16, 1 activo. La decision de reposo sigue en RedrawState dentro del Host; RedrawDriver existe como logic pura testeada pero NO esta integrada en el Host.
+### D60 (3e.5 cierre): grace_end vencido
+
+- Bug encontrado: `next_wakeup` devolvia `grace_end` aunque ya hubiera vencido, asi que `active` quedaba siempre true y no se logueaba el reposo. Arreglo: `next_wakeup_at(now)` filtra despiertos futuros; el Host lo usa. RedrawDriver sigue sin integrar en el Host.
