@@ -104,6 +104,18 @@ impl RedrawState {
         });
     }
 
+    /// Despertar vigente en `now`: un grace_end vencido ya no despierta.
+    pub fn next_wakeup_at(&self, now: Instant) -> Option<Instant> {
+        let wake = self.wakeup.filter(|w| *w > now);
+        let grace = self.grace_end.filter(|g| *g > now);
+        match (wake, grace) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn next_wakeup(&self) -> Option<Instant> {
         match (self.wakeup, self.grace_end) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -433,6 +445,9 @@ impl RedrawDriver {
     pub fn next_wakeup(&self) -> Option<Instant> {
         self.state.next_wakeup()
     }
+    pub fn next_wakeup_at(&self, now: Instant) -> Option<Instant> {
+        self.state.next_wakeup_at(now)
+    }
 
     pub fn pending(&self) -> u64 {
         self.state.pending()
@@ -668,5 +683,22 @@ mod input_script_tests {
         assert!(parse_input_script("abc").is_err());
         assert!(parse_input_script("1:2").is_err());
         assert!(parse_input_script("1:2:0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod grace_wakeup_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn grace_end_is_wakeup_and_expires() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t = Instant::now();
+        s.request_input(1, t);
+        assert!(s.should_render(t));
+        assert_eq!(s.next_wakeup_at(t), Some(t + Duration::from_millis(250)));
+        assert_eq!(s.next_wakeup_at(t + Duration::from_millis(251)), None);
+        assert!(s.observe(false, t + Duration::from_millis(251)));
     }
 }

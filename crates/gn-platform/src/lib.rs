@@ -574,7 +574,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         let last = self.last_render.unwrap_or(now);
         let active = self.redraw.pending() > 0
             || self.redraw.grace_active(now)
-            || self.redraw.next_wakeup().is_some();
+            || self.redraw.next_wakeup_at(now).is_some();
         let mut rendered = false;
         let script_at = self
             .script
