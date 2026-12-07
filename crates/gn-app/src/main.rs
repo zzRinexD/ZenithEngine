@@ -20,7 +20,7 @@ use gn_core::{
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
-use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer};
+use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer, plane_mesh};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
 use winit::{event::WindowEvent, window::Window};
@@ -57,6 +57,8 @@ struct DemoApp {
     scene: Option<gn_scene::World>,
     scene_parent: Option<gn_scene::Entity>,
     scene_mode: bool,
+    /// Escena `--scene shadows`: plano + dos cubos, construida en `on_start`.
+    shadows_scene: bool,
     pending_model: Option<std::path::PathBuf>,
     debug_no_model: bool,
     /// Handle fuerte del cubo integrado (slot 0 del almacén).
@@ -187,6 +189,9 @@ impl App for DemoApp {
             self.light_entity = Some(e);
         }
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
+        if self.shadows_scene {
+            self.setup_shadows_scene();
+        }
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
 
@@ -586,6 +591,38 @@ impl DemoApp {
         }
         info!("cache_probe: {count} handle(s) reutilizados");
     }
+    /// Escena `--scene shadows`: sube la malla del plano y construye el mundo
+    /// con handles reales. La rejilla del visor se apaga antes (z-fighting con
+    /// el plano en y=0); el gizmo de ejes se mantiene.
+    fn setup_shadows_scene(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 10.0, 10.0) else {
+            error!("plane_mesh: tamaño o tiles inválidos");
+            return;
+        };
+        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+        let normals: Vec<[f32; 3]> = vertices.iter().map(|v| v.normal).collect();
+        let uvs: Vec<[f32; 2]> = vertices.iter().map(|v| v.uv).collect();
+        let indices: Vec<u32> = indices.into_iter().map(u32::from).collect();
+        let plane = match renderer.upload_mesh(&positions, &normals, &uvs, &indices) {
+            Ok(handle) => handle,
+            Err(err) => {
+                error!("no se pudo subir la malla del plano: {err}");
+                return;
+            }
+        };
+        let plane_material = renderer.default_material();
+        let cube_mesh = renderer.cube_mesh();
+        let cube_material = renderer.default_material();
+        let (world, _entities) =
+            build_shadows_scene(plane, plane_material, cube_mesh, cube_material);
+        self.scene = Some(world);
+        self.scene_mode = true;
+        self.scene_redraw_pending = true;
+    }
+
     /// Suelta escena, mallas, materiales y texturas (el `ModelData` CPU sigue
     /// cacheado para la siguiente recarga).
     fn unload_model(&mut self) {
@@ -796,6 +833,69 @@ fn write_png(path: &Path, image: &CapturedImage) -> std::io::Result<()> {
     writer
         .write_image_data(&image.rgba)
         .map_err(|err| std::io::Error::other(err.to_string()))
+}
+
+/// Escena `--scene shadows`: plano 10x10 en y=0 y dos cubos (uno apoyado y otro
+/// flotando). Devuelve el mundo y las entidades (plano, cubo A, cubo B).
+/// Los handles se pasan como parámetros para poder testearla sin GPU.
+fn build_shadows_scene(
+    plane_mesh: Handle<MeshTag>,
+    plane_material: Handle<MaterialTag>,
+    cube_mesh: Handle<MeshTag>,
+    cube_material: Handle<MaterialTag>,
+) -> (gn_scene::World, [gn_scene::Entity; 3]) {
+    use gn_math::Vec3;
+    use gn_scene::{MeshRenderer, Name, Transform, World};
+
+    let mut world = World::new();
+    let mut spawn =
+        |name: &str, translation: Vec3, mesh: &Handle<MeshTag>, material: &Handle<MaterialTag>| {
+            let entity = world.spawn();
+            world.insert(entity, Name(name.into())).ok();
+            world
+                .insert(
+                    entity,
+                    Transform {
+                        translation,
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            world
+                .insert(
+                    entity,
+                    MeshRenderer {
+                        mesh: mesh.clone(),
+                        material: material.clone(),
+                    },
+                )
+                .ok();
+            entity
+        };
+    let plane = spawn("plano", Vec3::ZERO, &plane_mesh, &plane_material);
+    // El cubo mide 1.0 de arista: la base de A queda en y=0 y la de B en y=2.
+    let cube_a = spawn(
+        "cubo A",
+        Vec3::new(0.0, 0.5, 0.0),
+        &cube_mesh,
+        &cube_material,
+    );
+    let cube_b = spawn(
+        "cubo B",
+        Vec3::new(-2.0, 2.5, -1.0),
+        &cube_mesh,
+        &cube_material,
+    );
+    world.propagate();
+    (world, [plane, cube_a, cube_b])
+}
+
+/// Cámara por defecto de `--scene shadows`: (0,7,12) mirando al origen
+/// (yaw 0, pitch ≈ -0.528 rad) para ver el plano 10x10 completo desde arriba.
+fn shadows_camera() -> (Vec3, f32, f32) {
+    let position = Vec3::new(0.0, 7.0, 12.0);
+    let dir = (Vec3::ZERO - position).normalize();
+    (position, dir.x.atan2(-dir.z), dir.y.asin())
 }
 
 /// Construye la escena de demostración `--scene hierarchy` (3a):
@@ -1009,7 +1109,14 @@ fn main() {
     };
 
     // Cámara inicial por defecto: (0,2,6), yaw 0 (mira -Z), pitch -0.3.
-    let mut camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+    // `--scene shadows` usa una vista elevada que ve el plano 10x10 completo.
+    let shadows_scene = args.scene.as_deref() == Some("shadows");
+    let mut camera = if shadows_scene {
+        let (position, yaw, pitch) = shadows_camera();
+        Camera::new(position, yaw, pitch)
+    } else {
+        Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3)
+    };
     if let Some((x, y, z)) = args.cam_pos {
         camera.position = Vec3::new(x, y, z);
         let dir = (Vec3::ZERO - camera.position).normalize();
@@ -1037,9 +1144,10 @@ fn main() {
     }
     let fixed_camera = args.screenshot.is_some() || args.face_on.is_some();
 
-    // Escena de demostración (3a). `--scene hierarchy` crea la jerarquía.
+    // Escena de demostración (3a). `--scene hierarchy` crea la jerarquía;
+    // `--scene shadows` se construye en `on_start` con los handles reales.
     let scene_mode = args.scene.is_some();
-    let (scene, scene_parent) = if scene_mode {
+    let (scene, scene_parent) = if scene_mode && !shadows_scene {
         let (world, parent) = build_hierarchy_scene();
         (Some(world), Some(parent))
     } else {
@@ -1061,14 +1169,21 @@ fn main() {
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
         no_helpers: args.no_helpers,
-        no_grid: args.no_grid,
+        // La rejilla del visor se apaga en `--scene shadows`: z-fighting con el
+        // plano en y=0. El gizmo de ejes se mantiene.
+        no_grid: args.no_grid || shadows_scene,
         no_vsync: args.no_vsync,
-        orbit: args.orbit || (args.no_helpers && args.cam_pos.is_none() && args.face_on.is_none()),
+        orbit: args.orbit
+            || (!shadows_scene
+                && args.no_helpers
+                && args.cam_pos.is_none()
+                && args.face_on.is_none()),
         fixed_camera,
         camera,
         scene,
         scene_parent,
         scene_mode,
+        shadows_scene,
         pending_model: args.model.clone(),
         debug_no_model: args.debug_no_model,
         cube_mesh: None,
@@ -1168,6 +1283,86 @@ mod tests {
         let (position, _, _, near) = frame_model((Vec3::ZERO, Vec3::ZERO), 1.2, 1.5);
         assert!(near.is_finite() && near > 0.0);
         assert!(position.is_finite());
+    }
+
+    #[test]
+    fn shadows_scene_has_plane_and_two_cubes() {
+        let plane_mesh: Handle<MeshTag> = Handle::stale(3, 0);
+        let plane_material: Handle<MaterialTag> = Handle::stale(4, 0);
+        let cube_mesh: Handle<MeshTag> = Handle::stale(0, 0);
+        let cube_material: Handle<MaterialTag> = Handle::stale(1, 0);
+        let (world, entities) = build_shadows_scene(
+            plane_mesh.clone(),
+            plane_material.clone(),
+            cube_mesh.clone(),
+            cube_material.clone(),
+        );
+        assert_eq!(entities.len(), 3);
+        assert!(entities[0] != entities[1]);
+        assert!(entities[1] != entities[2]);
+        assert!(entities[0] != entities[2]);
+
+        let instances = world.instances();
+        assert_eq!(instances.len(), 3);
+        let mut plane = None;
+        let mut cubes = Vec::new();
+        for (model, mesh, material) in instances {
+            let translation = model.w_axis.truncate();
+            if mesh == plane_mesh {
+                assert_eq!(material, plane_material);
+                plane = Some(translation);
+            } else {
+                assert_eq!(mesh, cube_mesh);
+                assert_eq!(material, cube_material);
+                cubes.push(translation);
+            }
+        }
+        let plane = plane.expect("el plano está en la escena");
+        assert_eq!(plane, Vec3::ZERO);
+        assert_eq!(cubes.len(), 2);
+        // Arista real del cubo: vértices ±0.5. Base = centro - 0.5*escala.
+        let mut bases: Vec<f32> = cubes.iter().map(|t| t.y - 0.5).collect();
+        bases.sort_by(|a, b| a.partial_cmp(b).expect("bases finitas"));
+        assert!((bases[0] - 0.0).abs() < 1e-5, "base A: {}", bases[0]);
+        assert!((bases[1] - 2.0).abs() < 1e-5, "base B: {}", bases[1]);
+        for cube in &cubes {
+            assert!(plane.y <= cube.y - 0.5, "plano bajo el cubo");
+            assert!(
+                cube.x.abs() <= 5.0 && cube.z.abs() <= 5.0,
+                "cubo sobre el plano"
+            );
+        }
+        // B está desplazado x=-2, z=-1 respecto a A.
+        let a = cubes
+            .iter()
+            .find(|t| (t.y - 0.5).abs() < 1e-5)
+            .expect("cubo A");
+        let b = cubes
+            .iter()
+            .find(|t| (t.y - 2.5).abs() < 1e-5)
+            .expect("cubo B");
+        assert!((b.x - (a.x - 2.0)).abs() < 1e-5);
+        assert!((b.z - (a.z - 1.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shadows_camera_sees_plane_and_cubes() {
+        let (position, yaw, pitch) = shadows_camera();
+        let view = Camera::new(position, yaw, pitch).view();
+        let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+        let vp = proj * view;
+        let inside = |p: Vec3| {
+            let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+            let ndc = clip.truncate() / clip.w;
+            ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && (0.0..=1.0).contains(&ndc.z)
+        };
+        for x in [-5.0f32, 5.0] {
+            for z in [-5.0f32, 5.0] {
+                assert!(inside(Vec3::new(x, 0.0, z)), "esquina del plano ({x},{z})");
+            }
+        }
+        assert!(inside(Vec3::new(0.0, 0.5, 0.0)), "cubo A");
+        assert!(inside(Vec3::new(-2.0, 2.5, -1.0)), "cubo B");
     }
 }
 
