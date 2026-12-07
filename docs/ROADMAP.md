@@ -64,6 +64,7 @@ decidir:
 - Licencia: **MIT o Apache-2.0** (el workspace declara `MIT OR Apache-2.0` de
   forma provisional, pero no hay archivo `LICENSE`).
 - Qué correo usar en los commits (autor: zzRinexD).
+- Buscar si ya existe otro proyecto llamado "Zenith Engine" (no verificado).
 - Hasta entonces: **no** `git push` / `git push --tags`; el usuario sube cada
   hito tras aprobarlo. Tampoco reescribir historial ni mover tags publicados.
 ## 5. Limites conocidos (3e.1)
@@ -78,3 +79,30 @@ decidir:
 - Rafaga de frames a ~6,5 ms al despertar en OnDemand (cola de swapchain vacia): candidato a limitar intervalo minimo entre frames durante la actividad; pendiente de medir.
 - Validacion en ventana real: el agente pierde el foco; las pruebas de reposo/plazos las valida el usuario.
 - Prefabs del editor: Plano ya existe por codigo (`gn_rhi::plane_mesh`, 4a.5); Esfera y Capsula siguen pendientes.
+
+## 7. Orden de trabajo previsto (docs.1, D65-D67)
+
+1. Mini-hito de documentación (este `docs.1`): D65, D66, D67, README,
+   ARCHITECTURE, EDITOR_DESIGN y ROADMAP.
+2. **4a.6**: arreglar `max_lod = 0.0` del sampler (los mips se generan pero no se
+   muestrean) con revisión visual de cada golden antes de regenerarlo.
+3. **3e.7**: acciones sostenidas (D67): render continuo mientras haya una acción
+   sostenida, margen de 250 ms al soltar y luego reposo.
+4. Pendientes menores:
+   - Usar o borrar `exit_due` (el Host no la llama).
+   - Unificar `script_at` (se calcula en dos sitios).
+   - El contador `FPS:` marca valores falsos tras un reposo: reiniciar la
+     ventana de medida al despertar.
+   - Anotación del `[Loader Message]` (ver sección 5).
+5. Fase 4: decidir Material como recurso, luego 4b PBR, 4c sombras
+   direccionales (caché e invalidación; criterio principal S_B ≈ 0,15 y S_A
+   solo parcial ≈ 0,55 esperado, por máscara de rayos) y 4d presets de calidad.
+6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`.
+
+### Observaciones del 4a.5 (no estaban en ROADMAP)
+
+- En la escena `shadows` NO se ve el gizmo de ejes aunque el flag lo mantiene.
+  Hipótesis NO verificada: los ejes X/Z están en y=0 y quedan tapados por el
+  plano, y el eje Y queda dentro del cubo A.
+- Los cubos de esa escena muestran ruido fino (~2 px por casilla) por el mismo
+  `max_lod = 0.0`; a corregir en el 4a.6.
