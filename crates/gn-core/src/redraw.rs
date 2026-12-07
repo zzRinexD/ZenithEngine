@@ -548,3 +548,113 @@ mod driver_tests {
         assert_eq!(d.idle(t0 + Duration::from_millis(300)), None);
     }
 }
+
+/// Script de input de prueba (reloj inyectado, ms relativos al arranque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputScript {
+    start_ms: u64,
+    end_ms: u64,
+    period_ms: u64,
+    next_ms: u64,
+}
+
+impl InputScript {
+    pub fn new(start_ms: u64, end_ms: u64, period_ms: u64) -> Self {
+        Self {
+            start_ms,
+            end_ms,
+            period_ms,
+            next_ms: start_ms,
+        }
+    }
+
+    pub fn due(&mut self, now_ms: u64) -> bool {
+        if self.period_ms == 0 || now_ms < self.next_ms || now_ms > self.end_ms {
+            return false;
+        }
+        self.next_ms = now_ms.saturating_add(self.period_ms);
+        true
+    }
+
+    /// Regla de fin: el último tick permitido es <= end_ms; cuando el siguiente
+    /// programado pasa de end_ms no quedan ticks.
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        (self.period_ms > 0 && self.next_ms <= self.end_ms).then_some(self.next_ms)
+    }
+}
+
+pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
+    let p: Vec<&str> = text.split(':').collect();
+    if p.len() != 3 {
+        return Err(format!(
+            "script esperaba inicio:fin:periodo, recibido {text:?}"
+        ));
+    }
+    let a = p[0]
+        .parse::<u64>()
+        .map_err(|e| format!("inicio inválido: {e}"))?;
+    let b = p[1]
+        .parse::<u64>()
+        .map_err(|e| format!("fin inválido: {e}"))?;
+    let c = p[2]
+        .parse::<u64>()
+        .map_err(|e| format!("periodo inválido: {e}"))?;
+    if c == 0 {
+        return Err("periodo debe ser > 0".into());
+    }
+    Ok(InputScript::new(a, b, c))
+}
+
+#[cfg(test)]
+mod input_script_tests {
+    use super::{InputScript, parse_input_script};
+
+    #[test]
+    fn script_313_ticks() {
+        let mut s = InputScript::new(1000, 6000, 16);
+        let mut ticks = 0;
+        for now in 0..=9000u64 {
+            if s.due(now) {
+                ticks += 1;
+            }
+        }
+        // Regla de fin: ticks 1000, 1016, ..., 5992 (313); el siguiente 6008 > 6000.
+        assert_eq!(ticks, 313);
+    }
+
+    #[test]
+    fn script_none_before_after() {
+        let mut s = InputScript::new(1000, 6000, 16);
+        assert!(!s.due(999));
+        assert!(!s.due(6001));
+        assert_eq!(s.next_tick_ms(), Some(1000));
+    }
+
+    #[test]
+    fn script_next_none_after_end() {
+        let mut s = InputScript::new(1000, 6000, 16);
+        for now in 0..=9000u64 {
+            let _ = s.due(now);
+        }
+        assert_eq!(s.next_tick_ms(), None);
+    }
+
+    #[test]
+    fn script_jump_no_burst() {
+        let mut s = InputScript::new(1000, 6000, 16);
+        assert!(s.due(2000));
+        assert!(!s.due(2000));
+        assert_eq!(s.next_tick_ms(), Some(2016));
+    }
+
+    #[test]
+    fn script_parser_ok_and_errors() {
+        assert_eq!(
+            parse_input_script("1000:6000:16").unwrap(),
+            InputScript::new(1000, 6000, 16)
+        );
+        assert!(parse_input_script("abc").is_err());
+        assert!(parse_input_script("1:2").is_err());
+        assert!(parse_input_script("1:2:0").is_err());
+    }
+}
