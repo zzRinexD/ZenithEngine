@@ -240,11 +240,13 @@ struct Host<A: App> {
     focused: bool,
     capture: CaptureState,
     cursor_pos: Option<winit::dpi::PhysicalPosition<i32>>,
+    host_start: Option<Instant>,
     last_frame: Option<Instant>,
     last_render: Option<Instant>,
     minimized: bool,
     focus_gained_at: Option<Instant>,
     redraw: RedrawState,
+    script: Option<InputScript>,
     was_resting: bool,
 }
 
@@ -256,6 +258,7 @@ impl<A: App> Host<A> {
     }
     fn new(desc: WindowDesc, app: A) -> Self {
         let mut redraw = RedrawState::new(desc.redraw);
+        let script = desc.script;
         redraw.set_grace(std::time::Duration::from_millis(
             desc.redraw_grace_ms as u64,
         ));
@@ -267,11 +270,13 @@ impl<A: App> Host<A> {
             focused: false,
             capture: CaptureState::default(),
             cursor_pos: None,
+            host_start: None,
             last_frame: None,
             last_render: None,
             minimized: false,
             focus_gained_at: None,
             redraw,
+            script,
             was_resting: false,
         }
     }
@@ -373,6 +378,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         if self.desc.debug_force_capture {
             self.input.mouse_captured = true;
         }
+        self.host_start = Some(Instant::now());
         self.last_frame = Some(Instant::now());
         self.redraw.request(RedrawReason::Startup, 1);
         window.request_redraw();
@@ -558,14 +564,26 @@ impl<A: App> ApplicationHandler for Host<A> {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
+        let elapsed_ms = now
+            .duration_since(self.host_start.unwrap_or(now))
+            .as_millis() as u64;
+        if self.script.as_mut().is_some_and(|s| s.due(elapsed_ms)) {
+            self.redraw.request_input(1, now);
+        }
         let policy = self.current_policy();
         let last = self.last_render.unwrap_or(now);
         let active = self.redraw.pending() > 0
             || self.redraw.grace_active(now)
             || self.redraw.next_wakeup().is_some();
         let mut rendered = false;
+        let script_at = self
+            .script
+            .and_then(|s| s.next_tick_ms())
+            .map(|ms| self.host_start.unwrap_or(now) + std::time::Duration::from_millis(ms));
+        let active = active || script_at.is_some();
         match next_render_deadline(policy, last, now) {
             Some(deadline) => {
+                let deadline = script_at.map_or(deadline, |at| deadline.min(at));
                 if now >= deadline && active && self.redraw.should_render(now) {
                     self.last_render = Some(now);
                     rendered = true;
