@@ -400,238 +400,6 @@ mod grace_sequence_tests {
     }
 }
 
-/// Transición observable del redibujado.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RedrawTransition {
-    ToActive(RedrawReason),
-    ToIdle,
-}
-
-/// Driver puro que decide render/wakeup/transiciones (reloj inyectado, D60).
-#[derive(Debug, Clone)]
-pub struct RedrawDriver {
-    state: RedrawState,
-    was_resting: bool,
-}
-
-impl RedrawDriver {
-    pub fn new(mode: RedrawMode) -> Self {
-        Self {
-            state: RedrawState::new(mode),
-            was_resting: false,
-        }
-    }
-
-    pub fn set_grace(&mut self, grace: Duration) {
-        self.state.set_grace(grace);
-    }
-
-    pub fn request(&mut self, reason: RedrawReason, frames: u64, now: Instant) {
-        if reason == RedrawReason::Input {
-            self.state.request_input(frames, now);
-        } else {
-            self.state.request(reason, frames);
-        }
-    }
-
-    pub fn request_at(&mut self, when: Instant) {
-        self.state.request_at(when);
-    }
-
-    pub fn should_render(&mut self, now: Instant) -> bool {
-        self.state.should_render(now)
-    }
-
-    pub fn next_wakeup(&self) -> Option<Instant> {
-        self.state.next_wakeup()
-    }
-    pub fn next_wakeup_at(&self, now: Instant) -> Option<Instant> {
-        self.state.next_wakeup_at(now)
-    }
-
-    pub fn pending(&self) -> u64 {
-        self.state.pending()
-    }
-
-    pub fn grace_active(&self, now: Instant) -> bool {
-        self.state.grace_active(now)
-    }
-
-    /// Registra un frame renderizado y devuelve ToActive si salía de reposo.
-    pub fn rendered(&mut self, now: Instant) -> Option<RedrawTransition> {
-        self.was_resting = false;
-        self.state.observe(true, now);
-        None
-    }
-
-    /// Sondea el reposo sin renderizar; devuelve ToIdle al entrar en reposo.
-    pub fn idle(&mut self, now: Instant) -> Option<RedrawTransition> {
-        if self.state.observe(false, now) {
-            self.was_resting = true;
-            Some(RedrawTransition::ToIdle)
-        } else {
-            None
-        }
-    }
-
-    pub fn is_resting(&self) -> bool {
-        self.state.is_resting()
-    }
-}
-
-#[cfg(test)]
-mod driver_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    fn d() -> RedrawDriver {
-        let mut d = RedrawDriver::new(RedrawMode::OnDemand);
-        d.set_grace(Duration::from_millis(250));
-        d
-    }
-
-    #[test]
-    fn driver_input_16ms_one_active_zero_idle() {
-        let mut d = d();
-        let t0 = Instant::now();
-        let mut active = 0;
-        let mut idle = 0;
-        for i in 0..313u64 {
-            let now = t0 + Duration::from_millis(16 * i);
-            d.request(RedrawReason::Input, 1, now);
-            if d.should_render(now) {
-                active += 1;
-                d.rendered(now);
-            }
-            if d.idle(now).is_some() {
-                idle += 1;
-            }
-        }
-        assert_eq!(active, 313);
-        assert_eq!(idle, 0);
-        let last = t0 + Duration::from_millis(16 * 312);
-        assert!(d.idle(last + Duration::from_millis(251)).is_some());
-    }
-
-    #[test]
-    fn driver_burst_6_5ms_same_result() {
-        let mut d = d();
-        let t0 = Instant::now();
-        let mut idle = 0;
-        for i in 0..770u64 {
-            let now = t0 + Duration::from_micros(6500 * i);
-            d.request(RedrawReason::Input, 1, now);
-            if d.should_render(now) {
-                d.rendered(now);
-            }
-            if d.idle(now).is_some() {
-                idle += 1;
-            }
-        }
-        assert_eq!(idle, 0);
-    }
-
-    #[test]
-    fn driver_grace_zero_immediate_idle() {
-        let mut d = RedrawDriver::new(RedrawMode::OnDemand);
-        d.set_grace(Duration::ZERO);
-        let t0 = Instant::now();
-        d.request(RedrawReason::Input, 1, t0);
-        assert!(d.should_render(t0));
-        assert!(d.idle(t0).is_some());
-    }
-
-    #[test]
-    fn driver_input_inside_margin_cancels_idle() {
-        let mut d = d();
-        let t0 = Instant::now();
-        d.request(RedrawReason::Input, 1, t0);
-        assert!(d.should_render(t0));
-        d.request(RedrawReason::Input, 1, t0 + Duration::from_millis(100));
-        assert!(d.idle(t0 + Duration::from_millis(200)).is_none());
-    }
-
-    #[test]
-    fn driver_active_once_after_idle() {
-        let mut d = d();
-        let t0 = Instant::now();
-        d.request(RedrawReason::Input, 1, t0);
-        assert!(d.should_render(t0));
-        assert!(d.idle(t0 + Duration::from_millis(251)).is_some());
-        d.request(RedrawReason::Input, 1, t0 + Duration::from_millis(300));
-        assert!(d.should_render(t0 + Duration::from_millis(300)));
-        assert_eq!(d.idle(t0 + Duration::from_millis(300)), None);
-    }
-}
-
-/// Script de input de prueba (reloj inyectado, ms relativos al arranque).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InputScript {
-    start_ms: u64,
-    end_ms: u64,
-    period_ms: u64,
-    next_ms: u64,
-}
-
-impl InputScript {
-    pub fn new(start_ms: u64, end_ms: u64, period_ms: u64) -> Self {
-        Self {
-            start_ms,
-            end_ms,
-            period_ms,
-            next_ms: start_ms,
-        }
-    }
-
-    pub fn due(&mut self, now_ms: u64) -> bool {
-        if self.period_ms == 0 || now_ms < self.next_ms || now_ms > self.end_ms {
-            return false;
-        }
-        self.next_ms = now_ms.saturating_add(self.period_ms);
-        true
-    }
-
-    /// Variante para el evaluador legado de on_render con último tick externo.
-    pub fn due_at(&self, now_ms: u64, last_ms: &mut u64) -> bool {
-        if self.period_ms == 0 || now_ms < self.start_ms || now_ms > self.end_ms {
-            return false;
-        }
-        if now_ms.saturating_sub(*last_ms) < self.period_ms {
-            return false;
-        }
-        *last_ms = now_ms;
-        true
-    }
-
-    /// Regla de fin: el último tick permitido es <= end_ms; cuando el siguiente
-    /// programado pasa de end_ms no quedan ticks.
-    pub fn next_tick_ms(&self) -> Option<u64> {
-        (self.period_ms > 0 && self.next_ms <= self.end_ms).then_some(self.next_ms)
-    }
-}
-
-pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
-    let p: Vec<&str> = text.split(':').collect();
-    if p.len() != 3 {
-        return Err(format!(
-            "script esperaba inicio:fin:periodo, recibido {text:?}"
-        ));
-    }
-    let a = p[0]
-        .parse::<u64>()
-        .map_err(|e| format!("inicio inválido: {e}"))?;
-    let b = p[1]
-        .parse::<u64>()
-        .map_err(|e| format!("fin inválido: {e}"))?;
-    let c = p[2]
-        .parse::<u64>()
-        .map_err(|e| format!("periodo inválido: {e}"))?;
-    if c == 0 {
-        return Err("periodo debe ser > 0".into());
-    }
-    Ok(InputScript::new(a, b, c))
-}
-
 #[cfg(test)]
 mod input_script_tests {
     use super::{InputScript, parse_input_script};
@@ -703,6 +471,71 @@ mod grace_wakeup_tests {
     }
 }
 
+/// Script de input de prueba (reloj inyectado, ms relativos al arranque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputScript {
+    start_ms: u64,
+    end_ms: u64,
+    period_ms: u64,
+    next_ms: u64,
+}
+
+impl InputScript {
+    pub fn new(start_ms: u64, end_ms: u64, period_ms: u64) -> Self {
+        Self {
+            start_ms,
+            end_ms,
+            period_ms,
+            next_ms: start_ms,
+        }
+    }
+
+    pub fn due(&mut self, now_ms: u64) -> bool {
+        if self.period_ms == 0 || now_ms < self.next_ms || now_ms > self.end_ms {
+            return false;
+        }
+        self.next_ms = now_ms.saturating_add(self.period_ms);
+        true
+    }
+
+    /// Regla de fin: último tick permitido <= end_ms.
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        (self.period_ms > 0 && self.next_ms <= self.end_ms).then_some(self.next_ms)
+    }
+
+    pub fn due_at(&self, now_ms: u64, last_ms: &mut u64) -> bool {
+        if self.period_ms == 0 || now_ms < self.start_ms || now_ms > self.end_ms {
+            return false;
+        }
+        if now_ms.saturating_sub(*last_ms) < self.period_ms {
+            return false;
+        }
+        *last_ms = now_ms;
+        true
+    }
+}
+
+pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
+    let p: Vec<&str> = text.split(':').collect();
+    if p.len() != 3 {
+        return Err(format!(
+            "script esperaba inicio:fin:periodo, recibido {text:?}"
+        ));
+    }
+    let a = p[0]
+        .parse::<u64>()
+        .map_err(|e| format!("inicio inválido: {e}"))?;
+    let b = p[1]
+        .parse::<u64>()
+        .map_err(|e| format!("fin inválido: {e}"))?;
+    let c = p[2]
+        .parse::<u64>()
+        .map_err(|e| format!("periodo inválido: {e}"))?;
+    if c == 0 {
+        return Err("periodo debe ser > 0".into());
+    }
+    Ok(InputScript::new(a, b, c))
+}
 /// Menor instantes de despertar entre todos los candidatos.
 pub fn earliest_wakeup(candidates: &[Option<Instant>]) -> Option<Instant> {
     candidates.iter().flatten().copied().min()
@@ -729,5 +562,82 @@ mod earliest_wakeup_tests {
     #[test]
     fn all_none() {
         assert_eq!(earliest_wakeup(&[None, None, None]), None);
+    }
+}
+
+#[cfg(test)]
+mod redraw_state_scenarios {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn driver_input_16ms_one_active_zero_idle() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t0 = Instant::now();
+        let mut active = 0;
+        let mut idle = 0;
+        for i in 0..313u64 {
+            let now = t0 + Duration::from_millis(16 * i);
+            s.request_input(1, now);
+            if s.should_render(now) {
+                active += 1;
+            }
+            if s.observe(false, now) {
+                idle += 1;
+            }
+        }
+        assert_eq!(active, 313);
+        assert_eq!(idle, 0);
+        assert!(s.observe(false, t0 + Duration::from_millis(16 * 312 + 251)));
+    }
+
+    #[test]
+    fn driver_burst_6_5ms_same_result() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t0 = Instant::now();
+        let mut idle = 0;
+        for i in 0..770u64 {
+            let now = t0 + Duration::from_micros(6500 * i);
+            s.request_input(1, now);
+            if s.should_render(now) {
+                let _ = s.observe(true, now);
+            }
+            if s.observe(false, now) {
+                idle += 1;
+            }
+        }
+        assert_eq!(idle, 0);
+    }
+
+    #[test]
+    fn driver_grace_zero_immediate_idle() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        s.set_grace(Duration::ZERO);
+        let t0 = Instant::now();
+        s.request_input(1, t0);
+        assert!(s.should_render(t0));
+        assert!(s.observe(false, t0));
+    }
+
+    #[test]
+    fn driver_input_inside_margin_cancels_idle() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t0 = Instant::now();
+        s.request_input(1, t0);
+        assert!(s.should_render(t0));
+        s.request_input(1, t0 + Duration::from_millis(100));
+        assert!(!s.observe(false, t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn driver_active_once_after_idle() {
+        let mut s = RedrawState::new(RedrawMode::OnDemand);
+        let t0 = Instant::now();
+        s.request_input(1, t0);
+        assert!(s.should_render(t0));
+        assert!(s.observe(false, t0 + Duration::from_millis(251)));
+        s.request_input(1, t0 + Duration::from_millis(300));
+        assert!(s.should_render(t0 + Duration::from_millis(300)));
+        assert!(!s.observe(false, t0 + Duration::from_millis(300)));
     }
 }
