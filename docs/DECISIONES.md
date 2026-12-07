@@ -154,3 +154,9 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 ### D60 (3e.5 cierre): grace_end vencido
 
 - Bug encontrado: `next_wakeup` devolvia `grace_end` aunque ya hubiera vencido, asi que `active` quedaba siempre true y no se logueaba el reposo. Arreglo: `next_wakeup_at(now)` filtra despiertos futuros; el Host lo usa. RedrawDriver sigue sin integrar en el Host.
+### D60 (3e.6): cierre de bugs
+
+- Bug 1: el plazo de `--debug-exit-after-ms` no entraba en el despertar; `earliest_wakeup` toma el minimo entre wakeup de redraw, tick del script y plazo de salida. Con el flag None no cambia nada.
+- Bug 2: `Host::exit` se ejecutaba dos veces por la via del plazo (flag `exiting` idempotente).
+- RedrawDriver eliminado: duplicaba RedrawState y nadie lo usaba; sus 5 escenarios viven ahora como tests sobre RedrawState.
+- Datos reales del usuario: 6ddb404 (2 activo / 3 reposo / Input 221 / 268 frames) y d3afd19 (script: reposo +6.264 s, Input 300, 325 frames; raton: 1 activo / 1 reposo, Input 378, 419 frames).
