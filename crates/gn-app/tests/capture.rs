@@ -1735,7 +1735,9 @@ fn shadows_scene_checker_is_resolved_on_ground() {
         }
         let t = -position.y / d.y;
         let hit = position + d * t;
-        if hit.x.abs() > 5.0 || hit.z.abs() > 5.0 {
+        // Margen de 0.1: el borde exacto del plano queda a ~1 px de la
+        // proyección duplicada y una fila pegada al borde es fondo uniforme.
+        if hit.x.abs() > 4.9 || hit.z.abs() > 4.9 {
             return None;
         }
         let cube = cubes
@@ -1779,9 +1781,15 @@ fn shadows_scene_checker_is_resolved_on_ground() {
         let a = ground(x0, y).expect("inicio del tramo");
         let b = ground(x1 - 1, y).expect("fin del tramo");
         let expected = ((b.x - a.x).abs() + (b.z - a.z).abs()) / cell;
+        // Cota superior: más transiciones que casillas = aliasing ("puntitos").
+        // Cota inferior: muchas menos = el damero se difuminó (mips de más).
         assert!(
             transitions as f32 <= expected + 2.0,
             "fila {y}: transiciones={transitions} casillas esperadas={expected:.1}"
+        );
+        assert!(
+            transitions as f32 >= expected - 3.0,
+            "fila {y} borrosa: transiciones={transitions} casillas esperadas={expected:.1}"
         );
     }
 }
