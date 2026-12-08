@@ -25,6 +25,27 @@ pub struct KeyEvent {
     pub code: KeyCode,
     pub pressed: bool,
     pub repeat: bool,
+    /// `true` si winit marcó el evento como sintético (`is_synthetic`).
+    pub synthetic: bool,
+}
+
+/// Convierte los campos de un `KeyboardInput` de winit en `KeyEvent`.
+/// `None` si la tecla física no se identificó como `PhysicalKey::Code`.
+pub fn key_event_from_winit(
+    physical_key: winit::keyboard::PhysicalKey,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> Option<KeyEvent> {
+    match physical_key {
+        winit::keyboard::PhysicalKey::Code(code) => Some(KeyEvent {
+            code,
+            pressed: state == ElementState::Pressed,
+            repeat,
+            synthetic: is_synthetic,
+        }),
+        _ => None,
+    }
 }
 
 /// Estado de teclado y ratón del frame actual.
@@ -443,11 +464,12 @@ impl<A: App> Host<A> {
                 &self.input.ignored_keys,
             );
             gn_log::info!(
-                "key-trace: +{}ms {:?} {} repeat={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
+                "key-trace: +{}ms {:?} {} repeat={} synthetic={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
                 rel,
                 event.code,
                 if event.pressed { "Pressed" } else { "Released" },
                 event.repeat,
+                event.synthetic,
                 self.input.mouse_captured,
                 ignored_before,
                 self.input.ignored_keys,
@@ -473,6 +495,7 @@ impl<A: App> Host<A> {
                 code,
                 pressed,
                 repeat: false,
+                synthetic: false,
             });
         }
     }
@@ -673,13 +696,26 @@ impl<A: App> ApplicationHandler for Host<A> {
             WindowEvent::CloseRequested => {
                 self.exit(event_loop);
             }
-            WindowEvent::KeyboardInput { event: key, .. } => {
-                if let winit::keyboard::PhysicalKey::Code(code) = key.physical_key {
-                    self.handle_key(KeyEvent {
-                        code,
-                        pressed: key.state == ElementState::Pressed,
-                        repeat: key.repeat,
-                    });
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } => {
+                match key_event_from_winit(key.physical_key, key.state, key.repeat, *is_synthetic) {
+                    Some(event) => self.handle_key(event),
+                    None => {
+                        if self.desc.debug_key_trace {
+                            let rel = self.host_start.map_or(0, |s| s.elapsed().as_millis());
+                            gn_log::info!(
+                                "key-trace: +{}ms physical_key no reconocida {:?} state={:?} repeat={} synthetic={}",
+                                rel,
+                                key.physical_key,
+                                key.state,
+                                key.repeat,
+                                is_synthetic
+                            );
+                        }
+                    }
                 }
                 if key.state == ElementState::Pressed
                     && matches!(
@@ -950,12 +986,73 @@ pub mod input {
 mod tests {
     use super::{
         CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, KeyEvent, MoveAxes,
-        RedrawReason, RedrawState, movement_axes, movement_axes_ignoring, next_render_deadline,
-        release_all_state,
+        RedrawReason, RedrawState, key_event_from_winit, movement_axes, movement_axes_ignoring,
+        next_render_deadline, release_all_state,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
-    use winit::keyboard::KeyCode;
+    use winit::{
+        event::ElementState,
+        keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
+    };
+
+    #[test]
+    fn winit_code_pressed_maps_to_key_event() {
+        let event = key_event_from_winit(
+            PhysicalKey::Code(KeyCode::KeyW),
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(
+            event,
+            Some(KeyEvent {
+                code: KeyCode::KeyW,
+                pressed: true,
+                repeat: false,
+                synthetic: false,
+            })
+        );
+        eprintln!("{event:?}");
+    }
+
+    #[test]
+    fn winit_code_released_maps_to_key_event() {
+        let event = key_event_from_winit(
+            PhysicalKey::Code(KeyCode::KeyW),
+            ElementState::Released,
+            false,
+            false,
+        );
+        assert_eq!(event.map(|e| e.pressed), Some(false));
+        eprintln!("{event:?}");
+    }
+
+    #[test]
+    fn winit_repeat_and_synthetic_are_copied() {
+        let event = key_event_from_winit(
+            PhysicalKey::Code(KeyCode::KeyA),
+            ElementState::Pressed,
+            true,
+            true,
+        )
+        .expect("Code");
+        assert!(event.repeat);
+        assert!(event.synthetic);
+        eprintln!("{event:?}");
+    }
+
+    #[test]
+    fn winit_unidentified_is_none() {
+        let event = key_event_from_winit(
+            PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(event.is_none());
+        eprintln!("{event:?}");
+    }
 
     fn keys(codes: &[KeyCode]) -> HashSet<KeyCode> {
         codes.iter().copied().collect()
@@ -1008,6 +1105,7 @@ mod tests {
             code,
             pressed,
             repeat: false,
+            synthetic: false,
         }
     }
 
@@ -1045,6 +1143,7 @@ mod tests {
                 code: KeyCode::KeyW,
                 pressed: true,
                 repeat: true,
+                synthetic: false,
             });
             assert_eq!(axes_of(&input), MoveAxes::default());
         }

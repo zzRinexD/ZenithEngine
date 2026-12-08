@@ -104,6 +104,19 @@ Filtro de logs:
 $env:RUST_LOG = "debug"
 ```
 
+Flags de depuración (los principales):
+
+```text
+--debug-key-trace              Loguea cada evento de teclado procesado por el Host
+--debug-fake-key <ms:tecla>     Inyecta una pulsación en <ms> (W/A/S/D/Space/C)
+--debug-fake-key <ms:tecla:up>  Inyecta la suelta (sufijo :up)
+--debug-camera-trace[=N]        Traza N frames de cámara tras la primera tecla
+--debug-no-hold                Desactiva la regla de acciones sostenidas (D67)
+--debug-redraw-trace           Traza la decisión de despertar del Host
+--debug-force-capture          Captura forzada, para pruebas sin click real
+--debug-exit-after-ms <N>       Sale a los N ms
+```
+
 ### Toolchain
 
 Se usa `x86_64-pc-windows-msvc` con Visual Studio 2026 (D16). No hay binarios
