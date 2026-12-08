@@ -107,7 +107,7 @@ $env:RUST_LOG = "debug"
 Flags de depuración (los principales):
 
 ```text
---debug-key-trace              Traza teclado y ratón del Host; colapsa repeticiones de tecla
+--debug-key-trace              Traza teclado, ratón y TODOS los eventos de ventana; colapsa repeticiones
 --debug-fake-key <ms:tecla>     Inyecta una pulsación en <ms> (W/A/S/D/Space/C)
 --debug-fake-key <ms:tecla:up>  Inyecta la suelta (sufijo :up)
 --debug-camera-trace[=N]        Traza N frames de cámara tras la primera tecla

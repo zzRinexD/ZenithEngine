@@ -226,6 +226,89 @@ impl IgnoredKeys {
     }
 }
 
+/// Nombre corto de la variante del evento, sin volcar datos grandes.
+pub fn window_event_name(event: &WindowEvent) -> String {
+    let name = match event {
+        WindowEvent::Focused(focused) => return format!("Focused({focused})"),
+        WindowEvent::CursorEntered { .. } => "CursorEntered",
+        WindowEvent::CursorLeft { .. } => "CursorLeft",
+        WindowEvent::MouseInput { .. } => "MouseInput",
+        WindowEvent::MouseWheel { .. } => "MouseWheel",
+        WindowEvent::ModifiersChanged(_) => "ModifiersChanged",
+        WindowEvent::Occluded(_) => "Occluded",
+        WindowEvent::Resized(_) => "Resized",
+        WindowEvent::Moved(_) => "Moved",
+        WindowEvent::ScaleFactorChanged { .. } => "ScaleFactorChanged",
+        WindowEvent::CloseRequested => "CloseRequested",
+        WindowEvent::CursorMoved { .. } => "CursorMoved",
+        WindowEvent::RedrawRequested => "RedrawRequested",
+        other => {
+            let debug = format!("{other:?}");
+            let variant = debug.split(['(', ' ']).next().unwrap_or("Desconocido");
+            return format!("Other({variant})");
+        }
+    };
+    name.to_string()
+}
+
+/// Datos de una línea `event-trace` (3e.7.3).
+pub struct EventTrace<'a> {
+    pub rel_ms: u128,
+    pub name: &'a str,
+    /// `window.has_focus()`.
+    pub has_focus: bool,
+    /// Foco que cree el Host.
+    pub host_focus: bool,
+    pub cursor_moves_previos: u32,
+    pub redraws_previos: u32,
+}
+
+/// Construye la línea `event-trace` (pura, con test unitario).
+pub fn format_event_trace(trace: &EventTrace<'_>) -> String {
+    format!(
+        "event-trace: +{}ms {} has_focus={} host_focus={} cursor_moves_previos={} redraws_previos={}",
+        trace.rel_ms,
+        trace.name,
+        trace.has_focus,
+        trace.host_focus,
+        trace.cursor_moves_previos,
+        trace.redraws_previos
+    )
+}
+
+/// Contadores de eventos ruidosos (CursorMoved, RedrawRequested): no escriben
+/// línea; salen en la siguiente línea trazada y se reinician.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EventCounters {
+    pub cursor_moves: u32,
+    pub redraws: u32,
+}
+
+impl EventCounters {
+    /// Cuenta el evento si es ruidoso. Devuelve `true` si no debe trazarse.
+    pub fn count(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                self.cursor_moves += 1;
+                true
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraws += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Toma los contadores para la siguiente línea y los reinicia.
+    pub fn take(&mut self) -> (u32, u32) {
+        let taken = (self.cursor_moves, self.redraws);
+        self.cursor_moves = 0;
+        self.redraws = 0;
+        taken
+    }
+}
+
 /// Datos de una línea de traza de ratón (3e.7.2).
 pub struct MouseTrace<'a> {
     pub rel_ms: u128,
@@ -470,6 +553,8 @@ struct Host<A: App> {
     fake_index: usize,
     /// Repeticiones de Windows acumuladas por tecla (no se loguean una a una).
     repeat_counts: std::collections::HashMap<KeyCode, u32>,
+    /// Contadores de CursorMoved/RedrawRequested para la traza de eventos.
+    event_counters: EventCounters,
 }
 
 impl<A: App> Host<A> {
@@ -627,7 +712,31 @@ impl<A: App> Host<A> {
             fake_keys,
             fake_index: 0,
             repeat_counts: std::collections::HashMap::new(),
+            event_counters: EventCounters::default(),
         }
+    }
+
+    /// Traza de nombre de CADA evento de ventana, antes de cualquier filtro.
+    /// Se activa con `--debug-key-trace`; CursorMoved y RedrawRequested solo
+    /// se cuentan.
+    fn trace_window_event(&mut self, event: &WindowEvent) {
+        if !self.desc.debug_key_trace || self.event_counters.count(event) {
+            return;
+        }
+        let name = window_event_name(event);
+        let (cursor_moves_previos, redraws_previos) = self.event_counters.take();
+        let trace = format_event_trace(&EventTrace {
+            rel_ms: self.rel_ms(),
+            name: &name,
+            has_focus: self
+                .window
+                .as_ref()
+                .is_some_and(|window| window.has_focus()),
+            host_focus: self.focused,
+            cursor_moves_previos,
+            redraws_previos,
+        });
+        gn_log::info!("{trace}");
     }
 
     /// Milisegundos desde `host_start` (0 si aún no existe).
@@ -777,6 +886,10 @@ impl<A: App> ApplicationHandler for Host<A> {
         let window = event_loop
             .create_window(attrs)
             .expect("no se pudo crear la ventana");
+        if self.desc.debug_key_trace {
+            // Solo con el flag: ver también los botones crudos del ratón.
+            event_loop.listen_device_events(winit::event_loop::DeviceEvents::Always);
+        }
         self.app.on_start(&window);
         gn_log::info!(
             "redraw: modo={:?} grace={}ms",
@@ -808,6 +921,8 @@ impl<A: App> ApplicationHandler for Host<A> {
         _window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
+        // Primera acción: nombre del evento, antes de cualquier filtro.
+        self.trace_window_event(&event);
         if self.window.is_none() {
             return;
         }
@@ -957,6 +1072,19 @@ impl<A: App> ApplicationHandler for Host<A> {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
+        // Botón crudo del dispositivo: distingue "Windows lo recibió pero no
+        // lo entregó a la ventana" de "nunca llegó" (solo con el flag).
+        if self.desc.debug_key_trace
+            && let DeviceEvent::Button { button, state } = &event
+        {
+            gn_log::info!(
+                "mouse-trace: +{}ms DeviceEvent::Button button={} state={:?} foco={}",
+                self.rel_ms(),
+                button,
+                state,
+                self.focused
+            );
+        }
         if let DeviceEvent::MouseMotion { delta } = event
             && self.input.mouse_captured
         {
@@ -1112,10 +1240,11 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, CaptureState, FocusPolicy, HeldAction, HeldActions, Host, InputState, KeyEvent,
-        MouseButton, MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc,
-        WindowEvent, format_mouse_trace, key_event_from_winit, movement_axes,
-        movement_axes_ignoring, next_render_deadline, release_all_state,
+        App, CaptureState, EventCounters, EventTrace, FocusPolicy, HeldAction, HeldActions, Host,
+        InputState, KeyEvent, MouseButton, MouseTrace, MoveAxes, RedrawReason, RedrawState, Window,
+        WindowDesc, WindowEvent, format_event_trace, format_mouse_trace, key_event_from_winit,
+        movement_axes, movement_axes_ignoring, next_render_deadline, release_all_state,
+        window_event_name,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -1190,6 +1319,54 @@ mod tests {
         fn on_render(&mut self, _window: &Window) {}
         fn on_resize(&mut self, _width: u32, _height: u32) {}
         fn on_exit(&mut self) {}
+    }
+
+    #[test]
+    fn event_name_has_no_large_data() {
+        assert_eq!(
+            window_event_name(&WindowEvent::Focused(true)),
+            "Focused(true)"
+        );
+        assert_eq!(window_event_name(&WindowEvent::Occluded(true)), "Occluded");
+        assert_eq!(
+            window_event_name(&WindowEvent::CloseRequested),
+            "CloseRequested"
+        );
+        assert_eq!(
+            window_event_name(&WindowEvent::Destroyed),
+            "Other(Destroyed)"
+        );
+        eprintln!("nombres ok");
+    }
+
+    #[test]
+    fn event_trace_format_is_stable() {
+        let line = format_event_trace(&EventTrace {
+            rel_ms: 1234,
+            name: "MouseInput",
+            has_focus: true,
+            host_focus: false,
+            cursor_moves_previos: 7,
+            redraws_previos: 3,
+        });
+        assert_eq!(
+            line,
+            "event-trace: +1234ms MouseInput has_focus=true host_focus=false cursor_moves_previos=7 redraws_previos=3"
+        );
+        eprintln!("{line}");
+    }
+
+    #[test]
+    fn event_counters_reset_after_take() {
+        let mut counters = EventCounters::default();
+        assert!(counters.count(&WindowEvent::RedrawRequested));
+        assert!(counters.count(&WindowEvent::RedrawRequested));
+        assert!(!counters.count(&WindowEvent::CloseRequested));
+        // CursorMoved no se puede construir (DeviceId opaco): se cuenta en el campo.
+        counters.cursor_moves += 3;
+        assert_eq!(counters.take(), (3, 2));
+        assert_eq!(counters.take(), (0, 0));
+        eprintln!("contadores ok");
     }
 
     #[test]

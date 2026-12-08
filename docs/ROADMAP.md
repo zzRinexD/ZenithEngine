@@ -110,6 +110,15 @@ decidir:
   (`KeyW Pressed +6403ms`, repeticiones cada ~30 ms, `KeyW Released +8777ms`,
   todo con `captura=false`). Sin causa verificada; `--debug-key-trace` ya traza
   también el ratón.
+- 3e.7.3 (datos del usuario, ventana real): con W apretada ~5 s al arrancar,
+  click derecho sobre la escena 3D: NINGÚN `MouseInput` de ningún botón antes
+  de +15991ms; tampoco `captura omitida`, `set_cursor_grab` ni `no se pudo`. Los
+  `KeyW` sí llegan (captura=false) y un click izquierdo posterior (+24378ms) sí
+  se traza. Tras una pérdida y recuperación de foco (05:03:22 a 05:03:26) las 8
+  capturas siguientes salieron al primer intento. No se sabe si el evento no
+  llegó a winit, si winit lo descartó o si la traza lo omitió: `--debug-key-trace`
+  ahora traza TODOS los eventos de ventana y los botones crudos del dispositivo.
+  Causa NO verificada.
 
 - Etiqueta del primer `activo`: sale de `RedrawState::last_reason` (último motivo
   solicitado), no del motivo de la activación. Medido: con la regla
