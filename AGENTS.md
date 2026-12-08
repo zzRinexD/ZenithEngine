@@ -106,3 +106,4 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
 - No basta con probar la funcion pura: el montaje de sus argumentos en el Host tiene que estar en una funcion probada con los tipos reales; la verificacion del usuario en ventana real es la que cuenta para reposo y plazos; las pruebas con ventana controlan el foco.
 - Todo flag de CLI que alimenta la escena tiene un test de extremo a extremo con medicion de pixeles, no solo la funcion pura.
 - Toda accion de usuario sostenida (arrastre, gizmo, orbitar, pintar) debe adquirir y liberar una `HeldAction`; sin ella OnDemand deja de renderizar en mitad de la accion.
+- Para depurar la entrega de teclado: `--debug-key-trace` loguea cada evento y `--debug-fake-key "<ms>:<tecla>"` lo inyecta (sufijo `:up` para la suelta); los eventos simulados llevan `synthetic=false`.
