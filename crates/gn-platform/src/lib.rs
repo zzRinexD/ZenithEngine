@@ -19,6 +19,14 @@ use winit::{
     window::{CursorGrabMode, Window, WindowAttributes},
 };
 
+/// Evento de teclado propio (sin tipos de winit), para testear el handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub pressed: bool,
+    pub repeat: bool,
+}
+
 /// Estado de teclado y ratón del frame actual.
 #[derive(Default)]
 pub struct InputState {
@@ -51,6 +59,17 @@ impl InputState {
     pub fn key_released(&mut self, code: KeyCode) -> bool {
         self.keys.remove(&code);
         self.ignored_keys.release(code)
+    }
+
+    /// Procesa un evento de teclado (misma ruta que el handler del Host, sin
+    /// winit). Devuelve `true` si la suelta afectó a una tecla ignorada.
+    pub fn process_key(&mut self, event: KeyEvent) -> bool {
+        if event.pressed {
+            self.key_pressed(event.code);
+            false
+        } else {
+            self.key_released(event.code)
+        }
     }
 
     /// Al empezar la captura: ignorar las teclas de movimiento ya apretadas.
@@ -322,6 +341,10 @@ pub struct WindowDesc {
     pub redraw_grace_ms: u32,
     /// Depuración: desactiva la regla de acciones sostenidas (D67).
     pub debug_no_hold: bool,
+    /// Depuración: loguea cada evento de teclado que procesa el Host.
+    pub debug_key_trace: bool,
+    /// Depuración: eventos de teclado simulados `(ms, tecla, pressed)`.
+    pub debug_fake_keys: Vec<(u64, KeyCode, bool)>,
 }
 
 impl Default for WindowDesc {
@@ -341,6 +364,8 @@ impl Default for WindowDesc {
             debug_redraw_trace: false,
             redraw_grace_ms: 250,
             debug_no_hold: false,
+            debug_key_trace: false,
+            debug_fake_keys: Vec::new(),
         }
     }
 }
@@ -385,6 +410,9 @@ struct Host<A: App> {
     /// Acciones sostenidas (D67) y si la regla está activa (`--debug-no-hold`).
     held: HeldActions,
     hold_enabled: bool,
+    /// Eventos de teclado simulados `(ms desde host_start, tecla, pressed)`.
+    fake_keys: Vec<(u64, KeyCode, bool)>,
+    fake_index: usize,
 }
 
 impl<A: App> Host<A> {
@@ -397,6 +425,56 @@ impl<A: App> Host<A> {
         gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
         self.app.on_exit();
         event_loop.exit();
+    }
+
+    /// Único sitio que aplica un evento de teclado al `InputState`: lo usan el
+    /// handler real y los eventos simulados de `--debug-fake-key`.
+    fn handle_key(&mut self, event: KeyEvent) {
+        let ignored_before = self.input.ignored_keys.clone();
+        let keys_before = self.input.keys.clone();
+        if self.input.process_key(event) {
+            gn_log::info!("captura: tecla liberada {:?}", event.code);
+        }
+        if self.desc.debug_key_trace {
+            let rel = self.host_start.map_or(0, |s| s.elapsed().as_millis());
+            let axes = movement_axes_ignoring(
+                &self.input.keys,
+                self.input.mouse_captured,
+                &self.input.ignored_keys,
+            );
+            gn_log::info!(
+                "key-trace: +{}ms {:?} {} repeat={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
+                rel,
+                event.code,
+                if event.pressed { "Pressed" } else { "Released" },
+                event.repeat,
+                self.input.mouse_captured,
+                ignored_before,
+                self.input.ignored_keys,
+                keys_before,
+                self.input.keys,
+                axes
+            );
+        }
+    }
+
+    /// Procesa los eventos de teclado simulados ya vencidos (en orden).
+    fn process_due_fake_keys(&mut self) {
+        let Some(start) = self.host_start else {
+            return;
+        };
+        let elapsed = start.elapsed().as_millis() as u64;
+        while let Some((ms, code, pressed)) = self.fake_keys.get(self.fake_index).copied() {
+            if ms > elapsed {
+                break;
+            }
+            self.fake_index += 1;
+            self.handle_key(KeyEvent {
+                code,
+                pressed,
+                repeat: false,
+            });
+        }
     }
 
     /// Único sitio de transición de acciones sostenidas según la captura (D67).
@@ -420,6 +498,7 @@ impl<A: App> Host<A> {
             desc.redraw_grace_ms as u64,
         ));
         let hold_enabled = !desc.debug_no_hold;
+        let fake_keys = desc.debug_fake_keys.clone();
         Self {
             app,
             desc,
@@ -441,6 +520,8 @@ impl<A: App> Host<A> {
             was_resting: false,
             held: HeldActions::new(),
             hold_enabled,
+            fake_keys,
+            fake_index: 0,
         }
     }
 
@@ -473,13 +554,19 @@ impl<A: App> Host<A> {
         }
     }
 
+    /// Al empezar la captura: ignora las teclas de movimiento ya apretadas.
+    /// Lo usan el click real y `--debug-force-capture` (misma ruta).
+    fn ignore_held_keys(&mut self) {
+        for key in self.input.begin_capture() {
+            gn_log::info!("captura: tecla ignorada {key:?} (apretada antes)");
+        }
+    }
+
     #[allow(clippy::collapsible_if)]
     fn set_mouse_captured(&mut self, captured: bool) {
         if captured {
             // Teclas apretadas antes de capturar: se ignoran hasta soltarlas.
-            for key in self.input.begin_capture() {
-                gn_log::info!("captura: tecla ignorada {key:?} (apretada antes)");
-            }
+            self.ignore_held_keys();
             let Some(window) = self.window.as_ref() else {
                 return;
             };
@@ -553,12 +640,15 @@ impl<A: App> ApplicationHandler for Host<A> {
             self.desc.redraw,
             self.desc.redraw_grace_ms
         );
+        self.host_start = Some(Instant::now());
+        // Eventos de teclado simulados de t≈0, ANTES de la captura forzada.
+        self.process_due_fake_keys();
         if self.desc.debug_force_capture {
-            // Misma transición de acciones sostenidas que el click real.
+            // Mismas transiciones que el click real.
             self.input.mouse_captured = true;
+            self.ignore_held_keys();
             self.held_transition(true);
         }
-        self.host_start = Some(Instant::now());
         self.exit_at = self.desc.debug_exit_after_ms.map(|ms| {
             self.host_start.unwrap_or(Instant::now()) + std::time::Duration::from_millis(ms)
         });
@@ -585,11 +675,11 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::KeyboardInput { event: key, .. } => {
                 if let winit::keyboard::PhysicalKey::Code(code) = key.physical_key {
-                    if key.state == ElementState::Pressed {
-                        self.input.key_pressed(code);
-                    } else if self.input.key_released(code) {
-                        gn_log::info!("captura: tecla liberada {code:?}");
-                    }
+                    self.handle_key(KeyEvent {
+                        code,
+                        pressed: key.state == ElementState::Pressed,
+                        repeat: key.repeat,
+                    });
                 }
                 if key.state == ElementState::Pressed
                     && matches!(
@@ -713,6 +803,7 @@ impl<A: App> ApplicationHandler for Host<A> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.process_due_fake_keys();
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -858,8 +949,8 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, MoveAxes, RedrawReason,
-        RedrawState, movement_axes, movement_axes_ignoring, next_render_deadline,
+        CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, KeyEvent, MoveAxes,
+        RedrawReason, RedrawState, movement_axes, movement_axes_ignoring, next_render_deadline,
         release_all_state,
     };
     use std::collections::HashSet;
@@ -910,6 +1001,105 @@ mod tests {
         input.keys.insert(KeyCode::KeyW);
         input.clear();
         assert!(input.keys.is_empty());
+    }
+
+    fn key(code: KeyCode, pressed: bool) -> KeyEvent {
+        KeyEvent {
+            code,
+            pressed,
+            repeat: false,
+        }
+    }
+
+    fn axes_of(input: &InputState) -> MoveAxes {
+        movement_axes_ignoring(&input.keys, input.mouse_captured, &input.ignored_keys)
+    }
+
+    /// (a) W apretada antes, captura, suelta y nueva pulsación: debe moverse.
+    #[test]
+    fn key_sequence_release_then_press_moves() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
+        input.begin_capture();
+        assert_eq!(axes_of(&input), MoveAxes::default());
+        input.process_key(key(KeyCode::KeyW, false));
+        assert_eq!(axes_of(&input), MoveAxes::default());
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (b) igual con repeticiones de Windows entre begin_capture y el release.
+    #[test]
+    fn repeat_events_do_not_break_repress() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
+        input.begin_capture();
+        for _ in 0..3 {
+            input.process_key(KeyEvent {
+                code: KeyCode::KeyW,
+                pressed: true,
+                repeat: true,
+            });
+            assert_eq!(axes_of(&input), MoveAxes::default());
+        }
+        input.process_key(key(KeyCode::KeyW, false));
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (c) una S press/release intercalada antes del segundo W.
+    #[test]
+    fn other_key_between_release_and_press() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
+        input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, false));
+        input.process_key(key(KeyCode::KeyS, true));
+        input.process_key(key(KeyCode::KeyS, false));
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (d) con y sin una lectura de ejes (frame) entre el release y la pulsación.
+    #[test]
+    fn frame_between_release_and_press() {
+        for read_frame in [false, true] {
+            let mut input = InputState {
+                mouse_captured: true,
+                ..Default::default()
+            };
+            input.process_key(key(KeyCode::KeyW, true));
+            input.begin_capture();
+            input.process_key(key(KeyCode::KeyW, false));
+            if read_frame {
+                assert_eq!(axes_of(&input), MoveAxes::default());
+            }
+            input.process_key(key(KeyCode::KeyW, true));
+            assert_eq!(axes_of(&input).forward, 1.0, "frame={read_frame}");
+        }
+    }
+
+    /// (e) la suelta llega ANTES de empezar la captura.
+    #[test]
+    fn release_before_capture_then_press() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(key(KeyCode::KeyW, false));
+        input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
     }
 
     #[test]

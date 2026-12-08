@@ -1883,6 +1883,41 @@ fn shadows_scene_matches_golden() {
     );
 }
 
+/// 3e.7.1: secuencia del paso 2a inyectada por flags (W apretada antes de la
+/// captura, suelta y nueva pulsación) con la traza del Host.
+#[test]
+fn key_trace_release_repress_moves() {
+    let log = run_app_logs(&[
+        "--debug-force-capture",
+        "--debug-key-trace",
+        "--debug-fake-key",
+        "0:W",
+        "--debug-fake-key",
+        "100:W:up",
+        "--debug-fake-key",
+        "200:W",
+        "--debug-exit-after-ms",
+        "400",
+    ]);
+    assert!(
+        log.contains("captura: tecla ignorada KeyW (apretada antes)"),
+        "sin aviso de tecla ignorada"
+    );
+    assert!(log.contains("captura: tecla liberada KeyW"));
+    let w_lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("KeyW Pressed") || line.contains("KeyW Released"))
+        .collect();
+    assert_eq!(w_lines.len(), 3, "{w_lines:?}");
+    assert!(w_lines[0].contains("Pressed"), "{}", w_lines[0]);
+    assert!(w_lines[1].contains("Released"), "{}", w_lines[1]);
+    assert!(
+        w_lines[2].contains("Pressed") && w_lines[2].contains("forward: 1.0"),
+        "{}",
+        w_lines[2]
+    );
+}
+
 #[test]
 fn invalid_light_dir_is_rejected() {
     for dir in ["0,0,0", "NaN,0,0", "1,inf,0"] {
