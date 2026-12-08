@@ -4,7 +4,10 @@
 //! WASD funciona con cualquier distribución de teclado. Al perder el foco o
 //! minimizar se vacía el estado y se libera el ratón.
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use gn_core::redraw::{
     HeldAction, HeldActions, InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt,
@@ -220,6 +223,20 @@ pub const MOVEMENT_KEYS: [KeyCode; 8] = [
     KeyCode::ShiftLeft,
 ];
 
+/// Intervalo mínimo entre reintentos de captura mientras el botón derecho sigue
+/// físicamente pulsado: evita llamar a `set_cursor_grab` por cada evento de
+/// movimiento del ratón.
+const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Número del botón derecho en `DeviceEvent::Button`.
+///
+/// winit NO normaliza los números entre plataformas: en el raw input de Windows
+/// 0 = izquierdo, 1 = derecho y 2 = central, mientras que en X11 `detail` es
+/// 1 = izquierdo, 2 = central y 3 = derecho. La pista física solo se usa donde
+/// el número es conocido.
+#[cfg(target_os = "windows")]
+const RAW_RIGHT_BUTTON: u32 = 1;
+
 /// Teclas de movimiento apretadas antes de empezar la captura.
 ///
 /// Mientras una tecla esté aquí no cuenta para la cámara; su suelta la quita.
@@ -412,6 +429,12 @@ impl CaptureState {
     pub fn is_captured(&self) -> bool {
         self.captured
     }
+
+    /// El botón derecho sigue pulsado (aunque la captura no esté activa, p. ej.
+    /// porque la ventana no tenía foco al pulsarlo).
+    pub fn right_pressed(&self) -> bool {
+        self.right_pressed
+    }
 }
 
 /// Limpieza común al cierre de ventana, `Host::exit()` o fallo de captura del
@@ -569,6 +592,12 @@ struct Host<A: App> {
     repeat_counts: std::collections::HashMap<KeyCode, u32>,
     /// Contadores de CursorMoved/RedrawRequested para la traza de eventos.
     event_counters: EventCounters,
+    /// Botón derecho físico según los eventos crudos del dispositivo (llegan
+    /// aunque la ventana no tenga foco). Permite reintentar la captura al
+    /// recuperar el foco sin haber soltado el botón.
+    raw_right_down: bool,
+    /// Último intento de captura: limita los reintentos por movimiento.
+    last_capture_attempt: Option<Instant>,
 }
 
 impl<A: App> Host<A> {
@@ -638,6 +667,9 @@ impl<A: App> Host<A> {
     fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) -> String {
         let capture_before = self.input.mouse_captured;
         if button == MouseButton::Right {
+            // Sincroniza la pista física con el evento de ventana: si el evento
+            // crudo se perdió, aquí se recupera el estado real del botón.
+            self.raw_right_down = state == ElementState::Pressed;
             let changed = self.capture.right_button(state == ElementState::Pressed);
             if changed {
                 let target = self.capture.is_captured();
@@ -734,6 +766,8 @@ impl<A: App> Host<A> {
             fake_index: 0,
             repeat_counts: std::collections::HashMap::new(),
             event_counters: EventCounters::default(),
+            raw_right_down: false,
+            last_capture_attempt: None,
         }
     }
 
@@ -842,11 +876,7 @@ impl<A: App> Host<A> {
                 }
             }
             if let Some(err) = grab_error {
-                gn_log::warn!("no se pudo capturar el ratón: {err}");
-                if trace {
-                    gn_log::info!("mouse-trace: captura omitida: set_cursor_grab falló");
-                }
-                self.release_all();
+                self.capture_failed(err, trace);
                 return;
             }
         } else {
@@ -863,6 +893,74 @@ impl<A: App> Host<A> {
         }
         self.input.mouse_captured = captured;
         self.held_transition(captured);
+    }
+
+    /// Limpieza cuando `set_cursor_grab` falla: suelta el cursor y la acción
+    /// sostenida, pero NO olvida que el botón derecho puede seguir pulsado.
+    /// Así el reintento (al moverse el ratón o al recuperar el foco) puede
+    /// capturar sin exigir soltar y volver a pulsar el botón.
+    fn capture_failed(&mut self, err: String, trace: bool) {
+        gn_log::warn!(
+            "no se pudo capturar el ratón: {err}; se reintentará mientras el botón derecho siga pulsado"
+        );
+        if trace {
+            gn_log::info!("mouse-trace: captura omitida: set_cursor_grab falló");
+        }
+        if let Some(window) = self.window.as_ref() {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+        self.input.mouse_captured = false;
+        if self.held.release(HeldAction::CameraNav) {
+            gn_log::info!("redraw: accion sostenida CameraNav liberada (fallo de captura)");
+            self.redraw.request_input(1, Instant::now());
+        }
+        self.last_capture_attempt = Some(Instant::now());
+    }
+
+    /// Reintenta la captura si el botón derecho sigue físicamente pulsado y la
+    /// ventana tiene foco. Se llama al mover el ratón y al recuperar el foco;
+    /// el intervalo mínimo evita repetir `set_cursor_grab` en cada evento.
+    fn retry_capture(&mut self, now: Instant) {
+        if self.input.mouse_captured || !self.raw_right_down || !self.focused {
+            return;
+        }
+        if self
+            .last_capture_attempt
+            .is_some_and(|last| now.duration_since(last) < CAPTURE_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.last_capture_attempt = Some(now);
+        // Sincroniza la máquina con el foco real y, si el Pressed del botón se
+        // perdió (el click fue a otra ventana), lo sintetiza: el estado físico
+        // dice que sigue apretado.
+        self.capture.focus(true);
+        self.capture.right_button(true);
+        if self.capture.is_captured() && !self.input.mouse_captured {
+            gn_log::info!("mouse-trace: captura reintentada con el botón derecho pulsado");
+            self.set_mouse_captured(true);
+        }
+    }
+
+    /// Red de seguridad: si la captura sigue activa pero la ventana ya no tiene
+    /// foco (evento `Focused(false)` perdido), se libera para que el cursor no
+    /// quede recortado u oculto. Devuelve `true` si liberó algo.
+    fn watchdog_capture(&mut self) -> bool {
+        if !self.input.mouse_captured || self.desc.debug_force_capture {
+            return false;
+        }
+        let real_focus = self
+            .window
+            .as_ref()
+            .map(|window| window.has_focus())
+            .unwrap_or(self.focused);
+        if real_focus {
+            return false;
+        }
+        gn_log::warn!("captura liberada: la ventana no tiene foco");
+        self.release_all();
+        true
     }
 
     fn release_all(&mut self) {
@@ -1013,6 +1111,12 @@ impl<A: App> ApplicationHandler for Host<A> {
                 if *focused && changed {
                     self.set_mouse_captured(self.capture.is_captured());
                 }
+                if *focused {
+                    // Un click que fue a otra ventana pudo dejar el botón
+                    // derecho pulsado: al volver el foco se reintenta.
+                    self.last_capture_attempt = None;
+                    self.retry_capture(Instant::now());
+                }
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
                 }
@@ -1098,16 +1202,29 @@ impl<A: App> ApplicationHandler for Host<A> {
                 self.focused
             );
         }
-        if let DeviceEvent::MouseMotion { delta } = event
-            && self.input.mouse_captured
+        // El botón físico llega aunque la ventana no tenga foco: es la pista
+        // para reintentar la captura al recuperarlo (D71).
+        #[cfg(target_os = "windows")]
+        if let DeviceEvent::Button { button, state } = &event
+            && *button == RAW_RIGHT_BUTTON
         {
-            self.input.mouse_delta.0 += delta.0 as f32;
-            self.input.mouse_delta.1 += delta.1 as f32;
+            self.raw_right_down = *state == ElementState::Pressed;
+        }
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.input.mouse_captured {
+                self.input.mouse_delta.0 += delta.0 as f32;
+                self.input.mouse_delta.1 += delta.1 as f32;
+            } else {
+                // Se mueve el ratón y el botón derecho puede seguir apretado
+                // (p. ej. el click se perdió en otra ventana): reintenta.
+                self.retry_capture(Instant::now());
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.process_due_fake_keys();
+        self.watchdog_capture();
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -1253,11 +1370,11 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, CaptureState, EventCounters, EventTrace, FocusPolicy, HeldAction, HeldActions, Host,
-        InputState, KeyEvent, MOVEMENT_KEYS, MouseButton, MouseTrace, MoveAxes, RedrawReason,
-        RedrawState, Window, WindowDesc, WindowEvent, format_event_trace, format_mouse_trace,
-        key_event_from_winit, movement_axes, next_render_deadline, release_all_state,
-        window_event_name,
+        App, CAPTURE_RETRY_INTERVAL, CaptureState, EventCounters, EventTrace, FocusPolicy,
+        HeldAction, HeldActions, Host, InputState, KeyEvent, MOVEMENT_KEYS, MouseButton,
+        MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc, WindowEvent,
+        format_event_trace, format_mouse_trace, key_event_from_winit, movement_axes,
+        next_render_deadline, release_all_state, window_event_name,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -2209,22 +2326,90 @@ mod tests {
         assert!(!held.is_held());
     }
 
-    /// Camino: set_mouse_captured (lib.rs) cuando set_cursor_grab falla ->
-    /// release_all. La rama emite `no se pudo capturar el ratón` y ahora
-    /// además registra un motivo Input.
+    /// Camino: `capture_failed` (fallo de `set_cursor_grab` en
+    /// `set_mouse_captured`). Ya NO hace `release_all`: suelta el cursor y la
+    /// acción sostenida, pero conserva el botón derecho para reintentar.
     #[test]
-    fn capture_failure_releases_all() {
-        let (mut input, mut capture, mut held, mut redraw) = release_fixture();
-        let released = release_all_state(
-            &mut input,
-            &mut capture,
-            &mut held,
-            &mut redraw,
-            Instant::now(),
+    fn capture_failed_keeps_button_for_retry() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.focused = true;
+        host.capture.focus(true);
+        host.capture.right_button(true);
+        host.raw_right_down = true;
+        host.held.acquire(HeldAction::CameraNav);
+        host.capture_failed("simulado".into(), false);
+        assert!(host.capture.right_pressed(), "el botón sigue pulsado");
+        assert!(!host.held.is_held(), "la acción sostenida se suelta");
+        assert!(!host.input.mouse_captured);
+        assert_eq!(host.redraw.counts().get(&RedrawReason::Input), Some(&1));
+        // El reintento posterior captura (sin ventana real no hay grab que falle).
+        host.retry_capture(Instant::now() + CAPTURE_RETRY_INTERVAL);
+        assert!(host.input.mouse_captured);
+        assert!(host.held.is_held());
+    }
+
+    #[test]
+    fn right_press_without_focus_captures_when_focus_arrives() {
+        let mut state = CaptureState::default();
+        assert!(!state.right_button(true));
+        assert!(state.right_pressed(), "el botón se recuerda");
+        assert!(!state.is_captured());
+        assert!(state.focus(true));
+        assert!(state.is_captured());
+    }
+
+    /// El click derecho que se perdió en otra ventana deja el botón pulsado
+    /// (evento crudo): al recuperar el foco se captura sin volver a pulsarlo.
+    #[test]
+    fn held_right_button_captures_on_focus_regain() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.raw_right_down = true;
+        host.focused = false;
+        host.capture.focus(false);
+        host.retry_capture(Instant::now());
+        assert!(!host.input.mouse_captured, "sin foco no se captura");
+        assert!(
+            host.last_capture_attempt.is_none(),
+            "sin foco no se intenta"
         );
-        assert!(released);
-        assert!(!held.is_held());
-        assert_eq!(redraw.counts().get(&RedrawReason::Input), Some(&1));
-        assert_eq!(redraw.pending(), 1);
+        // Vuelve el foco sin soltar el botón derecho.
+        host.focused = true;
+        host.capture.focus(true);
+        host.retry_capture(Instant::now());
+        assert!(host.input.mouse_captured, "se captura al recuperar el foco");
+        assert!(host.capture.right_pressed());
+    }
+
+    #[test]
+    fn retry_capture_is_rate_limited() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.raw_right_down = true;
+        host.focused = true;
+        host.capture.focus(true);
+        let now = Instant::now();
+        host.last_capture_attempt = Some(now);
+        host.retry_capture(now + Duration::from_millis(50));
+        assert!(
+            !host.input.mouse_captured,
+            "dentro del intervalo no se intenta"
+        );
+        host.retry_capture(now + CAPTURE_RETRY_INTERVAL);
+        assert!(host.input.mouse_captured);
+    }
+
+    /// Si el `Focused(false)` se perdió, el watchdog libera la captura para que
+    /// el cursor no quede recortado u oculto.
+    #[test]
+    fn watchdog_releases_capture_without_focus() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.input.mouse_captured = true;
+        host.focused = false;
+        assert!(host.watchdog_capture());
+        assert!(!host.input.mouse_captured);
+        // Con foco no toca nada.
+        host.input.mouse_captured = true;
+        host.focused = true;
+        assert!(!host.watchdog_capture());
+        assert!(host.input.mouse_captured);
     }
 }

@@ -190,6 +190,11 @@ Tests en `tests/capture.rs`.
   así que ya estaba condicionada.
 - `release_all()` al perder foco/oclusión vacía `keys` y libera la captura; Esc
   conserva su semántica.
+- Reintento y watchdog de captura (D71): si el botón derecho sigue físicamente
+  apretado (`DeviceEvent::Button`) y la ventana recupera el foco, se reintenta la
+  captura sin exigir soltarlo; un fallo de `set_cursor_grab` ya no olvida el
+  botón. En `about_to_wait`, una captura activa sin foco real se libera (evento
+  `Focused(false)` perdido).
 - `gn-app` usa `movement_axes` y construye `CameraInput`; no lee teclas
   directamente.
 ## Redibujado bajo demanda (3e)
