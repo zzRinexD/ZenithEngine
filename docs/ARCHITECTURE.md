@@ -198,7 +198,7 @@ Tests en `tests/capture.rs`.
 - `gn-platform::Host` usa OnDemand por defecto: FocusPolicy limita frecuencia; minimizada conserva pendientes; al volver pide OsRepaint; sin pendientes usa Wait.
 - `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
 - `camera_dt` limita dt a 1/60 s al salir de reposo (D58; `crates/gn-core/src/redraw.rs`, `camera_dt` clampea a `1.0 / 60.0`).
-- Acción sostenida (D67): **previsto, no implementado**. Mientras se sostenga una acción de usuario (hoy navegar con click derecho) se renderiza de forma continua; al soltar, 250 ms de margen y reposo. La regla entrará en `plan_from_host_state` como conjunto de sostenedores con nombre.
+- Acción sostenida (D67, implementada en 3e.7): `HeldActions` es un conjunto de `HeldAction` con nombre (hoy `CameraNav`) en `gn-core`. Mientras haya alguna, `plan_from_host_state` devuelve `Poll` y `should_render_with` dibuja siempre; al soltar la última se registra un motivo Input, hay 250 ms de margen y luego reposo. El Host adquiere al empezar la captura y libera al terminar, y `release_all` cubre foco perdido, cierre, salida y fallo de captura. `--debug-no-hold` desactiva la regla para comparar.
 ## Iluminación (4a)
 
 - `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.

@@ -605,6 +605,8 @@ pub fn parse_input_script(text: &str) -> Result<InputScript, String> {
 ///
 /// Aquí se ensamblan TODOS los candidatos: el tick del script, el fin del
 /// margen de RedrawState, el plazo de salida y el deadline de la política.
+// Entradas explícitas del plan: agruparlas en struct no aportaría claridad.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_from_host_state(
     continuous: bool,
     state: &RedrawState,
