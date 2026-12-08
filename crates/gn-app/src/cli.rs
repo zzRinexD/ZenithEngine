@@ -51,7 +51,9 @@ pub struct Args {
     /// Depuración: N frames de traza de cámara tras la primera tecla (30 por defecto).
     pub debug_camera_trace: Option<u8>,
     /// Depuración: fija una tecla de movimiento desde `<inicio_ms>`.
-    pub debug_fake_key: Option<(u64, winit::keyboard::KeyCode)>,
+    pub debug_fake_key: Vec<(u64, winit::keyboard::KeyCode, bool)>,
+    /// Depuración: loguea cada evento de teclado procesado por el Host.
+    pub debug_key_trace: bool,
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
     pub redraw_grace_ms: Option<u32>,
@@ -100,6 +102,10 @@ Opciones:
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
+  --debug-fake-key <ms:tecla[:up]>  Inyecta un evento de teclado en <ms> (teclas W/A/S/D/Space/C).
+  --debug-key-trace            Loguea cada evento de teclado procesado por el Host.
+  --debug-camera-trace[=N]      Traza N frames (30 por defecto) tras la primera tecla.
+  --debug-no-hold              Desactiva la regla de acciones sostenidas (comparar).
   --orbit                      Órbita automática de la cámara.
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
@@ -239,8 +245,10 @@ pub fn parse() -> Args {
                 let value = iter
                     .next()
                     .unwrap_or_else(|| die("--debug-fake-key necesita inicio_ms:tecla"));
-                args.debug_fake_key = Some(parse_fake_key(&value.to_string_lossy()));
+                args.debug_fake_key
+                    .push(parse_fake_key(&value.to_string_lossy()));
             }
+            "--debug-key-trace" => args.debug_key_trace = true,
             "--debug-fake-mouse" => args.debug_fake_mouse = true,
             "--debug-force-capture" => args.debug_force_capture = true,
             "--debug-input-script" => {
@@ -388,14 +396,19 @@ fn parse_size(text: &str) -> (u32, u32) {
 }
 
 /// `"3000:W"` → (3000, KeyW). Teclas admitidas: W/A/S/D, Space y C.
-fn parse_fake_key(text: &str) -> (u64, winit::keyboard::KeyCode) {
+/// `"3000:W"` → (3000, KeyW, pressed); `"3000:W:up"` → (3000, KeyW, released).
+fn parse_fake_key(text: &str) -> (u64, winit::keyboard::KeyCode, bool) {
     use winit::keyboard::KeyCode;
-    let (ms, key) = text
-        .split_once(':')
+    let mut parts = text.split(':');
+    let ms = parts
+        .next()
         .unwrap_or_else(|| die("--debug-fake-key necesita inicio_ms:tecla"));
     let ms = ms
         .parse::<u64>()
         .unwrap_or_else(|_| die("--debug-fake-key: inicio_ms inválido"));
+    let key = parts
+        .next()
+        .unwrap_or_else(|| die("--debug-fake-key necesita inicio_ms:tecla"));
     let key = match key {
         "W" => KeyCode::KeyW,
         "A" => KeyCode::KeyA,
@@ -405,7 +418,12 @@ fn parse_fake_key(text: &str) -> (u64, winit::keyboard::KeyCode) {
         "C" => KeyCode::KeyC,
         other => die(&format!("--debug-fake-key: tecla desconocida {other}")),
     };
-    (ms, key)
+    let pressed = match parts.next() {
+        None => true,
+        Some("up") => false,
+        Some(other) => die(&format!("--debug-fake-key: sufijo desconocido {other}")),
+    };
+    (ms, key, pressed)
 }
 
 fn parse_vec3(text: &str) -> (f32, f32, f32) {

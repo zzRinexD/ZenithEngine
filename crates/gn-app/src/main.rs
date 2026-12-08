@@ -89,8 +89,6 @@ struct DemoApp {
     debug_fake_mouse: bool,
     /// Traza de cámara tras la primera tecla de movimiento (PASO 5 de 3e.7).
     camera_trace: Option<CameraTrace>,
-    /// Tecla de movimiento simulada desde `inicio_ms`.
-    fake_key: Option<(u64, winit::keyboard::KeyCode)>,
     light_dir: [f32; 3],
     light_color: [f32; 3],
     light_intensity: f32,
@@ -276,15 +274,8 @@ impl App for DemoApp {
             self.camera.yaw = dir.x.atan2(-dir.z);
             self.camera.pitch = dir.y.asin();
         } else if !self.fixed_camera {
-            let elapsed_ms = (self.time.elapsed() * 1000.0) as u64;
-            let mut keys = input.keys.clone();
-            if let Some((start_ms, key)) = self.fake_key
-                && elapsed_ms >= start_ms
-            {
-                keys.insert(key);
-            }
             let axes = gn_platform::movement_axes_ignoring(
-                &keys,
+                &input.keys,
                 input.mouse_captured,
                 &input.ignored_keys,
             );
@@ -1183,6 +1174,8 @@ fn main() {
         debug_exit_after_ms: args.debug_exit_after_ms,
         debug_redraw_trace: args.debug_redraw_trace,
         debug_no_hold: args.debug_no_hold,
+        debug_key_trace: args.debug_key_trace,
+        debug_fake_keys: args.debug_fake_key,
         redraw_grace_ms: args.redraw_grace_ms.unwrap_or(250),
         ..WindowDesc::default()
     };
@@ -1283,7 +1276,6 @@ fn main() {
             dt_sum: 0.0,
             prev: Vec3::ZERO,
         }),
-        fake_key: args.debug_fake_key,
         light_dir: {
             let d = args.light_dir.unwrap_or((0.4, -1.0, 0.3));
             [d.0, d.1, d.2]
