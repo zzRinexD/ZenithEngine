@@ -140,6 +140,15 @@ decidir:
   fallo intermitente de `set_cursor_grab` que desde 3e.7 termina la captura
   (`release_all`). Si persiste en la ventana real, revisar ese camino.
 
+- 3e.7.6 (D71): el log real de la última sesión mostró que los dos right-click
+  que no capturaron tenían el cursor FUERA de la ventana (`CursorLeft` previo,
+  `Focused(false)` inmediato); los que capturaron tenían `CursorEntered`. El
+  click se perdió en otra ventana. Arreglado lo que dependía de la app: se
+  reintenta la captura mientras el botón derecho siga físicamente apretado (p.
+  ej. al recuperar el foco), un fallo de `set_cursor_grab` ya no olvida el botón
+  y un watchdog libera la captura si el `Focused(false)` se pierde. **Pendiente
+  validación del usuario en ventana real.**
+
 ### Observaciones del 4a.5 (no estaban en ROADMAP)
 
 - En la escena `shadows` NO se ve el gizmo de ejes aunque el flag lo mantiene.
