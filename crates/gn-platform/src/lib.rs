@@ -144,6 +144,28 @@ impl CaptureState {
     }
 }
 
+/// Limpieza común al cierre de ventana, `Host::exit()` o fallo de captura del
+/// cursor: vacía input, captura y acciones sostenidas. Si había acciones
+/// sostenidas registra un motivo Input para que arranque el margen de 250 ms
+/// (D67). Devuelve `true` si había acciones sostenidas.
+pub fn release_all_state(
+    input: &mut InputState,
+    capture: &mut CaptureState,
+    held: &mut HeldActions,
+    redraw: &mut RedrawState,
+    now: Instant,
+) -> bool {
+    input.clear();
+    input.mouse_captured = false;
+    capture.clear();
+    if held.release_all() {
+        redraw.request_input(1, now);
+        true
+    } else {
+        false
+    }
+}
+
 /// Política de renderizado según el foco de la ventana (basada en TIEMPO).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FocusPolicy {
@@ -292,13 +314,6 @@ impl<A: App> Host<A> {
         }
     }
 
-    /// Suelta todas las acciones sostenidas (foco, cierre, salida, fallo).
-    fn release_held(&mut self) {
-        if self.held.release_all() {
-            gn_log::info!("redraw: accion sostenida liberada (release_all)");
-            self.redraw.request_input(1, Instant::now());
-        }
-    }
     fn new(desc: WindowDesc, app: A) -> Self {
         let mut redraw = RedrawState::new(desc.redraw);
         let script = desc.script;
@@ -395,10 +410,16 @@ impl<A: App> Host<A> {
     }
 
     fn release_all(&mut self) {
-        self.input.clear();
-        self.input.mouse_captured = false;
-        self.capture.clear();
-        self.release_held();
+        let had_held = release_all_state(
+            &mut self.input,
+            &mut self.capture,
+            &mut self.held,
+            &mut self.redraw,
+            Instant::now(),
+        );
+        if had_held {
+            gn_log::info!("redraw: accion sostenida liberada (release_all)");
+        }
         self.cursor_pos = None;
         if let Some(window) = self.window.as_ref() {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -733,7 +754,8 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureState, FocusPolicy, InputState, MoveAxes, movement_axes, next_render_deadline,
+        CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, MoveAxes, RedrawReason,
+        RedrawState, movement_axes, next_render_deadline, release_all_state,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -988,5 +1010,85 @@ mod tests {
         assert!(input.keys.is_empty(), "las teclas deben vaciarse");
         assert_eq!(input.mouse_delta, (0.0, 0.0));
         assert_eq!(input.wheel, 0.0);
+    }
+
+    /// Estado de partida de las tres vías de liberación (D67).
+    fn release_fixture() -> (InputState, CaptureState, HeldActions, RedrawState) {
+        let mut input = InputState::default();
+        input.mouse_captured = true;
+        input.keys.insert(KeyCode::KeyW);
+        let mut capture = CaptureState::default();
+        capture.focus(true);
+        capture.right_button(true);
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        (
+            input,
+            capture,
+            held,
+            RedrawState::new(super::RedrawMode::OnDemand),
+        )
+    }
+
+    /// Camino: WindowEvent::CloseRequested (lib.rs:420) -> Host::exit ->
+    /// release_all (lib.rs).
+    #[test]
+    fn close_requested_releases_all() {
+        let (mut input, mut capture, mut held, mut redraw) = release_fixture();
+        let released = release_all_state(
+            &mut input,
+            &mut capture,
+            &mut held,
+            &mut redraw,
+            Instant::now(),
+        );
+        assert!(released);
+        assert!(!held.is_held());
+        assert!(!capture.is_captured());
+        assert!(!input.mouse_captured);
+    }
+
+    /// Camino: Host::exit (lib.rs) -> release_all, también al pulsar Esc o al
+    /// terminar por should_exit.
+    #[test]
+    fn host_exit_releases_all() {
+        let (mut input, mut capture, mut held, mut redraw) = release_fixture();
+        let _ = release_all_state(
+            &mut input,
+            &mut capture,
+            &mut held,
+            &mut redraw,
+            Instant::now(),
+        );
+        // exit() es idempotente por el flag `exiting`: la segunda limpieza no
+        // vuelve a registrar acciones.
+        let again = release_all_state(
+            &mut input,
+            &mut capture,
+            &mut held,
+            &mut redraw,
+            Instant::now(),
+        );
+        assert!(!again);
+        assert!(!held.is_held());
+    }
+
+    /// Camino: set_mouse_captured (lib.rs) cuando set_cursor_grab falla ->
+    /// release_all. La rama emite `no se pudo capturar el ratón` y ahora
+    /// además registra un motivo Input.
+    #[test]
+    fn capture_failure_releases_all() {
+        let (mut input, mut capture, mut held, mut redraw) = release_fixture();
+        let released = release_all_state(
+            &mut input,
+            &mut capture,
+            &mut held,
+            &mut redraw,
+            Instant::now(),
+        );
+        assert!(released);
+        assert!(!held.is_held());
+        assert_eq!(redraw.counts().get(&RedrawReason::Input), Some(&1));
+        assert_eq!(redraw.pending(), 1);
     }
 }
