@@ -180,6 +180,15 @@ impl RedrawState {
             (None, None) => None,
         }
     }
+    /// Como `should_render`, pero una acción sostenida (D67) obliga a dibujar
+    /// y no consume frames pendientes: el margen de 250 ms empieza al soltar.
+    pub fn should_render_with(&mut self, now: Instant, held: &HeldActions) -> bool {
+        if held.is_held() {
+            return true;
+        }
+        self.should_render(now)
+    }
+
     pub fn should_render(&mut self, now: Instant) -> bool {
         if self.mode == RedrawMode::Continuous {
             return true;
@@ -604,8 +613,10 @@ pub fn plan_from_host_state(
     policy_deadline: Option<Instant>,
     exit_at: Option<Instant>,
     now: Instant,
+    held: &HeldActions,
 ) -> Wake {
-    if continuous {
+    // Una acción sostenida (D67) se trata como modo continuo: nunca Wait/Until.
+    if continuous || held.is_held() {
         return Wake::Poll;
     }
     let script_at = script
@@ -841,7 +852,8 @@ mod host_wiring_tests {
                 origin,
                 None,
                 Some(exit_at),
-                origin
+                origin,
+                &HeldActions::new(),
             ),
             Wake::Until(origin + Duration::from_millis(1000))
         );
@@ -865,7 +877,8 @@ mod host_wiring_tests {
                 origin,
                 None,
                 Some(exit_at),
-                origin + Duration::from_millis(6000)
+                origin + Duration::from_millis(6000),
+                &HeldActions::new(),
             ),
             Wake::Until(exit_at)
         );
@@ -877,7 +890,16 @@ mod host_wiring_tests {
         let state = RedrawState::new(RedrawMode::OnDemand);
         let exit_at = origin + Duration::from_millis(3000);
         assert_eq!(
-            plan_from_host_state(false, &state, None, origin, None, Some(exit_at), origin),
+            plan_from_host_state(
+                false,
+                &state,
+                None,
+                origin,
+                None,
+                Some(exit_at),
+                origin,
+                &HeldActions::new()
+            ),
             Wake::Until(exit_at)
         );
     }
@@ -897,7 +919,8 @@ mod host_wiring_tests {
                 origin,
                 None,
                 Some(exit_at),
-                origin + Duration::from_millis(1008)
+                origin + Duration::from_millis(1008),
+                &HeldActions::new(),
             ),
             Wake::Until(origin + Duration::from_millis(1016))
         );
@@ -908,7 +931,16 @@ mod host_wiring_tests {
         let origin = Instant::now();
         let state = RedrawState::new(RedrawMode::OnDemand);
         assert_eq!(
-            plan_from_host_state(false, &state, None, origin, None, None, origin),
+            plan_from_host_state(
+                false,
+                &state,
+                None,
+                origin,
+                None,
+                None,
+                origin,
+                &HeldActions::new()
+            ),
             Wake::Wait
         );
     }
@@ -934,6 +966,7 @@ mod host_wiring_tests {
                 None,
                 Some(exit_at),
                 now,
+                &HeldActions::new(),
             );
             now = match wake {
                 Wake::Until(at) => at.max(now + Duration::from_millis(1)),
@@ -954,6 +987,197 @@ mod host_wiring_tests {
             (296..=328).contains(&ticks),
             "ticks simulados fuera de rango: {ticks}"
         );
+    }
+}
+
+#[cfg(test)]
+mod held_simulation_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct SimResult {
+        frames: u32,
+        active_logs: u32,
+        idle_logs: u32,
+        first_idle_ms: Option<u64>,
+    }
+
+    /// Simula el bucle del Host a 60 Hz con reloj inyectado: arranque, click
+    /// derecho en t=0, y eventos opcionales de suelta o pérdida de foco.
+    fn simulate(
+        hold_enabled: bool,
+        duration_ms: u64,
+        release_at_ms: Option<u64>,
+        focus_lost_at_ms: Option<u64>,
+    ) -> SimResult {
+        let origin = Instant::now();
+        let mut now = origin;
+        let mut redraw = RedrawState::new(RedrawMode::OnDemand);
+        redraw.set_grace(Duration::from_millis(250));
+        let mut held = HeldActions::new();
+        // Arranque: un frame Startup y a reposo.
+        redraw.request(RedrawReason::Startup, 1);
+        let _ = redraw.should_render(now);
+        let _ = redraw.observe(false, now);
+        let mut was_resting = redraw.is_resting();
+        // Click derecho en t=0 (con --debug-no-hold no se adquiere nada).
+        if hold_enabled {
+            held.acquire(HeldAction::CameraNav);
+        }
+        let mut frames = 0u32;
+        let mut active_logs = 0u32;
+        let mut idle_logs = 0u32;
+        let mut first_idle_ms = None;
+        let end = origin + Duration::from_millis(duration_ms);
+        while now < end {
+            if let Some(ms) = release_at_ms
+                && now >= origin + Duration::from_millis(ms)
+                && held.contains(HeldAction::CameraNav)
+            {
+                held.release(HeldAction::CameraNav);
+                redraw.request_input(1, now);
+            }
+            if let Some(ms) = focus_lost_at_ms
+                && now >= origin + Duration::from_millis(ms)
+                && held.is_held()
+            {
+                held.release_all();
+                redraw.request_input(1, now);
+            }
+            let wake = plan_from_host_state(false, &redraw, None, origin, None, None, now, &held);
+            if redraw.should_render_with(now, &held) {
+                frames += 1;
+                if was_resting {
+                    active_logs += 1;
+                }
+                redraw.observe(true, now);
+            } else if redraw.observe(false, now) {
+                idle_logs += 1;
+                first_idle_ms.get_or_insert((now - origin).as_millis() as u64);
+            }
+            was_resting = redraw.is_resting();
+            now = match wake {
+                Wake::Poll => now + Duration::from_micros(16_667),
+                Wake::Until(at) => at.max(now + Duration::from_millis(1)),
+                Wake::Wait => now + Duration::from_millis(16),
+            };
+        }
+        SimResult {
+            frames,
+            active_logs,
+            idle_logs,
+            first_idle_ms,
+        }
+    }
+
+    #[test]
+    fn capture_5s_renders_continuously_without_idle() {
+        let r = simulate(true, 5000, None, None);
+        eprintln!("A: {r:?}");
+        assert!(r.frames >= 280, "frames={}", r.frames);
+        assert_eq!(r.active_logs, 1, "cambios a activo: {r:?}");
+        assert_eq!(r.idle_logs, 0, "reposos durante la captura: {r:?}");
+        assert_eq!(r.first_idle_ms, None);
+    }
+
+    #[test]
+    fn release_rests_after_grace() {
+        let r = simulate(true, 5400, Some(5000), None);
+        eprintln!("B: {r:?}");
+        let idle = r.first_idle_ms.expect("reposo tras soltar");
+        assert!(
+            (5250..=5267).contains(&idle),
+            "reposo a {idle}ms (esperado 250ms + un frame tras 5000)"
+        );
+        assert_eq!(r.idle_logs, 1, "{r:?}");
+    }
+
+    #[test]
+    fn focus_lost_releases_and_rests_after_grace() {
+        let r = simulate(true, 2900, None, Some(2500));
+        eprintln!("C: {r:?}");
+        let idle = r.first_idle_ms.expect("reposo tras perder foco");
+        assert!((2750..=2767).contains(&idle), "reposo a {idle}ms");
+        assert_eq!(r.idle_logs, 1, "{r:?}");
+    }
+
+    #[test]
+    fn no_hold_flag_keeps_previous_behavior() {
+        let r = simulate(false, 5000, None, None);
+        eprintln!("D: {r:?}");
+        // Sin la regla no hay renders tras el arranque: ya estaba en reposo.
+        assert!(r.frames <= 1, "frames={}", r.frames);
+        assert_eq!(r.idle_logs, 0, "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod held_plan_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn held_action_forces_poll_even_in_rest() {
+        let now = Instant::now();
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        assert_eq!(
+            plan_from_host_state(false, &state, None, now, None, None, now, &held),
+            Wake::Poll
+        );
+    }
+
+    #[test]
+    fn without_held_action_plan_is_unchanged() {
+        let now = Instant::now();
+        let state = RedrawState::new(RedrawMode::OnDemand);
+        let exit_at = now + Duration::from_millis(3000);
+        assert_eq!(
+            plan_from_host_state(
+                false,
+                &state,
+                None,
+                now,
+                None,
+                Some(exit_at),
+                now,
+                &HeldActions::new()
+            ),
+            Wake::Until(exit_at)
+        );
+    }
+
+    #[test]
+    fn after_release_grace_then_wait() {
+        let now = Instant::now();
+        let mut state = RedrawState::new(RedrawMode::OnDemand);
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        // Al soltar la última acción el Host registra un motivo Input.
+        held.release(HeldAction::CameraNav);
+        state.request_input(1, now);
+        assert_eq!(
+            plan_from_host_state(false, &state, None, now, None, None, now, &held),
+            Wake::Until(now + Duration::from_millis(250))
+        );
+        let later = now + Duration::from_millis(251);
+        assert_eq!(
+            plan_from_host_state(false, &state, None, now, None, None, later, &held),
+            Wake::Wait
+        );
+    }
+
+    #[test]
+    fn should_render_with_held_action() {
+        let now = Instant::now();
+        let mut state = RedrawState::new(RedrawMode::OnDemand);
+        let mut held = HeldActions::new();
+        held.acquire(HeldAction::CameraNav);
+        assert!(state.should_render_with(now, &held));
+        held.release(HeldAction::CameraNav);
+        assert!(!state.should_render_with(now, &held));
     }
 }
 

@@ -7,8 +7,8 @@
 use std::{collections::HashSet, time::Instant};
 
 use gn_core::redraw::{
-    InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt, earliest_wakeup,
-    plan_from_host_state,
+    HeldActions, InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt,
+    earliest_wakeup, plan_from_host_state,
 };
 
 use winit::{
@@ -603,6 +603,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             next_render_deadline(policy, last, now),
             self.exit_at,
             now,
+            &HeldActions::new(),
         );
         let mut rendered = false;
         let script_at = self.script.and_then(|s| s.next_tick_ms()).map(|ms| {
