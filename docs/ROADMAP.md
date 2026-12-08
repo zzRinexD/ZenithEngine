@@ -104,6 +104,12 @@ decidir:
 - Bug D69: tras soltar una tecla apretada antes de la captura, la primera
   pulsación nueva no mueve (reporte del usuario en ventana real). No
   reproducido en simulación; pendiente traza real con `--debug-key-trace`.
+- Click derecho con W apretada: a veces NO captura el cursor (reporte del
+  usuario, 3e.7.2). En el log no aparece ninguna línea `captura:` ni `accion
+  sostenida CameraNav adquirida` ni `no se pudo` durante ~2.4 s con W apretada
+  (`KeyW Pressed +6403ms`, repeticiones cada ~30 ms, `KeyW Released +8777ms`,
+  todo con `captura=false`). Sin causa verificada; `--debug-key-trace` ya traza
+  también el ratón.
 
 - Etiqueta del primer `activo`: sale de `RedrawState::last_reason` (último motivo
   solicitado), no del motivo de la activación. Medido: con la regla

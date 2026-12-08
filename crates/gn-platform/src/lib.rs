@@ -111,6 +111,15 @@ impl InputState {
         self.ignored_keys.clear();
     }
 
+    /// Teclas de movimiento apretadas, en el orden de `MOVEMENT_KEYS`.
+    pub fn movement_keys(&self) -> Vec<KeyCode> {
+        MOVEMENT_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.keys.contains(key))
+            .collect()
+    }
+
     fn take_delta(&mut self) -> (f32, f32) {
         let delta = self.mouse_delta;
         self.mouse_delta = (0.0, 0.0);
@@ -215,6 +224,31 @@ impl IgnoredKeys {
     pub fn is_empty(&self) -> bool {
         self.ignored.is_empty()
     }
+}
+
+/// Datos de una línea de traza de ratón (3e.7.2).
+pub struct MouseTrace<'a> {
+    pub rel_ms: u128,
+    pub button: MouseButton,
+    pub state: ElementState,
+    pub focused: bool,
+    pub capture_before: bool,
+    pub capture_after: bool,
+    pub movement_keys: &'a [KeyCode],
+}
+
+/// Construye la línea `mouse-trace` (pura, con test unitario).
+pub fn format_mouse_trace(trace: &MouseTrace<'_>) -> String {
+    format!(
+        "mouse-trace: +{}ms MouseInput button={:?} state={:?} foco={} captura_antes={} captura_despues={} teclas_movimiento={:?}",
+        trace.rel_ms,
+        trace.button,
+        trace.state,
+        trace.focused,
+        trace.capture_before,
+        trace.capture_after,
+        trace.movement_keys
+    )
 }
 
 /// Como `movement_axes`, pero descarta las teclas ignoradas (apretadas antes
@@ -434,6 +468,8 @@ struct Host<A: App> {
     /// Eventos de teclado simulados `(ms desde host_start, tecla, pressed)`.
     fake_keys: Vec<(u64, KeyCode, bool)>,
     fake_index: usize,
+    /// Repeticiones de Windows acumuladas por tecla (no se loguean una a una).
+    repeat_counts: std::collections::HashMap<KeyCode, u32>,
 }
 
 impl<A: App> Host<A> {
@@ -450,26 +486,36 @@ impl<A: App> Host<A> {
 
     /// Único sitio que aplica un evento de teclado al `InputState`: lo usan el
     /// handler real y los eventos simulados de `--debug-fake-key`.
+    ///
+    /// Las repeticiones de Windows no se loguean una a una: se acumulan por
+    /// tecla y salen como `repeats_previos=N` en la siguiente línea no repetida
+    /// de esa tecla. Sus efectos sobre `InputState` no cambian (D69).
     fn handle_key(&mut self, event: KeyEvent) {
+        if event.repeat {
+            *self.repeat_counts.entry(event.code).or_insert(0) += 1;
+            let _ = self.input.process_key(event);
+            return;
+        }
+        let repeats = self.repeat_counts.remove(&event.code).unwrap_or(0);
         let ignored_before = self.input.ignored_keys.clone();
         let keys_before = self.input.keys.clone();
         if self.input.process_key(event) {
             gn_log::info!("captura: tecla liberada {:?}", event.code);
         }
         if self.desc.debug_key_trace {
-            let rel = self.host_start.map_or(0, |s| s.elapsed().as_millis());
             let axes = movement_axes_ignoring(
                 &self.input.keys,
                 self.input.mouse_captured,
                 &self.input.ignored_keys,
             );
             gn_log::info!(
-                "key-trace: +{}ms {:?} {} repeat={} synthetic={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
-                rel,
+                "key-trace: +{}ms {:?} {} repeat={} synthetic={} repeats_previos={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
+                self.rel_ms(),
                 event.code,
                 if event.pressed { "Pressed" } else { "Released" },
                 event.repeat,
                 event.synthetic,
+                repeats,
                 self.input.mouse_captured,
                 ignored_before,
                 self.input.ignored_keys,
@@ -478,6 +524,41 @@ impl<A: App> Host<A> {
                 axes
             );
         }
+    }
+
+    /// Aplica un botón del ratón y devuelve la línea `mouse-trace` construida
+    /// (se loguea solo con `--debug-key-trace`). Único sitio del handler real:
+    /// `--debug-fake-mouse` de gn-app solo falsea el delta, no genera MouseInput.
+    fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) -> String {
+        let capture_before = self.input.mouse_captured;
+        if button == MouseButton::Right {
+            let changed = self.capture.right_button(state == ElementState::Pressed);
+            if changed {
+                let target = self.capture.is_captured();
+                self.set_mouse_captured(target);
+            } else if state == ElementState::Pressed && self.desc.debug_key_trace {
+                let reason = if self.capture.focused {
+                    "sin cambio de estado"
+                } else {
+                    "sin foco"
+                };
+                gn_log::info!("mouse-trace: captura omitida: {reason}");
+            }
+        }
+        let movement = self.input.movement_keys();
+        let line = format_mouse_trace(&MouseTrace {
+            rel_ms: self.rel_ms(),
+            button,
+            state,
+            focused: self.focused,
+            capture_before,
+            capture_after: self.input.mouse_captured,
+            movement_keys: &movement,
+        });
+        if self.desc.debug_key_trace {
+            gn_log::info!("{line}");
+        }
+        line
     }
 
     /// Procesa los eventos de teclado simulados ya vencidos (en orden).
@@ -545,7 +626,19 @@ impl<A: App> Host<A> {
             hold_enabled,
             fake_keys,
             fake_index: 0,
+            repeat_counts: std::collections::HashMap::new(),
         }
+    }
+
+    /// Milisegundos desde `host_start` (0 si aún no existe).
+    fn rel_ms(&self) -> u128 {
+        self.host_start.map_or(0, |s| s.elapsed().as_millis())
+    }
+
+    /// Repeticiones acumuladas de una tecla (expuesto para tests).
+    #[cfg(test)]
+    fn pending_repeats(&self, code: KeyCode) -> u32 {
+        self.repeat_counts.get(&code).copied().unwrap_or(0)
     }
 
     fn current_policy(&self) -> FocusPolicy {
@@ -590,23 +683,50 @@ impl<A: App> Host<A> {
         if captured {
             // Teclas apretadas antes de capturar: se ignoran hasta soltarlas.
             self.ignore_held_keys();
-            let Some(window) = self.window.as_ref() else {
-                return;
-            };
-            self.cursor_pos = Some(winit::dpi::PhysicalPosition::new(
-                self.input.cursor_pos.0,
-                self.input.cursor_pos.1,
-            ));
-            let grabbed_ok = window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok();
-            if !grabbed_ok {
-                gn_log::warn!("no se pudo capturar el ratón");
+            let trace = self.desc.debug_key_trace;
+            let mut grab_error = None;
+            if let Some(window) = self.window.as_ref() {
+                self.cursor_pos = Some(winit::dpi::PhysicalPosition::new(
+                    self.input.cursor_pos.0,
+                    self.input.cursor_pos.1,
+                ));
+                let locked = window.set_cursor_grab(CursorGrabMode::Locked);
+                if trace {
+                    gn_log::info!(
+                        "mouse-trace: set_cursor_grab modo=Locked resultado={:?}",
+                        locked.as_ref().map(|_| "Ok").map_err(|e| e.to_string())
+                    );
+                }
+                match locked {
+                    Ok(()) => {}
+                    Err(first) => {
+                        let confined = window.set_cursor_grab(CursorGrabMode::Confined);
+                        if trace {
+                            gn_log::info!(
+                                "mouse-trace: set_cursor_grab modo=Confined resultado={:?}",
+                                confined.as_ref().map(|_| "Ok").map_err(|e| e.to_string())
+                            );
+                        }
+                        if let Err(second) = confined {
+                            grab_error = Some(format!("Locked: {first}; Confined: {second}"));
+                        }
+                    }
+                }
+                if grab_error.is_none() {
+                    if trace {
+                        gn_log::info!("mouse-trace: set_cursor_visible(false)");
+                    }
+                    window.set_cursor_visible(false);
+                }
+            }
+            if let Some(err) = grab_error {
+                gn_log::warn!("no se pudo capturar el ratón: {err}");
+                if trace {
+                    gn_log::info!("mouse-trace: captura omitida: set_cursor_grab falló");
+                }
                 self.release_all();
                 return;
             }
-            window.set_cursor_visible(false);
         } else {
             self.input.end_capture();
             if let Some(window) = self.window.as_ref() {
@@ -734,14 +854,12 @@ impl<A: App> ApplicationHandler for Host<A> {
                     self.app.on_event(&event, window);
                 }
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Right,
-                ..
-            } => {
-                let changed = self.capture.right_button(*state == ElementState::Pressed);
-                if changed {
-                    self.set_mouse_captured(self.capture.is_captured());
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_button(*button, *state);
+                if *button != MouseButton::Right
+                    && let Some(window) = self.window.as_ref()
+                {
+                    self.app.on_event(&event, window);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -817,6 +935,15 @@ impl<A: App> ApplicationHandler for Host<A> {
                 }
             }
             _ => {
+                if self.desc.debug_key_trace {
+                    match &event {
+                        WindowEvent::CursorEntered { .. } => {
+                            gn_log::info!("mouse-trace: CursorEntered")
+                        }
+                        WindowEvent::CursorLeft { .. } => gn_log::info!("mouse-trace: CursorLeft"),
+                        _ => {}
+                    }
+                }
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
                 }
@@ -985,9 +1112,10 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, KeyEvent, MoveAxes,
-        RedrawReason, RedrawState, key_event_from_winit, movement_axes, movement_axes_ignoring,
-        next_render_deadline, release_all_state,
+        App, CaptureState, FocusPolicy, HeldAction, HeldActions, Host, InputState, KeyEvent,
+        MouseButton, MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc,
+        WindowEvent, format_mouse_trace, key_event_from_winit, movement_axes,
+        movement_axes_ignoring, next_render_deadline, release_all_state,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -1052,6 +1180,67 @@ mod tests {
         );
         assert!(event.is_none());
         eprintln!("{event:?}");
+    }
+
+    struct DummyApp;
+    impl App for DummyApp {
+        fn on_start(&mut self, _window: &Window) {}
+        fn on_event(&mut self, _event: &WindowEvent, _window: &Window) {}
+        fn on_update(&mut self, _dt: f32, _input: &InputState) {}
+        fn on_render(&mut self, _window: &Window) {}
+        fn on_resize(&mut self, _width: u32, _height: u32) {}
+        fn on_exit(&mut self) {}
+    }
+
+    #[test]
+    fn mouse_trace_format_is_stable() {
+        let line = format_mouse_trace(&MouseTrace {
+            rel_ms: 1234,
+            button: MouseButton::Right,
+            state: ElementState::Pressed,
+            focused: true,
+            capture_before: false,
+            capture_after: true,
+            movement_keys: &[KeyCode::KeyW],
+        });
+        assert_eq!(
+            line,
+            "mouse-trace: +1234ms MouseInput button=Right state=Pressed foco=true captura_antes=false captura_despues=true teclas_movimiento=[KeyW]"
+        );
+        eprintln!("{line}");
+    }
+
+    #[test]
+    fn repeat_counter_collapses_and_resets() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        for _ in 0..3 {
+            host.handle_key(KeyEvent {
+                code: KeyCode::KeyW,
+                pressed: true,
+                repeat: true,
+                synthetic: false,
+            });
+        }
+        assert_eq!(host.pending_repeats(KeyCode::KeyW), 3);
+        assert!(host.input.keys.contains(&KeyCode::KeyW));
+        host.handle_key(key(KeyCode::KeyW, false));
+        assert_eq!(host.pending_repeats(KeyCode::KeyW), 0);
+        assert!(!host.input.keys.contains(&KeyCode::KeyW));
+    }
+
+    #[test]
+    fn mouse_button_trace_shows_capture_transition() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.handle_key(key(KeyCode::KeyW, true));
+        host.capture.focus(true);
+        let line = host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(line.contains("captura_antes=false"), "{line}");
+        assert!(line.contains("captura_despues=true"), "{line}");
+        assert!(line.contains("teclas_movimiento=[KeyW]"), "{line}");
+        // La línea INFO `captura: tecla ignorada KeyW` se emite en
+        // ignore_held_keys (lib.rs) y la cubre el e2e key_trace_release_repress_moves.
+        assert!(host.input.ignored_keys.contains(KeyCode::KeyW));
+        eprintln!("{line}");
     }
 
     fn keys(codes: &[KeyCode]) -> HashSet<KeyCode> {
