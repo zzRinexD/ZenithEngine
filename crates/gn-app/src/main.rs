@@ -1105,6 +1105,7 @@ fn main() {
         script: args.debug_input_script,
         debug_exit_after_ms: args.debug_exit_after_ms,
         debug_redraw_trace: args.debug_redraw_trace,
+        debug_no_hold: args.debug_no_hold,
         redraw_grace_ms: args.redraw_grace_ms.unwrap_or(250),
         ..WindowDesc::default()
     };

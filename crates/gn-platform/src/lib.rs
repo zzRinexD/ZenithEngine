@@ -7,7 +7,7 @@
 use std::{collections::HashSet, time::Instant};
 
 use gn_core::redraw::{
-    HeldActions, InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt,
+    HeldAction, HeldActions, InputScript, RedrawMode, RedrawReason, RedrawState, Wake, camera_dt,
     earliest_wakeup, plan_from_host_state,
 };
 
@@ -199,6 +199,8 @@ pub struct WindowDesc {
     pub debug_exit_after_ms: Option<u64>,
     pub debug_redraw_trace: bool,
     pub redraw_grace_ms: u32,
+    /// Depuración: desactiva la regla de acciones sostenidas (D67).
+    pub debug_no_hold: bool,
 }
 
 impl Default for WindowDesc {
@@ -217,6 +219,7 @@ impl Default for WindowDesc {
             debug_exit_after_ms: None,
             debug_redraw_trace: false,
             redraw_grace_ms: 250,
+            debug_no_hold: false,
         }
     }
 }
@@ -258,6 +261,9 @@ struct Host<A: App> {
     exiting: bool,
     last_wake: Option<Wake>,
     was_resting: bool,
+    /// Acciones sostenidas (D67) y si la regla está activa (`--debug-no-hold`).
+    held: HeldActions,
+    hold_enabled: bool,
 }
 
 impl<A: App> Host<A> {
@@ -266,9 +272,32 @@ impl<A: App> Host<A> {
             return;
         }
         self.exiting = true;
+        self.release_all();
         gn_log::info!("redraw: contadores {:?}", self.redraw.counts());
         self.app.on_exit();
         event_loop.exit();
+    }
+
+    /// Único sitio de transición de acciones sostenidas según la captura (D67).
+    /// Al soltar la última se registra un motivo Input: arranca el margen de
+    /// 250 ms y luego vuelve el reposo.
+    fn held_transition(&mut self, captured: bool) {
+        if captured && self.hold_enabled {
+            if self.held.acquire(HeldAction::CameraNav) {
+                gn_log::info!("redraw: accion sostenida CameraNav adquirida");
+            }
+        } else if self.held.release(HeldAction::CameraNav) {
+            gn_log::info!("redraw: accion sostenida CameraNav liberada");
+            self.redraw.request_input(1, Instant::now());
+        }
+    }
+
+    /// Suelta todas las acciones sostenidas (foco, cierre, salida, fallo).
+    fn release_held(&mut self) {
+        if self.held.release_all() {
+            gn_log::info!("redraw: accion sostenida liberada (release_all)");
+            self.redraw.request_input(1, Instant::now());
+        }
     }
     fn new(desc: WindowDesc, app: A) -> Self {
         let mut redraw = RedrawState::new(desc.redraw);
@@ -276,6 +305,7 @@ impl<A: App> Host<A> {
         redraw.set_grace(std::time::Duration::from_millis(
             desc.redraw_grace_ms as u64,
         ));
+        let hold_enabled = !desc.debug_no_hold;
         Self {
             app,
             desc,
@@ -295,6 +325,8 @@ impl<A: App> Host<A> {
             exiting: false,
             last_wake: None,
             was_resting: false,
+            held: HeldActions::new(),
+            hold_enabled,
         }
     }
 
@@ -343,6 +375,8 @@ impl<A: App> Host<A> {
                 .is_ok();
             if !grabbed_ok {
                 gn_log::warn!("no se pudo capturar el ratón");
+                self.release_all();
+                return;
             }
             window.set_cursor_visible(false);
         } else {
@@ -357,12 +391,14 @@ impl<A: App> Host<A> {
             }
         }
         self.input.mouse_captured = captured;
+        self.held_transition(captured);
     }
 
     fn release_all(&mut self) {
         self.input.clear();
         self.input.mouse_captured = false;
         self.capture.clear();
+        self.release_held();
         self.cursor_pos = None;
         if let Some(window) = self.window.as_ref() {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
@@ -393,7 +429,9 @@ impl<A: App> ApplicationHandler for Host<A> {
             self.desc.redraw_grace_ms
         );
         if self.desc.debug_force_capture {
+            // Misma transición de acciones sostenidas que el click real.
             self.input.mouse_captured = true;
+            self.held_transition(true);
         }
         self.host_start = Some(Instant::now());
         self.exit_at = self.desc.debug_exit_after_ms.map(|ms| {
@@ -594,7 +632,8 @@ impl<A: App> ApplicationHandler for Host<A> {
         let last = self.last_render.unwrap_or(now);
         let active = self.redraw.pending() > 0
             || self.redraw.grace_active(now)
-            || self.redraw.next_wakeup_at(now).is_some();
+            || self.redraw.next_wakeup_at(now).is_some()
+            || self.held.is_held();
         let wake = plan_from_host_state(
             self.desc.force_always || self.redraw.mode() == RedrawMode::Continuous,
             &self.redraw,
@@ -603,7 +642,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             next_render_deadline(policy, last, now),
             self.exit_at,
             now,
-            &HeldActions::new(),
+            &self.held,
         );
         let mut rendered = false;
         let script_at = self.script.and_then(|s| s.next_tick_ms()).map(|ms| {
@@ -615,7 +654,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             Some(deadline) => {
                 let deadline =
                     earliest_wakeup(&[Some(deadline), script_at, self.exit_at]).unwrap_or(deadline);
-                if now >= deadline && active && self.redraw.should_render(now) {
+                if now >= deadline && active && self.redraw.should_render_with(now, &self.held) {
                     self.last_render = Some(now);
                     rendered = true;
                     if let Some(window) = self.window.as_ref() {
