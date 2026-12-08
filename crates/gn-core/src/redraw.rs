@@ -180,10 +180,13 @@ impl RedrawState {
             (None, None) => None,
         }
     }
-    /// Como `should_render`, pero una acción sostenida (D67) obliga a dibujar
-    /// y no consume frames pendientes: el margen de 250 ms empieza al soltar.
+    /// Como `should_render`, pero una acción sostenida (D67) obliga a dibujar.
+    /// Mientras se sostiene se consume igualmente la cola de frames pendientes:
+    /// si no, al soltar cada frame en cola re-ancla el margen de 250 ms y el
+    /// reposo se alarga (medido en la simulación: 500 ms en vez de 250).
     pub fn should_render_with(&mut self, now: Instant, held: &HeldActions) -> bool {
         if held.is_held() {
+            let _ = self.should_render(now);
             return true;
         }
         self.should_render(now)
@@ -1003,6 +1006,8 @@ mod held_simulation_tests {
         active_logs: u32,
         idle_logs: u32,
         first_idle_ms: Option<u64>,
+        resting: bool,
+        pending: u64,
     }
 
     /// Simula el bucle del Host a 60 Hz con reloj inyectado: arranque, click
@@ -1023,7 +1028,9 @@ mod held_simulation_tests {
         let _ = redraw.should_render(now);
         let _ = redraw.observe(false, now);
         let mut was_resting = redraw.is_resting();
-        // Click derecho en t=0 (con --debug-no-hold no se adquiere nada).
+        // t=0: el click registra un Input y (salvo --debug-no-hold) adquiere la
+        // acción sostenida, que se mantiene 5000 ms sin más inputs.
+        redraw.request_input(1, now);
         if hold_enabled {
             held.acquire(HeldAction::CameraNav);
         }
@@ -1070,6 +1077,8 @@ mod held_simulation_tests {
             active_logs,
             idle_logs,
             first_idle_ms,
+            resting: redraw.is_resting(),
+            pending: redraw.pending(),
         }
     }
 
@@ -1106,11 +1115,20 @@ mod held_simulation_tests {
 
     #[test]
     fn no_hold_flag_keeps_previous_behavior() {
+        // Sin la regla: un Input en t=0, un frame y reposo tras el margen de 250 ms.
         let r = simulate(false, 5000, None, None);
         eprintln!("D: {r:?}");
-        // Sin la regla no hay renders tras el arranque: ya estaba en reposo.
-        assert!(r.frames <= 1, "frames={}", r.frames);
-        assert_eq!(r.idle_logs, 0, "{r:?}");
+        assert_eq!(r.active_logs, 1, "{r:?}");
+        assert_eq!(r.idle_logs, 1, "{r:?}");
+        let idle = r.first_idle_ms.expect("reposo tras el margen");
+        assert!((250..=267).contains(&idle), "reposo a {idle}ms");
+        assert!(r.frames <= 30, "frames={}", r.frames);
+
+        // Mismo escenario con la regla: sin reposo y render continuo.
+        let h = simulate(true, 5000, None, None);
+        eprintln!("D-regla: {h:?}");
+        assert_eq!(h.idle_logs, 0, "{h:?}");
+        assert!(h.frames >= 280, "frames={}", h.frames);
     }
 }
 
