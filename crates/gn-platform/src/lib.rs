@@ -365,23 +365,6 @@ pub fn format_mouse_trace(trace: &MouseTrace<'_>) -> String {
     )
 }
 
-/// Como `movement_axes`, pero descarta las teclas ignoradas (apretadas antes
-/// de empezar la captura).
-pub fn movement_axes_ignoring(
-    keys: &HashSet<KeyCode>,
-    captured: bool,
-    ignored: &IgnoredKeys,
-) -> MoveAxes {
-    if !captured {
-        return MoveAxes::default();
-    }
-    let effective: HashSet<KeyCode> = keys
-        .iter()
-        .copied()
-        .filter(|key| !ignored.contains(*key))
-        .collect();
-    movement_axes(&effective, true)
-}
 /// Máquina de estado PURA de captura del ratón (testeable sin ventana).
 ///
 /// Regla: solo se captura con el botón **derecho** pulsado Y la ventana con
@@ -629,11 +612,8 @@ impl<A: App> Host<A> {
         let outcome = self.input.process_key(event);
         log_outcome(outcome);
         if self.desc.debug_key_trace {
-            let axes = movement_axes_ignoring(
-                &self.input.keys,
-                self.input.mouse_captured,
-                &self.input.ignored_keys,
-            );
+            // Los ejes reales aplicados: ignoradas es solo diagnóstico (D70).
+            let axes = movement_axes(&self.input.keys, self.input.mouse_captured);
             gn_log::info!(
                 "key-trace: +{}ms {:?} {} repeat={} synthetic={} repeats_previos={} captura={} ignoradas={:?}->{:?} teclas={:?}->{:?} axes={:?}",
                 self.rel_ms(),
@@ -1274,9 +1254,9 @@ pub mod input {
 mod tests {
     use super::{
         App, CaptureState, EventCounters, EventTrace, FocusPolicy, HeldAction, HeldActions, Host,
-        InputState, KeyEvent, MouseButton, MouseTrace, MoveAxes, RedrawReason, RedrawState, Window,
-        WindowDesc, WindowEvent, format_event_trace, format_mouse_trace, key_event_from_winit,
-        movement_axes, movement_axes_ignoring, next_render_deadline, release_all_state,
+        InputState, KeyEvent, MOVEMENT_KEYS, MouseButton, MouseTrace, MoveAxes, RedrawReason,
+        RedrawState, Window, WindowDesc, WindowEvent, format_event_trace, format_mouse_trace,
+        key_event_from_winit, movement_axes, next_render_deadline, release_all_state,
         window_event_name,
     };
     use std::collections::HashSet;
@@ -1514,7 +1494,7 @@ mod tests {
     }
 
     fn axes_of(input: &InputState) -> MoveAxes {
-        movement_axes_ignoring(&input.keys, input.mouse_captured, &input.ignored_keys)
+        movement_axes(&input.keys, input.mouse_captured)
     }
 
     /// (a) W apretada antes, captura, suelta y nueva pulsación: debe moverse.
@@ -1633,10 +1613,7 @@ mod tests {
         assert!(outcome.ignored_added);
         assert!(!input.keys.contains(&KeyCode::KeyW));
         assert!(input.ignored_keys.contains(KeyCode::KeyW));
-        assert_eq!(
-            movement_axes_ignoring(&input.keys, true, &input.ignored_keys),
-            MoveAxes::default()
-        );
+        assert_eq!(movement_axes(&input.keys, true), MoveAxes::default());
     }
 
     /// Adaptado a D70: W dentro de la captura; begin_capture la borra; la
@@ -1653,10 +1630,7 @@ mod tests {
         let released = input.process_key(key(KeyCode::KeyW, false));
         assert!(!released.ignored_released);
         input.process_key(key(KeyCode::KeyW, true));
-        assert_eq!(
-            movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
-            1.0
-        );
+        assert_eq!(movement_axes(&input.keys, true).forward, 1.0);
     }
 
     /// Adaptado a D70: usa la misma ruta que el handler (`process_key`).
@@ -1668,10 +1642,7 @@ mod tests {
         };
         input.begin_capture();
         input.process_key(key(KeyCode::KeyW, true));
-        assert_eq!(
-            movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
-            1.0
-        );
+        assert_eq!(movement_axes(&input.keys, true).forward, 1.0);
     }
 
     /// Adaptado a D70: al terminar la captura se borra también la tecla.
@@ -1712,9 +1683,114 @@ mod tests {
         input.begin_capture();
         input.process_key(repeat(KeyCode::KeyW));
         input.process_key(key(KeyCode::KeyD, true));
-        let axes = movement_axes_ignoring(&input.keys, true, &input.ignored_keys);
+        let axes = movement_axes(&input.keys, true);
         assert_eq!(axes.forward, 0.0, "W está ignorada");
         assert_eq!(axes.right, 1.0, "D pulsada dentro de la captura cuenta");
+    }
+
+    /// (a) Rojo→verde (3e.7.5): captura, W apretada de antes, 3 repeticiones de
+    /// W y una pulsación normal nueva: debe moverse.
+    #[test]
+    fn normal_press_after_repeats_moves() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        for _ in 0..3 {
+            input.process_key(repeat(KeyCode::KeyW));
+        }
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(
+            axes_of(&input).forward,
+            1.0,
+            "W está en teclas pero ignoradas la anula: {:?}",
+            input.keys
+        );
+    }
+
+    /// (b) Tabla de variantes calculada con la función que usa gn-app.
+    #[test]
+    fn axes_matrix_with_ignored_diagnostic() {
+        let variants = [
+            ("release + press normal", true, false, false, 1.0),
+            ("release + press repeat", true, true, false, 0.0),
+            ("release + press synthetic", true, false, true, 0.0),
+            ("release + press repeat+synthetic", true, true, true, 0.0),
+            ("sin release + press normal", false, false, false, 1.0),
+            ("sin release + press repeat", false, true, false, 0.0),
+        ];
+        for (label, release, rep, synthetic, expected) in variants {
+            let mut input = InputState {
+                mouse_captured: true,
+                ..Default::default()
+            };
+            input.begin_capture();
+            for _ in 0..3 {
+                input.process_key(repeat(KeyCode::KeyW));
+            }
+            if release {
+                input.process_key(key(KeyCode::KeyW, false));
+            }
+            input.process_key(KeyEvent {
+                code: KeyCode::KeyW,
+                pressed: true,
+                repeat: rep,
+                synthetic,
+            });
+            let after = axes_of(&input).forward;
+            input.process_key(key(KeyCode::KeyS, true));
+            input.process_key(key(KeyCode::KeyS, false));
+            input.process_key(key(KeyCode::KeyW, true));
+            let after_s_w = axes_of(&input).forward;
+            eprintln!("{label}: W={after:.0} (esperado {expected:.0}) S->W={after_s_w:.0}");
+            assert_eq!(after, expected, "{label}");
+            assert_eq!(after_s_w, 1.0, "{label} tras S->W");
+        }
+    }
+
+    /// (c) Propiedad: llenar ignoradas con todas las teclas de movimiento no
+    /// cambia los ejes.
+    #[test]
+    fn axes_do_not_depend_on_ignored() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(key(KeyCode::KeyD, true));
+        let base = movement_axes(&input.keys, input.mouse_captured);
+        for key in MOVEMENT_KEYS {
+            input.ignored_keys.insert(key);
+        }
+        assert_eq!(movement_axes(&input.keys, input.mouse_captured), base);
+        assert_eq!(base.forward, 1.0);
+        assert_eq!(base.right, 1.0);
+        eprintln!("propiedad ok: {base:?}");
+    }
+
+    /// (d) Integración por Host con eventos inyectados y ejes leídos por el
+    /// mismo camino que gn-app (`movement_axes` sobre `input`).
+    #[test]
+    fn host_capture_axes_path_after_new_press() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.capture.focus(true);
+        host.handle_key(key(KeyCode::KeyW, true));
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        for _ in 0..5 {
+            host.handle_key(repeat(KeyCode::KeyW));
+        }
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured),
+            MoveAxes::default()
+        );
+        // Pulsación nueva sin haber soltado W: ahora sí mueve.
+        host.handle_key(key(KeyCode::KeyW, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0
+        );
     }
 
     /// (a) sin captura, un Pressed normal de W no se guarda.

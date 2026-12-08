@@ -274,11 +274,7 @@ impl App for DemoApp {
             self.camera.yaw = dir.x.atan2(-dir.z);
             self.camera.pitch = dir.y.asin();
         } else if !self.fixed_camera {
-            let axes = gn_platform::movement_axes_ignoring(
-                &input.keys,
-                input.mouse_captured,
-                &input.ignored_keys,
-            );
+            let axes = gn_platform::movement_axes(&input.keys, input.mouse_captured);
             let camera_input = CameraInput {
                 forward: axes.forward > 0.0,
                 back: axes.forward < 0.0,

@@ -110,6 +110,11 @@ decidir:
   (`KeyW Pressed +6403ms`, repeticiones cada ~30 ms, `KeyW Released +8777ms`,
   todo con `captura=false`). Sin causa verificada; `--debug-key-trace` ya traza
   también el ratón.
+- 3e.7.5: el síntoma «soltar y volver a pulsar W con el click apretado no
+  avanza» sigue **ABIERTO**. Hipótesis sin verificar: la suelta de W llega
+  tarde o la nueva pulsación llega marcada como repetición o sintética. Hace
+  falta traza completa sin filtrar (`--debug-key-trace`). Corregido en 3e.7.5
+  el filtro por ignoradas en los ejes (D70).
 - 3e.7.4: el bug del click derecho sigue **ABIERTO**. Hipótesis H2 (el click no
   llega a la ventana, p. ej. porque da el foco) sin verificar; el segundo
   síntoma (W soltada y vuelta a pulsar sin avanzar) sigue sin explicar con los
