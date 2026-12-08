@@ -240,7 +240,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Cuándo: el hito `gn-i18n` va justo antes del primer panel de la Fase 5.
 - **PREGUNTAS ABIERTAS** (no decididas): idiomas iniciales (propuesta: español e inglés) y si la documentación y los comentarios pasan a inglés al hacer público el repo.
 
-### D67 (docs.1, 2026-12-07): acciones sostenidas (previsto para 3e.7)
+### D67 (docs.1, 2026-12-07): acciones sostenidas (**implementado en 3e.7, 2026-12-08**)
 
 - **DECIDIDO por el usuario**: mientras haya una acción de usuario sostenida se renderiza de forma continua. Hoy: navegar con click derecho. En el futuro: mover, orbitar, transformar, pintar, arrastrar gizmos y cualquier función 3D sostenida. Al soltar queda el margen de 250 ms y luego el reposo.
 - Diseño **previsto** (no implementado):
@@ -250,8 +250,16 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
   - Tests con los tipos reales (lección del 3e.6): `plan_from_host_state` en reposo con un sostenedor debe dar `Poll` o el ritmo continuo, no `Wait`; una simulación del bucle del Host mide los frames durante la acción y comprueba la vuelta a reposo; `--debug-force-capture` sirve para comprobarlo en el binario.
   - Medición del micro salto: un flag de comparación (p. ej. `--debug-no-hold`) y un log con dt y desplazamiento de cámara de los primeros 30 frames tras la primera tecla, con y sin la regla.
   - Validación del usuario en ventana real: click derecho sostenido ~5 s sin mover nada y después una tecla, con el flag y sin él. Esperado: ~300 frames con un solo `activo`, `reposo` ~250 ms tras soltar, y que el salto no se note.
-- **Estado: NO implementado.** La implementación es el hito **3e.7** (cambio de comportamiento, no bug).
-- Hipótesis **NO medida** sobre el micro salto de cámara: viene de despertar de un reposo real con dt fijo de 1/60 (D58) y la ráfaga de frames a ~6,5 ms al despertar; se medirá en el 3e.7.
+- **Estado: IMPLEMENTADO en 3e.7** (2026-12-08). Cambio de comportamiento, no bug.
+- Implementación (3e.7):
+  - `gn_core::redraw::HeldAction { CameraNav }` (con variante `#[cfg(test)] TestDrag`) y `HeldActions` como conjunto idempotente: `acquire`, `release`, `release_all`, `is_held`, `contains`. Soltar una de dos deja la otra.
+  - Regla en `plan_from_host_state(..., held: &HeldActions)`: con alguna acción sostenida el plan es `Wake::Poll` (nunca `Wait`/`Until` en reposo). `RedrawState::should_render_with(now, &held)` dibuja sin consumir los frames pendientes.
+  - Host (`crates/gn-platform/src/lib.rs`): `held_transition` es el único sitio de transición y se llama desde `set_mouse_captured` (click derecho vía `CaptureState`) y desde `--debug-force-capture` (misma función). Logs `redraw: accion sostenida CameraNav adquirida|liberada`.
+  - Cuatro vías de liberación: perder el foco (`release_all` en el evento `Focused(false)`), cerrar la ventana, `Host::exit()` y fallo al capturar el cursor (`set_mouse_captured`). Al soltar la última se registra un motivo `Input` y arranca el margen de 250 ms.
+  - `--debug-no-hold` desactiva la regla para comparar.
+- Simulación del bucle del Host con reloj inyectado (60 Hz, `held_simulation_tests`): (A) captura 5 s → 300 frames, 1 `activo`, 0 `reposo`; (B) suelta en 5000 ms → `reposo` a 5250 ms; (C) foco perdido en 2500 ms → `reposo` a 2750 ms; (D) `--debug-no-hold` → 0 frames y sin transiciones (el estado ya estaba en reposo).
+- Binario (`--debug-force-capture --debug-exit-after-ms 6000 --debug-redraw-trace`, sin foco real): con la regla, 88 frames en esta máquina (FPS 14.7 medido), sin `reposo` durante la captura y `CameraNav liberada (release_all)` al salir; sin la regla, `reposo` a +301 ms y 5 frames.
+- Micro salto (medido con `--debug-camera-trace=30 --debug-fake-key 3000:W --debug-input-script 3000:3100:16`, porque el fake key por sí solo no despierta un `ControlFlow::WaitUntil`): con la regla, los 30 frames dan dt 0.007–0.139 ms y desplazamiento 0.000035–0.000695 (uniforme); sin la regla, primeros frames 0.005 / 1.498 / 67.018 ms con desplazamientos 0.000023 / 0.007490 / 0.335091 y luego alternancia 1–67 ms. La hipótesis del salto por despertar con dt grande es **consistente** con la medición: sin la regla hay un primer desplazamiento de 0.335 frente a pasos de ~0.08; con la regla todos son ~0.0002. No se añade test automático porque los dt dependen de la máquina y de la ventana.
 - Coste: 60 FPS mientras se mantiene el click, aunque la imagen no cambie.
 
 ### D68 (4a.6, 2026-12-07): los mips se muestrean

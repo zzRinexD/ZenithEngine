@@ -86,8 +86,8 @@ decidir:
    ARCHITECTURE, EDITOR_DESIGN y ROADMAP.
 2. ~~4a.6: arreglar `max_lod = 0.0` del sampler~~ **HECHO** (mips muestreados,
    `sampler_lod_range`, goldens revisados uno a uno; D68).
-3. **3e.7**: acciones sostenidas (D67): render continuo mientras haya una acción
-   sostenida, margen de 250 ms al soltar y luego reposo.
+3. ~~3e.7: acciones sostenidas~~ **HECHO** (`HeldActions`, render continuo
+   mientras se sostiene, margen de 250 ms al soltar y luego reposo; D67).
 4. Pendientes menores:
    - Usar o borrar `exit_due` (el Host no la llama).
    - Unificar `script_at` (se calcula en dos sitios).
