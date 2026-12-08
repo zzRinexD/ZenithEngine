@@ -39,6 +39,13 @@ enum ReloadPhase {
     Loaded,
 }
 
+/// Traza de cámara: se arma con la primera tecla de movimiento y mide N frames.
+struct CameraTrace {
+    left: u8,
+    index: u8,
+    armed: bool,
+}
+
 struct DemoApp {
     // El renderer se declara antes que el contexto para que se destruya primero.
     renderer: Option<Renderer>,
@@ -75,6 +82,10 @@ struct DemoApp {
     debug_exit_after_ms: Option<u64>,
     debug_redraw_trace: bool,
     debug_fake_mouse: bool,
+    /// Traza de cámara tras la primera tecla de movimiento (PASO 5 de 3e.7).
+    camera_trace: Option<CameraTrace>,
+    /// Tecla de movimiento simulada desde `inicio_ms`.
+    fake_key: Option<(u64, winit::keyboard::KeyCode)>,
     light_dir: [f32; 3],
     light_color: [f32; 3],
     light_intensity: f32,
@@ -260,7 +271,14 @@ impl App for DemoApp {
             self.camera.yaw = dir.x.atan2(-dir.z);
             self.camera.pitch = dir.y.asin();
         } else if !self.fixed_camera {
-            let axes = gn_platform::movement_axes(&input.keys, input.mouse_captured);
+            let elapsed_ms = (self.time.elapsed() * 1000.0) as u64;
+            let mut keys = input.keys.clone();
+            if let Some((start_ms, key)) = self.fake_key
+                && elapsed_ms >= start_ms
+            {
+                keys.insert(key);
+            }
+            let axes = gn_platform::movement_axes(&keys, input.mouse_captured);
             let camera_input = CameraInput {
                 forward: axes.forward > 0.0,
                 back: axes.forward < 0.0,
@@ -277,7 +295,9 @@ impl App for DemoApp {
             {
                 self.input_redraw_pending = true;
             }
+            let prev = self.camera.position;
             self.camera.update(camera_input, dt);
+            self.trace_camera(prev, dt, axes != Default::default());
         }
 
         // Escena de demostración: el padre rota en vivo (en captura se usa el
@@ -461,6 +481,36 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
+    /// Traza de los N frames siguientes a la primera tecla de movimiento:
+    /// dt usado, desplazamiento de cámara y posición.
+    fn trace_camera(&mut self, prev: Vec3, dt: f32, moving: bool) {
+        let Some(trace) = self.camera_trace.as_mut() else {
+            return;
+        };
+        if !trace.armed {
+            if !moving {
+                return;
+            }
+            trace.armed = true;
+        }
+        let position = self.camera.position;
+        let displacement = (position - prev).length();
+        info!(
+            "camera-trace: frame={} dt_ms={:.3} desplazamiento={:.6} pos=({:.4},{:.4},{:.4})",
+            trace.index,
+            dt * 1000.0,
+            displacement,
+            position.x,
+            position.y,
+            position.z
+        );
+        trace.index += 1;
+        trace.left = trace.left.saturating_sub(1);
+        if trace.left == 0 {
+            self.camera_trace = None;
+        }
+    }
+
     /// Parsea el modelo (CPU) y prepara la línea base. En modo
     /// `--debug-reload` el modelo COMPLETO (malla+material+textura) se
     /// sube/suelta desde el bucle de frames.
@@ -1199,6 +1249,12 @@ fn main() {
         debug_exit_after_ms: args.debug_exit_after_ms,
         debug_fake_mouse: args.debug_fake_mouse,
         debug_redraw_trace: args.debug_redraw_trace,
+        camera_trace: args.debug_camera_trace.map(|frames| CameraTrace {
+            left: frames,
+            index: 0,
+            armed: false,
+        }),
+        fake_key: args.debug_fake_key,
         light_dir: {
             let d = args.light_dir.unwrap_or((0.4, -1.0, 0.3));
             [d.0, d.1, d.2]
