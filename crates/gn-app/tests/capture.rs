@@ -1899,11 +1899,10 @@ fn key_trace_release_repress_moves() {
         "--debug-exit-after-ms",
         "400",
     ]);
-    assert!(
-        log.contains("captura: tecla ignorada KeyW (apretada antes)"),
-        "sin aviso de tecla ignorada"
-    );
-    assert!(log.contains("captura: tecla liberada KeyW"));
+    // D70: W apretada antes de la captura ya no se guarda, así que no hay
+    // aviso de "tecla ignorada" (solo lo generan repeticiones o sintéticas,
+    // cubiertas por tests unitarios). La traza debe seguir mostrando la
+    // secuencia y el movimiento tras la nueva pulsación.
     let w_lines: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("KeyW Pressed") || line.contains("KeyW Released"))
