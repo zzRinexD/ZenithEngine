@@ -99,6 +99,18 @@ decidir:
    solo parcial ≈ 0,55 esperado, por máscara de rayos) y 4d presets de calidad.
 6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`.
 
+### Observaciones del 3e.7 (2026-12-08)
+
+- Etiqueta del primer `activo`: sale de `RedrawState::last_reason` (último motivo
+  solicitado), no del motivo de la activación. Medido: con la regla
+  `activo (Some(Resize))` y sin ella `activo (Some(Input))`, con el contador
+  `Resize` igual (3) en ambos. Pendiente decidir si se etiqueta con el motivo
+  real de la transición.
+- «A veces no entra» en la navegación con una tecla ya apretada: no reproducido
+  en la máquina del agente (sin foco ni click real). Hipótesis NO verificada:
+  fallo intermitente de `set_cursor_grab` que desde 3e.7 termina la captura
+  (`release_all`). Si persiste en la ventana real, revisar ese camino.
+
 ### Observaciones del 4a.5 (no estaban en ROADMAP)
 
 - En la escena `shadows` NO se ve el gizmo de ejes aunque el flag lo mantiene.

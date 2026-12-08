@@ -3,7 +3,7 @@
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
 > Estado: **último hito cerrado: 3e.7** (acciones sostenidas, D67).
-> 39 tags locales (38 publicados) y 190 tests en verde.
+> 39 tags locales (38 publicados) y 198 tests en verde.
 
 ## Nombres (D65)
 

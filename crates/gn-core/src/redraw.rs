@@ -1007,7 +1007,6 @@ mod held_simulation_tests {
         idle_logs: u32,
         first_idle_ms: Option<u64>,
         resting: bool,
-        pending: u64,
     }
 
     /// Simula el bucle del Host a 60 Hz con reloj inyectado: arranque, click
@@ -1078,7 +1077,6 @@ mod held_simulation_tests {
             idle_logs,
             first_idle_ms,
             resting: redraw.is_resting(),
-            pending: redraw.pending(),
         }
     }
 
@@ -1090,6 +1088,7 @@ mod held_simulation_tests {
         assert_eq!(r.active_logs, 1, "cambios a activo: {r:?}");
         assert_eq!(r.idle_logs, 0, "reposos durante la captura: {r:?}");
         assert_eq!(r.first_idle_ms, None);
+        assert!(!r.resting, "sigue activa la captura");
     }
 
     #[test]
@@ -1102,6 +1101,7 @@ mod held_simulation_tests {
             "reposo a {idle}ms (esperado 250ms + un frame tras 5000)"
         );
         assert_eq!(r.idle_logs, 1, "{r:?}");
+        assert!(r.resting);
     }
 
     #[test]
@@ -1111,6 +1111,7 @@ mod held_simulation_tests {
         let idle = r.first_idle_ms.expect("reposo tras perder foco");
         assert!((2750..=2767).contains(&idle), "reposo a {idle}ms");
         assert_eq!(r.idle_logs, 1, "{r:?}");
+        assert!(r.resting);
     }
 
     #[test]
@@ -1123,12 +1124,14 @@ mod held_simulation_tests {
         let idle = r.first_idle_ms.expect("reposo tras el margen");
         assert!((250..=267).contains(&idle), "reposo a {idle}ms");
         assert!(r.frames <= 30, "frames={}", r.frames);
+        assert!(r.resting);
 
         // Mismo escenario con la regla: sin reposo y render continuo.
         let h = simulate(true, 5000, None, None);
         eprintln!("D-regla: {h:?}");
         assert_eq!(h.idle_logs, 0, "{h:?}");
         assert!(h.frames >= 280, "frames={}", h.frames);
+        assert!(!h.resting);
     }
 }
 
