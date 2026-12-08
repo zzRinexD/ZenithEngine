@@ -1176,8 +1176,10 @@ mod tests {
 
     /// Estado de partida de las tres vías de liberación (D67).
     fn release_fixture() -> (InputState, CaptureState, HeldActions, RedrawState) {
-        let mut input = InputState::default();
-        input.mouse_captured = true;
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
         input.keys.insert(KeyCode::KeyW);
         let mut capture = CaptureState::default();
         capture.focus(true);
