@@ -39,11 +39,16 @@ enum ReloadPhase {
     Loaded,
 }
 
-/// Traza de cámara: se arma con la primera tecla de movimiento y mide N frames.
+/// Traza de cámara: se arma con la primera tecla de movimiento y emite una
+/// línea por frame DIBUJADO (no por iteración del bucle) durante N frames.
 struct CameraTrace {
     left: u8,
     index: u8,
     armed: bool,
+    /// dt acumulado que recibió la cámara desde la última línea.
+    dt_sum: f32,
+    /// Posición de la cámara en la última línea (para el desplazamiento).
+    prev: Vec3,
 }
 
 struct DemoApp {
@@ -297,7 +302,7 @@ impl App for DemoApp {
             }
             let prev = self.camera.position;
             self.camera.update(camera_input, dt);
-            self.trace_camera(prev, dt, axes != Default::default());
+            self.trace_camera_update(prev, dt, axes != Default::default());
         }
 
         // Escena de demostración: el padre rota en vivo (en captura se usa el
@@ -357,6 +362,8 @@ impl App for DemoApp {
         }
         let cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
         self.rendered_frames += 1;
+        // Una línea de traza por frame dibujado (tras render/present).
+        self.trace_camera_frame();
 
         if let Some(image) = captured_image {
             self.handle_captured(image);
@@ -481,9 +488,10 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
-    /// Traza de los N frames siguientes a la primera tecla de movimiento:
-    /// dt usado, desplazamiento de cámara y posición.
-    fn trace_camera(&mut self, prev: Vec3, dt: f32, moving: bool) {
+    /// Acumula el dt que recibe la cámara; se arma con la primera tecla de
+    /// movimiento. La línea de traza la emite `trace_camera_frame`, una por
+    /// frame realmente dibujado.
+    fn trace_camera_update(&mut self, prev: Vec3, dt: f32, moving: bool) {
         let Some(trace) = self.camera_trace.as_mut() else {
             return;
         };
@@ -492,18 +500,33 @@ impl DemoApp {
                 return;
             }
             trace.armed = true;
+            trace.prev = prev;
+        }
+        trace.dt_sum += dt;
+    }
+
+    /// Una línea por frame dibujado: dt acumulado que recibió la cámara desde
+    /// la línea anterior y desplazamiento acumulado.
+    fn trace_camera_frame(&mut self) {
+        let Some(trace) = self.camera_trace.as_mut() else {
+            return;
+        };
+        if !trace.armed {
+            return;
         }
         let position = self.camera.position;
-        let displacement = (position - prev).length();
+        let displacement = (position - trace.prev).length();
         info!(
             "camera-trace: frame={} dt_ms={:.3} desplazamiento={:.6} pos=({:.4},{:.4},{:.4})",
             trace.index,
-            dt * 1000.0,
+            trace.dt_sum * 1000.0,
             displacement,
             position.x,
             position.y,
             position.z
         );
+        trace.prev = position;
+        trace.dt_sum = 0.0;
         trace.index += 1;
         trace.left = trace.left.saturating_sub(1);
         if trace.left == 0 {
@@ -1253,6 +1276,8 @@ fn main() {
             left: frames,
             index: 0,
             armed: false,
+            dt_sum: 0.0,
+            prev: Vec3::ZERO,
         }),
         fake_key: args.debug_fake_key,
         light_dir: {
