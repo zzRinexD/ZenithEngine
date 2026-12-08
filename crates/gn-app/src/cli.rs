@@ -46,6 +46,8 @@ pub struct Args {
     pub redraw_mode: RedrawMode,
     pub debug_exit_after_ms: Option<u64>,
     pub debug_redraw_trace: bool,
+    /// Depuración: desactiva la regla de acciones sostenidas (D67).
+    pub debug_no_hold: bool,
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
     pub redraw_grace_ms: Option<u32>,
@@ -220,6 +222,7 @@ pub fn parse() -> Args {
             }
             "--debug-stale-mesh" => args.debug_stale_mesh = true,
             "--debug-redraw-trace" => args.debug_redraw_trace = true,
+            "--debug-no-hold" => args.debug_no_hold = true,
             "--debug-fake-mouse" => args.debug_fake_mouse = true,
             "--debug-force-capture" => args.debug_force_capture = true,
             "--debug-input-script" => {
