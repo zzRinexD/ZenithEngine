@@ -32,6 +32,9 @@ pub struct InputState {
     pub mouse_captured: bool,
     /// Última posición del cursor (para restaurarla al soltar).
     pub cursor_pos: (i32, i32),
+    /// Teclas de movimiento apretadas antes de empezar la captura: se ignoran
+    /// hasta soltarlas y volverlas a pulsar dentro de la captura (3e.7).
+    pub ignored_keys: IgnoredKeys,
 }
 
 impl InputState {
@@ -39,10 +42,33 @@ impl InputState {
         self.keys.contains(&code)
     }
 
+    /// Tecla pulsada (el conjunto se registra siempre, D57).
+    pub fn key_pressed(&mut self, code: KeyCode) {
+        self.keys.insert(code);
+    }
+
+    /// Tecla soltada. Devuelve `true` si estaba en el conjunto de ignoradas.
+    pub fn key_released(&mut self, code: KeyCode) -> bool {
+        self.keys.remove(&code);
+        self.ignored_keys.release(code)
+    }
+
+    /// Al empezar la captura: ignorar las teclas de movimiento ya apretadas.
+    /// Devuelve las recién ignoradas (para loguearlas).
+    pub fn begin_capture(&mut self) -> Vec<KeyCode> {
+        self.ignored_keys.begin_capture(&self.keys)
+    }
+
+    /// Al terminar la captura: las ignoradas dejan de estarlo.
+    pub fn end_capture(&mut self) {
+        self.ignored_keys.clear();
+    }
+
     pub fn clear(&mut self) {
         self.keys.clear();
         self.mouse_delta = (0.0, 0.0);
         self.wheel = 0.0;
+        self.ignored_keys.clear();
     }
 
     fn take_delta(&mut self) -> (f32, f32) {
@@ -94,6 +120,79 @@ pub fn movement_axes(keys: &HashSet<KeyCode>, captured: bool) -> MoveAxes {
     }
     axes.boost = keys.contains(&KeyCode::ShiftLeft);
     axes
+}
+
+/// Teclas que alimentan `movement_axes` (exactamente estas ocho).
+pub const MOVEMENT_KEYS: [KeyCode; 8] = [
+    KeyCode::KeyW,
+    KeyCode::KeyS,
+    KeyCode::KeyD,
+    KeyCode::KeyA,
+    KeyCode::Space,
+    KeyCode::ControlLeft,
+    KeyCode::KeyC,
+    KeyCode::ShiftLeft,
+];
+
+/// Teclas de movimiento apretadas antes de empezar la captura.
+///
+/// Mientras una tecla esté aquí no cuenta para la cámara; su suelta la quita.
+/// Al terminar la captura, perder el foco o salir se vacía el conjunto.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IgnoredKeys {
+    ignored: HashSet<KeyCode>,
+}
+
+impl IgnoredKeys {
+    /// Al empezar la captura: ignora las teclas de movimiento ya apretadas.
+    /// Devuelve las recién ignoradas (para loguearlas).
+    pub fn begin_capture(&mut self, keys: &HashSet<KeyCode>) -> Vec<KeyCode> {
+        let mut added = Vec::new();
+        for key in MOVEMENT_KEYS {
+            if keys.contains(&key) && self.ignored.insert(key) {
+                added.push(key);
+            }
+        }
+        added
+    }
+
+    /// Al soltar una tecla: deja de estar ignorada. Devuelve `true` si estaba.
+    pub fn release(&mut self, key: KeyCode) -> bool {
+        self.ignored.remove(&key)
+    }
+
+    /// Al terminar la captura, perder foco o salir. Devuelve `true` si había.
+    pub fn clear(&mut self) -> bool {
+        let had = !self.ignored.is_empty();
+        self.ignored.clear();
+        had
+    }
+
+    pub fn contains(&self, key: KeyCode) -> bool {
+        self.ignored.contains(&key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ignored.is_empty()
+    }
+}
+
+/// Como `movement_axes`, pero descarta las teclas ignoradas (apretadas antes
+/// de empezar la captura).
+pub fn movement_axes_ignoring(
+    keys: &HashSet<KeyCode>,
+    captured: bool,
+    ignored: &IgnoredKeys,
+) -> MoveAxes {
+    if !captured {
+        return MoveAxes::default();
+    }
+    let effective: HashSet<KeyCode> = keys
+        .iter()
+        .copied()
+        .filter(|key| !ignored.contains(*key))
+        .collect();
+    movement_axes(&effective, true)
 }
 /// Máquina de estado PURA de captura del ratón (testeable sin ventana).
 ///
@@ -377,6 +476,10 @@ impl<A: App> Host<A> {
     #[allow(clippy::collapsible_if)]
     fn set_mouse_captured(&mut self, captured: bool) {
         if captured {
+            // Teclas apretadas antes de capturar: se ignoran hasta soltarlas.
+            for key in self.input.begin_capture() {
+                gn_log::info!("captura: tecla ignorada {key:?} (apretada antes)");
+            }
             let Some(window) = self.window.as_ref() else {
                 return;
             };
@@ -395,6 +498,7 @@ impl<A: App> Host<A> {
             }
             window.set_cursor_visible(false);
         } else {
+            self.input.end_capture();
             if let Some(window) = self.window.as_ref() {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 window.set_cursor_visible(true);
@@ -482,9 +586,9 @@ impl<A: App> ApplicationHandler for Host<A> {
             WindowEvent::KeyboardInput { event: key, .. } => {
                 if let winit::keyboard::PhysicalKey::Code(code) = key.physical_key {
                     if key.state == ElementState::Pressed {
-                        self.input.keys.insert(code);
-                    } else {
-                        self.input.keys.remove(&code);
+                        self.input.key_pressed(code);
+                    } else if self.input.key_released(code) {
+                        gn_log::info!("captura: tecla liberada {code:?}");
                     }
                 }
                 if key.state == ElementState::Pressed
@@ -755,7 +859,8 @@ pub mod input {
 mod tests {
     use super::{
         CaptureState, FocusPolicy, HeldAction, HeldActions, InputState, MoveAxes, RedrawReason,
-        RedrawState, movement_axes, next_render_deadline, release_all_state,
+        RedrawState, movement_axes, movement_axes_ignoring, next_render_deadline,
+        release_all_state,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -808,11 +913,68 @@ mod tests {
     }
 
     #[test]
-    fn key_held_before_capture_applies_when_capture_starts() {
-        // Comportamiento elegido (D57): el movimiento es de nivel, no de flanco.
-        let held = keys(&[KeyCode::KeyW]);
-        assert_eq!(movement_axes(&held, false), MoveAxes::default());
-        assert_eq!(movement_axes(&held, true).forward, 1.0);
+    fn held_key_before_capture_is_ignored() {
+        let mut input = InputState::default();
+        input.key_pressed(KeyCode::KeyW);
+        assert_eq!(input.begin_capture(), vec![KeyCode::KeyW]);
+        assert_eq!(
+            movement_axes_ignoring(&input.keys, true, &input.ignored_keys),
+            MoveAxes::default()
+        );
+    }
+
+    #[test]
+    fn released_and_repressed_key_counts() {
+        let mut input = InputState::default();
+        input.key_pressed(KeyCode::KeyW);
+        input.begin_capture();
+        assert!(input.key_released(KeyCode::KeyW));
+        input.key_pressed(KeyCode::KeyW);
+        assert_eq!(
+            movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
+            1.0
+        );
+    }
+
+    #[test]
+    fn key_pressed_after_capture_counts_immediately() {
+        let mut input = InputState::default();
+        input.begin_capture();
+        input.key_pressed(KeyCode::KeyW);
+        assert_eq!(
+            movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
+            1.0
+        );
+    }
+
+    #[test]
+    fn ignored_set_cleared_on_capture_end() {
+        let mut input = InputState::default();
+        input.key_pressed(KeyCode::KeyW);
+        input.begin_capture();
+        input.end_capture();
+        assert!(input.ignored_keys.is_empty());
+    }
+
+    #[test]
+    fn ignored_set_cleared_on_focus_lost() {
+        let mut input = InputState::default();
+        input.key_pressed(KeyCode::KeyW);
+        input.begin_capture();
+        // release_all al perder el foco vacía el input.
+        input.clear();
+        assert!(input.ignored_keys.is_empty());
+    }
+
+    #[test]
+    fn only_ignored_key_is_masked_others_work() {
+        let mut input = InputState::default();
+        input.key_pressed(KeyCode::KeyW);
+        input.begin_capture();
+        input.key_pressed(KeyCode::KeyD);
+        let axes = movement_axes_ignoring(&input.keys, true, &input.ignored_keys);
+        assert_eq!(axes.forward, 0.0, "W está ignorada");
+        assert_eq!(axes.right, 1.0, "D pulsada dentro de la captura cuenta");
     }
 
     #[test]

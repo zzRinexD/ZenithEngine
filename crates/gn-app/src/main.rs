@@ -283,7 +283,11 @@ impl App for DemoApp {
             {
                 keys.insert(key);
             }
-            let axes = gn_platform::movement_axes(&keys, input.mouse_captured);
+            let axes = gn_platform::movement_axes_ignoring(
+                &keys,
+                input.mouse_captured,
+                &input.ignored_keys,
+            );
             let camera_input = CameraInput {
                 forward: axes.forward > 0.0,
                 back: axes.forward < 0.0,
