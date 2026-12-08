@@ -110,6 +110,11 @@ decidir:
   (`KeyW Pressed +6403ms`, repeticiones cada ~30 ms, `KeyW Released +8777ms`,
   todo con `captura=false`). Sin causa verificada; `--debug-key-trace` ya traza
   también el ratón.
+- 3e.7.4: el bug del click derecho sigue **ABIERTO**. Hipótesis H2 (el click no
+  llega a la ventana, p. ej. porque da el foco) sin verificar; el segundo
+  síntoma (W soltada y vuelta a pulsar sin avanzar) sigue sin explicar con los
+  datos. El modelo nuevo (D70: teclas de movimiento solo dentro de la captura)
+  es un cambio de modelo, no un arreglo demostrado.
 - 3e.7.3 (datos del usuario, ventana real): con W apretada ~5 s al arrancar,
   click derecho sobre la escena 3D: NINGÚN `MouseInput` de ningún botón antes
   de +15991ms; tampoco `captura omitida`, `set_cursor_grab` ni `no se pudo`. Los

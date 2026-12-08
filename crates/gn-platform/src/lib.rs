@@ -48,6 +48,15 @@ pub fn key_event_from_winit(
     }
 }
 
+/// Resultado observable de procesar un evento de teclado.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KeyOutcome {
+    /// La suelta quitó una tecla que estaba en ignoradas.
+    pub ignored_released: bool,
+    /// La pulsación quedó en ignoradas (primera vez en esta captura).
+    pub ignored_added: bool,
+}
+
 /// Estado de teclado y ratón del frame actual.
 #[derive(Default)]
 pub struct InputState {
@@ -83,25 +92,53 @@ impl InputState {
     }
 
     /// Procesa un evento de teclado (misma ruta que el handler del Host, sin
-    /// winit). Devuelve `true` si la suelta afectó a una tecla ignorada.
-    pub fn process_key(&mut self, event: KeyEvent) -> bool {
-        if event.pressed {
-            self.key_pressed(event.code);
-            false
-        } else {
-            self.key_released(event.code)
+    /// winit) aplicando el modelo de D70:
+    ///
+    /// - las teclas de movimiento solo se guardan DENTRO de la captura, y solo
+    ///   con un Pressed `repeat=false` y `synthetic=false` de una tecla que no
+    ///   esté ya guardada;
+    /// - una tecla ya guardada sigue contando con sus repeticiones;
+    /// - una repetición o un Pressed sintético sin pulsación nueva no entra,
+    ///   pero queda en `ignored_keys` (solo diagnóstico);
+    /// - una suelta siempre quita la tecla, haya captura o no;
+    /// - las teclas que no son de movimiento se guardan como antes (D57).
+    pub fn process_key(&mut self, event: KeyEvent) -> KeyOutcome {
+        let mut outcome = KeyOutcome::default();
+        if !event.pressed {
+            self.keys.remove(&event.code);
+            outcome.ignored_released = self.ignored_keys.release(event.code);
+            return outcome;
         }
+        if MOVEMENT_KEYS.contains(&event.code) {
+            if !self.mouse_captured || self.keys.contains(&event.code) {
+                return outcome;
+            }
+            if event.repeat || event.synthetic {
+                outcome.ignored_added = self.ignored_keys.insert(event.code);
+                return outcome;
+            }
+        }
+        self.keys.insert(event.code);
+        outcome
     }
 
-    /// Al empezar la captura: ignorar las teclas de movimiento ya apretadas.
-    /// Devuelve las recién ignoradas (para loguearlas).
-    pub fn begin_capture(&mut self) -> Vec<KeyCode> {
-        self.ignored_keys.begin_capture(&self.keys)
+    /// Al empezar la captura no se arrastra nada de antes: vacía las teclas de
+    /// movimiento y el diagnóstico de ignoradas.
+    pub fn begin_capture(&mut self) {
+        self.clear_movement_state();
     }
 
-    /// Al terminar la captura: las ignoradas dejan de estarlo.
+    /// Al terminar la captura se borra todo el estado de teclas de movimiento
+    /// y el diagnóstico de ignoradas.
     pub fn end_capture(&mut self) {
+        self.clear_movement_state();
+    }
+
+    fn clear_movement_state(&mut self) {
         self.ignored_keys.clear();
+        for key in MOVEMENT_KEYS {
+            self.keys.remove(&key);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -134,8 +171,8 @@ impl InputState {
 }
 
 /// Ejes de movimiento derivados del estado de teclas y la captura (D57).
-/// Si `captured` es `false`, devuelve movimiento cero: las teclas se siguen
-/// registrando para atajos futuros, pero no mueven la cámara.
+/// Si `captured` es `false`, devuelve movimiento cero: las teclas de movimiento
+/// ni siquiera se guardan (D70) y las demás se registran para atajos futuros.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MoveAxes {
     pub forward: f32,
@@ -193,16 +230,10 @@ pub struct IgnoredKeys {
 }
 
 impl IgnoredKeys {
-    /// Al empezar la captura: ignora las teclas de movimiento ya apretadas.
-    /// Devuelve las recién ignoradas (para loguearlas).
-    pub fn begin_capture(&mut self, keys: &HashSet<KeyCode>) -> Vec<KeyCode> {
-        let mut added = Vec::new();
-        for key in MOVEMENT_KEYS {
-            if keys.contains(&key) && self.ignored.insert(key) {
-                added.push(key);
-            }
-        }
-        added
+    /// Añade una tecla al diagnóstico (repetición o sintética sin pulsación
+    /// nueva). Devuelve `true` solo la primera vez en la captura actual.
+    pub fn insert(&mut self, key: KeyCode) -> bool {
+        self.ignored.insert(key)
     }
 
     /// Al soltar una tecla: deja de estar ignorada. Devuelve `true` si estaba.
@@ -576,17 +607,27 @@ impl<A: App> Host<A> {
     /// tecla y salen como `repeats_previos=N` en la siguiente línea no repetida
     /// de esa tecla. Sus efectos sobre `InputState` no cambian (D69).
     fn handle_key(&mut self, event: KeyEvent) {
+        // El diagnóstico (`ignored_added/released`) se loguea también para las
+        // repeticiones, aunque su línea de key-trace se colapse.
+        let log_outcome = |outcome: KeyOutcome| {
+            if outcome.ignored_released {
+                gn_log::info!("captura: tecla liberada {:?}", event.code);
+            }
+            if outcome.ignored_added {
+                gn_log::info!("captura: tecla ignorada {:?} (apretada antes)", event.code);
+            }
+        };
         if event.repeat {
             *self.repeat_counts.entry(event.code).or_insert(0) += 1;
-            let _ = self.input.process_key(event);
+            let outcome = self.input.process_key(event);
+            log_outcome(outcome);
             return;
         }
         let repeats = self.repeat_counts.remove(&event.code).unwrap_or(0);
         let ignored_before = self.input.ignored_keys.clone();
         let keys_before = self.input.keys.clone();
-        if self.input.process_key(event) {
-            gn_log::info!("captura: tecla liberada {:?}", event.code);
-        }
+        let outcome = self.input.process_key(event);
+        log_outcome(outcome);
         if self.desc.debug_key_trace {
             let axes = movement_axes_ignoring(
                 &self.input.keys,
@@ -779,19 +820,11 @@ impl<A: App> Host<A> {
         }
     }
 
-    /// Al empezar la captura: ignora las teclas de movimiento ya apretadas.
-    /// Lo usan el click real y `--debug-force-capture` (misma ruta).
-    fn ignore_held_keys(&mut self) {
-        for key in self.input.begin_capture() {
-            gn_log::info!("captura: tecla ignorada {key:?} (apretada antes)");
-        }
-    }
-
     #[allow(clippy::collapsible_if)]
     fn set_mouse_captured(&mut self, captured: bool) {
         if captured {
-            // Teclas apretadas antes de capturar: se ignoran hasta soltarlas.
-            self.ignore_held_keys();
+            // No se arrastra nada de antes (D70).
+            self.input.begin_capture();
             let trace = self.desc.debug_key_trace;
             let mut grab_error = None;
             if let Some(window) = self.window.as_ref() {
@@ -902,7 +935,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         if self.desc.debug_force_capture {
             // Mismas transiciones que el click real.
             self.input.mouse_captured = true;
-            self.ignore_held_keys();
+            self.input.begin_capture();
             self.held_transition(true);
         }
         self.exit_at = self.desc.debug_exit_after_ms.map(|ms| {
@@ -1399,10 +1432,13 @@ mod tests {
             });
         }
         assert_eq!(host.pending_repeats(KeyCode::KeyW), 3);
-        assert!(host.input.keys.contains(&KeyCode::KeyW));
+        // Adaptado a D70: sin captura la repetición no entra en teclas ni en
+        // ignoradas (ignoradas solo se rellena durante la captura).
+        assert!(!host.input.keys.contains(&KeyCode::KeyW));
+        assert!(!host.input.ignored_keys.contains(KeyCode::KeyW));
         host.handle_key(key(KeyCode::KeyW, false));
         assert_eq!(host.pending_repeats(KeyCode::KeyW), 0);
-        assert!(!host.input.keys.contains(&KeyCode::KeyW));
+        assert!(!host.input.ignored_keys.contains(KeyCode::KeyW));
     }
 
     #[test]
@@ -1413,11 +1449,13 @@ mod tests {
         let line = host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
         assert!(line.contains("captura_antes=false"), "{line}");
         assert!(line.contains("captura_despues=true"), "{line}");
-        assert!(line.contains("teclas_movimiento=[KeyW]"), "{line}");
-        // La línea INFO `captura: tecla ignorada KeyW` se emite en
-        // ignore_held_keys (lib.rs) y la cubre el e2e key_trace_release_repress_moves.
-        assert!(host.input.ignored_keys.contains(KeyCode::KeyW));
+        // Adaptado a D70: W apretada antes ya no se guarda.
+        assert!(line.contains("teclas_movimiento=[]"), "{line}");
+        host.handle_key(key(KeyCode::KeyW, true));
+        let line2 = host.handle_mouse_button(MouseButton::Left, ElementState::Pressed);
+        assert!(line2.contains("teclas_movimiento=[KeyW]"), "{line2}");
         eprintln!("{line}");
+        eprintln!("{line2}");
     }
 
     fn keys(codes: &[KeyCode]) -> HashSet<KeyCode> {
@@ -1567,55 +1605,99 @@ mod tests {
         assert_eq!(axes_of(&input).forward, 1.0);
     }
 
+    fn repeat(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            pressed: true,
+            repeat: true,
+            synthetic: false,
+        }
+    }
+
+    /// Adaptado a D70: la tecla previa no se guarda y la repetición solo queda
+    /// en ignoradas (diagnóstico), sin mover.
     #[test]
     fn held_key_before_capture_is_ignored() {
-        let mut input = InputState::default();
-        input.key_pressed(KeyCode::KeyW);
-        assert_eq!(input.begin_capture(), vec![KeyCode::KeyW]);
+        let mut input = InputState {
+            mouse_captured: false,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
+        assert!(
+            !input.keys.contains(&KeyCode::KeyW),
+            "sin captura no se guarda"
+        );
+        input.mouse_captured = true;
+        input.begin_capture();
+        let outcome = input.process_key(repeat(KeyCode::KeyW));
+        assert!(outcome.ignored_added);
+        assert!(!input.keys.contains(&KeyCode::KeyW));
+        assert!(input.ignored_keys.contains(KeyCode::KeyW));
         assert_eq!(
             movement_axes_ignoring(&input.keys, true, &input.ignored_keys),
             MoveAxes::default()
         );
     }
 
+    /// Adaptado a D70: W dentro de la captura; begin_capture la borra; la
+    /// suelta no falla; una pulsación nueva vuelve a contar.
     #[test]
     fn released_and_repressed_key_counts() {
-        let mut input = InputState::default();
-        input.key_pressed(KeyCode::KeyW);
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.process_key(key(KeyCode::KeyW, true));
         input.begin_capture();
-        assert!(input.key_released(KeyCode::KeyW));
-        input.key_pressed(KeyCode::KeyW);
+        assert!(!input.keys.contains(&KeyCode::KeyW));
+        let released = input.process_key(key(KeyCode::KeyW, false));
+        assert!(!released.ignored_released);
+        input.process_key(key(KeyCode::KeyW, true));
         assert_eq!(
             movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
             1.0
         );
     }
 
+    /// Adaptado a D70: usa la misma ruta que el handler (`process_key`).
     #[test]
     fn key_pressed_after_capture_counts_immediately() {
-        let mut input = InputState::default();
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
         input.begin_capture();
-        input.key_pressed(KeyCode::KeyW);
+        input.process_key(key(KeyCode::KeyW, true));
         assert_eq!(
             movement_axes_ignoring(&input.keys, true, &input.ignored_keys).forward,
             1.0
         );
     }
 
+    /// Adaptado a D70: al terminar la captura se borra también la tecla.
     #[test]
     fn ignored_set_cleared_on_capture_end() {
-        let mut input = InputState::default();
-        input.key_pressed(KeyCode::KeyW);
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
         input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(repeat(KeyCode::KeyW));
         input.end_capture();
         assert!(input.ignored_keys.is_empty());
+        assert!(!input.keys.contains(&KeyCode::KeyW));
     }
 
     #[test]
     fn ignored_set_cleared_on_focus_lost() {
-        let mut input = InputState::default();
-        input.key_pressed(KeyCode::KeyW);
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
         input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(repeat(KeyCode::KeyW));
         // release_all al perder el foco vacía el input.
         input.clear();
         assert!(input.ignored_keys.is_empty());
@@ -1623,13 +1705,172 @@ mod tests {
 
     #[test]
     fn only_ignored_key_is_masked_others_work() {
-        let mut input = InputState::default();
-        input.key_pressed(KeyCode::KeyW);
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
         input.begin_capture();
-        input.key_pressed(KeyCode::KeyD);
+        input.process_key(repeat(KeyCode::KeyW));
+        input.process_key(key(KeyCode::KeyD, true));
         let axes = movement_axes_ignoring(&input.keys, true, &input.ignored_keys);
         assert_eq!(axes.forward, 0.0, "W está ignorada");
         assert_eq!(axes.right, 1.0, "D pulsada dentro de la captura cuenta");
+    }
+
+    /// (a) sin captura, un Pressed normal de W no se guarda.
+    #[test]
+    fn movement_key_without_capture_is_not_stored() {
+        let mut input = InputState::default();
+        let outcome = input.process_key(key(KeyCode::KeyW, true));
+        assert!(!outcome.ignored_added);
+        assert!(!input.keys.contains(&KeyCode::KeyW));
+        assert_eq!(movement_axes(&input.keys, false), MoveAxes::default());
+    }
+
+    /// (b) W apretada de antes: la repetición no entra, queda en ignoradas y
+    /// el aviso de primera vez solo sale una vez (aunque lleguen 50).
+    #[test]
+    fn repeat_without_new_press_is_ignored_once() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        let mut added = 0;
+        for _ in 0..50 {
+            if input.process_key(repeat(KeyCode::KeyW)).ignored_added {
+                added += 1;
+            }
+        }
+        assert_eq!(added, 1, "un solo aviso por tecla y captura");
+        assert!(input.ignored_keys.contains(KeyCode::KeyW));
+        assert_eq!(axes_of(&input), MoveAxes::default());
+    }
+
+    /// (c) Pressed normal dentro de la captura entra; las repeticiones siguen.
+    #[test]
+    fn press_during_capture_enters_and_repeats_keep_counting() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+        for _ in 0..3 {
+            input.process_key(repeat(KeyCode::KeyW));
+            assert_eq!(axes_of(&input).forward, 1.0, "ya estaba: sigue contando");
+        }
+    }
+
+    /// (d) W previa, suelta dentro de la captura, nueva pulsación: mueve.
+    #[test]
+    fn release_inside_capture_then_press_moves() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        input.process_key(repeat(KeyCode::KeyW));
+        input.process_key(key(KeyCode::KeyW, false));
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (e) W pulsada y soltada antes de la captura, sin repeticiones: la
+    /// suelta en captura no falla y una pulsación nueva mueve.
+    #[test]
+    fn released_before_repeats_then_press_moves() {
+        let mut input = InputState::default();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(key(KeyCode::KeyW, false));
+        input.mouse_captured = true;
+        input.begin_capture();
+        let released = input.process_key(key(KeyCode::KeyW, false));
+        assert!(!released.ignored_released);
+        input.process_key(key(KeyCode::KeyW, true));
+        assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (f) Pressed sintético sin pulsación nueva: no entra, queda en ignoradas.
+    #[test]
+    fn synthetic_press_during_capture_is_ignored() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        let outcome = input.process_key(KeyEvent {
+            code: KeyCode::KeyW,
+            pressed: true,
+            repeat: false,
+            synthetic: true,
+        });
+        assert!(outcome.ignored_added);
+        assert!(input.ignored_keys.contains(KeyCode::KeyW));
+        assert_eq!(axes_of(&input), MoveAxes::default());
+    }
+
+    /// (g) end_capture con W apretada; nueva captura con solo repeticiones.
+    #[test]
+    fn end_capture_clears_movement_keys() {
+        let mut input = InputState {
+            mouse_captured: true,
+            ..Default::default()
+        };
+        input.begin_capture();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.end_capture();
+        assert!(!input.keys.contains(&KeyCode::KeyW));
+        input.begin_capture();
+        input.process_key(repeat(KeyCode::KeyW));
+        assert_eq!(axes_of(&input), MoveAxes::default());
+    }
+
+    /// (h) una tecla que no es de movimiento se guarda sin captura (D57).
+    #[test]
+    fn non_movement_key_without_capture_is_still_stored() {
+        let mut input = InputState::default();
+        input.process_key(key(KeyCode::Digit1, true));
+        assert!(input.keys.contains(&KeyCode::Digit1));
+    }
+
+    /// (i) Shift es tecla de movimiento: el de antes no acelera hasta repetir.
+    #[test]
+    fn shift_before_capture_does_not_boost_until_repressed() {
+        let mut input = InputState::default();
+        input.process_key(key(KeyCode::ShiftLeft, true));
+        input.mouse_captured = true;
+        input.begin_capture();
+        assert!(!axes_of(&input).boost);
+        input.process_key(key(KeyCode::ShiftLeft, false));
+        input.process_key(key(KeyCode::ShiftLeft, true));
+        assert!(axes_of(&input).boost);
+    }
+
+    /// (k) Integración con el Host (eventos inyectados): W previa, click
+    /// derecho, repeticiones, suelta y nueva pulsación.
+    #[test]
+    fn host_sequence_capture_blocks_old_key_then_repress_moves() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.capture.focus(true);
+        host.handle_key(key(KeyCode::KeyW, true));
+        assert!(!host.input.keys.contains(&KeyCode::KeyW));
+        let line = host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(line.contains("captura_despues=true"), "{line}");
+        for _ in 0..5 {
+            host.handle_key(repeat(KeyCode::KeyW));
+        }
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured),
+            MoveAxes::default()
+        );
+        host.handle_key(key(KeyCode::KeyW, false));
+        host.handle_key(key(KeyCode::KeyW, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0
+        );
     }
 
     #[test]
