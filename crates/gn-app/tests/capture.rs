@@ -1916,6 +1916,91 @@ fn key_trace_release_repress_moves() {
     );
 }
 
+/// 3f: `--debug-fake-key` acepta Q y E; la traza muestra up -1 / +1.
+#[test]
+fn fake_key_qe_traces_up_axes() {
+    let log = run_app_logs(&[
+        "--debug-force-capture",
+        "--debug-key-trace",
+        "--debug-fake-key",
+        "100:E",
+        "--debug-fake-key",
+        "200:E:up",
+        "--debug-fake-key",
+        "300:Q",
+        "--debug-exit-after-ms",
+        "500",
+    ]);
+    let e_line = log
+        .lines()
+        .find(|line| line.contains("KeyE Pressed"))
+        .unwrap_or_else(|| panic!("sin KeyE Pressed:\n{log}"));
+    assert!(e_line.contains("up: 1.0"), "{e_line}");
+    let q_line = log
+        .lines()
+        .find(|line| line.contains("KeyQ Pressed"))
+        .unwrap_or_else(|| panic!("sin KeyQ Pressed:\n{log}"));
+    assert!(q_line.contains("up: -1.0"), "{q_line}");
+}
+
+/// Posición `pos=(x,y,z)` de una línea `camera-trace`.
+fn trace_pos(line: &str) -> Option<[f32; 3]> {
+    let start = line.find("pos=(")? + "pos=(".len();
+    let end = start + line[start..].find(')')?;
+    let mut it = line[start..end].split(',');
+    Some([
+        it.next()?.trim().parse().ok()?,
+        it.next()?.trim().parse().ok()?,
+        it.next()?.trim().parse().ok()?,
+    ])
+}
+
+/// 3f: con pitch claramente negativo, W baja la Y de la cámara (W sigue la
+/// mirada) y E sube la Y sin tocar XZ (sube en el eje Y del mundo).
+#[test]
+fn camera_trace_forward_follows_pitch_and_e_is_world_up() {
+    let positions = |extra: &[&str]| -> Vec<[f32; 3]> {
+        let mut args = vec![
+            "--debug-force-capture",
+            "--cam-pos",
+            "0,5,10",
+            "--cam-pitch",
+            "-0.8",
+            "--debug-camera-trace=6",
+            "--debug-exit-after-ms",
+            "1200",
+        ];
+        args.extend_from_slice(extra);
+        let log = run_app_logs(&args);
+        let positions: Vec<[f32; 3]> = log
+            .lines()
+            .filter(|line| line.contains("camera-trace:"))
+            .filter_map(trace_pos)
+            .collect();
+        assert!(positions.len() >= 2, "pocas líneas camera-trace:\n{log}");
+        positions
+    };
+
+    let w = positions(&["--debug-fake-key", "0:W"]);
+    let w0 = w[0];
+    let w_last = *w.last().unwrap();
+    assert!(
+        w_last[1] < w0[1],
+        "W con pitch -0.8 debe bajar la Y: {w0:?} -> {w_last:?}"
+    );
+
+    let e = positions(&["--debug-fake-key", "0:E"]);
+    let e0 = e[0];
+    let e_last = *e.last().unwrap();
+    assert!(e_last[1] > e0[1], "E debe subir la Y: {e0:?} -> {e_last:?}");
+    for p in &e {
+        assert!(
+            (p[0] - e0[0]).abs() < 1e-4 && (p[2] - e0[2]).abs() < 1e-4,
+            "E no debe cambiar XZ: {e0:?} -> {p:?}"
+        );
+    }
+}
+
 #[test]
 fn invalid_light_dir_is_rejected() {
     for dir in ["0,0,0", "NaN,0,0", "1,inf,0"] {

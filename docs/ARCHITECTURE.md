@@ -189,6 +189,9 @@ Tests en `tests/capture.rs`.
 - `gn_platform::movement_axes(&keys, captured)` es la única fuente de ejes de
   cámara: con `captured=false` devuelve cero; con `true` mapea W/S, A/D,
   Espacio/Ctrl/C y Shift.
+- Cámara de vuelo (D73): W/S en la dirección de la mirada (incluye pitch), A/D
+  laterales horizontales, Espacio/E sube y Control/C/Q baja en el eje Y del
+  mundo; Shift acelera. Varias teclas de la misma dirección no se suman.
 - La mirada con ratón solo acumula delta cuando `mouse_captured` (`device_event`),
   así que ya estaba condicionada.
 - `release_all()` al perder foco/oclusión vacía `keys` y libera la captura; Esc

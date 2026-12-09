@@ -325,3 +325,24 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Se elimina la maquinaria de D70: `KeyOutcome`, `IgnoredKeys`/`InputState::ignored_keys`, `begin_capture`/`end_capture`, los logs `captura: tecla ignorada|liberada` y el campo `ignoradas=` de `key-trace`. `release_all` al perder foco sigue vaciando todo (D57) y el reintento de captura de D71 no cambia.
 - Tests de `gn-platform`: 45. Nuevos: `held_key_moves_immediately_after_capture` (rojo con el modelo D69/D70) y `host_held_key_moves_after_capture` (Host + click derecho). Adaptados/eliminados los de D69/D70; se mantiene que sin captura no se aplican ejes, que la suelta quita la tecla y que las repeticiones la mantienen.
 - **Dato del usuario**: el síntoma «el cursor no se deja mover» se reproduce también en otro motor, así que es del PC (input/ratón del sistema), no de GameNgine. No cambia nada en el código por sí mismo; D71 sigue cubriendo la captura.
+
+### D73 (3f, 2026-12-08): cámara de vuelo, W/S por la mirada y teclas Q/E
+
+- **DECIDIDO por el usuario (dueño del diseño)**: W y S mueven en la dirección en que mira la cámara, **incluida la inclinación (pitch)**. Antes W/S iban por el plano horizontal a altura constante: el único texto que lo decía era el comentario de `camera.rs` «Movimiento en el plano XZ + vertical» (no había nada en `docs/`); queda como **histórico** y lo reemplaza esta decisión. A/D siguen siendo laterales, perpendiculares a la mirada y horizontales. Subir/bajar es siempre el eje Y del mundo, sin importar hacia dónde se mire. Shift izquierdo acelera. Todo sigue exigiendo captura: sin click derecho apretado los ejes son cero (modelo de nivel de D72, sin cambios).
+- Implementación: `Camera::update` usa `self.forward()` (el mismo vector unidad que usa la matriz de vista, con pitch) para W/S; `right` sigue dependiendo solo del yaw (`(yaw.cos(), 0, yaw.sin())`); arriba/abajo es `movement.y ± 1`. `gn_platform::movement_axes(keys, captured)` sigue siendo la única ruta de ejes.
+- `--debug-fake-key` acepta Q y E además de W/A/S/D/Space/C.
+- El vector de movimiento se sigue **normalizando**: la velocidad con W es la misma que con W+Espacio (comportamiento mantenido y fijado con test; no era un bug).
+- Tests: `gn-core` 5 nuevos (W con pitch -45° baja Y y -Z con la misma longitud que a pitch 0; +45° sube; A/D horizontales con pitch; S opuesto exacto de W; arriba/abajo solo en Y y se cancelan; diagonal con la misma velocidad), `gn-platform` 5 nuevos (Q/E no suman y equivalencias con Control/C/Espacio; Q/E en `MOVEMENT_KEYS`; sin captura se guardan y los ejes dan cero; por Host E/Q con captura; Q/E mantenidas antes de capturar mueven al capturar), `gn-app` 2 e2e nuevos (`--debug-fake-key` con Q/E en la traza; `camera-trace` con pitch -0.8: W baja la Y y E sube la Y sin tocar XZ).
+- **Lo que NO está demostrado**: la sensación en ventana real (teclado y ratón reales) solo la prueba el usuario en su ventana.
+
+Tabla de teclas final (`MOVEMENT_KEYS`, 10 teclas):
+
+| Acción | Teclas |
+|---|---|
+| Adelante / atrás (por la mirada) | W / S |
+| Lateral | A / D |
+| Subir | Espacio, E |
+| Bajar | Control izquierdo, C, Q |
+| Acelerar | Shift izquierdo |
+
+Varias teclas de la misma dirección **no se suman**: Control+C+Q dan -1 igual que una sola; Q+E se cancelan (0) igual que Espacio+Control.

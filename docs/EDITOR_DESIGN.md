@@ -10,8 +10,10 @@ implementación: lo marcado como **DECIDIDO** viene del usuario y lo marcado com
   viewport es un panel dibujado en un render target offscreen (D65).
 - Tres paneles: **Jerarquía**, **Explorador** y **Componentes**.
 - Dos estados: **Editor** y **Modo Juego**.
-- Navegación 3D **solo con click derecho** + WASD; Espacio sube, C/Control baja,
-  Shift acelera (D57).
+- Navegación 3D **solo con click derecho** + WASD; W/S por la mirada, A/D
+  lateral, Espacio/E sube, C/Control/Q baja, Shift acelera (D73). Q/E no chocan
+  con futuras herramientas porque la cámara solo se mueve con click derecho
+  apretado (intención de diseño, no verificado).
 - Renderizado **bajo demanda** (3e): sin acciones sostenidas no se redibuja.
   Las acciones sostenidas (D67) están previstas, no implementadas.
 

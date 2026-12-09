@@ -130,6 +130,10 @@ impl InputState {
 /// Ejes de movimiento derivados del estado de teclas y la captura (D57).
 /// Si `captured` es `false`, devuelve movimiento cero: las teclas se registran
 /// siempre (modelo de nivel, D72) pero solo se aplican con captura.
+///
+/// Tabla de teclas (D73): W/S adelante-atrás por la mirada, A/D lateral,
+/// Espacio/E sube, Control izquierdo/C/Q baja, Shift izquierdo acelera. Varias
+/// teclas de la misma dirección NO se suman: dan el mismo valor que una sola.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MoveAxes {
     pub forward: f32,
@@ -155,25 +159,30 @@ pub fn movement_axes(keys: &HashSet<KeyCode>, captured: bool) -> MoveAxes {
     if keys.contains(&KeyCode::KeyA) {
         axes.right -= 1.0;
     }
-    if keys.contains(&KeyCode::Space) {
+    if keys.contains(&KeyCode::Space) || keys.contains(&KeyCode::KeyE) {
         axes.up += 1.0;
     }
-    if keys.contains(&KeyCode::ControlLeft) || keys.contains(&KeyCode::KeyC) {
+    if keys.contains(&KeyCode::ControlLeft)
+        || keys.contains(&KeyCode::KeyC)
+        || keys.contains(&KeyCode::KeyQ)
+    {
         axes.up -= 1.0;
     }
     axes.boost = keys.contains(&KeyCode::ShiftLeft);
     axes
 }
 
-/// Teclas que alimentan `movement_axes` (exactamente estas ocho).
-pub const MOVEMENT_KEYS: [KeyCode; 8] = [
+/// Teclas que alimentan `movement_axes` (exactamente estas diez).
+pub const MOVEMENT_KEYS: [KeyCode; 10] = [
     KeyCode::KeyW,
     KeyCode::KeyS,
     KeyCode::KeyD,
     KeyCode::KeyA,
     KeyCode::Space,
+    KeyCode::KeyE,
     KeyCode::ControlLeft,
     KeyCode::KeyC,
+    KeyCode::KeyQ,
     KeyCode::ShiftLeft,
 ];
 
@@ -1269,10 +1278,10 @@ pub mod input {
 mod tests {
     use super::{
         App, CAPTURE_RETRY_INTERVAL, CaptureState, EventCounters, EventTrace, FocusPolicy,
-        HeldAction, HeldActions, Host, InputState, KeyEvent, MouseButton, MouseTrace, MoveAxes,
-        RedrawReason, RedrawState, Window, WindowDesc, WindowEvent, format_event_trace,
-        format_mouse_trace, key_event_from_winit, movement_axes, next_render_deadline,
-        release_all_state, window_event_name,
+        HeldAction, HeldActions, Host, InputState, KeyEvent, MOVEMENT_KEYS, MouseButton,
+        MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc, WindowEvent,
+        format_event_trace, format_mouse_trace, key_event_from_winit, movement_axes,
+        next_render_deadline, release_all_state, window_event_name,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -1482,6 +1491,45 @@ mod tests {
         assert!(movement_axes(&keys(&[KeyCode::ShiftLeft]), true).boost);
     }
 
+    /// (D73) Q baja y E sube; varias teclas de la misma dirección no se suman.
+    #[test]
+    fn qe_map_to_down_up_without_summing() {
+        let up = |codes: &[KeyCode]| movement_axes(&keys(codes), true).up;
+        assert_eq!(up(&[KeyCode::KeyE]), 1.0);
+        assert_eq!(up(&[KeyCode::KeyQ]), -1.0);
+        assert_eq!(up(&[KeyCode::KeyQ, KeyCode::KeyE]), 0.0, "se cancelan");
+        assert_eq!(up(&[KeyCode::ControlLeft, KeyCode::KeyC]), -1.0);
+        assert_eq!(
+            up(&[KeyCode::ControlLeft, KeyCode::KeyC, KeyCode::KeyQ]),
+            -1.0,
+            "tres teclas de baja no suman"
+        );
+        assert_eq!(
+            up(&[KeyCode::Space, KeyCode::KeyE]),
+            1.0,
+            "dos teclas de sube no suman"
+        );
+        assert_eq!(up(&[KeyCode::Space, KeyCode::ControlLeft]), 0.0);
+    }
+
+    /// (D73) Q y E son teclas de movimiento registradas.
+    #[test]
+    fn q_and_e_are_movement_keys() {
+        assert!(MOVEMENT_KEYS.contains(&KeyCode::KeyQ));
+        assert!(MOVEMENT_KEYS.contains(&KeyCode::KeyE));
+    }
+
+    /// (D73) Sin captura Q/E se guardan (D72) pero los ejes son cero.
+    #[test]
+    fn qe_without_capture_are_stored_but_axes_are_zero() {
+        let mut input = InputState::default();
+        input.process_key(key(KeyCode::KeyQ, true));
+        input.process_key(key(KeyCode::KeyE, true));
+        assert!(input.keys.contains(&KeyCode::KeyQ));
+        assert!(input.keys.contains(&KeyCode::KeyE));
+        assert_eq!(axes_of(&input), MoveAxes::default());
+    }
+
     #[test]
     fn releasing_capture_stops_movement_on_next_evaluation() {
         let held = keys(&[KeyCode::KeyW]);
@@ -1620,6 +1668,43 @@ mod tests {
             movement_axes(&host.input.keys, host.input.mouse_captured).forward,
             1.0,
             "la tecla mantenida mueve en cuanto hay captura"
+        );
+    }
+
+    /// (D73) Por Host: E y Q con captura activa dan up +1 / -1.
+    #[test]
+    fn host_qe_with_capture_sets_up_axes() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.capture.focus(true);
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(host.input.mouse_captured);
+        host.handle_key(key(KeyCode::KeyE, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).up,
+            1.0
+        );
+        host.handle_key(key(KeyCode::KeyE, false));
+        host.handle_key(key(KeyCode::KeyQ, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).up,
+            -1.0
+        );
+    }
+
+    /// (D73) Q/E apretadas ANTES de capturar mueven de inmediato al capturar.
+    #[test]
+    fn held_qe_moves_immediately_after_capture() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.capture.focus(true);
+        host.handle_key(key(KeyCode::KeyE, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured),
+            MoveAxes::default()
+        );
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).up,
+            1.0
         );
     }
 
