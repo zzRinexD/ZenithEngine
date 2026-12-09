@@ -67,7 +67,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
-| `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
+| `uniform` | `CameraUniform` (std140, 336 B) + test de offsets. |
 | `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<…>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
@@ -114,20 +114,26 @@ Tests en `tests/capture.rs`.
    copia a readback.
 5. Barrera a `PRESENT_SRC_KHR`, submit, present (semáforo por imagen).
 
-## Mapa de sombras (4c.1, D74)
+## Mapa de sombras (4c.1/4c.2, D74/D75)
 
 - `Renderer::record_shadow_pass` (`gn-rhi`) graba el pase de profundidad desde
-  la luz ANTES del pase principal, solo con luz direccional activa: ciega el mapa
-  **2048² D32_SFLOAT**, dibuja todas las mallas válidas con `ShadowPipeline`
-  (push constants de 128 B: modelo + `light_view_proj`) y lo deja en
-  `SHADER_READ_ONLY_OPTIMAL` para el muestreo futuro (4c.2). Todavía **no se
-  muestrea** en el shader principal.
+  la luz ANTES del pase principal, solo con luz direccional activa y sombras
+  habilitadas: ciega el mapa **2048² D32_SFLOAT**, dibuja todas las mallas
+  válidas con `ShadowPipeline` (push constants de 128 B: modelo +
+  `light_view_proj`) y lo deja en `SHADER_READ_ONLY_OPTIMAL`.
+- **Un mapa por frame en vuelo** (2): evita que el frame N+1 reescriba el mapa
+  que la GPU aún lee para el frame N. Las imágenes se crean ya en
+  `SHADER_READ_ONLY_OPTIMAL` con fondo 1.0.
+- El shader principal (`triangle.wgsl`) muestrea el mapa con sampler de
+  comparación NEAREST (`LESS_OR_EQUAL`, borde blanco) y aplica `shadow` solo al
+  término direccional; el ambiente no se sombrea. Bias en unidades de mundo:
+  `0.01 + 0.02·min(tanθ, 2)`.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
 - El mapa se redibuja cada frame y se destruye al cerrar.
   `--debug-dump-shadowmap <ruta>` lo copia a un fichero f32 LE crudo
-  (2048×2048, sin cabecera).
+  (2048×2048, sin cabecera). `--no-shadows` apaga el pase y el muestreo.
 
 ## Escena y rejilla
 
@@ -231,7 +237,7 @@ Tests en `tests/capture.rs`.
 ## Iluminación (4a)
 
 - `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
-- `CameraUniform` 256 B con luz; shader Lambert en lineal; texturas/materiales sin cambios.
+- `CameraUniform` 336 B con luz y sombras; shader Lambert en lineal; texturas/materiales sin cambios.
 - `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.

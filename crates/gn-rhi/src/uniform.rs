@@ -2,9 +2,10 @@
 
 use std::mem::{offset_of, size_of};
 
-/// Cámara + luz por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
+/// Cámara + luz + sombras por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
 /// Layout std140: view@0, proj@64, view_proj@128, camera_pos@192,
-/// light_dir@208, light_color@224, ambient_intensity@240, size 256.
+/// light_dir@208, light_color@224, ambient_intensity@240,
+/// light_view_proj@256, shadow_params@320, size 336.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraUniform {
@@ -18,6 +19,11 @@ pub struct CameraUniform {
     pub light_color: [f32; 4],
     /// x=ambiente, y=intensidad, z=habilitada, w=padding.
     pub ambient_intensity: [f32; 4],
+    /// Vista-proyección ortográfica de la luz (D75); identidad sin luz.
+    pub light_view_proj: [f32; 16],
+    /// x=usar sombras (0/1), y=unidades de clip por unidad de mundo,
+    /// z=bias base en mundo, w=bias de pendiente en mundo.
+    pub shadow_params: [f32; 4],
 }
 
 impl CameraUniform {
@@ -29,6 +35,8 @@ impl CameraUniform {
     pub const OFFSET_LIGHT_DIR: usize = offset_of!(Self, light_dir);
     pub const OFFSET_LIGHT_COLOR: usize = offset_of!(Self, light_color);
     pub const OFFSET_AMBIENT_INTENSITY: usize = offset_of!(Self, ambient_intensity);
+    pub const OFFSET_LIGHT_VIEW_PROJ: usize = offset_of!(Self, light_view_proj);
+    pub const OFFSET_SHADOW_PARAMS: usize = offset_of!(Self, shadow_params);
 }
 
 #[cfg(test)]
@@ -37,7 +45,7 @@ mod tests {
 
     #[test]
     fn std140_layout_matches_shader() {
-        assert_eq!(CameraUniform::SIZE, 256);
+        assert_eq!(CameraUniform::SIZE, 336);
         assert_eq!(CameraUniform::OFFSET_VIEW, 0);
         assert_eq!(CameraUniform::OFFSET_PROJ, 64);
         assert_eq!(CameraUniform::OFFSET_VIEW_PROJ, 128);
@@ -45,6 +53,8 @@ mod tests {
         assert_eq!(CameraUniform::OFFSET_LIGHT_DIR, 208);
         assert_eq!(CameraUniform::OFFSET_LIGHT_COLOR, 224);
         assert_eq!(CameraUniform::OFFSET_AMBIENT_INTENSITY, 240);
+        assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 256);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 320);
         for offset in [
             CameraUniform::OFFSET_VIEW,
             CameraUniform::OFFSET_PROJ,
@@ -53,6 +63,8 @@ mod tests {
             CameraUniform::OFFSET_LIGHT_DIR,
             CameraUniform::OFFSET_LIGHT_COLOR,
             CameraUniform::OFFSET_AMBIENT_INTENSITY,
+            CameraUniform::OFFSET_LIGHT_VIEW_PROJ,
+            CameraUniform::OFFSET_SHADOW_PARAMS,
         ] {
             assert_eq!(offset % 16, 0);
         }

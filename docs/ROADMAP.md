@@ -197,11 +197,13 @@ Estados reales; en docs.2 no se cambia código.
 
 Estado: **4c.1 HECHO** (D74): pase de profundidad 2048² D32 desde la luz, matriz
 ortográfica ajustada a la escena, redibujado cada frame y volcado con
-`--debug-dump-shadowmap`. Todavía NO se muestrea en el shader principal.
+`--debug-dump-shadowmap`. **4c.2 HECHO** (D75): el shader principal lo muestrea
+con sombra dura (sampler de comparación NEAREST), un mapa por frame en vuelo,
+bias en unidades de mundo y `--no-shadows`.
 
-- **4c.2**: muestrear el mapa en el shader principal (PCF básico) y revisar los
-  goldens; añadir sesgo/normal-offset si aparece acne.
-- **4c.3**: calidad del muestreo (radio y taps de PCF, filtrado de profundidad,
+- ~~**4c.2**: muestrear el mapa en el shader principal (PCF básico)~~ **HECHO**
+  sin PCF (sombra dura, D75); el PCF pasa a 4c.3.
+- **4c.3**: PCF y calidad del muestreo (radio y taps, filtrado de profundidad,
   ajuste de resolución del mapa).
 - **4c.4**: caché del mapa: no redibujar si no cambian las luces ni los casters,
   con invalidación explícita.
