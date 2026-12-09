@@ -1899,10 +1899,9 @@ fn key_trace_release_repress_moves() {
         "--debug-exit-after-ms",
         "400",
     ]);
-    // D70: W apretada antes de la captura ya no se guarda, así que no hay
-    // aviso de "tecla ignorada" (solo lo generan repeticiones o sintéticas,
-    // cubiertas por tests unitarios). La traza debe seguir mostrando la
-    // secuencia y el movimiento tras la nueva pulsación.
+    // Modelo de nivel (D72): la traza muestra la tecla mantenida en `teclas`
+    // desde la primera pulsación, haya o no captura, y el movimiento se aplica
+    // en cuanto hay captura.
     let w_lines: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("KeyW Pressed") || line.contains("KeyW Released"))

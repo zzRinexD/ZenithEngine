@@ -183,6 +183,9 @@ Tests en `tests/capture.rs`.
 
 - `InputState.keys` se registra siempre (teclas físicas), para atajos futuros del
   editor.
+- Modelo de nivel (D72, reemplaza D69/D70): la captura no borra ni ignora las
+  teclas guardadas; una W mantenida desde antes mueve en cuanto hay captura,
+  como en un motor normal.
 - `gn_platform::movement_axes(&keys, captured)` es la única fuente de ejes de
   cámara: con `captured=false` devuelve cero; con `true` mapea W/S, A/D,
   Espacio/Ctrl/C y Shift.

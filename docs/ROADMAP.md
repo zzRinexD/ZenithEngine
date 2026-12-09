@@ -149,6 +149,12 @@ decidir:
   y un watchdog libera la captura si el `Focused(false)` se pierde. **Pendiente
   validación del usuario en ventana real.**
 
+- 3e.7.7 (D72): el usuario decidió quitar el bloqueo de D69/D70: una tecla de
+  movimiento mantenida desde antes cuenta en cuanto empieza la captura (modelo
+  de nivel de D57). Se eliminó la maquinaria de ignoradas. El síntoma «el
+  cursor no se deja mover» se reproduce también en otro motor según el usuario:
+  es del PC, no de GameNgine.
+
 ### Observaciones del 4a.5 (no estaban en ROADMAP)
 
 - En la escena `shadows` NO se ve el gizmo de ejes aunque el flag lo mantiene.
