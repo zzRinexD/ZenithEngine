@@ -98,6 +98,20 @@ Captura para revisión visual (a partir del subhito 0b):
 cargo run -p gn-app -- --screenshot out.png --frames 8
 ```
 
+### Controles (cámara libre, D73)
+
+La cámara solo se mueve con el **click derecho apretado**.
+
+| Acción | Teclas |
+|---|---|
+| Adelante / atrás (por la mirada) | W / S |
+| Lateral | A / D |
+| Subir | Espacio o E |
+| Bajar | Control izquierdo, C o Q |
+| Acelerar | Shift izquierdo |
+| Mirar | Ratón |
+| Liberar captura / salir | Esc |
+
 Filtro de logs:
 
 ```powershell
@@ -108,7 +122,7 @@ Flags de depuración (los principales):
 
 ```text
 --debug-key-trace              Traza teclado, ratón y TODOS los eventos de ventana; colapsa repeticiones
---debug-fake-key <ms:tecla>     Inyecta una pulsación en <ms> (W/A/S/D/Space/C)
+--debug-fake-key <ms:tecla>     Inyecta una pulsación en <ms> (W/A/S/D/Space/C/Q/E)
 --debug-fake-key <ms:tecla:up>  Inyecta la suelta (sufijo :up)
 --debug-camera-trace[=N]        Traza N frames de cámara tras la primera tecla
 --debug-no-hold                Desactiva la regla de acciones sostenidas (D67)

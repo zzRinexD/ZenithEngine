@@ -186,3 +186,9 @@ Estados reales; en docs.2 no se cambia código.
   - B) Soltar el click derecho con W apretada para la cámara.
   - C) Con click derecho y W suelta no se mueve; al pulsar W avanza y al soltarla
     para.
+
+### Observaciones del 3f (D73)
+
+- Cámara de vuelo implementada y testeada (función pura de la cámara, `movement_axes`,
+  Host y e2e de traza con números). La sensación con teclado y ratón reales **solo la
+  prueba el usuario en su ventana**.

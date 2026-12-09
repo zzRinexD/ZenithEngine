@@ -76,8 +76,9 @@ impl Camera {
         }
         let speed = self.speed * if input.boost { BOOST } else { 1.0 };
 
-        // Movimiento en el plano XZ + vertical.
-        let forward = Vec3::new(self.yaw.sin(), 0.0, -self.yaw.cos());
+        // Movimiento: W/S por la mirada (incluye pitch), A/D lateral horizontal
+        // y arriba/abajo en el eje Y del mundo (D73).
+        let forward = self.forward();
         let right = Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin());
         let mut movement = Vec3::ZERO;
         if input.forward {
@@ -225,5 +226,146 @@ mod tests {
         camera.update(CameraInput::default(), 0.016);
         assert_eq!(camera.yaw, 0.0);
         assert_eq!(camera.pitch, 0.0);
+    }
+
+    /// Desplazamiento de un paso con la entrada dada, desde el origen.
+    fn step(yaw: f32, pitch: f32, input: CameraInput) -> Vec3 {
+        let mut camera = Camera::new(Vec3::ZERO, yaw, pitch);
+        camera.update(input, 0.1);
+        camera.position
+    }
+
+    fn forward() -> CameraInput {
+        CameraInput {
+            forward: true,
+            ..Default::default()
+        }
+    }
+
+    /// (D73) W sigue la mirada: con pitch negativo baja, con positivo sube, y
+    /// la longitud es la misma que a pitch 0 (vector unidad).
+    #[test]
+    fn forward_follows_the_look_direction_with_unit_speed() {
+        let flat = step(0.0, 0.0, forward());
+        let down = step(0.0, -45f32.to_radians(), forward());
+        let up = step(0.0, 45f32.to_radians(), forward());
+        assert!(flat.y.abs() < 1e-6, "a pitch 0 no hay Y: {flat:?}");
+        assert!(down.y < 0.0 && down.z < 0.0, "mirando abajo: {down:?}");
+        assert!(up.y > 0.0 && up.z < 0.0, "mirando arriba: {up:?}");
+        assert!(
+            (down.length() - flat.length()).abs() < 1e-5,
+            "abajo {} vs plano {}",
+            down.length(),
+            flat.length()
+        );
+        assert!(
+            (up.length() - flat.length()).abs() < 1e-5,
+            "arriba {} vs plano {}",
+            up.length(),
+            flat.length()
+        );
+    }
+
+    /// (D73) Con pitch -45°, A/D siguen siendo laterales horizontales (Y = 0).
+    #[test]
+    fn strafe_stays_horizontal_at_any_pitch() {
+        let pitch = -45f32.to_radians();
+        let right = step(
+            0.0,
+            pitch,
+            CameraInput {
+                right: true,
+                ..Default::default()
+            },
+        );
+        let left = step(
+            0.0,
+            pitch,
+            CameraInput {
+                left: true,
+                ..Default::default()
+            },
+        );
+        assert!(right.y.abs() < 1e-6 && right.x > 0.0, "{right:?}");
+        assert!(left.y.abs() < 1e-6 && left.x < 0.0, "{left:?}");
+    }
+
+    /// (D73) S es el opuesto exacto de W.
+    #[test]
+    fn back_is_exact_opposite_of_forward() {
+        let yaw = 0.7;
+        let pitch = -0.4;
+        let f = step(
+            yaw,
+            pitch,
+            CameraInput {
+                forward: true,
+                ..Default::default()
+            },
+        );
+        let b = step(
+            yaw,
+            pitch,
+            CameraInput {
+                back: true,
+                ..Default::default()
+            },
+        );
+        assert!((f + b).length() < 1e-5, "W {f:?} + S {b:?}");
+    }
+
+    /// (D73) Subir/bajar es siempre +Y/-Y del mundo, sin componente XZ.
+    #[test]
+    fn up_and_down_are_world_y_only() {
+        let start = Vec3::new(1.0, 2.0, 3.0);
+        let mut camera = Camera::new(start, 0.5, -0.6);
+        camera.update(
+            CameraInput {
+                up: true,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert_eq!((camera.position.x, camera.position.z), (start.x, start.z));
+        assert!(camera.position.y > start.y);
+        let mut camera = Camera::new(start, 0.5, -0.6);
+        camera.update(
+            CameraInput {
+                down: true,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert_eq!((camera.position.x, camera.position.z), (start.x, start.z));
+        assert!(camera.position.y < start.y);
+        // Subir y bajar a la vez se cancelan.
+        let mut camera = Camera::new(start, 0.5, -0.6);
+        camera.update(
+            CameraInput {
+                up: true,
+                down: true,
+                ..Default::default()
+            },
+            0.1,
+        );
+        assert_eq!(camera.position, start);
+    }
+
+    /// (D73) La velocidad es la misma con W solo que con W+Espacio: el vector
+    /// se normaliza (comportamiento que se mantiene).
+    #[test]
+    fn diagonal_speed_matches_single_axis() {
+        let w = step(0.0, 0.0, forward()).length();
+        let w_space = step(
+            0.0,
+            0.0,
+            CameraInput {
+                forward: true,
+                up: true,
+                ..Default::default()
+            },
+        )
+        .length();
+        assert!((w - w_space).abs() < 1e-5, "W {w} vs W+Espacio {w_space}");
     }
 }

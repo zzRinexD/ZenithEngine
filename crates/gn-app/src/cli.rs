@@ -102,7 +102,7 @@ Opciones:
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
-  --debug-fake-key <ms:tecla[:up]>  Inyecta un evento de teclado en <ms> (teclas W/A/S/D/Space/C).
+  --debug-fake-key <ms:tecla[:up]>  Inyecta un evento de teclado en <ms> (teclas W/A/S/D/Space/C/Q/E).
   --debug-key-trace            Loguea cada evento de teclado procesado por el Host.
   --debug-camera-trace[=N]      Traza N frames (30 por defecto) tras la primera tecla.
   --debug-no-hold              Desactiva la regla de acciones sostenidas (comparar).
@@ -416,6 +416,8 @@ fn parse_fake_key(text: &str) -> (u64, winit::keyboard::KeyCode, bool) {
         "D" => KeyCode::KeyD,
         "Space" => KeyCode::Space,
         "C" => KeyCode::KeyC,
+        "Q" => KeyCode::KeyQ,
+        "E" => KeyCode::KeyE,
         other => die(&format!("--debug-fake-key: tecla desconocida {other}")),
     };
     let pressed = match parts.next() {
