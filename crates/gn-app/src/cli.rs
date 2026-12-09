@@ -106,7 +106,7 @@ Opciones:
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
   --debug-fake-key <ms:tecla[:up]>  Inyecta un evento de teclado en <ms> (teclas W/A/S/D/Space/C/Q/E).
   --debug-key-trace            Loguea cada evento de teclado procesado por el Host.
-  --debug-dump-shadowmap <ruta>  Vuelca el mapa de sombras (f32 LE 2048x2048, sin cabecera) en el frame de --frames.
+  --debug-dump-shadowmap <ruta>  Vuelca el mapa de sombras (f32 LE 2048x2048, sin cabecera) en el frame de --frames; se omite con --no-light.
   --debug-camera-trace[=N]      Traza N frames (30 por defecto) tras la primera tecla.
   --debug-no-hold              Desactiva la regla de acciones sostenidas (comparar).
   --orbit                      Órbita automática de la cámara.

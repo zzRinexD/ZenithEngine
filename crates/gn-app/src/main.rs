@@ -17,7 +17,7 @@ use gn_core::{
     Camera, CameraInput, Time,
     store::{Handle, MaterialTag, MeshTag},
 };
-use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
+use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed, warn};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{
@@ -337,9 +337,14 @@ impl App for DemoApp {
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
-        let dump_now = self.shadow_dump_path.is_some()
+        let mut dump_now = self.shadow_dump_path.is_some()
             && !self.shadow_dumped
             && self.rendered_frames >= target;
+        if dump_now && !self.light_enabled {
+            warn!("shadowmap: volcado omitido (--no-light desactiva el pase de sombras)");
+            self.shadow_dumped = true;
+            dump_now = false;
+        }
         let draw_items = self.draw_items();
         let mut captured_image = None;
         let mut shadow_dump = None;
