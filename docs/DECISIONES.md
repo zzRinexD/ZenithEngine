@@ -316,7 +316,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - Tests (`gn-platform`): presión sin foco recordada y capturada al llegar el foco; el reintento exige foco; límite de frecuencia; `capture_failed` conserva el botón y el reintento captura; watchdog libera sin foco y no toca la captura con foco.
 - **Pendiente**: validación del usuario en ventana real. La hipótesis de que el click se pierde en otra ventana es consistente con el log, pero el log no dice qué ventana se quedó el foco.
 
-### D72 (3e.7.7, 2026-12-08): vuelta al modelo de nivel para las teclas de movimiento (**reemplaza D69 y D70**)
+### D72 (3e.7.6, 2026-12-08): vuelta al modelo de nivel para las teclas de movimiento (**reemplaza D69 y D70**)
 
 - **DECIDIDO por el usuario**: «en los motores normales, si ya venías de tener W apretada y ahora entras en foco, empiezas a moverte de una vez; aquí eso lo bloquea. Quitemos el bloqueo de no empezar a moverte automáticamente si ya traías la tecla presionada».
 - D69 y D70 quedan **reemplazadas** (no se borran: quedan como histórico). El motivo original de D69 (evitar que una W ya apretada moviera nada más capturar) ya no se considera deseable.
