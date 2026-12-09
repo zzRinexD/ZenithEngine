@@ -351,6 +351,21 @@ mod tests {
         assert_eq!(camera.position, start);
     }
 
+    /// (D73) A pitch 0 el paso de W es idéntico al horizontal anterior:
+    /// dirección (sin yaw, 0, -cos yaw), la misma que usaba la cámara antes.
+    #[test]
+    fn forward_at_zero_pitch_matches_previous_horizontal_step() {
+        let yaw = 0.9_f32;
+        let dt = 0.1;
+        let speed = Camera::new(Vec3::ZERO, yaw, 0.0).speed;
+        let expected = Vec3::new(yaw.sin(), 0.0, -yaw.cos()) * speed * dt;
+        let actual = step(yaw, 0.0, forward());
+        assert!(
+            (actual - expected).length() < 1e-5,
+            "actual {actual:?} vs esperado {expected:?}"
+        );
+    }
+
     /// (D73) La velocidad es la misma con W solo que con W+Espacio: el vector
     /// se normaliza (comportamiento que se mantiene).
     #[test]
