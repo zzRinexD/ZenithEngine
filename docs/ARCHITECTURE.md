@@ -27,6 +27,8 @@ Logging (`tracing`) a consola y archivo, y contador de errores de validación.
 
 ### `gn-math`
 Reexporta `glam`. Todo el motor usa `gn-math`, no matemáticas propias.
+Añade además `light_rotation_from_dir` (D63) y `light_view_proj` (matriz
+ortográfica de la luz ajustada a una caja, D74).
 
 ### `gn-core`
 Tiempo (`Time`), **cámara libre pura** (`camera::Camera`), **contador de FPS puro**
@@ -63,6 +65,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). También genera mallas por código: `cube_vertices`/`cube_indices` y `plane_mesh` (plano XZ, CCW desde +Y, D64). |
 | `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
+| `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
 | `uniform` | `CameraUniform` (std140, 208 B) + test de offsets. |
 | `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<…>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
@@ -110,6 +113,21 @@ Tests en `tests/capture.rs`.
 4. Barrera `COLOR_ATTACHMENT_OPTIMAL → TRANSFER_SRC_OPTIMAL` (si hay captura) y
    copia a readback.
 5. Barrera a `PRESENT_SRC_KHR`, submit, present (semáforo por imagen).
+
+## Mapa de sombras (4c.1, D74)
+
+- `Renderer::record_shadow_pass` (`gn-rhi`) graba el pase de profundidad desde
+  la luz ANTES del pase principal, solo con luz direccional activa: ciega el mapa
+  **2048² D32_SFLOAT**, dibuja todas las mallas válidas con `ShadowPipeline`
+  (push constants de 128 B: modelo + `light_view_proj`) y lo deja en
+  `SHADER_READ_ONLY_OPTIMAL` para el muestreo futuro (4c.2). Todavía **no se
+  muestrea** en el shader principal.
+- La matriz de la luz se calcula por frame en CPU:
+  `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
+  de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
+- El mapa se redibuja cada frame y se destruye al cerrar.
+  `--debug-dump-shadowmap <ruta>` lo copia a un fichero f32 LE crudo
+  (2048×2048, sin cabecera).
 
 ## Escena y rejilla
 

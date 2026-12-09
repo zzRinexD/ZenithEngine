@@ -12,9 +12,10 @@ use gn_math::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 
 use crate::{
-    CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
-    GridVertex, LinePipeline, LineVertex, PushConstants, Result, RhiError, Texture, Vertex,
-    choose_depth_format, create_depth, create_sampler, create_texture, cube_indices, cube_vertices,
+    Aabb, CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
+    GridVertex, LinePipeline, LineVertex, PushConstants, Result, RhiError, SHADOW_MAP_SIZE,
+    ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex, choose_depth_format, create_depth,
+    create_depth_with_usage, create_sampler, create_texture, cube_indices, cube_vertices,
     destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
     line_vertices_bytes, mip_level_count, procedural_pixels,
 };
@@ -53,6 +54,13 @@ pub struct CapturedImage {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub center: [u8; 4],
+}
+
+/// Resultado de un frame: captura de color y/o volcado del mapa de sombras.
+#[derive(Default)]
+pub struct RenderOutput {
+    pub captured: Option<CapturedImage>,
+    pub shadow_dump: Option<ShadowDump>,
 }
 
 /// Claves de cachÃ© por contenido (D56). El hash es FNV-1a de 64 bits.
@@ -120,6 +128,8 @@ pub struct GpuMesh {
     vertex: GpuBuffer,
     index: GpuBuffer,
     index_count: u32,
+    /// Caja local de los vértices (para ajustar el mapa de sombras).
+    bounds: Aabb,
 }
 
 /// Material en GPU: set de descriptor + color + textura (handle fuerte que
@@ -169,6 +179,10 @@ pub struct Renderer {
     grid_vertex_buffer: Option<GpuBuffer>,
     grid_index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
+    /// Mapa de sombras (2048² D32) y su pipeline de profundidad (4c.1).
+    /// `Option` solo para poder liberarlo en `Drop`.
+    shadow_image: Option<DepthImage>,
+    shadow_pipeline: ShadowPipeline,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
     allocator: GpuAllocator,
@@ -399,7 +413,45 @@ impl Renderer {
             depths.push(create_depth(&ctx, &mut allocator, depth_format, extent)?);
         }
 
+        // Mapa de sombras (4c.1): D32_SFLOAT, attachment + muestreo (4c.2) +
+        // copia para el dump. Se crea una vez y se destruye al cerrar.
+        let shadow_format = vk::Format::D32_SFLOAT;
+        // SAFETY: consulta de propiedades de formato con dispositivo válido.
+        let shadow_features = unsafe {
+            ctx.instance
+                .get_physical_device_format_properties(ctx.physical_device, shadow_format)
+                .optimal_tiling_features
+        };
+        let needed = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        if !shadow_features.contains(needed) {
+            return Err(RhiError::MissingRequirement(format!(
+                "D32_SFLOAT con features {shadow_features:?} no soporta {needed:?} para el mapa de sombras"
+            )));
+        }
+        let shadow_image = create_depth_with_usage(
+            &ctx,
+            &mut allocator,
+            shadow_format,
+            vk::Extent2D {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+            },
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        let shadow_pipeline = ShadowPipeline::new(&ctx, shadow_format)?;
+
         // El cubo y el material procedural también viven en los almacenes.
+        let cube_vertices_data = cube_vertices();
+        let cube_bounds = Aabb::from_points(
+            cube_vertices_data.iter().map(|v| Vec3::from(v.position)),
+        )
+        .unwrap_or(Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        });
         let cube_mesh = meshes
             .insert(
                 cube_mesh_key(),
@@ -407,6 +459,7 @@ impl Renderer {
                     vertex: vertex_buffer,
                     index: index_buffer,
                     index_count: cube_indices().len() as u32,
+                    bounds: cube_bounds,
                 },
                 0,
             )
@@ -470,6 +523,8 @@ impl Renderer {
             grid_vertex_buffer: Some(grid_vertex_buffer),
             grid_index_buffer: Some(grid_index_buffer),
             depths,
+            shadow_image: Some(shadow_image),
+            shadow_pipeline,
             fences,
             acquire_semaphores,
             allocator,
@@ -685,18 +740,23 @@ impl Renderer {
                 return Err(err);
             }
         };
-        let handle = self
-            .meshes
-            .insert(
-                key,
-                GpuMesh {
-                    vertex,
-                    index,
-                    index_count: indices.len() as u32,
-                },
-                self.frame_counter,
-            )
-            .cast::<Mesh>();
+        let handle =
+            self.meshes
+                .insert(
+                    key,
+                    GpuMesh {
+                        vertex,
+                        index,
+                        index_count: indices.len() as u32,
+                        bounds: Aabb::from_points(positions.iter().map(|p| Vec3::from(*p)))
+                            .unwrap_or(Aabb {
+                                min: Vec3::ZERO,
+                                max: Vec3::ZERO,
+                            }),
+                    },
+                    self.frame_counter,
+                )
+                .cast::<Mesh>();
         self.log_resource_stats("carga", 0, 0, 0);
         Ok(handle)
     }
@@ -893,13 +953,14 @@ impl Renderer {
         capture: bool,
         camera: &Camera,
         draw_items: &[DrawItem],
-    ) -> Result<Option<CapturedImage>> {
+        dump_shadowmap: bool,
+    ) -> Result<RenderOutput> {
         if width == 0 || height == 0 {
-            return Ok(None);
+            return Ok(RenderOutput::default());
         }
         if self.needs_recreate {
             self.recreate(width, height, true)?;
-            return Ok(None);
+            return Ok(RenderOutput::default());
         }
 
         // Destrucción diferida: un frame lógico monotóno por render (D54).
@@ -948,6 +1009,23 @@ impl Renderer {
         } else {
             None
         };
+        // Buffer del volcado del mapa de sombras (f32 por texel).
+        let shadow_readback = if dump_shadowmap {
+            match self
+                .allocator
+                .create_readback_buffer((SHADOW_MAP_SIZE * SHADOW_MAP_SIZE * 4) as u64)
+            {
+                Ok(buffer) => Some(buffer),
+                Err(err) => {
+                    if let Some(buffer) = readback {
+                        let _ = self.allocator.destroy_buffer(buffer);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         // SAFETY: fence propio del frame, ya esperado en el ciclo anterior.
         unsafe { device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)? };
@@ -966,9 +1044,12 @@ impl Renderer {
                 if let Some(buffer) = readback {
                     self.allocator.destroy_buffer(buffer)?;
                 }
+                if let Some(buffer) = shadow_readback {
+                    self.allocator.destroy_buffer(buffer)?;
+                }
                 self.needs_recreate = true;
                 self.old_retired = true;
-                return Ok(None);
+                return Ok(RenderOutput::default());
             }
             Err(err) => return Err(err.into()),
         };
@@ -988,6 +1069,7 @@ impl Renderer {
                 frame,
                 image_index,
                 readback.as_ref(),
+                shadow_readback.as_ref(),
                 row_pitch,
                 camera,
                 draw_items,
@@ -1009,15 +1091,35 @@ impl Renderer {
             device.queue_submit(self.ctx.queue, slice::from_ref(&submit), self.fences[frame])?;
         }
 
-        let captured = if let Some(buffer) = readback {
-            // SAFETY: esperamos al submit antes de leer la memoria mapeada.
+        // La captura de color y el volcado del mapa de sombras necesitan el
+        // fence antes de leer las memorias mapeadas.
+        if readback.is_some() || shadow_readback.is_some() {
+            // SAFETY: fence propio del submit actual.
             unsafe {
                 device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
             }
+        }
+        let captured = if let Some(buffer) = readback {
             let pixels = self.allocator.read_bytes(&buffer)?;
             let image = self.convert_capture(pixels, row_pitch);
             self.allocator.destroy_buffer(buffer)?;
             Some(image)
+        } else {
+            None
+        };
+        let shadow_dump = if let Some(buffer) = shadow_readback {
+            let bytes = self.allocator.read_bytes(&buffer)?;
+            let depths = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            self.allocator.destroy_buffer(buffer)?;
+            Some(ShadowDump {
+                size: SHADOW_MAP_SIZE,
+                depths,
+            })
         } else {
             None
         };
@@ -1045,7 +1147,10 @@ impl Renderer {
         }
 
         self.frame_index = (frame + 1) % FRAMES_IN_FLIGHT;
-        Ok(captured)
+        Ok(RenderOutput {
+            captured,
+            shadow_dump,
+        })
     }
 
     /// Graba barreras, push constants, draw indexado y copia opcional.
@@ -1055,6 +1160,7 @@ impl Renderer {
         frame: usize,
         image_index: u32,
         readback: Option<&GpuBuffer>,
+        shadow_readback: Option<&GpuBuffer>,
         row_pitch: u32,
         camera: &Camera,
         draw_items: &[DrawItem],
@@ -1087,6 +1193,12 @@ impl Renderer {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+
+            // Pase de sombras ANTES del pase principal (4c.1). No cambia la
+            // imagen final: todavía no se muestrea en el shader principal.
+            if self.light_enabled {
+                self.record_shadow_pass(command_buffer, draw_items, valid_items, shadow_readback)?;
+            }
 
             let color_barrier = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
@@ -1310,6 +1422,230 @@ impl Renderer {
         Ok(())
     }
 
+    /// Graba el pase de profundidad desde la luz en el mapa de sombras (4c.1) y,
+    /// si `readback` existe, copia el mapa a ese buffer para el dump.
+    ///
+    /// La matriz de la luz se calcula aquí, en CPU, con la dirección de la luz y
+    /// la caja envolvente de las mallas realmente dibujadas (caja local de cada
+    /// malla transformada por su matriz de modelo).
+    unsafe fn record_shadow_pass(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        draw_items: &[DrawItem],
+        valid_items: &[(bool, bool)],
+        readback: Option<&GpuBuffer>,
+    ) -> Result<()> {
+        let Some(shadow) = self.shadow_image.as_ref() else {
+            return Ok(());
+        };
+        let device = &self.ctx.device;
+
+        let mut bounds: Option<Aabb> = None;
+        for (item, (mesh_ok, _)) in draw_items.iter().zip(valid_items.iter()) {
+            if !mesh_ok {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get_by_key(&item.mesh) else {
+                continue;
+            };
+            let world_box = mesh.bounds.transformed(item.model);
+            bounds = Some(bounds.map_or(world_box, |b| b.union(world_box)));
+        }
+        let Some(bounds) = bounds else {
+            return Ok(());
+        };
+        let light_dir = Vec3::new(self.light_dir[0], self.light_dir[1], self.light_dir[2]);
+        let light_view_proj = gn_math::light_view_proj(light_dir, (bounds.min, bounds.max));
+
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let extent = vk::Extent2D {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+        };
+
+        // SAFETY: command buffer en grabación; imagen del mapa de sombras viva;
+        // synchronization2 activo.
+        unsafe {
+            let to_attachment = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(shadow.image)
+                .subresource_range(range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(slice::from_ref(&to_attachment)),
+            );
+
+            // Depth estándar (no reverse-Z): clear al fondo (1.0).
+            let clear = vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            };
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(shadow.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear);
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .depth_attachment(&attachment);
+            device.cmd_begin_rendering(command_buffer, &rendering);
+
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(0.0)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.shadow_pipeline.pipeline,
+            );
+            for (item, (mesh_ok, _)) in draw_items.iter().zip(valid_items.iter()) {
+                if !mesh_ok {
+                    continue;
+                }
+                let Some(mesh) = self.meshes.get_by_key(&item.mesh) else {
+                    continue;
+                };
+                let push = ShadowPush {
+                    model: item.model,
+                    light_view_proj,
+                };
+                let bytes: &[u8] = slice::from_raw_parts(
+                    &push as *const ShadowPush as *const u8,
+                    std::mem::size_of::<ShadowPush>(),
+                );
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.shadow_pipeline.layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytes,
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    slice::from_ref(&mesh.vertex.buffer),
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    mesh.index.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+            }
+            device.cmd_end_rendering(command_buffer);
+
+            let to_read = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(shadow.image)
+                .subresource_range(range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_read)),
+            );
+
+            if let Some(buffer) = readback {
+                let to_transfer = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(shadow.image)
+                    .subresource_range(range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(slice::from_ref(&to_transfer)),
+                );
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D::default())
+                    .image_extent(vk::Extent3D {
+                        width: SHADOW_MAP_SIZE,
+                        height: SHADOW_MAP_SIZE,
+                        depth: 1,
+                    });
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    shadow.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer.buffer,
+                    slice::from_ref(&copy),
+                );
+                let back = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(shadow.image)
+                    .subresource_range(range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&back)),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Dibuja la rejilla por shader (quad en Y=0, snap a 10).
     fn draw_grid(
         &self,
@@ -1499,6 +1835,10 @@ impl Drop for Renderer {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
                     .expect("no se pudo liberar el depth");
             }
+            if let Some(shadow) = self.shadow_image.take() {
+                destroy_depth(&self.ctx, &mut self.allocator, shadow)
+                    .expect("no se pudo liberar el mapa de sombras");
+            }
             for buffer in self.uniform_buffers.drain(..) {
                 self.allocator
                     .destroy_buffer(buffer)
@@ -1517,6 +1857,7 @@ impl Drop for Renderer {
                     .expect("no se pudo liberar el line vertex buffer");
             }
             self.line_pipeline.destroy(device);
+            self.shadow_pipeline.destroy(device);
             for mesh in leftover_meshes {
                 self.allocator
                     .destroy_buffer(mesh.index)

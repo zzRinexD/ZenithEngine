@@ -346,3 +346,16 @@ Tabla de teclas final (`MOVEMENT_KEYS`, 10 teclas):
 | Acelerar | Shift izquierdo |
 
 Varias teclas de la misma dirección **no se suman**: Control+C+Q dan -1 igual que una sola; Q+E se cancelan (0) igual que Espacio+Control.
+
+### D74 (4c.1, 2026-12-09): shadow map de la luz direccional (solo pase de profundidad)
+
+- **Alcance**: se dibuja el mapa de sombras pero **NO se muestrea todavía** en el shader principal; la imagen final no cambia (los goldens existentes pasan sin regenerarse). El muestreo llega en 4c.2.
+- Formato y tamaño: **2048×2048, D32_SFLOAT**, usage `DEPTH_STENCIL_ATTACHMENT | SAMPLED | TRANSFER_SRC`, creado una vez y destruido al cerrar (el `cierre_final` sigue en bytes=0). **Un solo mapa, sin cascadas.**
+- Proyección: `gn_math::light_view_proj(light_dir, bounds)` es pura y determinista. Vista `look_at_rh` desde el lado iluminado (el ojo se aleja `radio + 1` del centro de la caja) y proyección **ortográfica** de la misma convención que la cámara principal (D47: `directx`, z de clip en [0,1]). Ajusta las 8 esquinas de la caja con margen `max(5 % de la diagonal, 0.1)`. Si la luz es paralela al vector auxiliar (dirección (0,-1,0) exacta) usa X como "arriba": sin NaN.
+- Caja envolvente: cada `GpuMesh` guarda su caja local (calculada de los vértices al subirla); cada frame se transforma por su matriz de modelo y se unen las de los ítems válidos (`Aabb` en `gn-rhi::shadow`, con tests). No se usa el AABB de `gn-assets`, que es del modelo en CPU.
+- Pase: pipeline propio solo de profundidad (`assets/shaders/shadow.wgsl`, push constants de **128 B** = modelo + luz), sin attachment de color, culling desactivado. **Profundidad estándar** (clear 1.0, `LESS_OR_EQUAL`), independiente del reverse-Z del pase principal. Se graba ANTES del pase principal, solo si hay luz direccional activa (`--no-light` lo desactiva). Barreras con synchronization2: `UNDEFINED → DEPTH_ATTACHMENT_OPTIMAL` antes y `DEPTH_ATTACHMENT → SHADER_READ_ONLY_OPTIMAL` después (0 VUID).
+- **Se redibuja cada frame** (la caché con invalidación es 4c.4).
+- UBO de cámara sin cambios (256 B); el material como recurso y PBR (4b) siguen pospuestos.
+- `--debug-dump-shadowmap <ruta>`: en el frame de `--frames`/`--screenshot` copia el mapa a un buffer y escribe **f32 little-endian crudo, 2048×2048, fila a fila, sin cabecera** (16 MiB). Loguea mínimo, máximo y número de texels a la profundidad máxima (fondo vacío). Es un flag de depuración, no de producción.
+- Tests: 4 puros de `gn-math` (8 esquinas dentro del clip con dirección por defecto, oblicua y vertical exacta; sin NaN en el caso degenerado; más cerca de la luz = menor z; determinismo), 4 puros de `gn-rhi` (Aabb de dos cubos, unión, puntos no finitos, estadísticas del volcado) y 1 e2e de `gn-app` que lee el volcado real: la cara superior del cubo A mide 0.5428 frente a 0.5430 esperado y un punto del plano 0.8699 frente a 0.8702 (tolerancia 0.005); el plano tapado por el cubo A da 0.6507, claramente detrás.
+- **Coste en GPU no medido**: la GPU del usuario es una Intel UHD de 12 EUs y el pase añade 2048² de escritura por frame; falta medir ms reales.

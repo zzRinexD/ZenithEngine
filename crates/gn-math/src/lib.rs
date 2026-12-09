@@ -24,6 +24,69 @@ pub fn light_rotation_from_dir(dir: Vec3) -> Option<Quat> {
     Some(Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize()))
 }
 
+/// Dirección de propagación por defecto de la luz direccional (D59/D63).
+pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(0.4, -1.0, 0.3);
+
+/// Matriz vista-proyección ortográfica de una luz direccional que encaja una
+/// caja envolvente del mundo (`min`, `max`)
+///
+/// - `light_dir` es la dirección de **propagación** de la luz (como en
+///   `DirectionalLight`): la luz "mira" hacia ahí. Se normaliza; si es nula o no
+///   finita se usa `DEFAULT_LIGHT_DIR`.
+/// - La vista es `look_at_rh` desde el lado iluminado y la proyección es la
+///   ortográfica de la misma convención que la cámara principal (D47:
+///   `directx`, Y-up NDC, z de clip en [0,1]).
+/// - Si la luz es paralela al vector auxiliar (dirección (0,-1,0) exacta) se usa
+///   X como "arriba" para evitar NaN.
+/// - Determinista: misma entrada, misma matriz (operaciones en orden fijo).
+pub fn light_view_proj(light_dir: Vec3, bounds: (Vec3, Vec3)) -> Mat4 {
+    let (min, max) = bounds;
+    let dir = if light_dir.is_finite() && light_dir.length_squared() > 1e-12 {
+        light_dir.normalize()
+    } else {
+        DEFAULT_LIGHT_DIR.normalize()
+    };
+    // Arriba auxiliar: Y salvo que la luz sea casi vertical.
+    let up = if dir.dot(Vec3::Y).abs() > 0.999 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let center = (min + max) * 0.5;
+    let radius = (max - min).length() * 0.5;
+    // Ojo en el lado contrario a la propagación, lo bastante lejos para que la
+    // caja quede delante (z de vista negativa con look_at_rh).
+    let eye = center - dir * (radius + 1.0);
+    let view = camera::rh::view::look_at_mat4(eye, center, up);
+
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..8u8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { min.x } else { max.x },
+            if i & 2 == 0 { min.y } else { max.y },
+            if i & 4 == 0 { min.z } else { max.z },
+        );
+        let v = view.transform_point3(corner);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    // Margen proporcional al tamaño de la caja (mínimo 0.1) para que ninguna
+    // cara caiga justo en el plano de recorte y para evitar rects degenerados.
+    let margin = ((max - min).length() * 0.05).max(0.1);
+    let near = (-hi.z - margin).max(1e-4);
+    let far = (-lo.z + margin).max(near + 1e-3);
+    let proj = camera::rh::proj::directx::orthographic(
+        lo.x - margin,
+        hi.x + margin,
+        lo.y - margin,
+        hi.y + margin,
+        near,
+        far,
+    );
+    proj * view
+}
+
 #[cfg(test)]
 mod light_rotation_tests {
     use super::*;
@@ -83,5 +146,89 @@ mod light_rotation_tests {
             "direcciones mal alineadas: {}",
             failures.join(" | ")
         );
+    }
+}
+
+#[cfg(test)]
+mod light_view_proj_tests {
+    use super::*;
+
+    fn corners(min: Vec3, max: Vec3) -> Vec<Vec3> {
+        (0..8u8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { min.x } else { max.x },
+                    if i & 2 == 0 { min.y } else { max.y },
+                    if i & 4 == 0 { min.z } else { max.z },
+                )
+            })
+            .collect()
+    }
+
+    fn check_inside(light_dir: Vec3, bounds: (Vec3, Vec3)) {
+        let m = light_view_proj(light_dir, bounds);
+        for corner in corners(bounds.0, bounds.1) {
+            let clip = m.transform_point3(corner);
+            assert!(
+                (-1.0..=1.0).contains(&clip.x) && (-1.0..=1.0).contains(&clip.y),
+                "esquina {corner:?} fuera de xy: {clip:?} (dir {light_dir:?})"
+            );
+            assert!(
+                (0.0..=1.0).contains(&clip.z),
+                "esquina {corner:?} fuera de z: {clip:?} (dir {light_dir:?})"
+            );
+        }
+    }
+
+    /// (i) Las 8 esquinas caen dentro del volumen de clip con la dirección por
+    /// defecto, otra oblicua y la vertical exacta.
+    #[test]
+    fn box_corners_fit_in_clip_space() {
+        let bounds = (Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 3.0, 5.0));
+        check_inside(DEFAULT_LIGHT_DIR, bounds);
+        check_inside(Vec3::new(-2.0, -1.0, 0.5), bounds);
+        check_inside(Vec3::new(0.0, -1.0, 0.0), bounds);
+    }
+
+    /// (ii) El caso degenerado (luz vertical exacta y caja de un punto) no da NaN.
+    #[test]
+    fn degenerate_cases_have_no_nan() {
+        for (dir, bounds) in [
+            (Vec3::new(0.0, -1.0, 0.0), (Vec3::ZERO, Vec3::ZERO)),
+            (Vec3::new(0.0, 1.0, 0.0), (Vec3::ONE, Vec3::ONE)),
+            (Vec3::ZERO, (Vec3::splat(-1.0), Vec3::splat(1.0))),
+        ] {
+            let m = light_view_proj(dir, bounds);
+            for value in m.to_cols_array() {
+                assert!(value.is_finite(), "NaN/inf en {m:?} (dir {dir:?})");
+            }
+        }
+    }
+
+    /// (iii) Más cerca de la luz implica menor z de clip.
+    #[test]
+    fn closer_to_the_light_has_smaller_depth() {
+        let bounds = (Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 3.0, 5.0));
+        let dir = DEFAULT_LIGHT_DIR.normalize();
+        let m = light_view_proj(dir, bounds);
+        let center = (bounds.0 + bounds.1) * 0.5;
+        let closer = center - dir * 1.0;
+        let farther = center + dir * 1.0;
+        let z = |p: Vec3| m.transform_point3(p).z;
+        assert!(
+            z(closer) < z(farther),
+            "cerca {} vs lejos {}",
+            z(closer),
+            z(farther)
+        );
+    }
+
+    /// (iv) Misma entrada, misma matriz.
+    #[test]
+    fn same_input_same_matrix() {
+        let bounds = (Vec3::new(-1.0, -2.0, -3.0), Vec3::new(4.0, 5.0, 6.0));
+        let a = light_view_proj(DEFAULT_LIGHT_DIR, bounds);
+        let b = light_view_proj(DEFAULT_LIGHT_DIR, bounds);
+        assert_eq!(a, b);
     }
 }
