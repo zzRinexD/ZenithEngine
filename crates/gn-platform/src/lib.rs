@@ -1594,6 +1594,16 @@ mod tests {
         assert_eq!(axes_of(&input).forward, 1.0);
     }
 
+    /// (d) W apretada y soltada ANTES de capturar: al capturar, forward 0.
+    #[test]
+    fn released_before_capture_stays_zero_after_capture() {
+        let mut input = InputState::default();
+        input.process_key(key(KeyCode::KeyW, true));
+        input.process_key(key(KeyCode::KeyW, false));
+        input.mouse_captured = true;
+        assert_eq!(axes_of(&input), MoveAxes::default());
+    }
+
     /// Integración por Host: W mantenida y click derecho → se mueve ya (D72).
     #[test]
     fn host_held_key_moves_after_capture() {
@@ -1666,6 +1676,67 @@ mod tests {
         input.process_key(key(KeyCode::KeyW, false));
         input.process_key(key(KeyCode::KeyW, true));
         assert_eq!(axes_of(&input).forward, 1.0);
+    }
+
+    /// (f) W sigue apretada al soltar y volver a pulsar el click derecho:
+    /// forward 1.0 de inmediato. Eventos inyectados por `Host`.
+    #[test]
+    fn host_recapture_with_w_still_held_moves_immediately() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.focused = true;
+        host.capture.focus(true);
+        host.handle_key(key(KeyCode::KeyW, true));
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0
+        );
+        host.handle_mouse_button(MouseButton::Right, ElementState::Released);
+        assert!(!host.input.mouse_captured);
+        assert!(host.input.keys.contains(&KeyCode::KeyW), "W sigue apretada");
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(host.input.mouse_captured);
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0,
+            "nueva captura con W apretada cuenta de inmediato"
+        );
+    }
+
+    /// (g) Foco perdido → foco ganado con el botón derecho aún apretado →
+    /// Pressed sintético de W: forward 1.0. Eventos inyectados por `Host`.
+    #[test]
+    fn host_focus_regain_then_synthetic_w_press_moves() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.focused = true;
+        host.capture.focus(true);
+        host.handle_key(key(KeyCode::KeyW, true));
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(host.input.mouse_captured);
+        // Foco perdido: mismo camino que el evento Focused(false) del Host.
+        host.focused = false;
+        host.capture.focus(false);
+        host.release_all();
+        assert!(host.input.keys.is_empty(), "foco perdido vacía teclas");
+        assert!(!host.input.mouse_captured);
+        // Foco ganado sin soltar el botón derecho: D71 reengancha la captura.
+        host.focused = true;
+        host.raw_right_down = true;
+        host.capture.focus(true);
+        host.last_capture_attempt = None;
+        host.retry_capture(Instant::now());
+        assert!(host.input.mouse_captured, "captura reenganchada");
+        // Pressed sintético de W con captura activa: cuenta (D72).
+        host.handle_key(KeyEvent {
+            code: KeyCode::KeyW,
+            pressed: true,
+            repeat: false,
+            synthetic: true,
+        });
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0
+        );
     }
 
     #[test]
