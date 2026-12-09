@@ -224,7 +224,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - **DECIDIDO por el usuario el principio**: la interfaz de GameDitor no hardcodea ningún idioma.
 - Alcance:
   - Interfaz de GameDitor (menús, paneles, botones, tooltips, errores al usuario): i18n obligatorio, nada hardcodeado.
-  - **Logs y errores de CLI: un solo idioma, SIN i18n.** Los filtros de prueba (`saliendo`, `reposo`) y probablemente `stress.ps1` dependen del texto en español; pasarlos a inglés sería un hito propio.
+  - **Logs y errores de CLI: un solo idioma, SIN i18n.** Los filtros de prueba (`saliendo`, `reposo`) y la salida del estrés dependen del texto en español; pasarlos a inglés sería un hito propio. El estrés se hace con los tests `hundred_` (`cargo test hundred_`) y el binario release, comprobando EXIT 0, `cierre_final` bytes=0 y 0 líneas VUID/ERROR (no existe tal script en el repo).
   - Documentación y comentarios: decisión aparte antes de hacer público el repo.
   - Datos del usuario (nombres de entidades y archivos): no se traducen.
 - Reglas **PROPUESTAS** (tal como están en las notas; no son todavía decisión cerrada):
@@ -310,7 +310,7 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
 - **Qué NO se puede arreglar desde la app**: el click que aterriza en otra ventana nunca llega como `MouseInput`. La causa externa (qué ventana se quedó el foco) no se verifica desde el log.
 - Arreglo en `gn-platform`:
   - `raw_right_down`: estado físico del botón derecho desde `DeviceEvent::Button` (llega aunque la ventana no tenga foco) + `MouseInput` derecho como fuente de verdad. Solo se usa en Windows: winit NO normaliza los números entre plataformas (Windows raw 0/1/2 = izq/der/central; X11 `detail` 1/2/3).
-  - `retry_capture(now)`: si no hay captura, el botón derecho sigue físicamente apretado y la ventana tiene foco, reintenta la captura (máx. cada 200 ms, `CAPTURE_RETRY_INTERVAL`). Se dispara al moverse el ratón sin captura, al recuperar el foco (sin el límite) y tras un fallo de grab.
+  - `retry_capture(now)`: si no hay captura, el botón derecho sigue físicamente apretado y la ventana tiene foco, reintenta la captura (máx. cada 200 ms, `CAPTURE_RETRY_INTERVAL`). Se dispara al moverse el ratón sin captura y al recuperar el foco (sin el límite). Un fallo de grab **no reintenta por sí mismo**: `capture_failed` solo registra el intento y conserva el botón; el reintento ocurre en el siguiente movimiento de ratón sin captura o al recuperar el foco, con el límite de 200 ms. No hay tope de reintentos: se repiten indefinidamente mientras se cumpla `!mouse_captured && raw_right_down && focused`.
   - `capture_failed`: ante un fallo de `set_cursor_grab` suelta cursor y `HeldAction::CameraNav` pero conserva el botón pulsado; antes `release_all()` lo borraba y había que soltar y volver a pulsar.
   - `watchdog_capture` en `about_to_wait`: si la captura sigue activa pero la ventana realmente no tiene foco (se perdió el `Focused(false)`), libera todo para que el cursor no quede recortado u oculto. Se omite con `--debug-force-capture`, que captura a propósito sin foco.
 - Tests (`gn-platform`): presión sin foco recordada y capturada al llegar el foco; el reintento exige foco; límite de frecuencia; `capture_failed` conserva el botón y el reintento captura; watchdog libera sin foco y no toca la captura con foco.
