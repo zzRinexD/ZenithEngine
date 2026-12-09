@@ -315,3 +315,13 @@ el instalador registra las layers en el registro de Windows. D07 ya es aplicable
   - `watchdog_capture` en `about_to_wait`: si la captura sigue activa pero la ventana realmente no tiene foco (se perdió el `Focused(false)`), libera todo para que el cursor no quede recortado u oculto. Se omite con `--debug-force-capture`, que captura a propósito sin foco.
 - Tests (`gn-platform`): presión sin foco recordada y capturada al llegar el foco; el reintento exige foco; límite de frecuencia; `capture_failed` conserva el botón y el reintento captura; watchdog libera sin foco y no toca la captura con foco.
 - **Pendiente**: validación del usuario en ventana real. La hipótesis de que el click se pierde en otra ventana es consistente con el log, pero el log no dice qué ventana se quedó el foco.
+
+### D72 (3e.7.7, 2026-12-08): vuelta al modelo de nivel para las teclas de movimiento (**reemplaza D69 y D70**)
+
+- **DECIDIDO por el usuario**: «en los motores normales, si ya venías de tener W apretada y ahora entras en foco, empiezas a moverte de una vez; aquí eso lo bloquea. Quitemos el bloqueo de no empezar a moverte automáticamente si ya traías la tecla presionada».
+- D69 y D70 quedan **reemplazadas** (no se borran: quedan como histórico). El motivo original de D69 (evitar que una W ya apretada moviera nada más capturar) ya no se considera deseable.
+- Regla (vuelve a D57 puro): `InputState::process_key` es de **nivel**: un Pressed guarda la tecla y un Released la quita, haya o no captura; repeticiones y eventos sintéticos no cambian el conjunto (la tecla ya está). La captura NO modifica el conjunto: `movement_axes(keys, captured)` sigue siendo la única fuente de ejes y devuelve cero sin captura.
+- Consecuencia buscada: W/A/S/D/Espacio/Ctrl/C/Shift mantenidas desde antes mueven (o aceleran) en cuanto empieza la captura, sin soltar y volver a pulsar.
+- Se elimina la maquinaria de D70: `KeyOutcome`, `IgnoredKeys`/`InputState::ignored_keys`, `begin_capture`/`end_capture`, los logs `captura: tecla ignorada|liberada` y el campo `ignoradas=` de `key-trace`. `release_all` al perder foco sigue vaciando todo (D57) y el reintento de captura de D71 no cambia.
+- Tests de `gn-platform`: 45. Nuevos: `held_key_moves_immediately_after_capture` (rojo con el modelo D69/D70) y `host_held_key_moves_after_capture` (Host + click derecho). Adaptados/eliminados los de D69/D70; se mantiene que sin captura no se aplican ejes, que la suelta quita la tecla y que las repeticiones la mantienen.
+- **Dato del usuario**: el síntoma «el cursor no se deja mover» se reproduce también en otro motor, así que es del PC (input/ratón del sistema), no de GameNgine. No cambia nada en el código por sí mismo; D71 sigue cubriendo la captura.
