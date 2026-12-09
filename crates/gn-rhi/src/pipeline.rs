@@ -301,14 +301,27 @@ impl CubePipeline {
             .offset(0)
             .size(push_size);
 
-        // Descriptor set layout: UBO de cámara en binding 0 (vertex).
-        let descriptor_binding = vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
-        let descriptor_info = vk::DescriptorSetLayoutCreateInfo::default()
-            .bindings(slice::from_ref(&descriptor_binding));
+        // Descriptor set layout 0: UBO de cámara (binding 0) + mapa de sombras
+        // (binding 1 imagen de profundidad, binding 2 sampler de comparación).
+        let descriptor_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let descriptor_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings);
         // SAFETY: estructura válida; el binding apunta a una variable viva.
         let descriptor_layout =
             unsafe { device.create_descriptor_set_layout(&descriptor_info, None)? };

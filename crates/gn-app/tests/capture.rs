@@ -1645,12 +1645,11 @@ fn capture_plain(label: &str, extra: &[&str]) -> Decoded {
 
 /// Escena `--scene shadows`: los tres bloques de suelo fijados con la matriz
 /// view_proj real en `gn-app/src/main.rs::tests::shadows_measurement_blocks_are_ground`.
-/// Hoy no hay sombras: ratio ≈ f = 0.9103 en los tres (plano +Y). El 4c los bajará
-/// en S_A/S_B al proyectar sombras.
+/// SIN sombras (`--no-shadows`, D75): ratio ≈ f = 0.9103 en los tres (plano +Y).
 #[test]
 fn shadows_scene_ground_blocks_match_lambert() {
     let reference = capture_plain("shadows_nolight", &["--scene", "shadows", "--no-light"]);
-    let lit = capture_plain("shadows_lit", &["--scene", "shadows"]);
+    let lit = capture_plain("shadows_lit", &["--scene", "shadows", "--no-shadows"]);
     let blocks = [
         ("S_A", 470u32, 305u32),
         ("S_B", 408, 283),
@@ -1666,6 +1665,68 @@ fn shadows_scene_ground_blocks_match_lambert() {
             (ratio - f).abs()
         );
     }
+}
+
+/// 4c.2 (D75): con sombras, LIT no cambia, S_B queda en solo ambiente y S_A
+/// entre ambos; la cara superior del cubo A no se sombrea a sí misma. Con
+/// `--no-shadows`, S_B vuelve a LIT.
+#[test]
+fn shadows_scene_ground_blocks_with_shadows() {
+    let reference = capture_plain("shadows_nolight_s", &["--scene", "shadows", "--no-light"]);
+    let lit = capture_plain("shadows_lit_s", &["--scene", "shadows"]);
+    let off = capture_plain("shadows_off_s", &["--scene", "shadows", "--no-shadows"]);
+    let ratio = |img: &Decoded, x0: u32, y0: u32| {
+        block_linear(img, x0, y0) / block_linear(&reference, x0, y0)
+    };
+    let f = 0.15 + 0.85 * 1.0 / (0.4f32 * 0.4 + 1.0 + 0.3 * 0.3).sqrt();
+    let (s_a, s_b, l) = (
+        ratio(&lit, 470, 305),
+        ratio(&lit, 408, 283),
+        ratio(&lit, 570, 406),
+    );
+    eprintln!("bloques con sombras: S_A={s_a:.4} S_B={s_b:.4} LIT={l:.4} f={f:.4}");
+    assert!((l - f).abs() <= 0.02, "LIT={l:.4} f={f:.4}");
+    assert!((s_b - 0.15).abs() <= 0.03, "S_B={s_b:.4}");
+    assert!(
+        s_b < s_a && s_a < l,
+        "S_A={s_a:.4} debe estar entre S_B={s_b:.4} y LIT={l:.4}"
+    );
+    let (off_b, off_l) = (ratio(&off, 408, 283), ratio(&off, 570, 406));
+    eprintln!("sin sombras: S_B={off_b:.4} LIT={off_l:.4}");
+    assert!(
+        (off_b - off_l).abs() <= 0.02,
+        "sin sombras S_B={off_b:.4} LIT={off_l:.4}"
+    );
+
+    // Cara superior del cubo A: con sombras y sin sombras debe coincidir.
+    let position = Vec3::new(0.0, 12.0, 6.0);
+    let dir = (Vec3::ZERO - position).normalize();
+    let view = gn_core::Camera::new(position, dir.x.atan2(-dir.z), dir.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+    let clip = proj * view * Vec4::new(0.0, 1.0, 0.0, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    let cx = ((ndc.x + 1.0) * 0.5 * 900.0) as u32;
+    let cy = ((1.0 - ndc.y) * 0.5 * 600.0) as u32;
+    let mean = |img: &Decoded| {
+        let mut sum = 0.0;
+        for y in cy - 2..=cy + 2 {
+            for x in cx - 2..=cx + 2 {
+                let [r, g, b] = pixel(img, x, y);
+                sum += 0.2126 * srgb_to_linear(r)
+                    + 0.7152 * srgb_to_linear(g)
+                    + 0.0722 * srgb_to_linear(b);
+            }
+        }
+        sum / 25.0
+    };
+    let (with, without) = (mean(&lit), mean(&off));
+    eprintln!(
+        "cara superior cubo A: con sombras={with:.4} sin sombras={without:.4} (px {cx},{cy})"
+    );
+    assert!(
+        (with - without).abs() <= 0.02,
+        "el cubo se sombrea a sí mismo: {with:.4} vs {without:.4}"
+    );
 }
 
 /// Escena `--scene shadows` (4a.5): el damero del suelo debe resolverse.
@@ -1883,6 +1944,51 @@ fn shadows_scene_matches_golden() {
     );
 }
 
+/// 4c.2 (D75): con `--no-shadows` la imagen es idéntica a los 6 goldens: la
+/// ruta sin sombra no cambió.
+#[test]
+fn no_shadows_flag_matches_all_goldens() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("scene", "scene_900x600.png", &["--no-light"]),
+        (
+            "texture",
+            "texture_900x600.png",
+            &["--no-light", "--no-helpers"],
+        ),
+        (
+            "faceon",
+            "faceon_900x600.png",
+            &["--no-light", "--face-on", "0", "--no-helpers"],
+        ),
+        (
+            "hierarchy",
+            "scene_hierarchy_900x600.png",
+            &["--no-light", "--scene", "hierarchy"],
+        ),
+        ("lit_cube", "lit_cube_900x600.png", &[]),
+        ("shadows", "shadows_900x600.png", &["--scene", "shadows"]),
+    ];
+    for (label, golden_name, extra) in cases {
+        let mut flags = extra.to_vec();
+        flags.push("--no-shadows");
+        let shot = capture_plain(&format!("noshadows_{label}"), &flags);
+        // El golden de shadows ya incluye sombras (4c.2): la referencia de la
+        // ruta sin sombras es la imagen de 4c.1 guardada aparte.
+        let golden_name = if *label == "shadows" {
+            "shadows_no_shadows_900x600.png"
+        } else {
+            golden_name
+        };
+        let golden = decode(&golden(golden_name));
+        let diff = max_channel_diff(&shot, &golden);
+        eprintln!("--no-shadows {label}: max_channel_diff={diff}");
+        assert!(
+            diff <= 3,
+            "{label} con --no-shadows difiere: {diff} (tol 3)"
+        );
+    }
+}
+
 /// 4c.1: el mapa de sombras volcado (`--debug-dump-shadowmap`, f32 LE 2048²)
 /// tiene cubos claramente más cerca que el plano, y la profundidad de la cara
 /// superior del cubo A y de un punto del plano coincide con `light_view_proj`.
@@ -2001,6 +2107,157 @@ fn shadowmap_dump_is_skipped_without_light() {
     ]);
     assert!(log.contains("shadowmap: volcado omitido"), "{log}");
     assert!(!raw.exists(), "no debe escribirse el volcado sin luz");
+}
+
+/// 4c.2 (D75): validación INDEPENDIENTE del mapa por trazado de rayos en CPU
+/// (sin código del shader ni del mapa). Para una rejilla de 40x40 puntos del
+/// plano y=0 en [-4,4]² de la escena shadows predice sombra intersectando el
+/// rayo hacia la luz con los AABB de los cubos (geometría de
+/// `build_shadows_scene`: arista 1.0, A en (0,0.5,0), B en (-2,2.5,-1)),
+/// descarta puntos no visibles desde la cámara o inestables a ±0.12 y compara
+/// con el píxel renderizado. Repite con otra dirección de luz.
+#[test]
+fn shadow_prediction_matches_ray_tracing() {
+    let eye = Vec3::new(0.0, 12.0, 6.0);
+    let look = (Vec3::ZERO - eye).normalize();
+    let view = gn_core::Camera::new(eye, look.x.atan2(-look.z), look.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+    let view_proj = proj * view;
+    let cubes = [
+        (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+        (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+    ];
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    let in_shadow = |p: Vec3, to_light: Vec3| -> bool {
+        cubes
+            .iter()
+            .any(|(lo, hi)| slab(p, to_light, *lo, *hi).is_some_and(|t| t > 1e-4))
+    };
+    let lum = |img: &Decoded, x: u32, y: u32| {
+        let [r, g, b] = pixel(img, x, y);
+        0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+    };
+
+    for light in [[0.4f32, -1.0, 0.3], [-0.5, -1.0, -0.2]] {
+        let dir = Vec3::from(light).normalize();
+        let to_light = -dir;
+        let light_arg = format!("{}, {}, {}", light[0], light[1], light[2]).replace(' ', "");
+        let lit = capture_plain(
+            &format!("ray_lit_{}", light[0].to_bits()),
+            &["--scene", "shadows", "--light-dir", &light_arg],
+        );
+        let reference = capture_plain(
+            &format!("ray_ref_{}", light[0].to_bits()),
+            &["--scene", "shadows", "--no-light"],
+        );
+        let ndotl = -dir.y;
+        let f = 0.15 + 0.85 * ndotl;
+        let s = 0.15 / f;
+        let threshold = (f + s) * 0.5;
+
+        let (mut evaluated, mut retained, mut matched) = (0usize, 0usize, 0usize);
+        let mut mismatched = Vec::new();
+        let mut closest_shadowed = f32::INFINITY;
+        for i in 0..40 {
+            for j in 0..40 {
+                let p = Vec3::new(-4.0 + i as f32 * 0.2, 0.0, -4.0 + j as f32 * 0.2);
+                evaluated += 1;
+                let clip = view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+                let ndc = clip.truncate() / clip.w;
+                let (px, py) = ((ndc.x + 1.0) * 0.5 * 900.0, (1.0 - ndc.y) * 0.5 * 600.0);
+                if !(0.0..900.0).contains(&px) || !(0.0..600.0).contains(&py) {
+                    continue;
+                }
+                let (px, py) = (px as u32, py as u32);
+                // Descartar puntos tapados por un cubo desde la cámara. Los
+                // cubos se inflan 0.05: en el borde el rasterizador cubre el
+                // píxel aunque el rayo exacto no intersecte (caso medido en
+                // (-1.8,-2)).
+                let to_p = p - eye;
+                let dist = to_p.length();
+                let margin = Vec3::splat(0.05);
+                if cubes.iter().any(|(lo, hi)| {
+                    slab(eye, to_p / dist, *lo - margin, *hi + margin)
+                        .is_some_and(|t| t < dist - 0.05)
+                }) {
+                    continue;
+                }
+                let predicted = in_shadow(p, to_light);
+                // Bordes: descartar si la predicción cambia a ±0.12 en x/z.
+                let stable = [-0.12f32, 0.12].iter().all(|d| {
+                    in_shadow(p + Vec3::new(*d, 0.0, 0.0), to_light) == predicted
+                        && in_shadow(p + Vec3::new(0.0, 0.0, *d), to_light) == predicted
+                });
+                if !stable {
+                    continue;
+                }
+                retained += 1;
+                let reference_lum = lum(&reference, px, py);
+                if reference_lum < 1e-5 {
+                    continue;
+                }
+                let measured = lum(&lit, px, py) / reference_lum;
+                if predicted && measured < threshold {
+                    // Distancia horizontal a la huella del cubo A (peter-panning).
+                    let (lo, hi) = cubes[0];
+                    let dx = (lo.x - p.x).max(0.0).max(p.x - hi.x);
+                    let dz = (lo.z - p.z).max(0.0).max(p.z - hi.z);
+                    closest_shadowed = closest_shadowed.min((dx * dx + dz * dz).sqrt());
+                }
+                if (measured < threshold) == predicted {
+                    matched += 1;
+                } else {
+                    mismatched.push((p.x, p.z, predicted, measured));
+                }
+            }
+        }
+        let ratio = matched as f32 / retained as f32;
+        eprintln!(
+            "trazado luz {:?}: evaluados={evaluated} retenidos={retained} coinciden={matched} no={} ({:.2}%) umbral={threshold:.4} punto_sombreado_mas_cerca_del_cuboA={closest_shadowed:.2}",
+            light,
+            mismatched.len(),
+            ratio * 100.0
+        );
+        for m in &mismatched {
+            eprintln!(
+                "  discrepancia x={:.2} z={:.2} predicho_sombra={} medido={:.4}",
+                m.0, m.1, m.2, m.3
+            );
+        }
+        assert!(retained > 100, "muy pocos puntos retenidos: {retained}");
+        if light[0] > 0.0 {
+            // (F) con la luz por defecto hay puntos sombreados a < 0.2 del cubo A.
+            assert!(
+                closest_shadowed < 0.2,
+                "sin puntos sombreados a menos de 0.2 del cubo A: {closest_shadowed:.2}"
+            );
+        }
+        assert!(
+            ratio >= 0.99,
+            "luz {light:?}: coincidencia {:.2}% < 99% ({} discrepancias)",
+            ratio * 100.0,
+            mismatched.len()
+        );
+    }
 }
 
 /// 3e.7.1: secuencia del paso 2a inyectada por flags (W apretada antes de la

@@ -30,7 +30,10 @@ pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_verti
 pub use renderer::{
     CapturedImage, DrawItem, Material, MaterialHandle, Mesh, RenderOutput, Renderer,
 };
-pub use shadow::{Aabb, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush};
+pub use shadow::{
+    Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,
+    ShadowPush, clip_per_world, create_shadow_sampler,
+};
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
     procedural_pixels, sampler_lod_range, supports_linear_blit,

@@ -65,6 +65,8 @@ struct DemoApp {
     no_helpers: bool,
     no_grid: bool,
     no_vsync: bool,
+    /// `--no-shadows`: apaga el pase y el muestreo de sombras (D75).
+    shadows_enabled: bool,
     orbit: bool,
     fixed_camera: bool,
     camera: Camera,
@@ -340,8 +342,8 @@ impl App for DemoApp {
         let mut dump_now = self.shadow_dump_path.is_some()
             && !self.shadow_dumped
             && self.rendered_frames >= target;
-        if dump_now && !self.light_enabled {
-            warn!("shadowmap: volcado omitido (--no-light desactiva el pase de sombras)");
+        if dump_now && (!self.light_enabled || !self.shadows_enabled) {
+            warn!("shadowmap: volcado omitido (sin pase de sombras: --no-light/--no-shadows)");
             self.shadow_dumped = true;
             dump_now = false;
         }
@@ -361,6 +363,7 @@ impl App for DemoApp {
                 self.ambient,
                 self.light_enabled && light.is_some(),
             );
+            renderer.set_shadows_enabled(self.shadows_enabled);
             match renderer.render(
                 width,
                 height,
@@ -1300,6 +1303,7 @@ fn main() {
         // plano en y=0. El gizmo de ejes se mantiene.
         no_grid: args.no_grid || shadows_scene,
         no_vsync: args.no_vsync,
+        shadows_enabled: !args.no_shadows,
         orbit: args.orbit
             || (!shadows_scene
                 && args.no_helpers

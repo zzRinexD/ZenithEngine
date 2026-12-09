@@ -15,6 +15,12 @@ use crate::{Context, Result, RhiError};
 /// Lado del mapa de sombras (potencia de 2, un solo mapa sin cascadas).
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 
+/// Bias base del muestreo de sombras, en unidades de mundo (D75).
+pub const SHADOW_BIAS_BASE: f32 = 0.01;
+/// Bias extra por pendiente (por unidad de `tanθ`, acotado a 2), en mundo.
+/// Total = `BASE + SLOPE * min(tanθ, 2)` ≤ 0.05 en unidades de mundo.
+pub const SHADOW_BIAS_SLOPE: f32 = 0.02;
+
 /// Caja envolvente alineada a los ejes del mundo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
@@ -107,6 +113,34 @@ impl ShadowDump {
 pub struct ShadowPush {
     pub model: Mat4,
     pub light_view_proj: Mat4,
+}
+
+/// Sampler de comparación del mapa de sombras (D75): NEAREST (sombra dura,
+/// sin PCF), comparación `LESS_OR_EQUAL` y borde blanco opaco, de modo que
+/// cualquier uv fuera del mapa devuelve "iluminado".
+pub fn create_shadow_sampler(ctx: &Context) -> Result<vk::Sampler> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .compare_enable(true)
+        .compare_op(vk::CompareOp::LESS_OR_EQUAL)
+        .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE)
+        .min_lod(0.0)
+        .max_lod(0.0);
+    // SAFETY: estructura válida; el sampler se guarda hasta su destrucción.
+    Ok(unsafe { ctx.device.create_sampler(&info, None)? })
+}
+
+/// Unidades de clip de profundidad por unidad de mundo a lo largo de `dir`
+/// (para pasar un bias en unidades de mundo al shader).
+pub fn clip_per_world(light_view_proj: Mat4, dir: Vec3) -> f32 {
+    let a = light_view_proj.transform_point3(Vec3::ZERO).z;
+    let b = light_view_proj.transform_point3(dir).z;
+    (b - a).abs()
 }
 
 /// Pipeline solo de profundidad para el mapa de sombras (sin attachment de color).
@@ -317,5 +351,18 @@ mod tests {
         assert_eq!((min, max, at_max), (0.5, 1.0, 2));
         assert_eq!(dump.texel(1, 0), Some(0.5));
         assert_eq!(dump.texel(2, 0), None);
+    }
+
+    /// El bias en clip crece con el rango de profundidad de la luz: una caja
+    /// mayor da menos unidades de clip por unidad de mundo.
+    #[test]
+    fn clip_per_world_shrinks_with_a_bigger_box() {
+        let dir = Vec3::new(0.4, -1.0, 0.3).normalize();
+        let small = gn_math::light_view_proj(dir, (Vec3::splat(-5.0), Vec3::splat(5.0)));
+        let big = gn_math::light_view_proj(dir, (Vec3::splat(-50.0), Vec3::splat(50.0)));
+        let c_small = clip_per_world(small, dir);
+        let c_big = clip_per_world(big, dir);
+        assert!(c_small.is_finite() && c_small > 0.0, "{c_small}");
+        assert!(c_big > 0.0 && c_big < c_small, "{c_big} vs {c_small}");
     }
 }

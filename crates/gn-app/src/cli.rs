@@ -33,6 +33,8 @@ pub struct Args {
     pub no_grid: bool,
     /// Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO con aviso).
     pub no_vsync: bool,
+    /// Desactiva el pase y el muestreo de sombras (D75).
+    pub no_shadows: bool,
     /// Política de fondo: `N` fps, `0` pausa, `off` a tope.
     pub background_fps: Option<String>,
     /// Depuración: oculta el modelo (mantiene helpers).
@@ -101,6 +103,7 @@ Opciones:
   --no-helpers                 Desactiva rejilla y gizmo.
   --no-grid                    Desactiva solo la rejilla (gizmo visible).
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
+  --no-shadows                 Desactiva el pase y el muestreo de sombras.
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
@@ -207,6 +210,7 @@ pub fn parse() -> Args {
             "--no-helpers" => args.no_helpers = true,
             "--no-grid" => args.no_grid = true,
             "--no-vsync" => args.no_vsync = true,
+            "--no-shadows" => args.no_shadows = true,
             "--background-fps" => {
                 let value = iter
                     .next()

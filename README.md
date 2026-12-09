@@ -130,6 +130,7 @@ Flags de depuración (los principales):
 --debug-redraw-trace           Traza la decisión de despertar del Host
 --debug-force-capture          Captura forzada, para pruebas sin click real
 --debug-exit-after-ms <N>       Sale a los N ms
+--no-shadows                   Desactiva el pase y el muestreo de sombras
 ```
 
 ### Toolchain
