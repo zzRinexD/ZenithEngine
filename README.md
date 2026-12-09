@@ -131,6 +131,7 @@ Flags de depuración (los principales):
 --debug-force-capture          Captura forzada, para pruebas sin click real
 --debug-exit-after-ms <N>       Sale a los N ms
 --no-shadows                   Desactiva el pase y el muestreo de sombras
+--shadow-pcf <N>               Radio del PCF de sombras (0..3; 0 = sombra dura; por defecto 2)
 ```
 
 ### Toolchain

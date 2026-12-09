@@ -186,6 +186,10 @@ Estados reales; en docs.2 no se cambia código.
   - B) Soltar el click derecho con W apretada para la cámara.
   - C) Con click derecho y W suelta no se mueve; al pulsar W avanza y al soltarla
     para.
+- **SYNC-HAZARD preexistentes** (synchronization validation, idénticos antes y
+  después del shadow map): transición de layout tras `vkCmdBlitImage` /
+  `vkCmdCopyBufferToImage` en la subida de texturas, y barrera del swapchain tras
+  `vkAcquireNextImageKHR`. No son del pase de sombras; pendiente propia.
 
 ### Observaciones del 3f (D73)
 
@@ -203,8 +207,10 @@ bias en unidades de mundo y `--no-shadows`.
 
 - ~~**4c.2**: muestrear el mapa en el shader principal (PCF básico)~~ **HECHO**
   sin PCF (sombra dura, D75); el PCF pasa a 4c.3.
-- **4c.3**: PCF y calidad del muestreo (radio y taps, filtrado de profundidad,
-  ajuste de resolución del mapa).
+- ~~**4c.3**: PCF y calidad del muestreo (radio y taps, filtrado de profundidad,
+  ajuste de resolución del mapa)~~ **HECHO** (D76): PCF de rejilla `(2r+1)²` con
+  `--shadow-pcf 0..3` (por defecto 2); pendiente el ajuste fino de resolución y
+  penumbra variable, que no se han hecho.
 - **4c.4**: caché del mapa: no redibujar si no cambian las luces ni los casters,
   con invalidación explícita.
 - **Material como recurso y 4b PBR siguen pospuestos** (decisión del usuario): no

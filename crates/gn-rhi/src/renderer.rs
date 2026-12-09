@@ -18,7 +18,7 @@ use crate::{
     choose_depth_format, clip_per_world, create_depth, create_depth_with_usage, create_sampler,
     create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
     destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices, line_vertices_bytes,
-    mip_level_count, procedural_pixels,
+    mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -281,6 +281,8 @@ pub struct Renderer {
     shadow_sampler: vk::Sampler,
     /// `--no-shadows`: sin pase y el shader devuelve shadow = 1.
     shadows_enabled: bool,
+    /// Radio del kernel PCF (0..3), de `--shadow-pcf` (D76).
+    shadow_pcf_radius: u32,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
     allocator: GpuAllocator,
@@ -665,6 +667,7 @@ impl Renderer {
             shadow_pipeline,
             shadow_sampler,
             shadows_enabled: true,
+            shadow_pcf_radius: 2,
             fences,
             acquire_semaphores,
             allocator,
@@ -702,6 +705,11 @@ impl Renderer {
     /// `--no-shadows`: apaga el pase de sombras y el muestreo (shadow = 1).
     pub fn set_shadows_enabled(&mut self, enabled: bool) {
         self.shadows_enabled = enabled;
+    }
+
+    /// Radio del kernel PCF (0 = sombra dura de 4c.2, hasta 3).
+    pub fn set_shadow_pcf(&mut self, radius: u32) {
+        self.shadow_pcf_radius = radius.min(3);
     }
 
     pub fn last_acquire_ms(&self) -> f32 {
@@ -1150,6 +1158,7 @@ impl Renderer {
         let clip_per_world = shadow_light
             .map(|m| clip_per_world(m, light_dir))
             .unwrap_or(0.0);
+        let texel_world = shadow_light.map(texel_world_size).unwrap_or(0.0);
 
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
@@ -1177,6 +1186,13 @@ impl Renderer {
                 clip_per_world,
                 SHADOW_BIAS_BASE,
                 SHADOW_BIAS_SLOPE,
+            ],
+            // x=radio PCF, y=texel en uv, z=texel en mundo, w=reservado.
+            shadow_pcf: [
+                self.shadow_pcf_radius as f32,
+                1.0 / SHADOW_MAP_SIZE as f32,
+                texel_world,
+                0.0,
             ],
         };
         self.allocator.write_bytes(

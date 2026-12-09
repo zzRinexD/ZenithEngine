@@ -67,7 +67,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
-| `uniform` | `CameraUniform` (std140, 336 B) + test de offsets. |
+| `uniform` | `CameraUniform` (std140, 352 B) + test de offsets. |
 | `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<…>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
@@ -126,8 +126,9 @@ Tests en `tests/capture.rs`.
   `SHADER_READ_ONLY_OPTIMAL` con fondo 1.0.
 - El shader principal (`triangle.wgsl`) muestrea el mapa con sampler de
   comparación NEAREST (`LESS_OR_EQUAL`, borde blanco) y aplica `shadow` solo al
-  término direccional; el ambiente no se sombrea. Bias en unidades de mundo:
-  `0.01 + 0.02·min(tanθ, 2)`.
+  término direccional; el ambiente no se sombrea. PCF de `(2r+1)²` taps con
+  `--shadow-pcf` (0..3, por defecto 2, D76). Bias en unidades de mundo:
+  `min(0.01 + 0.02·min(tanθ, 2) + r·texel·tanθ, 0.05)`.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
@@ -237,7 +238,7 @@ Tests en `tests/capture.rs`.
 ## Iluminación (4a)
 
 - `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
-- `CameraUniform` 336 B con luz y sombras; shader Lambert en lineal; texturas/materiales sin cambios.
+- `CameraUniform` 352 B con luz y sombras; shader Lambert en lineal; texturas/materiales sin cambios.
 - `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.

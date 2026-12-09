@@ -5,7 +5,7 @@ use std::mem::{offset_of, size_of};
 /// Cámara + luz + sombras por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
 /// Layout std140: view@0, proj@64, view_proj@128, camera_pos@192,
 /// light_dir@208, light_color@224, ambient_intensity@240,
-/// light_view_proj@256, shadow_params@320, size 336.
+/// light_view_proj@256, shadow_params@320, shadow_pcf@336, size 352.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraUniform {
@@ -24,6 +24,9 @@ pub struct CameraUniform {
     /// x=usar sombras (0/1), y=unidades de clip por unidad de mundo,
     /// z=bias base en mundo, w=bias de pendiente en mundo.
     pub shadow_params: [f32; 4],
+    /// x=radio PCF (0..3), y=1/2048 (texel en uv), z=tamaño del texel en
+    /// mundo, w=reservado (D76).
+    pub shadow_pcf: [f32; 4],
 }
 
 impl CameraUniform {
@@ -37,6 +40,7 @@ impl CameraUniform {
     pub const OFFSET_AMBIENT_INTENSITY: usize = offset_of!(Self, ambient_intensity);
     pub const OFFSET_LIGHT_VIEW_PROJ: usize = offset_of!(Self, light_view_proj);
     pub const OFFSET_SHADOW_PARAMS: usize = offset_of!(Self, shadow_params);
+    pub const OFFSET_SHADOW_PCF: usize = offset_of!(Self, shadow_pcf);
 }
 
 #[cfg(test)]
@@ -45,7 +49,7 @@ mod tests {
 
     #[test]
     fn std140_layout_matches_shader() {
-        assert_eq!(CameraUniform::SIZE, 336);
+        assert_eq!(CameraUniform::SIZE, 352);
         assert_eq!(CameraUniform::OFFSET_VIEW, 0);
         assert_eq!(CameraUniform::OFFSET_PROJ, 64);
         assert_eq!(CameraUniform::OFFSET_VIEW_PROJ, 128);
@@ -55,6 +59,7 @@ mod tests {
         assert_eq!(CameraUniform::OFFSET_AMBIENT_INTENSITY, 240);
         assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 256);
         assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 320);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 336);
         for offset in [
             CameraUniform::OFFSET_VIEW,
             CameraUniform::OFFSET_PROJ,
@@ -65,6 +70,7 @@ mod tests {
             CameraUniform::OFFSET_AMBIENT_INTENSITY,
             CameraUniform::OFFSET_LIGHT_VIEW_PROJ,
             CameraUniform::OFFSET_SHADOW_PARAMS,
+            CameraUniform::OFFSET_SHADOW_PCF,
         ] {
             assert_eq!(offset % 16, 0);
         }

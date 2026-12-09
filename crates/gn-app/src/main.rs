@@ -67,6 +67,8 @@ struct DemoApp {
     no_vsync: bool,
     /// `--no-shadows`: apaga el pase y el muestreo de sombras (D75).
     shadows_enabled: bool,
+    /// Radio del kernel PCF (`--shadow-pcf`, D76).
+    shadow_pcf: u32,
     orbit: bool,
     fixed_camera: bool,
     camera: Camera,
@@ -364,6 +366,7 @@ impl App for DemoApp {
                 self.light_enabled && light.is_some(),
             );
             renderer.set_shadows_enabled(self.shadows_enabled);
+            renderer.set_shadow_pcf(self.shadow_pcf);
             match renderer.render(
                 width,
                 height,
@@ -1304,6 +1307,7 @@ fn main() {
         no_grid: args.no_grid || shadows_scene,
         no_vsync: args.no_vsync,
         shadows_enabled: !args.no_shadows,
+        shadow_pcf: args.shadow_pcf.unwrap_or(2),
         orbit: args.orbit
             || (!shadows_scene
                 && args.no_helpers
