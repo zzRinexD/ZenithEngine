@@ -1009,8 +1009,9 @@ impl Renderer {
         } else {
             None
         };
-        // Buffer del volcado del mapa de sombras (f32 por texel).
-        let shadow_readback = if dump_shadowmap {
+        // Buffer del volcado del mapa de sombras (f32 por texel). Sin luz no
+        // hay pase de sombras que copiar: no se crea para no leer basura.
+        let shadow_readback = if dump_shadowmap && self.light_enabled {
             match self
                 .allocator
                 .create_readback_buffer((SHADOW_MAP_SIZE * SHADOW_MAP_SIZE * 4) as u64)

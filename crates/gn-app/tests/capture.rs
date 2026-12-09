@@ -1981,6 +1981,28 @@ fn shadowmap_dump_has_expected_depths() {
     );
 }
 
+/// 4c.1: sin luz no hay pase de sombras; el volcado se omite con un log claro y
+/// no se escribe ningún fichero (antes escribía 16 MiB de ceros).
+#[test]
+fn shadowmap_dump_is_skipped_without_light() {
+    let raw = std::env::temp_dir().join(format!("gn_shadow_nolight_{}.raw", std::process::id()));
+    let _ = fs::remove_file(&raw);
+    let png = temp_png("shadowmap_nolight");
+    let log = run_app_logs(&[
+        "--no-light",
+        "--scene",
+        "shadows",
+        "--screenshot",
+        &png.to_string_lossy(),
+        "--frames",
+        "1",
+        "--debug-dump-shadowmap",
+        &raw.to_string_lossy(),
+    ]);
+    assert!(log.contains("shadowmap: volcado omitido"), "{log}");
+    assert!(!raw.exists(), "no debe escribirse el volcado sin luz");
+}
+
 /// 3e.7.1: secuencia del paso 2a inyectada por flags (W apretada antes de la
 /// captura, suelta y nueva pulsación) con la traza del Host.
 #[test]

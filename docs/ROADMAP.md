@@ -209,3 +209,9 @@ ortográfica ajustada a la escena, redibujado cada frame y volcado con
   se tocan en 4c.
 - **Coste en GPU no medido**: la GPU del usuario (Intel UHD, 12 EUs) paga 2048² de
   escritura de profundidad por frame; falta medirlo.
+- **Flake de tests de ventana (4c.1)**: una ejecución completa de `capture` falló
+  una vez y el nombre del test no se capturó en el informe. Repetida 10 veces:
+  **10/10 en verde**, flake **no identificado**. Una ejecución tardó 590.5 s (carga
+  de la máquina); el resto ~136 s.
+- `--debug-dump-shadowmap` se omite con `--no-light` (línea de log clara, sin
+  fichero): sin pase de sombras no hay nada que volcar.
