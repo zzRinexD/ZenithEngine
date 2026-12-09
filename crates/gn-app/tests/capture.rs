@@ -1883,6 +1883,104 @@ fn shadows_scene_matches_golden() {
     );
 }
 
+/// 4c.1: el mapa de sombras volcado (`--debug-dump-shadowmap`, f32 LE 2048²)
+/// tiene cubos claramente más cerca que el plano, y la profundidad de la cara
+/// superior del cubo A y de un punto del plano coincide con `light_view_proj`.
+#[test]
+fn shadowmap_dump_has_expected_depths() {
+    const SIZE: usize = 2048;
+    let raw = std::env::temp_dir().join(format!("gn_shadow_{}.raw", std::process::id()));
+    let png = temp_png("shadowmap_scene");
+    let log = run_app_logs(&[
+        "--scene",
+        "shadows",
+        "--screenshot",
+        &png.to_string_lossy(),
+        "--frames",
+        "1",
+        "--debug-dump-shadowmap",
+        &raw.to_string_lossy(),
+    ]);
+    assert!(log.contains("shadowmap: 2048x2048"), "{log}");
+    let bytes = fs::read(&raw).expect("dump del mapa de sombras");
+    assert_eq!(bytes.len(), SIZE * SIZE * 4, "bytes del volcado");
+    let depths: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    assert!(depths.iter().all(|d| d.is_finite()));
+    let max = depths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert_eq!(max, 1.0, "el fondo vacío queda en 1.0 (clear)");
+
+    // La misma caja que calcula el renderer en `--scene shadows`: plano ±5 en
+    // y=0, cubo A en (0,0.5,0) y cubo B en (-2,2.5,-1), arista 1.
+    let bounds = (Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 3.0, 5.0));
+    let m = gn_math::light_view_proj(Vec3::new(0.4, -1.0, 0.3), bounds);
+    let expected = |p: Vec3| m.transform_point3(p).z;
+    // Mínimo en un entorno 3x3: absorbe el redondeo al centro de texel.
+    // La convención de filas es la del resto de tests del proyecto:
+    // ndc_y = 1 - 2·fila/H (viewport de altura positiva).
+    let texel = |p: Vec3| -> f32 {
+        let clip = m.transform_point3(p);
+        let cx = (((clip.x + 1.0) * 0.5) * SIZE as f32)
+            .floor()
+            .clamp(0.0, (SIZE - 1) as f32) as usize;
+        let cy = (((1.0 - clip.y) * 0.5) * SIZE as f32)
+            .floor()
+            .clamp(0.0, (SIZE - 1) as f32) as usize;
+        let mut min = f32::INFINITY;
+        for y in cy.saturating_sub(1)..=(cy + 1).min(SIZE - 1) {
+            for x in cx.saturating_sub(1)..=(cx + 1).min(SIZE - 1) {
+                min = min.min(depths[y * SIZE + x]);
+            }
+        }
+        min
+    };
+
+    let cube_top = texel(Vec3::new(0.0, 1.0, 0.0));
+    let plane_point = texel(Vec3::new(4.0, 0.0, 4.0));
+    let cube_expected = expected(Vec3::new(0.0, 1.0, 0.0));
+    let plane_expected = expected(Vec3::new(4.0, 0.0, 4.0));
+    // Plano bajo el cubo A: el rayo del texel de la cara superior llega a y=0.
+    let dir = Vec3::new(0.4, -1.0, 0.3).normalize();
+    let t = -1.0 / dir.y;
+    let plane_under_cube = expected(Vec3::new(0.0, 1.0, 0.0) + dir * t);
+    let cube_texels = depths.iter().filter(|d| **d < 1.0).count();
+    let plane_band = depths
+        .iter()
+        .filter(|d| (**d - plane_expected).abs() < 0.01)
+        .count();
+    let at_max = depths.iter().filter(|d| **d == max).count();
+    eprintln!(
+        "shadowmap: cuboA_cara_sup medido={cube_top:.6} esperado={cube_expected:.6} | plano medido={plane_point:.6} esperado={plane_expected:.6} | plano_bajo_cuboA={plane_under_cube:.6} | geometria={cube_texels} banda_plano={plane_band} en_max={at_max}"
+    );
+
+    // Tolerancia 0.005: medido 0.00015 y 0.00007 de error con el mapeo real
+    // (medio texel de pendiente ≈ 0.0005 en z); la diferencia cubo-plano en el
+    // mismo texel es ~0.056, así que 0.005 discrimina de sobra.
+    let tolerance = 0.005;
+    assert!(
+        (cube_top - cube_expected).abs() < tolerance,
+        "cara superior del cubo A: medido {cube_top:.6} esperado {cube_expected:.6}"
+    );
+    assert!(
+        (plane_point - plane_expected).abs() < tolerance,
+        "punto del plano: medido {plane_point:.6} esperado {plane_expected:.6}"
+    );
+    assert!(
+        cube_top < plane_under_cube - 0.02,
+        "el cubo debe estar claramente por delante del plano que tapa: {cube_top:.6} vs {plane_under_cube:.6}"
+    );
+    assert!(at_max > 1_000_000, "fondo vacío: {at_max}");
+    assert!(cube_texels > 100_000, "texels con geometría: {cube_texels}");
+    assert!(
+        plane_band > 100,
+        "texels del plano a esa profundidad: {plane_band}"
+    );
+}
+
 /// 3e.7.1: secuencia del paso 2a inyectada por flags (W apretada antes de la
 /// captura, suelta y nueva pulsación) con la traza del Host.
 #[test]

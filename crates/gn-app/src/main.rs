@@ -20,7 +20,9 @@ use gn_core::{
 use gn_log::{assert_clean, error, info, log_file_path, trace, validation_failed};
 use gn_math::{Mat4, Vec3};
 use gn_platform::{App, InputState, WindowDesc};
-use gn_rhi::{CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer, plane_mesh};
+use gn_rhi::{
+    CapturedImage, Context, DrawItem, MaterialHandle, Mesh, Renderer, ShadowDump, plane_mesh,
+};
 use pixel::expected_clear_pixel;
 use png::{BitDepth, ColorType, Compression, Encoder};
 use winit::{event::WindowEvent, window::Window};
@@ -87,6 +89,10 @@ struct DemoApp {
     debug_exit_after_ms: Option<u64>,
     debug_redraw_trace: bool,
     debug_fake_mouse: bool,
+    /// Ruta del volcado del mapa de sombras (`--debug-dump-shadowmap`).
+    shadow_dump_path: Option<std::path::PathBuf>,
+    /// Ya se volcó (una sola vez, en el frame de `--frames`).
+    shadow_dumped: bool,
     /// Traza de cámara tras la primera tecla de movimiento (PASO 5 de 3e.7).
     camera_trace: Option<CameraTrace>,
     light_dir: [f32; 3],
@@ -331,8 +337,12 @@ impl App for DemoApp {
         let target = self.target_frames.unwrap_or(1);
         let capture_now =
             self.screenshot.is_some() && !self.captured && self.rendered_frames >= target;
+        let dump_now = self.shadow_dump_path.is_some()
+            && !self.shadow_dumped
+            && self.rendered_frames >= target;
         let draw_items = self.draw_items();
         let mut captured_image = None;
+        let mut shadow_dump = None;
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
             let light = self.light_world.directional_light();
@@ -346,8 +356,18 @@ impl App for DemoApp {
                 self.ambient,
                 self.light_enabled && light.is_some(),
             );
-            match renderer.render(width, height, capture_now, &self.camera, &draw_items) {
-                Ok(image) => captured_image = image,
+            match renderer.render(
+                width,
+                height,
+                capture_now,
+                &self.camera,
+                &draw_items,
+                dump_now,
+            ) {
+                Ok(output) => {
+                    captured_image = output.captured;
+                    shadow_dump = output.shadow_dump;
+                }
                 Err(err) => error!("error al renderizar: {err}"),
             }
         }
@@ -358,6 +378,9 @@ impl App for DemoApp {
 
         if let Some(image) = captured_image {
             self.handle_captured(image);
+        }
+        if let Some(dump) = shadow_dump {
+            self.handle_shadow_dump(dump);
         }
 
         // FPS: fuente única (FpsCounter). Consola y título usan el mismo valor.
@@ -872,6 +895,37 @@ impl DemoApp {
         self.captured = true;
         self.exit_requested = true;
     }
+
+    /// Escribe el mapa de sombras volcado (f32 LE, fila a fila, sin cabecera) y
+    /// loguea mínimo, máximo y texels a la profundidad máxima (fondo vacío).
+    fn handle_shadow_dump(&mut self, dump: ShadowDump) {
+        self.shadow_dumped = true;
+        let (min, max, at_max) = dump.stats();
+        info!(
+            "shadowmap: {}x{} min={:.6} max={:.6} en_max={} texels={}",
+            dump.size,
+            dump.size,
+            min,
+            max,
+            at_max,
+            dump.depths.len()
+        );
+        let Some(path) = self.shadow_dump_path.clone() else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(dump.depths.len() * 4);
+        for depth in &dump.depths {
+            bytes.extend_from_slice(&depth.to_le_bytes());
+        }
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => info!(
+                "shadowmap escrito: {} ({} bytes, f32 LE sin cabecera)",
+                path.display(),
+                bytes.len()
+            ),
+            Err(err) => error!("no se pudo escribir {}: {err}", path.display()),
+        }
+    }
 }
 
 /// Lee el RGB de un píxel.
@@ -1265,6 +1319,8 @@ fn main() {
         debug_exit_after_ms: args.debug_exit_after_ms,
         debug_fake_mouse: args.debug_fake_mouse,
         debug_redraw_trace: args.debug_redraw_trace,
+        shadow_dump_path: args.debug_dump_shadowmap.clone(),
+        shadow_dumped: false,
         camera_trace: args.debug_camera_trace.map(|frames| CameraTrace {
             left: frames,
             index: 0,

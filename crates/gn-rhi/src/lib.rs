@@ -9,6 +9,7 @@ mod error;
 mod grid_pipeline;
 mod line_pipeline;
 mod renderer;
+mod shadow;
 mod texture;
 mod uniform;
 
@@ -17,14 +18,19 @@ pub mod shader_compile;
 
 pub use allocator::{GpuAllocator, GpuBuffer};
 pub use context::{Context, GpuInfo, HeapInfo};
-pub use depth::{DepthImage, choose_depth_format, create_depth, destroy_depth};
+pub use depth::{
+    DepthImage, choose_depth_format, create_depth, create_depth_with_usage, destroy_depth,
+};
 pub use error::RhiError;
 pub use grid_pipeline::{GridPipeline, GridVertex, grid_indices, grid_vertices};
 pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
-pub use renderer::{CapturedImage, DrawItem, Material, MaterialHandle, Mesh, Renderer};
+pub use renderer::{
+    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, RenderOutput, Renderer,
+};
+pub use shadow::{Aabb, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush};
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
     procedural_pixels, sampler_lod_range, supports_linear_blit,

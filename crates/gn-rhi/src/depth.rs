@@ -40,6 +40,25 @@ pub fn create_depth(
     format: vk::Format,
     extent: vk::Extent2D,
 ) -> Result<DepthImage> {
+    create_depth_with_usage(
+        ctx,
+        allocator,
+        format,
+        extent,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+    )
+}
+
+/// Igual que `create_depth` pero con `usage` explícito. El mapa de sombras usa
+/// `DEPTH_STENCIL_ATTACHMENT | SAMPLED | TRANSFER_SRC` (attachment ahora,
+/// muestreo en 4c.2 y lectura para el dump).
+pub fn create_depth_with_usage(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    usage: vk::ImageUsageFlags,
+) -> Result<DepthImage> {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
@@ -48,7 +67,7 @@ pub fn create_depth(
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
 

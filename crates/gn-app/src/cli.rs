@@ -54,6 +54,8 @@ pub struct Args {
     pub debug_fake_key: Vec<(u64, winit::keyboard::KeyCode, bool)>,
     /// Depuración: loguea cada evento de teclado procesado por el Host.
     pub debug_key_trace: bool,
+    /// Depuración: vuelca el mapa de sombras (f32 crudo) en esta ruta.
+    pub debug_dump_shadowmap: Option<PathBuf>,
     pub debug_fake_mouse: bool,
     pub debug_force_capture: bool,
     pub redraw_grace_ms: Option<u32>,
@@ -104,6 +106,7 @@ Opciones:
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
   --debug-fake-key <ms:tecla[:up]>  Inyecta un evento de teclado en <ms> (teclas W/A/S/D/Space/C/Q/E).
   --debug-key-trace            Loguea cada evento de teclado procesado por el Host.
+  --debug-dump-shadowmap <ruta>  Vuelca el mapa de sombras (f32 LE 2048x2048, sin cabecera) en el frame de --frames.
   --debug-camera-trace[=N]      Traza N frames (30 por defecto) tras la primera tecla.
   --debug-no-hold              Desactiva la regla de acciones sostenidas (comparar).
   --orbit                      Órbita automática de la cámara.
@@ -249,6 +252,12 @@ pub fn parse() -> Args {
                     .push(parse_fake_key(&value.to_string_lossy()));
             }
             "--debug-key-trace" => args.debug_key_trace = true,
+            "--debug-dump-shadowmap" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--debug-dump-shadowmap necesita una ruta"));
+                args.debug_dump_shadowmap = Some(PathBuf::from(value));
+            }
             "--debug-fake-mouse" => args.debug_fake_mouse = true,
             "--debug-force-capture" => args.debug_force_capture = true,
             "--debug-input-script" => {

@@ -125,6 +125,7 @@ Flags de depuración (los principales):
 --debug-fake-key <ms:tecla>     Inyecta una pulsación en <ms> (W/A/S/D/Space/C/Q/E)
 --debug-fake-key <ms:tecla:up>  Inyecta la suelta (sufijo :up)
 --debug-camera-trace[=N]        Traza N frames de cámara tras la primera tecla
+--debug-dump-shadowmap <ruta>  Vuelca el mapa de sombras (f32 LE 2048x2048) en el frame de --frames
 --debug-no-hold                Desactiva la regla de acciones sostenidas (D67)
 --debug-redraw-trace           Traza la decisión de despertar del Host
 --debug-force-capture          Captura forzada, para pruebas sin click real
