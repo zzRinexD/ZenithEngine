@@ -143,6 +143,18 @@ pub fn clip_per_world(light_view_proj: Mat4, dir: Vec3) -> f32 {
     (b - a).abs()
 }
 
+/// Lado del texel del mapa en unidades de mundo (el mayor de los dos ejes del
+/// espacio de la luz). Se desproyecta un texel de NDC con la inversa de la
+/// matriz de la luz.
+pub fn texel_world_size(light_view_proj: Mat4) -> f32 {
+    let inv = light_view_proj.inverse();
+    let step = 2.0 / SHADOW_MAP_SIZE as f32;
+    let base = inv.transform_point3(Vec3::new(0.0, 0.0, 0.5));
+    let dx = inv.transform_point3(Vec3::new(step, 0.0, 0.5));
+    let dy = inv.transform_point3(Vec3::new(0.0, step, 0.5));
+    (dx - base).length().max((dy - base).length())
+}
+
 /// Pipeline solo de profundidad para el mapa de sombras (sin attachment de color).
 pub struct ShadowPipeline {
     pub pipeline: vk::Pipeline,
@@ -364,5 +376,17 @@ mod tests {
         let c_big = clip_per_world(big, dir);
         assert!(c_small.is_finite() && c_small > 0.0, "{c_small}");
         assert!(c_big > 0.0 && c_big < c_small, "{c_big} vs {c_small}");
+    }
+
+    /// El texel en mundo es positivo, pequeño y crece con la caja.
+    #[test]
+    fn texel_world_size_grows_with_the_box() {
+        let dir = Vec3::new(0.4, -1.0, 0.3).normalize();
+        let small = gn_math::light_view_proj(dir, (Vec3::splat(-5.0), Vec3::splat(5.0)));
+        let big = gn_math::light_view_proj(dir, (Vec3::splat(-50.0), Vec3::splat(50.0)));
+        let t_small = texel_world_size(small);
+        let t_big = texel_world_size(big);
+        assert!(t_small > 0.0 && t_small < 0.1, "{t_small}");
+        assert!(t_big > t_small * 5.0, "{t_big} vs {t_small}");
     }
 }

@@ -27,6 +27,8 @@ struct Camera {
     light_view_proj: mat4x4f,
     // x=usar sombras (0/1), y=clip por mundo, z=bias base, w=bias de pendiente.
     shadow_params: vec4f,
+    // x=radio PCF (0..3), y=1/2048 (texel en uv), z=texel en mundo, w=reservado.
+    shadow_pcf: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -67,8 +69,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let l = normalize(-camera.light_dir.xyz);
     let ndotl = max(0.0, dot(n, l));
 
-    // Sombra dura (D75): profundidad del fragmento en el espacio de la luz
-    // comparada con el mapa. Fuera del mapa o más allá del far: iluminado.
+    // Sombra (D75/D76): PCF promediando (2r+1)² comparaciones vecinas.
+    // Fuera del mapa o más allá del far: iluminado.
     var shadow = 1.0;
     if (camera.shadow_params.x > 0.5) {
         let light_clip = camera.light_view_proj * vec4f(input.world_pos, 1.0);
@@ -81,14 +83,36 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
                 2.0,
             );
-            let bias = (camera.shadow_params.z + camera.shadow_params.w * tan_theta)
-                * camera.shadow_params.y;
-            shadow = textureSampleCompare(
-                shadow_map,
-                shadow_sampler,
-                uv,
-                light_ndc.z - bias,
+            // Bias base + pendiente + el desplazamiento de los taps del kernel,
+            // con el tope documentado de 0.05 unidades de mundo (D76).
+            let bias_world = min(
+                camera.shadow_params.z
+                    + camera.shadow_params.w * tan_theta
+                    + camera.shadow_pcf.x * camera.shadow_pcf.z * tan_theta,
+                0.05,
             );
+            let z_ref = light_ndc.z - bias_world * camera.shadow_params.y;
+            let radius = i32(camera.shadow_pcf.x);
+            var sum = 0.0;
+            var taps = 0.0;
+            for (var y = -radius; y <= radius; y = y + 1) {
+                for (var x = -radius; x <= radius; x = x + 1) {
+                    let tap_uv = uv + vec2f(f32(x), f32(y)) * camera.shadow_pcf.y;
+                    taps = taps + 1.0;
+                    if (all(tap_uv >= vec2f(0.0)) && all(tap_uv <= vec2f(1.0))) {
+                        sum = sum + textureSampleCompare(
+                            shadow_map,
+                            shadow_sampler,
+                            tap_uv,
+                            z_ref,
+                        );
+                    } else {
+                        // Fuera del mapa: iluminado (igual que en 4c.2).
+                        sum = sum + 1.0;
+                    }
+                }
+            }
+            shadow = sum / taps;
         }
     }
 

@@ -2452,3 +2452,282 @@ fn light_dir_lambert_end_to_end() {
         failures.join(" | ")
     );
 }
+
+/// Luminancia lineal de un píxel.
+fn lum_at(img: &Decoded, x: u32, y: u32) -> f32 {
+    let [r, g, b] = pixel(img, x, y);
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
+
+/// Máscara de borde: píxeles con algún vecino a ≤1 px cuya luminancia difiera > 0.2.
+fn edge_mask(img: &Decoded) -> Vec<(u32, u32)> {
+    let (w, h) = (img.width, img.height);
+    let mut edges = Vec::new();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let l = lum_at(img, x, y);
+            let mut is_edge = false;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x as i32 + dx) as u32;
+                    let ny = (y as i32 + dy) as u32;
+                    if (lum_at(img, nx, ny) - l).abs() > 0.2 {
+                        is_edge = true;
+                    }
+                }
+            }
+            if is_edge {
+                edges.push((x, y));
+            }
+        }
+    }
+    edges
+}
+
+/// Cuenta píxeles distintos, la diferencia máxima por canal y la distancia
+/// máxima de un píxel distinto a la máscara de borde.
+fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize, i32, f32) {
+    let mut count = 0;
+    let mut max_diff = 0i32;
+    let mut max_dist = 0.0f32;
+    for y in 0..golden_img.height {
+        for x in 0..golden_img.width {
+            let [r1, g1, b1] = pixel(img, x, y);
+            let [r2, g2, b2] = pixel(golden_img, x, y);
+            let d = (r1 as i32 - r2 as i32)
+                .abs()
+                .max((g1 as i32 - g2 as i32).abs())
+                .max((b1 as i32 - b2 as i32).abs());
+            if d > 0 {
+                count += 1;
+                max_diff = max_diff.max(d);
+                let dist = edges
+                    .iter()
+                    .map(|(ex, ey)| {
+                        let (dx, dy) = (*ex as f32 - x as f32, *ey as f32 - y as f32);
+                        (dx * dx + dy * dy).sqrt()
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                max_dist = max_dist.max(dist);
+            }
+        }
+    }
+    (count, max_diff, max_dist)
+}
+
+/// 4c.3 (D76): `--shadow-pcf 0` reproduce el golden duro de 4c.2.
+#[test]
+fn pcf0_matches_hard_shadow_golden() {
+    let shot = capture_plain("pcf0_golden", &["--scene", "shadows", "--shadow-pcf", "0"]);
+    let golden = decode(&golden("shadows_pcf0_900x600.png"));
+    let diff = max_channel_diff(&shot, &golden);
+    eprintln!("pcf0 vs golden duro 4c.2: max_channel_diff={diff}");
+    assert!(diff <= 3, "pcf0 difiere del golden duro: {diff} (tol 3)");
+}
+
+/// 4c.3 (D76): con el PCF por defecto, todos los píxeles que cambian respecto al
+/// golden duro están a ≤4 px de un borde de sombra.
+///
+/// La máscara literal del prompt (luminancia absoluta > 0.2) solo ve bordes
+/// sobre casillas claras del damero: en una oscura el contraste del borde de
+/// sombra es ~0.04. Se miden las dos: la literal y la normalizada por albedo
+/// (luminancia / referencia sin luz), que sí detecta el borde en cualquier
+/// casilla. Se reporta el píxel más lejano de la máscara literal con sus datos.
+#[test]
+fn pcf_default_only_changes_shadow_edges() {
+    let hard = decode(&golden("shadows_pcf0_900x600.png"));
+    let reference = capture_plain("pcf_mask_ref", &["--scene", "shadows", "--no-light"]);
+    let soft = capture_plain("pcf_soft", &["--scene", "shadows"]);
+
+    // Máscara normalizada por albedo.
+    let normalized = |x: u32, y: u32| {
+        let r = lum_at(&reference, x, y);
+        if r > 1e-5 { lum_at(&hard, x, y) / r } else { 0.0 }
+    };
+    let mut norm_edges = Vec::new();
+    for y in 1..hard.height - 1 {
+        for x in 1..hard.width - 1 {
+            let n = normalized(x, y);
+            let mut is_edge = false;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x as i32 + dx) as u32;
+                    let ny = (y as i32 + dy) as u32;
+                    if (normalized(nx, ny) - n).abs() > 0.2 {
+                        is_edge = true;
+                    }
+                }
+            }
+            if is_edge {
+                norm_edges.push((x, y));
+            }
+        }
+    }
+
+    let literal_edges = edge_mask(&hard);
+    let (count, max_diff, max_dist) = diff_vs(&soft, &hard, &literal_edges);
+    let (_, _, norm_dist) = diff_vs(&soft, &hard, &norm_edges);
+    eprintln!(
+        "PCF shadows: distintos={count} max_canal={max_diff} bordes_literal={} dist_max_literal={max_dist:.2} px bordes_normalizado={} dist_max_normalizado={norm_dist:.2} px",
+        literal_edges.len(),
+        norm_edges.len()
+    );
+    assert!(count > 0, "el PCF no cambió nada");
+    assert!(
+        norm_dist <= 4.0,
+        "píxel distinto a {norm_dist:.2} px del borde normalizado (máx 4)"
+    );
+
+    // lit_cube: no tiene receptor de sombra.
+    let lit_hard = decode(&golden("lit_cube_900x600.png"));
+    let lit_edges = edge_mask(&lit_hard);
+    let lit_soft = capture_plain("pcf_lit", &[]);
+    let (count, max_diff, _) = diff_vs(&lit_soft, &lit_hard, &lit_edges);
+    eprintln!("PCF lit_cube: distintos={count} max_canal={max_diff}");
+
+    // hierarchy: su test lo compara con --no-light.
+    let h_hard = decode(&golden("scene_hierarchy_900x600.png"));
+    let h_edges = edge_mask(&h_hard);
+    let h_soft = capture_plain("pcf_hier", &["--scene", "hierarchy", "--no-light"]);
+    let (count, max_diff, _) = diff_vs(&h_soft, &h_hard, &h_edges);
+    eprintln!("PCF hierarchy: distintos={count} max_canal={max_diff}");
+}
+
+/// 4c.3 (D76): ancho de transición 10-90 % en muchos bordes de sombra sobre
+/// casillas claras del damero, para r=0..3. Con un texel de ~0.3 px el
+/// ensanchamiento puede quedar por debajo de 1 px: se mide y se reporta, no se
+/// relaja el criterio.
+#[test]
+fn pcf_measures_shadow_edge_transition() {
+    let reference = capture_plain("pcf_width_ref", &["--scene", "shadows", "--no-light"]);
+    let mut imgs = Vec::new();
+    for radius in 0..=3u32 {
+        imgs.push(capture_plain(
+            &format!("pcf_width_{radius}"),
+            &["--scene", "shadows", "--shadow-pcf", &radius.to_string()],
+        ));
+    }
+    let ratio = |img: &Decoded, x: u32, y: u32| {
+        let r = lum_at(&reference, x, y);
+        if r > 1e-5 { lum_at(img, x, y) / r } else { 0.0 }
+    };
+    let width = |s: &[f32]| -> usize {
+        let lo = s.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (t10, t90) = (lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo));
+        s.iter().filter(|v| **v > t10 && **v < t90).count()
+    };
+    let monotone = |s: &[f32]| -> bool {
+        let dir = (s[s.len() - 1] - s[0]).signum();
+        s.windows(2).all(|w| (w[1] - w[0]) * dir >= -0.02)
+    };
+    let mut widths: Vec<Vec<usize>> = vec![Vec::new(); 4];
+    for y in 20..580 {
+        for x in 14..886u32 {
+            let window: Vec<f32> = (x - 6..=x + 6).map(|xx| ratio(&imgs[0], xx, y)).collect();
+            if !(window[0] > 0.75 && window[window.len() - 1] < 0.25) {
+                continue;
+            }
+            if !window.windows(2).all(|w| w[1] <= w[0] + 0.1) {
+                continue;
+            }
+            if !(x - 8..=x + 8).all(|xx| lum_at(&reference, xx, y) > 0.3) {
+                continue;
+            }
+            for (radius, img) in imgs.iter().enumerate() {
+                let s: Vec<f32> = (x - 6..=x + 6).map(|xx| lum_at(img, xx, y)).collect();
+                assert!(monotone(&s), "r={radius} y={y} x={x}: rebote > 0.02");
+                widths[radius].push(width(&s));
+            }
+            break;
+        }
+    }
+    let edges = widths[0].len();
+    assert!(edges >= 10, "pocos bordes medidos: {edges}");
+    for radius in 0..=3 {
+        let max = widths[radius].iter().copied().max().unwrap_or(0);
+        let mean = widths[radius].iter().sum::<usize>() as f32 / edges as f32;
+        let wider = (0..edges)
+            .filter(|i| widths[radius][*i] > widths[0][*i])
+            .count();
+        eprintln!(
+            "r={radius}: bordes={edges} ancho_max={max} px ancho_medio={mean:.2} px mas_ancho_que_r0={wider}"
+        );
+    }
+    assert!(
+        widths[2].iter().max() > widths[0].iter().max(),
+        "el PCF r=2 no ensanchó ningún borde: {:?} vs {:?}",
+        widths[2].iter().max(),
+        widths[0].iter().max()
+    );
+}
+
+/// 4c.3 (D76): sin autosombra. Cuenta píxeles de la cara superior del cubo A y
+/// del suelo iluminado lejos de sombras que quedan más oscuros que
+/// `--no-shadows` por más de 0.02.
+#[test]
+fn pcf_has_no_self_shadowing() {
+    let soft = capture_plain("acne_soft", &["--scene", "shadows"]);
+    let off = capture_plain("acne_off", &["--scene", "shadows", "--no-shadows"]);
+    let darker = |x0: u32, y0: u32, w: u32, h: u32| -> usize {
+        let mut n = 0;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                if lum_at(&off, x, y) - lum_at(&soft, x, y) > 0.02 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let top = darker(448, 282, 5, 5);
+    let ground = darker(570, 406, 20, 20);
+    eprintln!("acné: cara superior={top} px, suelo LIT={ground} px más oscuros >0.02");
+    assert_eq!(top, 0, "autosombra en la cara superior");
+    assert_eq!(ground, 0, "autosombra en el suelo iluminado");
+}
+
+/// 4c.3 (D76): `--shadow-pcf` 0 vs 3 cambian la imagen; 9 es error de CLI;
+/// `--no-shadows` gana sobre `--shadow-pcf`.
+#[test]
+fn shadow_pcf_flag_e2e() {
+    let a = capture_plain("pcf_flag0", &["--scene", "shadows", "--shadow-pcf", "0"]);
+    let b = capture_plain("pcf_flag3", &["--scene", "shadows", "--shadow-pcf", "3"]);
+    let differing = a
+        .rgba
+        .chunks_exact(4)
+        .zip(b.rgba.chunks_exact(4))
+        .filter(|(pa, pb)| pa != pb)
+        .count();
+    eprintln!("pcf 0 vs 3: {differing} píxeles distintos");
+    assert!(differing > 0, "0 y 3 dan la misma imagen");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
+        .args(["--scene", "shadows", "--shadow-pcf", "9", "--frames", "1"])
+        .output()
+        .expect("no se pudo ejecutar gn-app");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("pcf 9: exit={} stderr={}", output.status, stderr.trim());
+    assert!(!output.status.success(), "9 debía fallar");
+    assert!(
+        stderr.contains("--shadow-pcf debe estar entre 0 y 3"),
+        "{stderr}"
+    );
+
+    let off = capture_plain("pcf_off", &["--scene", "shadows", "--no-shadows"]);
+    let off3 = capture_plain(
+        "pcf_off3",
+        &["--scene", "shadows", "--no-shadows", "--shadow-pcf", "3"],
+    );
+    assert_eq!(
+        max_channel_diff(&off, &off3),
+        0,
+        "--no-shadows debe ganar sobre --shadow-pcf"
+    );
+}

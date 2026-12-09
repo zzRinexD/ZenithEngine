@@ -35,6 +35,8 @@ pub struct Args {
     pub no_vsync: bool,
     /// Desactiva el pase y el muestreo de sombras (D75).
     pub no_shadows: bool,
+    /// Radio del kernel PCF de sombras (0..=3, D76); `None` = valor por defecto.
+    pub shadow_pcf: Option<u32>,
     /// Política de fondo: `N` fps, `0` pausa, `off` a tope.
     pub background_fps: Option<String>,
     /// Depuración: oculta el modelo (mantiene helpers).
@@ -104,6 +106,7 @@ Opciones:
   --no-grid                    Desactiva solo la rejilla (gizmo visible).
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
   --no-shadows                 Desactiva el pase y el muestreo de sombras.
+  --shadow-pcf <N>             Radio del PCF de sombras (0..3; 0 = sombra dura; por defecto 2).
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
@@ -211,6 +214,19 @@ pub fn parse() -> Args {
             "--no-grid" => args.no_grid = true,
             "--no-vsync" => args.no_vsync = true,
             "--no-shadows" => args.no_shadows = true,
+            "--shadow-pcf" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--shadow-pcf necesita un número 0..=3"));
+                let radius: u32 = value
+                    .to_string_lossy()
+                    .parse()
+                    .unwrap_or_else(|_| die("--shadow-pcf: número inválido (0..=3)"));
+                if radius > 3 {
+                    die("--shadow-pcf debe estar entre 0 y 3");
+                }
+                args.shadow_pcf = Some(radius);
+            }
             "--background-fps" => {
                 let value = iter
                     .next()
