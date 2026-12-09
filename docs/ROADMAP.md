@@ -162,3 +162,27 @@ decidir:
   plano, y el eje Y queda dentro del cubo A.
 - Los cubos de esa escena mostraban ruido fino (~2 px por casilla) por el mismo
   `max_lod = 0.0`; **corregido en el 4a.6** (D68).
+
+## 8. Pendientes tras el cierre 3e.7.6 (docs.2)
+
+Estados reales; en docs.2 no se cambia código.
+
+- **Clic extra para entrar en foco con una tecla (W) apretada**: observado por el
+  usuario en ventana real y ocurre también en otros motores. Hipótesis NO
+  verificada: comportamiento de Windows / del PC del usuario. Sin cambios de
+  código.
+- **Alt-Tab con click mantenido y cierre con la X con click mantenido**: no
+  probados.
+- **Rama real de fallo de `set_cursor_grab`**: no simulada en tests; solo se llama
+  a `capture_failed` directamente.
+- **`raw_right_down` con el botón derecho soltado fuera de la ventana**: no
+  verificado. Dato del log real del usuario: tras `Focused(false)` los
+  `DeviceEvent::Button` del botón IZQUIERDO siguieron llegando con `foco=false`;
+  con el botón derecho no se ha medido.
+- **Validación A/B/C del usuario en ventana real**. A y B confirmadas por el log;
+  C solo por la palabra del usuario:
+  - A) W apretada sin click derecho no mueve; al apretar el click derecho con W ya
+    apretada, la cámara avanza de inmediato.
+  - B) Soltar el click derecho con W apretada para la cámara.
+  - C) Con click derecho y W suelta no se mueve; al pulsar W avanza y al soltarla
+    para.
