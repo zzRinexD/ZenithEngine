@@ -195,6 +195,7 @@ impl EditorApp {
         let items = pick_items(&self.world);
         if items.is_empty() {
             self.selection.select(None);
+            self.viewport_dirty = true;
             return;
         }
         let Some(renderer) = self.renderer.as_mut() else {
@@ -210,6 +211,10 @@ impl EditorApp {
                 ];
                 let entity = entity_at_color(rgb, &self.world.entities());
                 self.selection.select(entity);
+                // D86: la selección (y su contorno) debe verse en el acto:
+                // se repinta el viewport en este mismo frame y vuelve a
+                // reposar.
+                self.viewport_dirty = true;
                 match entity {
                     Some(entity) => {
                         info!(
@@ -319,8 +324,12 @@ impl eframe::App for EditorApp {
             .show(ui, |ui| {
                 ui.heading(self.i18n.t(TextKey::Explorer));
                 ui.separator();
+                ui.add_space(4.0);
                 // Marcador de la etapa 1: el Explorador se llena después.
                 ui.label(self.i18n.t(TextKey::ExplorerPlaceholder));
+                // Margen inferior: sin esto el texto quedaba pegado al
+                // borde inferior de la ventana (D86).
+                ui.add_space(12.0);
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -634,5 +643,168 @@ mod tests {
             "el contorno debe pintar el anillo de la silueta"
         );
         gn_log::assert_clean("test selection_outline_paints_white_ring_around_cube");
+    }
+
+    /// D86: el picking devuelve cada entidad por su color — el cubo en el
+    /// centro, el plano en su zona, la luz nunca (sin malla) y el cielo,
+    /// ninguna.
+    #[test]
+    fn picking_resolves_cube_plane_and_empty() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let find_by_name = |app: &EditorApp, name: &str| {
+            app.world
+                .entities()
+                .into_iter()
+                .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("la escena demo tiene {name}"))
+        };
+        let cube = find_by_name(&app, "Cubo");
+        let plane = find_by_name(&app, "Plano");
+        let light = find_by_name(&app, "Luz direccional");
+
+        let items = crate::selection::pick_items(&app.world);
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        let mask = renderer
+            .render_picking(320, 240, &app.camera, &items)
+            .expect("render de picking de la escena demo");
+        let entities = app.world.entities();
+        let rgb_at = |x: u32, y: u32| {
+            let index = ((y * mask.width + x) * 4) as usize;
+            [mask.rgba[index], mask.rgba[index + 1], mask.rgba[index + 2]]
+        };
+
+        // Centro del encuadre demo: el cubo.
+        assert_eq!(
+            entity_at_color(rgb_at(160, 106), &entities),
+            Some(cube),
+            "el píxel central debe ser el cubo"
+        );
+
+        // Algún píxel del color del plano decodifica al plano, y el color
+        // asignado a la luz no aparece en ninguna parte (no tiene malla).
+        let plane_color =
+            crate::selection::pick_color_for(&app.world, plane).expect("color del plano");
+        let light_color =
+            crate::selection::pick_color_for(&app.world, light).expect("color de la luz");
+        let mut found_plane = false;
+        for y in 0..mask.height {
+            for x in 0..mask.width {
+                let rgb = rgb_at(x, y);
+                assert_ne!(rgb, light_color, "la luz no debe recogerse nunca");
+                if rgb == plane_color {
+                    found_plane = true;
+                }
+            }
+        }
+        assert!(found_plane, "el plano debe aparecer en la máscara");
+        assert_eq!(entity_at_color(plane_color, &entities), Some(plane));
+
+        // Cielo: ninguna entidad.
+        assert_eq!(entity_at_color(rgb_at(2, 2), &entities), None);
+        gn_log::assert_clean("test picking_resolves_cube_plane_and_empty");
+    }
+
+    /// D86: el anillo mide exactamente 2 px sobre el borde superior de la
+    /// silueta (a 1 y 2 px hay blanco; a 3 px la imagen no cambia).
+    #[test]
+    fn selection_outline_is_exactly_two_pixels_thick() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+        let cube_color =
+            crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
+
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        let mut image = renderer
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render offscreen de la escena demo");
+        let before = image.rgba.clone();
+        crate::outline::composite_selection_outline(
+            renderer,
+            &app.camera,
+            &app.world,
+            app.selection,
+            &mut image,
+        );
+
+        // Borde superior de la silueta según la máscara de picking.
+        let items = crate::selection::pick_items(&app.world);
+        let mask = renderer
+            .render_picking(320, 240, &app.camera, &items)
+            .expect("render de picking");
+        let (mut top_x, mut top_y) = (0u32, u32::MAX);
+        for y in 0..mask.height {
+            for x in 0..mask.width {
+                let index = ((y * mask.width + x) * 4) as usize;
+                if [mask.rgba[index], mask.rgba[index + 1], mask.rgba[index + 2]] == cube_color
+                    && y < top_y
+                {
+                    top_y = y;
+                    top_x = x;
+                }
+            }
+        }
+        assert!(
+            top_y >= 3,
+            "el cubo debe dejar margen sobre su borde superior"
+        );
+        let pixel = |rgba: &[u8], x: u32, y: u32| {
+            let index = ((y * 320 + x) * 4) as usize;
+            [
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            ]
+        };
+        assert_eq!(
+            pixel(&image.rgba, top_x, top_y - 1),
+            crate::outline::OUTLINE_RGBA
+        );
+        assert_eq!(
+            pixel(&image.rgba, top_x, top_y - 2),
+            crate::outline::OUTLINE_RGBA
+        );
+        assert_eq!(
+            pixel(&image.rgba, top_x, top_y - 3),
+            pixel(&before, top_x, top_y - 3),
+            "a 3 px del borde la imagen ya no cambia"
+        );
+        gn_log::assert_clean("test selection_outline_is_exactly_two_pixels_thick");
+    }
+
+    /// D86: sin selección no hay contorno: la imagen queda idéntica.
+    #[test]
+    fn no_selection_leaves_image_identical() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        assert_eq!(app.selection.selected(), None);
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        let mut image = renderer
+            .render_offscreen(160, 120, &app.camera, &app.draw_items)
+            .expect("render offscreen de la escena demo");
+        let before = image.rgba.clone();
+        crate::outline::composite_selection_outline(
+            renderer,
+            &app.camera,
+            &app.world,
+            app.selection,
+            &mut image,
+        );
+        assert_eq!(image.rgba, before, "sin selección no se toca ningún píxel");
+        gn_log::assert_clean("test no_selection_leaves_image_identical");
     }
 }
