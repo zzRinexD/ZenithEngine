@@ -283,6 +283,8 @@ pub struct Renderer {
     shadows_enabled: bool,
     /// Radio del kernel PCF (0..3), de `--shadow-pcf` (D76).
     shadow_pcf_radius: u32,
+    /// Separación entre taps del PCF (1..=8), de `--shadow-spread` (D77).
+    shadow_spread: f32,
     fences: Vec<vk::Fence>,
     acquire_semaphores: Vec<vk::Semaphore>,
     allocator: GpuAllocator,
@@ -668,6 +670,7 @@ impl Renderer {
             shadow_sampler,
             shadows_enabled: true,
             shadow_pcf_radius: 2,
+            shadow_spread: 2.0,
             fences,
             acquire_semaphores,
             allocator,
@@ -710,6 +713,11 @@ impl Renderer {
     /// Radio del kernel PCF (0 = sombra dura de 4c.2, hasta 3).
     pub fn set_shadow_pcf(&mut self, radius: u32) {
         self.shadow_pcf_radius = radius.min(3);
+    }
+
+    /// Separación entre taps del PCF en texels (1.0 = rejilla contigua).
+    pub fn set_shadow_spread(&mut self, spread: f32) {
+        self.shadow_spread = spread.clamp(1.0, 8.0);
     }
 
     pub fn last_acquire_ms(&self) -> f32 {
@@ -1187,12 +1195,12 @@ impl Renderer {
                 SHADOW_BIAS_BASE,
                 SHADOW_BIAS_SLOPE,
             ],
-            // x=radio PCF, y=texel en uv, z=texel en mundo, w=reservado.
+            // x=radio PCF, y=texel en uv, z=texel en mundo, w=spread (D77).
             shadow_pcf: [
                 self.shadow_pcf_radius as f32,
                 1.0 / SHADOW_MAP_SIZE as f32,
                 texel_world,
-                0.0,
+                self.shadow_spread,
             ],
         };
         self.allocator.write_bytes(

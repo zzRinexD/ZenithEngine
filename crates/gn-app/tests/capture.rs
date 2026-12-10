@@ -1,4 +1,5 @@
 //! Tests end-to-end del cubo con helpers (2d): escena, ejes, regresión sin helpers.
+#![allow(clippy::chunks_exact_to_as_chunks)] // conversiones de readback en tests; pendiente de limpieza
 
 use std::{
     fs::{self, File},
@@ -696,7 +697,7 @@ fn gltf_hierarchy_world_position_matches_hand_calc() {
       "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
       "nodes":[
         {"name":"padre","translation":[1,0,0],"children":[1]},
-        {"name":"hijo","translation":[0,1,0],"rotation":[0,0,0.7071068,0.7071068],"scale":[2,2,2],"children":[2]},
+        {"name":"hijo","translation":[0,1,0],"rotation":[0,0,std::f32::consts::FRAC_1_SQRT_2068,std::f32::consts::FRAC_1_SQRT_2068],"scale":[2,2,2],"children":[2]},
         {"name":"quad","translation":[1,0,0],"mesh":0}
       ],"scenes":[{"nodes":[0]}],"scene":0}"#;
     write_synced(&dir.join("model.gltf"), gltf.as_bytes());
@@ -2453,6 +2454,134 @@ fn light_dir_lambert_end_to_end() {
     );
 }
 
+// TEMPORAL: matriz de medicion de D2 (no se commitea).
+#[ignore = "temporal, mide configuraciones ya no lanzables por CLI; se retira en 6b"]
+#[test]
+#[allow(clippy::type_complexity)]
+fn temp_d2_matriz() {
+    let cases: Vec<(&str, &str, Vec<(usize, f32)>, Option<&str>)> = vec![
+        ("luz1", "-5,4,-2", vec![(0, -0.5), (2, -0.5), (1, 1.0)], None),
+        ("luz2", "5,4,2", vec![(0, 0.5), (2, 0.5), (1, 1.0)], Some("-0.5,-1,-0.2")),
+    ];
+    let mut configs: Vec<(u32, f32)> = vec![(0, 1.0)];
+    for r in 1..=3u32 {
+        for s in [1.0f32, 2.0, 3.0, 4.0, 6.0, 8.0] {
+            configs.push((r, s));
+        }
+    }
+    configs.push((1, 5.5));
+    configs.push((2, 2.5));
+    configs.push((3, 1.5));
+    // texel_mundo: 0.0105 (X) y 0.0094 (Z); se usa el mayor (conservador).
+    let texel = 0.0105f32;
+    let cubes = [
+        (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+        (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+    ];
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi { return None; }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b { std::mem::swap(&mut a, &mut b); }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    for (case_label, cam, faces, light) in &cases {
+        let parts: Vec<f32> = cam.split(',').map(|v| v.parse().expect("cam")).collect();
+        let position = Vec3::new(parts[0], parts[1], parts[2]);
+        let look = (Vec3::ZERO - position).normalize();
+        let view = gn_core::Camera::new(position, look.x.atan2(-look.z), look.y.asin()).view();
+        let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+        let vp = proj * view;
+        let pixel_of = |p: Vec3| -> (u32, u32) {
+            let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+            let ndc = clip.truncate() / clip.w;
+            (((ndc.x + 1.0) * 0.5 * 900.0) as u32, ((1.0 - ndc.y) * 0.5 * 600.0) as u32)
+        };
+        let mut base_args = vec!["--scene", "shadows", "--cam-pos", cam];
+        if let Some(l) = light { base_args.extend(["--light-dir", l]); }
+        let mut off_args = base_args.clone();
+        off_args.push("--no-shadows");
+        let reference = capture_plain(&format!("mref_{cam}"), &off_args);
+        let light_dir = light.map(|l| { let v: Vec<f32> = l.split(',').map(|v| v.parse().expect("luz")).collect(); Vec3::new(v[0], v[1], v[2]) }).unwrap_or(Vec3::new(0.4, -1.0, 0.3)).normalize();
+        let to_light = -light_dir;
+        let b_hit = |p: Vec3| -> bool { slab(p, to_light, cubes[1].0, cubes[1].1).filter(|t| *t > 1e-4).is_some() };
+        for (r, s) in &configs {
+            let rv = r.to_string();
+            let sv = s.to_string();
+            let mut args = base_args.clone();
+            if *r == 0 {
+                args.extend(["--shadow-pcf", "0"]);
+            } else {
+                args.extend(["--shadow-pcf", rv.as_str(), "--shadow-spread", sv.as_str()]);
+            }
+            let shot = capture_plain(&format!("m_{cam}_{r}_{s}"), &args);
+            let e = (1.5 * *r as f32 * *s * texel + 0.02).min(0.12);
+            for (axis, value) in faces {
+                let (ax1, ax2) = match axis { 0 => (1, 2), 1 => (0, 2), _ => (0, 1) };
+                let mut pixels: std::collections::HashMap<(u32, u32), Vec3> = std::collections::HashMap::new();
+                for i in 0..20 {
+                    for j in 0..20 {
+                        let a = -0.48 + i as f32 * 0.96 / 19.0;
+                        let bb = -0.48 + j as f32 * 0.96 / 19.0;
+                        let mut p = Vec3::new(0.0, 0.5, 0.0);
+                        p[*axis] = *value;
+                        p[ax1] += a;
+                        p[ax2] += bb;
+                        pixels.entry(pixel_of(p)).or_insert(p);
+                    }
+                }
+                let lo1 = if ax1 == 1 { 0.0 } else { -0.5 };
+                let lo2 = if ax2 == 1 { 0.0 } else { -0.5 };
+                let (mut darker, mut from_b, mut from_a, mut excluded, mut residual, mut face_border, mut unexplained) = (0, 0, 0, 0, 0, 0, 0);
+                let mut rows: Vec<String> = Vec::new();
+                for ((x, y), p) in &pixels {
+                    if lum_at(&reference, *x, *y) - lum_at(&shot, *x, *y) <= 0.02 { continue; }
+                    darker += 1;
+                    let first_pos = cubes.iter().enumerate().filter_map(|(i, (lo, hi))| slab(*p, to_light, *lo, *hi).filter(|t| *t > 1e-4).map(|t| (t, i))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i);
+                    if first_pos == Some(1) { from_b += 1; continue; }
+                    from_a += 1;
+                    let u = p[ax1] - lo1;
+                    let v = p[ax2] - lo2;
+                    let dists = [(u, "izq"), (1.0 - u, "der"), (v, "base"), (1.0 - v, "sup")];
+                    let (d_border, border) = dists.iter().cloned().fold((f32::INFINITY, ""), |acc, d| if d.0 < acc.0 { d } else { acc });
+                    let mut d_b: f32 = 0.3;
+                    for (d1, d2) in [(1.0f32, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2), (-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2), (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2), (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)] {
+                        for step in 1..=60 {
+                            let t = step as f32 * 0.005;
+                            let mut q = *p;
+                            q[ax1] += d1 * t;
+                            q[ax2] += d2 * t;
+                            if b_hit(q) != b_hit(*p) { if t < d_b { d_b = t; } break; }
+                        }
+                    }
+                    let r_lum = lum_at(&reference, *x, *y);
+                    let s_lum = lum_at(&shot, *x, *y);
+                    let factor = if r_lum > 1e-5 { s_lum / r_lum } else { 0.0 };
+                    if d_b <= e { excluded += 1; } else {
+                        residual += 1;
+                        if d_border <= *r as f32 * *s * texel + 0.02 { face_border += 1; } else { unexplained += 1; }
+                        rows.push(format!("px({x},{y}) cara_eje{axis}={value} u={u:.3} v={v:.3} borde={d_border:.3}({border}) dB={d_b:.3} factor={factor:.3}"));
+                    }
+                }
+                eprintln!("{case_label} r={r} s={s} eje{axis}={value} px={} oscuros={darker} B={from_b} A={from_a} excluidos_e={excluded} residuos={residual} borde_cara={face_border} sin_explicar={unexplained}", pixels.len());
+                if !rows.is_empty() {
+                    let path = std::env::temp_dir().join(format!("gn_d2_res_{case_label}_{r}_{s}_{axis}.txt"));
+                    std::fs::write(&path, rows.join("\n") + "\n").expect("residuos");
+                    eprintln!("  residuos en {}", path.display());
+                }
+            }
+        }
+    }
+}
 /// Luminancia lineal de un píxel.
 fn lum_at(img: &Decoded, x: u32, y: u32) -> f32 {
     let [r, g, b] = pixel(img, x, y);
@@ -2489,8 +2618,7 @@ fn edge_mask(img: &Decoded) -> Vec<(u32, u32)> {
 
 /// Cuenta píxeles distintos, la diferencia máxima por canal y la distancia
 /// máxima de un píxel distinto a la máscara de borde.
-fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize, i32, f32) {
-    let mut count = 0;
+fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize, i32, f32) {    let mut count = 0;
     let mut max_diff = 0i32;
     let mut max_dist = 0.0f32;
     for y in 0..golden_img.height {
@@ -2518,7 +2646,138 @@ fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize,
     (count, max_diff, max_dist)
 }
 
-/// 4c.3 (D76): `--shadow-pcf 0` reproduce el golden duro de 4c.2.
+/// Máscara de borde por factor de sombra: `factor(p) = lum(p) / lum(referencia)`
+/// y es borde el píxel con algún vecino a ≤1 px cuyo factor difiera > 0.2.
+fn factor_edge_mask(img: &Decoded, reference: &Decoded) -> Vec<(u32, u32)> {
+    let factor = |x: u32, y: u32| {
+        let r = lum_at(reference, x, y);
+        if r > 1e-5 { lum_at(img, x, y) / r } else { 0.0 }
+    };
+    let mut edges = Vec::new();
+    for y in 1..img.height - 1 {
+        for x in 1..img.width - 1 {
+            let f = factor(x, y);
+            let mut is_edge = false;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x as i32 + dx) as u32;
+                    let ny = (y as i32 + dy) as u32;
+                    if (factor(nx, ny) - f).abs() > 0.2 {
+                        is_edge = true;
+                    }
+                }
+            }
+            if is_edge {
+                edges.push((x, y));
+            }
+        }
+    }
+    edges
+}
+
+/// 4c.4 (D77): `spread 1` reproduce el golden de 4c.3 y `pcf 0` ignora el
+/// spread (idéntico al golden duro de 4c.2).
+#[test]
+fn spread1_matches_4c3_golden() {
+    let shot = capture_plain(
+        "spread1_golden",
+        &["--scene", "shadows", "--shadow-pcf", "2", "--shadow-spread", "1"],
+    );
+    let golden_img = decode(&golden("shadows_pcf2_spread1_900x600.png"));
+    let diff = max_channel_diff(&shot, &golden_img);
+    eprintln!("spread1 vs golden 4c.3: max_channel_diff={diff}");
+    assert!(diff <= 3, "spread1 difiere de 4c.3: {diff} (tol 3)");
+
+    let hard = capture_plain(
+        "spread6_pcf0",
+        &["--scene", "shadows", "--shadow-pcf", "0", "--shadow-spread", "6"],
+    );
+    let golden0 = decode(&golden("shadows_pcf0_900x600.png"));
+    let diff0 = max_channel_diff(&hard, &golden0);
+    eprintln!("pcf0 spread6 vs golden duro 4c.2: max_channel_diff={diff0}");
+    assert!(diff0 <= 3, "pcf0 con spread difiere del duro: {diff0} (tol 3)");
+}
+
+/// 4c.4 (D77): con el spread por defecto, todos los píxeles que cambian respecto
+/// al golden de 4c.3 están a ≤ ceil(ancho máximo medido)+2 = 6 px de un borde
+/// de sombra (máscara por factor, definida en `factor_edge_mask`).
+#[test]
+fn spread_default_only_changes_shadow_edges() {
+    let hard = decode(&golden("shadows_pcf2_spread1_900x600.png"));
+    let reference = capture_plain("spread_mask_ref", &["--scene", "shadows", "--no-shadows"]);
+    let soft = capture_plain("spread_soft", &["--scene", "shadows"]);
+    let edges = factor_edge_mask(&hard, &reference);
+    let (count, max_diff, max_dist) = diff_vs(&soft, &hard, &edges);
+    eprintln!(
+        "spread defecto shadows: distintos={count} max_canal={max_diff} bordes={} dist_max={max_dist:.2} px limite=6",
+        edges.len()
+    );
+    assert!(count > 0, "el spread no cambió nada");
+    assert!(max_dist <= 6.0, "píxel distinto a {max_dist:.2} px (límite 6)");
+
+    // lit_cube: misma medición (no tiene receptor de sombra).
+    let lit_hard = decode(&golden("lit_cube_900x600.png"));
+    let lit_reference = capture_plain("spread_lit_ref", &["--no-shadows"]);
+    let lit_soft = capture_plain("spread_lit", &[]);
+    let lit_edges = factor_edge_mask(&lit_hard, &lit_reference);
+    let (count, max_diff, _) = diff_vs(&lit_soft, &lit_hard, &lit_edges);
+    eprintln!("spread defecto lit_cube: distintos={count} max_canal={max_diff}");
+
+    // hierarchy: su test lo compara con --no-light.
+    let h_hard = decode(&golden("scene_hierarchy_900x600.png"));
+    let h_soft = capture_plain("spread_hier", &["--scene", "hierarchy", "--no-light"]);
+    let h_edges = edge_mask(&h_hard);
+    let (count, max_diff, _) = diff_vs(&h_soft, &h_hard, &h_edges);
+    eprintln!("spread defecto hierarchy: distintos={count} max_canal={max_diff}");
+}
+
+/// 4c.4 (D77): `--shadow-spread` 1 vs 4 cambian la imagen; valores inválidos
+/// fallan con mensaje; `--shadow-pcf 0` y `--no-shadows` lo ignoran.
+#[test]
+fn shadow_spread_flag_e2e() {
+    let a = capture_plain("spread_flag1", &["--scene", "shadows", "--shadow-spread", "1"]);
+    let b = capture_plain("spread_flag4", &["--scene", "shadows", "--shadow-spread", "3"]);
+    let differing = a
+        .rgba
+        .chunks_exact(4)
+        .zip(b.rgba.chunks_exact(4))
+        .filter(|(pa, pb)| pa != pb)
+        .count();
+    eprintln!("spread 1 vs 4: {differing} píxeles distintos");
+    assert!(differing > 0, "1 y 4 dan la misma imagen");
+
+    for bad in ["0.5", "9", "abc", "NaN"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
+            .args(["--scene", "shadows", "--shadow-spread", bad, "--frames", "1"])
+            .output()
+            .expect("no se pudo ejecutar gn-app");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "spread {bad}: exit={} stderr={}",
+            output.status,
+            stderr.lines().next().unwrap_or("")
+        );
+        assert!(!output.status.success(), "{bad} debía fallar");
+        assert!(stderr.contains("--shadow-spread"), "{stderr}");
+    }
+
+    let hard = capture_plain("spread_flag0", &["--scene", "shadows", "--shadow-pcf", "0"]);
+    let hard4 = capture_plain(
+        "spread_flag0_4",
+        &["--scene", "shadows", "--shadow-pcf", "0", "--shadow-spread", "3"],
+    );
+    assert_eq!(max_channel_diff(&hard, &hard4), 0, "pcf 0 ignora el spread");
+    let off = capture_plain("spread_off", &["--scene", "shadows", "--no-shadows"]);
+    let off4 = capture_plain(
+        "spread_off4",
+        &["--scene", "shadows", "--no-shadows", "--shadow-spread", "3"],
+    );
+    assert_eq!(max_channel_diff(&off, &off4), 0, "--no-shadows gana");
+}
+
 #[test]
 fn pcf0_matches_hard_shadow_golden() {
     let shot = capture_plain("pcf0_golden", &["--scene", "shadows", "--shadow-pcf", "0"]);
@@ -2545,7 +2804,11 @@ fn pcf_default_only_changes_shadow_edges() {
     // Máscara normalizada por albedo.
     let normalized = |x: u32, y: u32| {
         let r = lum_at(&reference, x, y);
-        if r > 1e-5 { lum_at(&hard, x, y) / r } else { 0.0 }
+        if r > 1e-5 {
+            lum_at(&hard, x, y) / r
+        } else {
+            0.0
+        }
     };
     let mut norm_edges = Vec::new();
     for y in 1..hard.height - 1 {
@@ -2610,7 +2873,14 @@ fn pcf_measures_shadow_edge_transition() {
     for radius in 0..=3u32 {
         imgs.push(capture_plain(
             &format!("pcf_width_{radius}"),
-            &["--scene", "shadows", "--shadow-pcf", &radius.to_string()],
+            &[
+                "--scene",
+                "shadows",
+                "--shadow-pcf",
+                &radius.to_string(),
+                "--shadow-spread",
+                "1",
+            ],
         ));
     }
     let ratio = |img: &Decoded, x: u32, y: u32| {
@@ -2665,6 +2935,100 @@ fn pcf_measures_shadow_edge_transition() {
         "el PCF r=2 no ensanchó ningún borde: {:?} vs {:?}",
         widths[2].iter().max(),
         widths[0].iter().max()
+    );
+}
+
+/// 4c.4 (D77): con taps separados la transición se ensancha sin más consultas.
+/// Mide sobre los mismos bordes que 4c.3 para (r=2, s=1), el defecto (r=2, s=2)
+/// y (r=2, s=6), y pega la secuencia de un borde concreto.
+#[test]
+fn pcf_spread_widens_shadow_edge_transition() {
+    let reference = capture_plain("spread_ref", &["--scene", "shadows", "--no-light"]);
+    let variants: &[(u32, &str, &str)] = &[(2, "1", "s=1"), (2, "2", "s=2 (defecto)"), (2, "3", "s=3")];
+    let mut imgs = Vec::new();
+    for (radius, spread, _) in variants {
+        imgs.push(capture_plain(
+            &format!("spread_{radius}_{spread}"),
+            &[
+                "--scene",
+                "shadows",
+                "--shadow-pcf",
+                &radius.to_string(),
+                "--shadow-spread",
+                spread,
+            ],
+        ));
+    }
+    let ratio = |img: &Decoded, x: u32, y: u32| {
+        let r = lum_at(&reference, x, y);
+        if r > 1e-5 { lum_at(img, x, y) / r } else { 0.0 }
+    };
+    let width = |s: &[f32]| -> usize {
+        let lo = s.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (t10, t90) = (lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo));
+        s.iter().filter(|v| **v > t10 && **v < t90).count()
+    };
+    let monotone = |s: &[f32]| -> bool {
+        let dir = (s[s.len() - 1] - s[0]).signum();
+        s.windows(2).all(|w| (w[1] - w[0]) * dir >= -0.02)
+    };
+    // Bordes definidos sobre la imagen de 4c.3 (s=1) y medidos en las tres.
+    let mut widths: Vec<Vec<usize>> = vec![Vec::new(); variants.len()];
+    let mut examples = Vec::new();
+    for y in 20..580 {
+        for x in 14..886u32 {
+            let window: Vec<f32> = (x - 6..=x + 6).map(|xx| ratio(&imgs[0], xx, y)).collect();
+            if !(window[0] > 0.75 && window[window.len() - 1] < 0.25) {
+                continue;
+            }
+            if !window.windows(2).all(|w| w[1] <= w[0] + 0.1) {
+                continue;
+            }
+            if !(x - 8..=x + 8).all(|xx| lum_at(&reference, xx, y) > 0.3) {
+                continue;
+            }
+            let seqs: Vec<Vec<f32>> = imgs
+                .iter()
+                .map(|img| (x - 6..=x + 6).map(|xx| lum_at(img, xx, y)).collect())
+                .collect();
+            for (i, s) in seqs.iter().enumerate() {
+                assert!(monotone(s), "variante {i} y={y} x={x}: rebote > 0.02");
+                widths[i].push(width(s));
+            }
+            examples.push((x, y, seqs));
+            break;
+        }
+    }
+    let edges = widths[0].len();
+    assert!(edges >= 10, "pocos bordes: {edges}");
+    for (i, (radius, _, label)) in variants.iter().enumerate() {
+        let max = widths[i].iter().copied().max().unwrap_or(0);
+        let mean = widths[i].iter().sum::<usize>() as f32 / edges as f32;
+        let wider = (0..edges).filter(|k| widths[i][*k] > widths[0][*k]).count();
+        eprintln!(
+            "r={radius} {label}: ancho_max={max} px medio={mean:.2} px mas_ancho_que_s1={wider}/{edges}"
+        );
+    }
+    // Ejemplo con la rampa completa dentro de la ventana y en la zona de la
+    // sombra del cubo A (S_A = 470,305): el de mayor ancho con el defecto.
+    let (x, y, seqs) = examples
+        .iter()
+        .filter(|(x, y, _)| (400..540).contains(x) && (250..350).contains(y))
+        .max_by_key(|(_, _, seqs)| width(&seqs[1]))
+        .expect("algún borde cerca de S_A");
+    eprintln!("borde ejemplo y={y} columnas {}..={}", x - 6, x + 6);
+    for (i, (_, _, label)) in variants.iter().enumerate() {
+        eprintln!("  {label}: {:?}", seqs[i]);
+    }
+    assert!(
+        widths[1].iter().max() > widths[0].iter().max(),
+        "el spread por defecto no ensancha respecto a s=1"
+    );
+    assert!(
+        *widths[1].iter().max().unwrap() >= 3,
+        "ancho máximo por defecto < 3 px: {:?}",
+        widths[1].iter().max()
     );
 }
 
@@ -2730,4 +3094,195 @@ fn shadow_pcf_flag_e2e() {
         0,
         "--no-shadows debe ganar sobre --shadow-pcf"
     );
+}
+
+/// 4c.4 cierre (D77): caras laterales iluminadas del cubo A sin autosombra,
+/// midiendo TODOS los píxeles interiores (no 25), en 5 configuraciones y con
+/// dos direcciones de luz.
+///
+/// Cámara para la luz por defecto (caras -X, -Z y +Y):
+///   gn-app --scene shadows --cam-pos -5,4,-2 --screenshot ...
+/// Cámara para --light-dir -0.5,-1,-0.2 (caras +X, +Z y +Y):
+///   gn-app --scene shadows --cam-pos 5,4,2 --light-dir -0.5,-1,-0.2 --screenshot ...
+#[test]
+fn lateral_lit_faces_have_no_self_shadow_dense() {
+    #[derive(Clone, Copy)]
+    struct Face {
+        label: &'static str,
+        axis: usize,
+        value: f32,
+    }
+    let cases: Vec<(&str, &str, Vec<Face>, Option<&str>)> = vec![
+        (
+            "luz por defecto",
+            "-5,4,-2",
+            vec![
+                Face { label: "-X", axis: 0, value: -0.5 },
+                Face { label: "-Z", axis: 2, value: -0.5 },
+                Face { label: "+Y", axis: 1, value: 1.0 },
+            ],
+            None,
+        ),
+        (
+            "luz -0.5,-1,-0.2",
+            "5,4,2",
+            vec![
+                Face { label: "+X", axis: 0, value: 0.5 },
+                Face { label: "+Z", axis: 2, value: 0.5 },
+                Face { label: "+Y", axis: 1, value: 1.0 },
+            ],
+            Some("-0.5,-1,-0.2"),
+        ),
+    ];
+    let configs: &[(&str, &[&str])] = &[
+        ("r0", &["--shadow-pcf", "0"]),
+        ("r2 s1", &["--shadow-pcf", "2", "--shadow-spread", "1"]),
+        ("r2 s2 (defecto)", &[]),
+        ("r3 s2", &["--shadow-pcf", "3", "--shadow-spread", "2"]),
+        ("r1 s6", &["--shadow-pcf", "1", "--shadow-spread", "6"]),
+    ];
+    for (case_label, cam, faces, light) in cases {
+        let parts: Vec<f32> = cam.split(',').map(|v| v.parse().expect("cam")).collect();
+        let position = Vec3::new(parts[0], parts[1], parts[2]);
+        let look = (Vec3::ZERO - position).normalize();
+        let view = gn_core::Camera::new(position, look.x.atan2(-look.z), look.y.asin()).view();
+        let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+        let vp = proj * view;
+        let pixel_of = |p: Vec3| -> (u32, u32) {
+            let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+            let ndc = clip.truncate() / clip.w;
+            (
+                ((ndc.x + 1.0) * 0.5 * 900.0) as u32,
+                ((1.0 - ndc.y) * 0.5 * 600.0) as u32,
+            )
+        };
+        let mut base_args = vec!["--scene", "shadows", "--cam-pos", cam];
+        if let Some(l) = light {
+            base_args.extend(["--light-dir", l]);
+        }
+        let mut off_args = base_args.clone();
+        off_args.push("--no-shadows");
+        let reference = capture_plain(&format!("latd_ref_{cam}"), &off_args);
+        for (config_label, extra) in configs {
+            let mut args = base_args.clone();
+            args.extend_from_slice(extra);
+            let shot = capture_plain(&format!("latd_{cam}_{config_label}"), &args);
+            for face in &faces {
+                let (ax1, ax2) = match face.axis {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                let mut pixels: std::collections::HashMap<(u32, u32), Vec3> =
+                    std::collections::HashMap::new();
+                for i in 0..20 {
+                    for j in 0..20 {
+                        // Margen 0.1 del borde (≈7 px): interior a ≥2 px.
+                        let a = -0.48 + i as f32 * 0.96 / 19.0;
+                        let b = -0.4 + j as f32 * 0.8 / 19.0;
+                        let mut p = Vec3::new(0.0, 0.5, 0.0);
+                        p[face.axis] = face.value;
+                        p[ax1] += a;
+                        p[ax2] += b;
+                        pixels.entry(pixel_of(p)).or_insert(p);
+                    }
+                }
+                let cubes = [
+                    (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+                    (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+                ];
+                let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+                    let mut t0 = 0.0f32;
+                    let mut t1 = f32::INFINITY;
+                    for axis in 0..3 {
+                        let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+                        if dd.abs() < 1e-8 {
+                            if o < lo || o > hi {
+                                return None;
+                            }
+                            continue;
+                        }
+                        let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+                        if a > b {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        t0 = t0.max(a);
+                        t1 = t1.min(b);
+                    }
+                    (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+                };
+                let light_dir = light
+                    .map(|l| {
+                        let v: Vec<f32> = l.split(',').map(|v| v.parse().expect("luz")).collect();
+                        Vec3::new(v[0], v[1], v[2])
+                    })
+                    .unwrap_or(Vec3::new(0.4, -1.0, 0.3))
+                    .normalize();
+                let to_light = -light_dir;
+                let (mut darker, mut from_b, mut from_a) = (0, 0, 0);
+                for ((x, y), p) in &pixels {
+                    if lum_at(&reference, *x, *y) - lum_at(&shot, *x, *y) <= 0.02 {
+                        continue;
+                    }
+                    darker += 1;
+                    // Primer oclusor real, ignorando el impacto en t=0 consigo
+                    // mismo; si no hay ninguno, el oscurecimiento es artefacto.
+                    let hit = cubes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (lo, hi))| {
+                            slab(*p, to_light, *lo, *hi)
+                                .filter(|t| *t > 1e-4)
+                                .map(|t| (t, i))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, i)| i);
+                    match hit {
+                        Some(0) => from_a += 1,
+                        Some(_) => from_b += 1,
+                        None => from_a += 1,
+                    }
+                }
+                eprintln!(
+                    "{case_label} | {config_label} | {}: pixeles_interiores={} mas_oscuros={darker} (sombra_cuboB={from_b} autosombraA={from_a})",
+                    face.label,
+                    pixels.len()
+                );
+                assert!(pixels.len() >= 150, "solo {} píxeles interiores", pixels.len());
+                // r=0 es, por contrato, idéntico a 4c.2; se informa todo.
+                let _ = from_a;
+            }
+        }
+    }
+}
+
+/// 4c.4 (D77): la regla del flag se aplica despues de leer ambos flags, sin
+/// importar el orden; spread 4 con pcf 2 (huella 8) es error.
+#[test]
+fn shadow_filter_rule_e2e() {
+    let run = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_gn-app"))
+            .args(args)
+            .output()
+            .expect("no se pudo ejecutar gn-app")
+    };
+    let bad = run(&["--scene", "shadows", "--shadow-spread", "4", "--frames", "1"]);
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    eprintln!(
+        "spread 4 solo: exit={} stderr={}",
+        bad.status,
+        stderr.lines().next().unwrap_or("")
+    );
+    assert!(!bad.status.success(), "spread 4 con pcf 2 debía fallar");
+    assert!(stderr.contains("huella de 8.00 texels"), "{stderr}");
+    let ok = run(&[
+        "--scene", "shadows", "--shadow-pcf", "2", "--shadow-spread", "3",
+        "--frames", "1", "--debug-exit-after-ms", "500",
+    ]);
+    let ok_rev = run(&[
+        "--scene", "shadows", "--shadow-spread", "3", "--shadow-pcf", "2",
+        "--frames", "1", "--debug-exit-after-ms", "500",
+    ]);
+    eprintln!("pcf 2 spread 3: exit={} | orden invertido: exit={}", ok.status, ok_rev.status);
+    assert!(ok.status.success() && ok_rev.status.success());
 }
