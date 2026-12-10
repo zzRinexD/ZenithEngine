@@ -2867,9 +2867,10 @@ fn pcf_default_only_changes_shadow_edges() {
         norm_edges.len()
     );
     assert!(count > 0, "el PCF no cambió nada");
+    // Medido 1.00 px en 4c.4; límite 3.0 = criterio D3-iii de fugas.
     assert!(
-        norm_dist <= 4.0,
-        "píxel distinto a {norm_dist:.2} px del borde normalizado (máx 4)"
+        norm_dist <= 3.0,
+        "píxel distinto a {norm_dist:.2} px del borde normalizado (máx 3)"
     );
 
     // lit_cube: no tiene receptor de sombra.
@@ -3044,7 +3045,8 @@ fn pcf_spread_widens_shadow_edge_transition() {
         .expect("algún borde cerca de S_A");
     eprintln!("borde ejemplo y={y} columnas {}..={}", x - 6, x + 6);
     for (i, (_, _, label)) in variants.iter().enumerate() {
-        eprintln!("  {label}: {:?}", seqs[i]);
+        let seq: Vec<String> = seqs[i].iter().map(|v| format!("{v:.7}")).collect();
+        eprintln!("  {label}: [{}]", seq.join(", "));
     }
     assert!(
         widths[1].iter().max() > widths[0].iter().max(),
