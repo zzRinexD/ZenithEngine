@@ -99,12 +99,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         // Misma convención de filas que el pase de sombras (viewport positivo,
         // verificado con el volcado de 4c.1): u = (x+1)/2, v = (1-y)/2.
         let uv = vec2f(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
-        // Texels por píxel de pantalla, para acotar el radio del PCF a la
-        // huella pedida sin ensanchar la penumbra al acercar la cámara.
-        let texels_per_pixel = max(
-            length(dpdx(uv) / camera.shadow_pcf.y),
-            length(dpdy(uv) / camera.shadow_pcf.y),
-        );
         if (light_ndc.z <= 1.0 && all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0))) {
             let tan_theta = min(
                 sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
@@ -163,15 +157,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 // Disco Vogel dentro de la huella r*spread (D77): las
                 // proyecciones de los 32 taps sobre la normal del borde
                 // quedan a menos de un texel entre sí, sin mesetas. El
-                // radio se acota a unas tres pasadas de pantalla por lado,
-                // con suelo de 3 texels y techo en la huella pedida.
-                let max_radius_texels = f32(radius) * camera.shadow_pcf.w;
-                let radius_texels = clamp(
-                    3.0 * texels_per_pixel,
-                    min(3.0, max_radius_texels),
-                    max_radius_texels,
-                );
-                let footprint_uv = camera.shadow_pcf.y * radius_texels;
+                // radio en texels se dobla para conservar en mundo la
+                // anchura de penumbra que tenía con el mapa de 2048.
+                let footprint_uv = camera.shadow_pcf.y * f32(radius)
+                    * camera.shadow_pcf.w * 2.0;
                 for (var i = 0; i < 32; i = i + 1) {
                     let off = PCF_DISK_OFFSETS[i] * footprint_uv;
                     let tap_uv = uv + off;
