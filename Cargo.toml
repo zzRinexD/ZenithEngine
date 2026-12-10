@@ -20,6 +20,9 @@ raw-window-handle = "0.6"
 
 # Windowing / UI
 winit = "0.30"
+# Editor (D80): egui vía eframe con backend wgpu (Vulkan). Sin features por
+# defecto para no arrastrar acceso a ficheros/clipboard/portapapeles del SO.
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
 
 # Shaders: WGSL -> SPIR-V, 100% Rust
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
@@ -46,3 +49,5 @@ gn-platform = { path = "crates/gn-platform" }
 gn-rhi = { path = "crates/gn-rhi" }
 gn-scene = { path = "crates/gn-scene" }
 gn-assets = { path = "crates/gn-assets" }
+gn-editor = { path = "crates/gn-editor" }
+gn-i18n = { path = "crates/gn-i18n" }

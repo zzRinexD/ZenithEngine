@@ -35,7 +35,7 @@ crates `gn-` no cambia. El diseño del editor está en
 | Gráficos | Vulkan 1.3 vía `ash` (carga dinámica) | D05/D06: sin SDK en build |
 | Ventana / input | `winit` 0.30 | Estándar multiplataforma |
 | Shaders | WGSL → SPIR-V con `naga` | D08: Rust puro, sin toolchain C++ |
-| UI del editor | `egui` + backend Vulkan propio | D10: sin C++ ni segunda API gráfica |
+| UI del editor | `egui` (eframe + wgpu/Vulkan) | D10/D80: sin C++ ni segunda API gráfica; el viewport es offscreen de `gn-rhi` con readback |
 | Logging | `tracing` envuelto en `gn-log` | D11 |
 
 Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las reglas de trabajo en [`AGENTS.md`](AGENTS.md).
@@ -51,6 +51,8 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 | `gn-rhi` | Interfaz de render sobre Vulkan |
 | `gn-scene` | ECS y escena |
 | `gn-assets` | Carga glTF en CPU |
+| `gn-editor` | GameDitor: ventana del editor (paneles + viewport) | D80 |
+| `gn-i18n` | Textos visibles al usuario por clave (`TextKey`), español inicial | D66/D80 |
 | `gn-app` | Punto de entrada y demos |
 
 ## Hoja de ruta
