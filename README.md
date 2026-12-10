@@ -4,6 +4,7 @@ Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
 > Estado: **último hito cerrado: 3e.7** (acciones sostenidas, D67).
 > 39 tags locales (38 publicados) y 198 tests en verde.
+> 4c.4: hecho, etiqueta pendiente
 
 ## Nombres (D65)
 
@@ -132,6 +133,7 @@ Flags de depuración (los principales):
 --debug-exit-after-ms <N>       Sale a los N ms
 --no-shadows                   Desactiva el pase y el muestreo de sombras
 --shadow-pcf <N>               Radio del PCF de sombras (0..3; 0 = sombra dura; por defecto 2)
+--shadow-spread <f32>          Separación entre taps del PCF de sombras (1.0–6.0; por defecto 2.0; con pcf ≥ 1 se exige pcf·spread ≤ 6)
 ```
 
 ### Toolchain

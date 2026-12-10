@@ -129,6 +129,13 @@ Tests en `tests/capture.rs`.
   término direccional; el ambiente no se sombrea. PCF de `(2r+1)²` taps con
   `--shadow-pcf` (0..3, por defecto 2, D76). Bias en unidades de mundo:
   `min(0.01 + 0.02·min(tanθ, 2) + r·texel·tanθ, 0.05)`.
+- **4c.4 (D77):** `--shadow-spread` (por defecto 2.0) separa los taps del PCF
+  en `triangle.wgsl`: `tap_uv = uv + (i,j)·texel·spread`. La regla, en
+  `validate_shadow_filter` (`cli.rs`), es spread ∈ 1..=6 y, con PCF ≥ 1,
+  `pcf·spread ≤ 6`. El UBO de sombras mide 352 B y lleva el spread en
+  `shadow_pcf.w`. El sesgo pasa a ser de plano receptor analítico, con
+  clamp de pendiente tanθ ≤ 5 y bias restante máximo 0.05.
+  Detalles, mediciones y limitaciones: D77.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
