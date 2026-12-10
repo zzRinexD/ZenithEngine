@@ -36,6 +36,13 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if (is_selected(center)) {
         return vec4f(scene, 1.0);
     }
+    // D88: solo se pinta sobre fondo (máscara negra). Si el píxel pertenece
+    // a otra entidad nunca se pinta, aunque esté a <= thickness de la
+    // seleccionada (p. ej. el cubo apoyado sobre el plano): el anillo se
+    // interrumpe en la oclusión en vez de contornear al otro objeto.
+    if (any(center >= vec3f(0.0015))) {
+        return vec4f(scene, 1.0);
+    }
     let dims = textureDimensions(mask_img);
     let t = i32(push.thickness);
     for (var dy = -t; dy <= t; dy = dy + 1) {

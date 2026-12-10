@@ -835,4 +835,107 @@ mod tests {
         );
         gn_log::assert_clean("test no_selection_leaves_image_identical");
     }
+
+    /// D88: con el plano seleccionado, el anillo no se pinta sobre el cubo
+    /// (otra entidad): los píxeles del vecino que son del cubo quedan como
+    /// en el render plano.
+    #[test]
+    fn outline_with_plane_selected_does_not_paint_over_cube() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let find_by_name = |app: &EditorApp, name: &str| {
+            app.world
+                .entities()
+                .into_iter()
+                .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
+                .expect("entidad de la demo")
+        };
+        let cube = find_by_name(&app, "Cubo");
+        let plane = find_by_name(&app, "Plano");
+        app.selection.select(Some(plane));
+        let cube_color =
+            crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
+        let plane_color =
+            crate::selection::pick_color_for(&app.world, plane).expect("color del plano");
+
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        let plain = renderer
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render plano");
+        let items = crate::selection::pick_items(&app.world);
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items)
+            .expect("hay contorno para el plano");
+        let outlined = renderer
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno");
+        let mask = renderer
+            .render_picking(320, 240, &app.camera, &items)
+            .expect("render de picking");
+        let mask_rgb = |x: u32, y: u32| {
+            let index = ((y * mask.width + x) * 4) as usize;
+            [mask.rgba[index], mask.rgba[index + 1], mask.rgba[index + 2]]
+        };
+        let pixel = |rgba: &[u8], x: u32, y: u32| {
+            let index = ((y * 320 + x) * 4) as usize;
+            [
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            ]
+        };
+
+        // Busca adyacencias cubo-plano en la máscara: en todos los píxeles
+        // del cubo pegados al plano (y al revés), el render con contorno
+        // debe coincidir con el plano (±1 por muestreo sRGB).
+        let mut checked_cube_side = false;
+        let mut checked_plane_side = false;
+        for y in 1..mask.height - 1 {
+            for x in 1..mask.width - 1 {
+                let here = mask_rgb(x, y);
+                let right = mask_rgb(x + 1, y);
+                let (probe, on_cube_side) = if here == cube_color && right == plane_color {
+                    ((x + 1, y), false)
+                } else if here == plane_color && right == cube_color {
+                    ((x, y), true)
+                } else {
+                    continue;
+                };
+                let (px, py) = probe;
+                let out = pixel(&outlined.rgba, px, py);
+                let before = pixel(&plain.rgba, px, py);
+                let diff = out
+                    .iter()
+                    .zip(before.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    diff <= 1,
+                    "el contorno del plano no debe pintar sobre el cubo en ({px}, {py}): difiere {diff}"
+                );
+                assert_ne!(
+                    out,
+                    crate::outline::OUTLINE_RGBA,
+                    "sin anillo blanco sobre la otra entidad en ({px}, {py})"
+                );
+                if on_cube_side {
+                    checked_cube_side = true;
+                } else {
+                    checked_plane_side = true;
+                }
+            }
+        }
+        assert!(
+            checked_cube_side,
+            "debe haber adyacencia cubo→plano en la máscara"
+        );
+        assert!(
+            checked_plane_side,
+            "debe haber adyacencia plano→cubo en la máscara"
+        );
+        gn_log::assert_clean("test outline_with_plane_selected_does_not_paint_over_cube");
+    }
 }
