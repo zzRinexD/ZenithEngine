@@ -115,14 +115,15 @@ pub struct ShadowPush {
     pub light_view_proj: Mat4,
 }
 
-/// Sampler de comparación del mapa de sombras (D75): NEAREST (sombra dura,
-/// sin PCF), comparación `LESS_OR_EQUAL` y borde blanco opaco, de modo que
-/// cualquier uv fuera del mapa devuelve "iluminado".
+/// Sampler de comparación del mapa de sombras (D75/D77): LINEAR para que
+/// cada tap del PCF filtre bilineal en hardware (4c.5), comparación
+/// `LESS_OR_EQUAL` y borde blanco opaco, de modo que cualquier uv fuera
+/// del mapa devuelve "iluminado".
 pub fn create_shadow_sampler(ctx: &Context) -> Result<vk::Sampler> {
     let info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST)
-        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
