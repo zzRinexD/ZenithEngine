@@ -15,7 +15,7 @@ use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_i18n::{I18n, TextKey};
 use gn_log::{debug, error, info};
 use gn_platform::KeyEvent;
-use gn_rhi::{Context, DrawItem, Renderer, plane_mesh};
+use gn_rhi::{Context, DrawItem, PickItem, Renderer, plane_mesh};
 use gn_scene::World;
 use winit::keyboard::KeyCode;
 
@@ -114,6 +114,9 @@ pub struct EditorApp {
     /// Posición de la última pulsación izquierda (para distinguir click de
     /// arrastre): sin desplazamiento al soltar = selección.
     click_press: Option<egui::Pos2>,
+    /// Ítems de picking cacheados (D87): la escena no cambia en la etapa 2;
+    /// la etapa 3 lo invalidará al editar transformaciones.
+    pick_items_cache: Option<Vec<PickItem>>,
     viewport_size: (u32, u32),
     viewport_dirty: bool,
     viewport_renders: u64,
@@ -168,12 +171,25 @@ impl EditorApp {
             cursor_grabbed: false,
             selection: Selection::new(),
             click_press: None,
+            pick_items_cache: None,
             viewport_size: (0, 0),
             viewport_dirty: true,
             viewport_renders: 0,
             frames: 0,
             exit_after_frames,
         })
+    }
+
+    /// Ítems de picking cacheados (D87): se construyen una vez y se
+    /// reutilizan en cada click y en cada composición del contorno.
+    fn pick_items_cached<'a>(
+        world: &World,
+        cache: &'a mut Option<Vec<PickItem>>,
+    ) -> &'a [PickItem] {
+        if cache.is_none() {
+            *cache = Some(pick_items(world));
+        }
+        cache.as_deref().unwrap_or(&[])
     }
 
     /// Resuelve un click en el Viewport con el pass de picking (D84) y
@@ -192,7 +208,7 @@ impl EditorApp {
         ) else {
             return;
         };
-        let items = pick_items(&self.world);
+        let items: &[PickItem] = Self::pick_items_cached(&self.world, &mut self.pick_items_cache);
         if items.is_empty() {
             self.selection.select(None);
             self.viewport_dirty = true;
@@ -201,7 +217,7 @@ impl EditorApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        match renderer.render_picking(width, height, &self.camera, &items) {
+        match renderer.render_picking(width, height, &self.camera, items) {
             Ok(image) => {
                 let index = ((py * image.width + px) * 4) as usize;
                 let rgb = [
@@ -236,24 +252,25 @@ impl EditorApp {
     /// Re-renderiza el viewport a píxeles y actualiza la textura de egui.
     /// Sin cambios no se llama: el editor no repinta una imagen quieta.
     fn render_viewport(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        let items: &[PickItem] = Self::pick_items_cached(&self.world, &mut self.pick_items_cache);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         if let Some(light) = self.world.directional_light() {
             renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
         }
-        match renderer.render_offscreen(width, height, &self.camera, &self.draw_items) {
-            Ok(mut image) => {
-                // D85: contorno blanco de la selección sobre la imagen, con
-                // la máscara del pass de picking (solo cuesta cuando hay
-                // selección recogible y el viewport se está repintando).
-                crate::outline::composite_selection_outline(
-                    renderer,
-                    &self.camera,
-                    &self.world,
-                    self.selection,
-                    &mut image,
-                );
+        // D87: el contorno se compone en GPU dentro del render (escena +
+        // picking + composición); sin selección recogible es el render
+        // offscreen de siempre.
+        let outline = crate::outline::outline_spec(&self.world, self.selection, items);
+        match renderer.render_offscreen_with_outline(
+            width,
+            height,
+            &self.camera,
+            &self.draw_items,
+            outline,
+        ) {
+            Ok(image) => {
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [width as usize, height as usize],
                     &image.rgba,
@@ -615,27 +632,35 @@ mod tests {
         if let Some(light) = app.world.directional_light() {
             renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
         }
-        let mut image = renderer
+        let plain = renderer
             .render_offscreen(320, 240, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
-        let before = image.rgba.clone();
-        crate::outline::composite_selection_outline(
-            renderer,
-            &app.camera,
-            &app.world,
-            app.selection,
-            &mut image,
-        );
+        let before = plain.rgba.clone();
+        let items = crate::selection::pick_items(&app.world);
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items)
+            .expect("hay contorno para el cubo");
+        let image = renderer
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno");
 
+        // Todo píxel del anillo es blanco puro; el resto solo puede diferir
+        // en ±1 por el muestreo sRGB del pass de composición (D87).
         let mut changed = 0usize;
         for (before_pixel, after_pixel) in before.chunks(4).zip(image.rgba.chunks(4)) {
             if before_pixel != after_pixel {
                 changed += 1;
-                assert_eq!(
-                    after_pixel,
-                    crate::outline::OUTLINE_RGBA,
-                    "todo píxel cambiado debe ser blanco puro del contorno"
-                );
+                if after_pixel != crate::outline::OUTLINE_RGBA {
+                    let diff = before_pixel
+                        .iter()
+                        .zip(after_pixel.iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        diff <= 1,
+                        "píxel no contorno difiere en {diff} (antes {before_pixel:?}, después {after_pixel:?})"
+                    );
+                }
             }
         }
         assert!(
@@ -726,20 +751,18 @@ mod tests {
             crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
 
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        let mut image = renderer
+        let plain = renderer
             .render_offscreen(320, 240, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
-        let before = image.rgba.clone();
-        crate::outline::composite_selection_outline(
-            renderer,
-            &app.camera,
-            &app.world,
-            app.selection,
-            &mut image,
-        );
+        let before = plain.rgba.clone();
+        let items = crate::selection::pick_items(&app.world);
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items)
+            .expect("hay contorno para el cubo");
+        let image = renderer
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno");
 
         // Borde superior de la silueta según la máscara de picking.
-        let items = crate::selection::pick_items(&app.world);
         let mask = renderer
             .render_picking(320, 240, &app.camera, &items)
             .expect("render de picking");
@@ -776,10 +799,17 @@ mod tests {
             pixel(&image.rgba, top_x, top_y - 2),
             crate::outline::OUTLINE_RGBA
         );
-        assert_eq!(
-            pixel(&image.rgba, top_x, top_y - 3),
-            pixel(&before, top_x, top_y - 3),
-            "a 3 px del borde la imagen ya no cambia"
+        let at_three = pixel(&image.rgba, top_x, top_y - 3);
+        let before_three = pixel(&before, top_x, top_y - 3);
+        let diff = at_three
+            .iter()
+            .zip(before_three.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            diff <= 1,
+            "a 3 px del borde la imagen no cambia (salvo ±1 por el muestreo sRGB): difiere {diff}"
         );
         gn_log::assert_clean("test selection_outline_is_exactly_two_pixels_thick");
     }
@@ -793,18 +823,16 @@ mod tests {
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         assert_eq!(app.selection.selected(), None);
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        let mut image = renderer
+        let plain = renderer
             .render_offscreen(160, 120, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
-        let before = image.rgba.clone();
-        crate::outline::composite_selection_outline(
-            renderer,
-            &app.camera,
-            &app.world,
-            app.selection,
-            &mut image,
+        let with_none = renderer
+            .render_offscreen_with_outline(160, 120, &app.camera, &app.draw_items, None)
+            .expect("render sin contorno");
+        assert_eq!(
+            with_none.rgba, plain.rgba,
+            "sin selección recogible no se toca ningún píxel"
         );
-        assert_eq!(image.rgba, before, "sin selección no se toca ningún píxel");
         gn_log::assert_clean("test no_selection_leaves_image_identical");
     }
 }

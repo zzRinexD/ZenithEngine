@@ -3,6 +3,7 @@
 //! Todo el código `unsafe` del motor está confinado a este crate.
 
 mod allocator;
+mod composite_pipeline;
 mod context;
 mod depth;
 mod error;
@@ -18,6 +19,7 @@ pub mod pipeline;
 pub mod shader_compile;
 
 pub use allocator::{GpuAllocator, GpuBuffer};
+pub use composite_pipeline::CompositePipeline;
 pub use context::{Context, GpuInfo, HeapInfo};
 pub use depth::{
     DepthImage, choose_depth_format, create_depth, create_depth_with_usage, destroy_depth,
@@ -30,7 +32,8 @@ pub use line_pipeline::{
 pub use picking_pipeline::PickingPipeline;
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
 pub use renderer::{
-    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, PickItem, RenderOutput, Renderer,
+    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, OutlineSpec, PickItem, RenderOutput,
+    Renderer,
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,
