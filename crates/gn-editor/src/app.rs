@@ -13,7 +13,7 @@ use std::sync::Arc;
 use eframe::egui;
 use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_i18n::{I18n, TextKey};
-use gn_log::{debug, error};
+use gn_log::{debug, error, info};
 use gn_platform::KeyEvent;
 use gn_rhi::{Context, DrawItem, Renderer, plane_mesh};
 use gn_scene::World;
@@ -310,6 +310,15 @@ impl eframe::App for EditorApp {
                 } else {
                     egui::CursorGrab::None
                 }));
+                // D83: ocultar el cursor mientras dura la captura, como en
+                // `gn-app` (`set_cursor_visible(false)` tras el grab). El
+                // grab por sí solo lo deja visible en el centro en Windows
+                // y se percibe como «no capturado».
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_grab));
+                info!(
+                    "viewport: cursor {} (grab del sistema)",
+                    if want_grab { "capturado" } else { "liberado" }
+                );
             }
 
             let pixels_per_point = ctx.pixels_per_point();

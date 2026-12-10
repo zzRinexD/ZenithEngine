@@ -38,6 +38,17 @@ pub fn build_demo_scene(
     world
         .insert(plane, Name(i18n.t(TextKey::DemoPlane).to_string()))
         .ok();
+    // D83: el plano va 2 cm sobre la rejilla (y=0) para que no peleen en
+    // profundidad donde se solapan; el cubo queda hundido 2 cm, invisible.
+    world
+        .insert(
+            plane,
+            Transform {
+                translation: Vec3::new(0.0, 0.02, 0.0),
+                ..Default::default()
+            },
+        )
+        .ok();
     world
         .insert(
             plane,
