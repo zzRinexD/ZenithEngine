@@ -238,7 +238,17 @@ impl EditorApp {
             renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
         }
         match renderer.render_offscreen(width, height, &self.camera, &self.draw_items) {
-            Ok(image) => {
+            Ok(mut image) => {
+                // D85: contorno blanco de la selección sobre la imagen, con
+                // la máscara del pass de picking (solo cuesta cuando hay
+                // selección recogible y el viewport se está repintando).
+                crate::outline::composite_selection_outline(
+                    renderer,
+                    &self.camera,
+                    &self.world,
+                    self.selection,
+                    &mut image,
+                );
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [width as usize, height as usize],
                     &image.rgba,
@@ -574,5 +584,55 @@ mod tests {
         let center = pixel(32, 32);
         assert_ne!(center, corner, "el centro debe diferir del fondo");
         gn_log::assert_clean("test demo_scene_renders_offscreen");
+    }
+
+    /// D85: con el cubo seleccionado, la composición pinta el anillo blanco
+    /// alrededor de su silueta y no toca ningún otro píxel.
+    #[test]
+    fn selection_outline_paints_white_ring_around_cube() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        if let Some(light) = app.world.directional_light() {
+            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
+        }
+        let mut image = renderer
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render offscreen de la escena demo");
+        let before = image.rgba.clone();
+        crate::outline::composite_selection_outline(
+            renderer,
+            &app.camera,
+            &app.world,
+            app.selection,
+            &mut image,
+        );
+
+        let mut changed = 0usize;
+        for (before_pixel, after_pixel) in before.chunks(4).zip(image.rgba.chunks(4)) {
+            if before_pixel != after_pixel {
+                changed += 1;
+                assert_eq!(
+                    after_pixel,
+                    crate::outline::OUTLINE_RGBA,
+                    "todo píxel cambiado debe ser blanco puro del contorno"
+                );
+            }
+        }
+        assert!(
+            changed > 0,
+            "el contorno debe pintar el anillo de la silueta"
+        );
+        gn_log::assert_clean("test selection_outline_paints_white_ring_around_cube");
     }
 }
