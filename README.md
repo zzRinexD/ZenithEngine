@@ -3,7 +3,7 @@
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
 > Estado: **último hito cerrado: 4c.5** (bordes de sombra suaves, D78).
-> 52 tags locales y 263 tests en verde.
+> 52 tags locales y 264 tests en verde.
 
 ## Nombres (D65)
 
