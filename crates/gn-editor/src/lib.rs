@@ -9,3 +9,4 @@ pub mod app;
 pub mod hierarchy;
 pub mod nav;
 pub mod scene;
+pub mod selection;

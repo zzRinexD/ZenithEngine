@@ -8,6 +8,7 @@ mod depth;
 mod error;
 mod grid_pipeline;
 mod line_pipeline;
+mod picking_pipeline;
 mod renderer;
 mod shadow;
 mod texture;
@@ -26,9 +27,10 @@ pub use grid_pipeline::{GridPipeline, GridVertex, grid_indices, grid_vertices};
 pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };
+pub use picking_pipeline::PickingPipeline;
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
 pub use renderer::{
-    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, RenderOutput, Renderer,
+    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, PickItem, RenderOutput, Renderer,
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,

@@ -460,6 +460,19 @@ impl World {
         Some(name.0.clone())
     }
 
+    /// `MeshRenderer` de la entidad (malla + material), si existe.
+    pub fn mesh_renderer_of(&self, entity: Entity) -> Option<MeshRenderer> {
+        let handle = self.he(entity).ok()?;
+        let renderer = self.inner.get::<&MeshRenderer>(handle).ok()?;
+        Some((*renderer).clone())
+    }
+
+    /// Matriz global (mundo) de la entidad, si existe. Es la que pinta el
+    /// renderer; para el picking por entidad del editor (D84).
+    pub fn global_transform_of(&self, entity: Entity) -> Option<Mat4> {
+        self.global_of(entity)
+    }
+
     /// Transform local de la entidad, si existe.
     pub fn transform_of(&self, entity: Entity) -> Option<Transform> {
         let handle = self.he(entity).ok()?;
@@ -889,6 +902,25 @@ mod editor_api_tests {
         assert_eq!(world.name_of(lone).as_deref(), Some(""));
         let transform = world.transform_of(child).expect("transform de la hija");
         assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
+        assert!(world.mesh_renderer_of(child).is_none());
+        assert!(world.global_transform_of(child).is_some());
+
+        let mesh: Handle<MeshTag> = Handle::stale(3, 1);
+        let material: Handle<MaterialTag> = Handle::stale(4, 2);
+        world
+            .insert(
+                lone,
+                MeshRenderer {
+                    mesh: mesh.clone(),
+                    material: material.clone(),
+                },
+            )
+            .unwrap();
+        let renderer = world
+            .mesh_renderer_of(lone)
+            .expect("MeshRenderer de la suelta");
+        assert_eq!(renderer.mesh, mesh);
+        assert_eq!(renderer.material, material);
 
         world.despawn(root);
         assert!(!world.contains(root));

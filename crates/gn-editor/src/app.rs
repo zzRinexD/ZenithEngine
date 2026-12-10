@@ -19,7 +19,12 @@ use gn_rhi::{Context, DrawItem, Renderer, plane_mesh};
 use gn_scene::World;
 use winit::keyboard::KeyCode;
 
-use crate::{hierarchy, nav::ViewportNav, scene};
+use crate::{
+    hierarchy,
+    nav::ViewportNav,
+    scene,
+    selection::{Selection, click_pixel, entity_at_color, pick_items},
+};
 
 /// Argumentos de línea de comandos ya sin el nombre del programa.
 pub fn parse_exit_after_frames(args: &[String]) -> Result<Option<u64>, String> {
@@ -103,6 +108,12 @@ pub struct EditorApp {
     texture_size: (u32, u32),
     /// Último `CursorGrab` enviado a la ventana (D81).
     cursor_grabbed: bool,
+    /// Selección por click en el Viewport (etapa 2, D84). La Jerarquía
+    /// sigue de solo lectura hasta la pasada de interfaz.
+    selection: Selection,
+    /// Posición de la última pulsación izquierda (para distinguir click de
+    /// arrastre): sin desplazamiento al soltar = selección.
+    click_press: Option<egui::Pos2>,
     viewport_size: (u32, u32),
     viewport_dirty: bool,
     viewport_renders: u64,
@@ -155,12 +166,66 @@ impl EditorApp {
             viewport_texture: None,
             texture_size: (0, 0),
             cursor_grabbed: false,
+            selection: Selection::new(),
+            click_press: None,
             viewport_size: (0, 0),
             viewport_dirty: true,
             viewport_renders: 0,
             frames: 0,
             exit_after_frames,
         })
+    }
+
+    /// Resuelve un click en el Viewport con el pass de picking (D84) y
+    /// actualiza la selección. Click en el fondo deselecciona.
+    fn pick_at(&mut self, ctx: &egui::Context, rect: egui::Rect, pos: egui::Pos2) {
+        let (width, height) = self.viewport_size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some((px, py)) = click_pixel(
+            (rect.min.x, rect.min.y),
+            (rect.width(), rect.height()),
+            ctx.pixels_per_point(),
+            (pos.x, pos.y),
+            (width, height),
+        ) else {
+            return;
+        };
+        let items = pick_items(&self.world);
+        if items.is_empty() {
+            self.selection.select(None);
+            return;
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        match renderer.render_picking(width, height, &self.camera, &items) {
+            Ok(image) => {
+                let index = ((py * image.width + px) * 4) as usize;
+                let rgb = [
+                    image.rgba[index],
+                    image.rgba[index + 1],
+                    image.rgba[index + 2],
+                ];
+                let entity = entity_at_color(rgb, &self.world.entities());
+                self.selection.select(entity);
+                match entity {
+                    Some(entity) => {
+                        info!(
+                            "selección: {} en ({}, {})",
+                            self.world.name_of(entity).unwrap_or_default(),
+                            px,
+                            py
+                        );
+                    }
+                    None => info!("selección: ninguna en ({}, {})", px, py),
+                }
+            }
+            Err(err) => {
+                error!("viewport: el picking falló: {err}");
+            }
+        }
     }
 
     /// Re-renderiza el viewport a píxeles y actualiza la textura de egui.
@@ -205,6 +270,9 @@ impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
         let ctx = ui.ctx().clone();
+        if self.selection.validate(&self.world) {
+            debug!("selección: limpiada (entidad ya no existe)");
+        }
         let rows = hierarchy::rows(&self.world);
 
         egui::Panel::left("jerarquia")
@@ -224,8 +292,15 @@ impl eframe::App for EditorApp {
             .show(ui, |ui| {
                 ui.heading(self.i18n.t(TextKey::Components));
                 ui.separator();
-                // Etapa 1: sin selección todavía (llega en la etapa 2).
-                ui.label(self.i18n.t(TextKey::NoSelection));
+                // Etapa 2: solo se muestra el nombre; editarlo llega en la 3.
+                match self.selection.selected() {
+                    Some(entity) => {
+                        ui.label(self.world.name_of(entity).unwrap_or_default());
+                    }
+                    None => {
+                        ui.label(self.i18n.t(TextKey::NoSelection));
+                    }
+                }
             });
 
         egui::Panel::bottom("explorador")
@@ -242,45 +317,48 @@ impl eframe::App for EditorApp {
             ui.heading(self.i18n.t(TextKey::Viewport));
             let rect = ui.available_rect_before_wrap();
 
-            let (keys, right_down, delta, pointer_pos, dt) = ctx.input(|input| {
-                let mut keys = Vec::new();
-                let mut mouse_moved = (0.0f32, 0.0f32);
-                for event in &input.events {
-                    match event {
-                        egui::Event::Key {
-                            key,
-                            physical_key,
-                            pressed,
-                            repeat,
-                            ..
-                        } => {
-                            let key = physical_key.unwrap_or(*key);
-                            if let Some(code) = winit_code(key) {
-                                keys.push(KeyEvent {
-                                    code,
-                                    pressed: *pressed,
-                                    repeat: *repeat,
-                                    synthetic: false,
-                                });
+            let (keys, right_down, delta, pointer_pos, primary_pressed, primary_released, dt) = ctx
+                .input(|input| {
+                    let mut keys = Vec::new();
+                    let mut mouse_moved = (0.0f32, 0.0f32);
+                    for event in &input.events {
+                        match event {
+                            egui::Event::Key {
+                                key,
+                                physical_key,
+                                pressed,
+                                repeat,
+                                ..
+                            } => {
+                                let key = physical_key.unwrap_or(*key);
+                                if let Some(code) = winit_code(key) {
+                                    keys.push(KeyEvent {
+                                        code,
+                                        pressed: *pressed,
+                                        repeat: *repeat,
+                                        synthetic: false,
+                                    });
+                                }
                             }
+                            egui::Event::MouseMoved(delta) => {
+                                mouse_moved.0 += delta.x;
+                                mouse_moved.1 += delta.y;
+                            }
+                            _ => {}
                         }
-                        egui::Event::MouseMoved(delta) => {
-                            mouse_moved.0 += delta.x;
-                            mouse_moved.1 += delta.y;
-                        }
-                        _ => {}
                     }
-                }
-                let pointer_delta = input.pointer.delta();
-                let delta = choose_delta(mouse_moved, (pointer_delta.x, pointer_delta.y));
-                (
-                    keys,
-                    input.pointer.secondary_down(),
-                    delta,
-                    input.pointer.latest_pos(),
-                    input.predicted_dt,
-                )
-            });
+                    let pointer_delta = input.pointer.delta();
+                    let delta = choose_delta(mouse_moved, (pointer_delta.x, pointer_delta.y));
+                    (
+                        keys,
+                        input.pointer.secondary_down(),
+                        delta,
+                        input.pointer.latest_pos(),
+                        input.pointer.button_pressed(egui::PointerButton::Primary),
+                        input.pointer.button_released(egui::PointerButton::Primary),
+                        input.predicted_dt,
+                    )
+                });
             let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
             let changed = self.nav.apply(
                 &mut self.camera,
@@ -319,6 +397,30 @@ impl eframe::App for EditorApp {
                     "viewport: cursor {} (grab del sistema)",
                     if want_grab { "capturado" } else { "liberado" }
                 );
+            }
+
+            // Etapa 2 (D84): click izquierdo sin arrastrar sobre el
+            // Viewport = seleccionar lo que hay bajo el cursor (o nada si
+            // es el fondo). El arrastre queda libre para futuras
+            // herramientas; el botón derecho sigue siendo solo cámara.
+            let click_pos = if primary_pressed {
+                self.click_press = pointer_pos;
+                None
+            } else if primary_released {
+                let start = self.click_press.take();
+                match (start, pointer_pos) {
+                    (Some(a), Some(b))
+                        if rect.contains(a) && rect.contains(b) && a.distance(b) <= 6.0 =>
+                    {
+                        Some(b)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(pos) = click_pos {
+                self.pick_at(&ctx, rect, pos);
             }
 
             let pixels_per_point = ctx.pixels_per_point();
