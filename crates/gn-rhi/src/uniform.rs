@@ -24,7 +24,7 @@ pub struct CameraUniform {
     /// x=usar sombras (0/1), y=unidades de clip por unidad de mundo,
     /// z=bias base en mundo, w=bias de pendiente en mundo.
     pub shadow_params: [f32; 4],
-    /// x=radio PCF (0..3), y=1/2048 (texel en uv), z=tamaño del texel en
+    /// x=radio PCF (0..3), y=1/4096 (texel en uv), z=tamaño del texel en
     /// mundo, w=reservado (D76).
     pub shadow_pcf: [f32; 4],
 }

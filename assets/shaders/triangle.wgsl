@@ -37,6 +37,27 @@ struct Camera {
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 
+// Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
+// se multiplica por la huella r*spread en texels, sin rotación por píxel.
+const PCF_DISK_OFFSETS: array<vec2f, 32> = array<vec2f, 32>(
+    vec2f(0.125, 0), vec2f(-0.15964504509396382, 0.14624793871007635),
+    vec2f(0.024436232931163232, -0.27843827057380949), vec2f(0.201222239267184, 0.26245877852398108),
+    vec2f(-0.36926755699328573, -0.065318231392241868), vec2f(0.34980246597105319, -0.22251569562745496),
+    vec2f(-0.11700207908168805, 0.43524190226879855), vec2f(-0.22313565385811115, -0.42963412338560025),
+    vec2f(0.48411511514205563, 0.17679806359514877), vec2f(-0.50364110851444921, 0.20789572822532171),
+    vec2f(0.2427882944138661, -0.51882448293773287), vec2f(0.17941437394044654, 0.57200129582332027),
+    vec2f(-0.54075700609576871, -0.31337973827026655), vec2f(0.63436952341711517, -0.13946436017686456),
+    vec2f(-0.38714584516883516, 0.55067512615743619), vec2f(-0.089439654863192275, -0.69019964368141551),
+    vec2f(0.54907175712620149, 0.46275825819356864), vec2f(-0.7388784713095301, 0.030554944530989489),
+    vec2f(0.53895512521225586, -0.53633233447876472), vec2f(-0.036058185930087083, 0.77979151523175172),
+    vec2f(-0.51281753190773727, -0.61452679271782518), vec2f(0.81235959341422415, 0.10930183432987865),
+    vec2f(-0.688310640507431, 0.47890861567135146), vec2f(0.18808605734703482, -0.83606138233484262),
+    vec2f(0.43503326559463334, 0.75919105489071), vec2f(-0.85044841034248586, -0.271316238632963),
+    vec2f(0.82610240112611344, -0.38168026259379711), vec2f(-0.35788820172139563, 0.85515556191176445),
+    vec2f(-0.319407334284336, -0.88803375769470294), vec2f(0.8499086353959916, 0.44668815909907811),
+    vec2f(-0.94403464623001787, 0.24884450308850481), vec2f(0.536595808250202, -0.83452977092990066),
+);
+
 struct Push {
     model: mat4x4f,
     color: vec4f,
@@ -78,6 +99,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         // Misma convención de filas que el pase de sombras (viewport positivo,
         // verificado con el volcado de 4c.1): u = (x+1)/2, v = (1-y)/2.
         let uv = vec2f(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
+        // Texels por píxel de pantalla, para acotar el radio del PCF a la
+        // huella pedida sin ensanchar la penumbra al acercar la cámara.
+        let texels_per_pixel = max(
+            length(dpdx(uv) / camera.shadow_pcf.y),
+            length(dpdy(uv) / camera.shadow_pcf.y),
+        );
         if (light_ndc.z <= 1.0 && all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0))) {
             let tan_theta = min(
                 sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
@@ -114,39 +141,50 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
 
             let radius = i32(camera.shadow_pcf.x);
-            let step_uv = camera.shadow_pcf.y * camera.shadow_pcf.w;
             var sum = 0.0;
             var taps = 0.0;
-            for (var y = -radius; y <= radius; y = y + 1) {
-                for (var x = -radius; x <= radius; x = x + 1) {
-                    // Taps separados `spread` texels (D77); con spread 1 es la
-                    // rejilla contigua de D76.
-                    let off = vec2f(f32(x), f32(y)) * step_uv;
+            if (radius == 0) {
+                // Con radio 0 el tap se centra en su texel: con el sampler
+                // lineal reproduce la sombra dura anterior.
+                let texel_uv = camera.shadow_pcf.y;
+                let sample_uv = clamp(
+                    (floor(uv / texel_uv) + 0.5) * texel_uv,
+                    vec2f(0.5 * texel_uv),
+                    vec2f(1.0 - 0.5 * texel_uv),
+                );
+                sum = textureSampleCompare(
+                    shadow_map,
+                    shadow_sampler,
+                    sample_uv,
+                    light_ndc.z - bias,
+                );
+                taps = 1.0;
+            } else {
+                // Disco Vogel dentro de la huella r*spread (D77): las
+                // proyecciones de los 32 taps sobre la normal del borde
+                // quedan a menos de un texel entre sí, sin mesetas. El
+                // radio se acota a unas tres pasadas de pantalla por lado,
+                // con suelo de 3 texels y techo en la huella pedida.
+                let max_radius_texels = f32(radius) * camera.shadow_pcf.w;
+                let radius_texels = clamp(
+                    3.0 * texels_per_pixel,
+                    min(3.0, max_radius_texels),
+                    max_radius_texels,
+                );
+                let footprint_uv = camera.shadow_pcf.y * radius_texels;
+                for (var i = 0; i < 32; i = i + 1) {
+                    let off = PCF_DISK_OFFSETS[i] * footprint_uv;
                     let tap_uv = uv + off;
                     taps = taps + 1.0;
                     if (all(tap_uv >= vec2f(0.0)) && all(tap_uv <= vec2f(1.0))) {
-                        // Profundidad de referencia del plano receptor en el uv
-                        // de ESTE tap.
                         let z_ref = light_ndc.z + dot(grad, off) - bias;
-                        // Con radio 0 el tap se centra en su texel: con el
-                        // sampler lineal reproduce la sombra dura anterior.
-                        var sample_uv = tap_uv;
-                        if (radius == 0) {
-                            let texel_uv = camera.shadow_pcf.y;
-                            sample_uv = clamp(
-                                (floor(tap_uv / texel_uv) + 0.5) * texel_uv,
-                                vec2f(0.5 * texel_uv),
-                                vec2f(1.0 - 0.5 * texel_uv),
-                            );
-                        }
                         sum = sum + textureSampleCompare(
                             shadow_map,
                             shadow_sampler,
-                            sample_uv,
+                            tap_uv,
                             z_ref,
                         );
                     } else {
-                        // Fuera del mapa: iluminado (igual que en 4c.2).
                         sum = sum + 1.0;
                     }
                 }
