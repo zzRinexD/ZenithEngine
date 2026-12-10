@@ -128,10 +128,21 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                         // Profundidad de referencia del plano receptor en el uv
                         // de ESTE tap.
                         let z_ref = light_ndc.z + dot(grad, off) - bias;
+                        // Con radio 0 el tap se centra en su texel: con el
+                        // sampler lineal reproduce la sombra dura anterior.
+                        var sample_uv = tap_uv;
+                        if (radius == 0) {
+                            let texel_uv = camera.shadow_pcf.y;
+                            sample_uv = clamp(
+                                (floor(tap_uv / texel_uv) + 0.5) * texel_uv,
+                                vec2f(0.5 * texel_uv),
+                                vec2f(1.0 - 0.5 * texel_uv),
+                            );
+                        }
                         sum = sum + textureSampleCompare(
                             shadow_map,
                             shadow_sampler,
-                            tap_uv,
+                            sample_uv,
                             z_ref,
                         );
                     } else {
