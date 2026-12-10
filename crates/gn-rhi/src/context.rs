@@ -128,9 +128,10 @@ impl Context {
         Self::create(Some((display_handle, window_handle, required_extensions)))
     }
 
-    /// Variante solo para tests: sin superficie, sin exigir presentación.
-    #[cfg(test)]
-    fn new_headless() -> Result<Self> {
+    /// Sin superficie ni extensión de swapchain (D80): para el render
+    /// offscreen del editor y para tests. Elige la mejor GPU con cola
+    /// gráfica y Vulkan 1.3 + dynamicRendering + synchronization2.
+    pub fn new_headless() -> Result<Self> {
         Self::create(None)
     }
 

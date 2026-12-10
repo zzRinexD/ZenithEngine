@@ -9,7 +9,7 @@ use gn_core::{
 };
 use gn_log::{error, info, warn};
 use gn_math::{Mat4, Vec3};
-use gpu_allocator::MemoryLocation;
+use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
     Aabb, CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
@@ -131,6 +131,16 @@ fn init_shadow_layout(
     Ok(())
 }
 
+/// Destino offscreen del viewport del editor (D80): imagen de color del
+/// tamaño del panel, recreada al cambiar de tamaño. Se renderiza y se lee
+/// de vuelta a CPU en cada frame pedido; nunca se presenta.
+struct OffscreenTarget {
+    image: vk::Image,
+    view: vk::ImageView,
+    allocation: Allocation,
+    extent: vk::Extent2D,
+}
+
 /// Recursos que se recrean al cambiar el tamaño o invalidarse el swapchain.
 struct Bundle {
     handle: vk::SwapchainKHR,
@@ -240,7 +250,12 @@ pub struct GpuMaterial {
 pub struct Renderer {
     ctx: Arc<Context>,
     swapchain_loader: swapchain::Device,
-    bundle: Bundle,
+    /// `None` en el renderer sin superficie del editor (D80): manda el
+    /// destino offscreen y `render` (swapchain) es un error claro.
+    bundle: Option<Bundle>,
+    /// Destino offscreen (solo renderer sin swapchain) y su depth por frame.
+    offscreen: Option<OffscreenTarget>,
+    offscreen_depths: Vec<DepthImage>,
     format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
@@ -313,6 +328,53 @@ impl Renderer {
         no_grid: bool,
         no_vsync: bool,
     ) -> Result<Self> {
+        Self::new_inner(
+            ctx,
+            width,
+            height,
+            flip_winding,
+            no_helpers,
+            no_grid,
+            no_vsync,
+            false,
+        )
+    }
+
+    /// Sin swapchain ni superficie (D80): el frame se dibuja a una imagen
+    /// offscreen con `render_offscreen`. El formato de color es
+    /// `B8G8R8A8_SRGB`; si el dispositivo no lo soporta como destino de
+    /// render, `render_offscreen` falla con un error claro.
+    pub fn new_headless(
+        ctx: Arc<Context>,
+        width: u32,
+        height: u32,
+        flip_winding: bool,
+        no_helpers: bool,
+        no_grid: bool,
+    ) -> Result<Self> {
+        Self::new_inner(
+            ctx,
+            width,
+            height,
+            flip_winding,
+            no_helpers,
+            no_grid,
+            true,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // modos de construcción, igual que `new`
+    fn new_inner(
+        ctx: Arc<Context>,
+        width: u32,
+        height: u32,
+        flip_winding: bool,
+        no_helpers: bool,
+        no_grid: bool,
+        no_vsync: bool,
+        headless: bool,
+    ) -> Result<Self> {
         let swapchain_loader = swapchain::Device::new(&ctx.instance, &ctx.device);
 
         // SAFETY: pool de la familia validada; RESET_COMMAND_BUFFER por frame.
@@ -340,17 +402,29 @@ impl Renderer {
             }
         }
 
-        let bundle = create_bundle(
-            &ctx,
-            &swapchain_loader,
-            width,
-            height,
-            vk::SwapchainKHR::null(),
-            no_vsync,
-        )?;
-        let format = bundle.format;
+        let (bundle, format, extent) = if headless {
+            (
+                None,
+                vk::Format::B8G8R8A8_SRGB,
+                vk::Extent2D {
+                    width: width.max(1),
+                    height: height.max(1),
+                },
+            )
+        } else {
+            let bundle = create_bundle(
+                &ctx,
+                &swapchain_loader,
+                width,
+                height,
+                vk::SwapchainKHR::null(),
+                no_vsync,
+            )?;
+            let format = bundle.format;
+            let extent = bundle.extent;
+            (Some(bundle), format, extent)
+        };
         let depth_format = choose_depth_format(&ctx)?;
-        let extent = bundle.extent;
         let mut allocator = GpuAllocator::new(&ctx)?;
         let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
         let grid_pipeline =
@@ -639,6 +713,8 @@ impl Renderer {
             ctx,
             swapchain_loader,
             bundle,
+            offscreen: None,
+            offscreen_depths: Vec::new(),
             format,
             depth_format,
             extent,
@@ -1027,9 +1103,19 @@ impl Renderer {
         self.old_retired = false;
     }
 
+    /// Bundle del swapchain. Inválido solo en el renderer sin superficie
+    /// (D80), cuyos caminos no deben llamarlo: `render` lo comprueba antes.
+    fn bundle(&self) -> &Bundle {
+        self.bundle
+            .as_ref()
+            .expect("renderer sin swapchain: usa render_offscreen")
+    }
+
     /// Recrea swapchain, depth y (si cambia el formato) el pipeline.
+    /// En un renderer sin swapchain (D80) no hace nada: el tamaño del
+    /// destino offscreen lo fija cada llamada a `render_offscreen`.
     pub fn recreate(&mut self, width: u32, height: u32, force: bool) -> Result<()> {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || self.bundle.is_none() {
             return Ok(());
         }
         if !should_recreate_swapchain(
@@ -1058,9 +1144,9 @@ impl Renderer {
         let old_for_create = if self.old_retired {
             vk::SwapchainKHR::null()
         } else {
-            self.bundle.handle
+            self.bundle().handle
         };
-        let old_to_destroy = self.bundle.handle;
+        let old_to_destroy = self.bundle().handle;
         let new = create_bundle(
             &self.ctx,
             &self.swapchain_loader,
@@ -1070,10 +1156,10 @@ impl Renderer {
             self.no_vsync,
         )?;
         unsafe {
-            for semaphore in &self.bundle.render_finished {
+            for semaphore in &self.bundle().render_finished {
                 self.ctx.device.destroy_semaphore(*semaphore, None);
             }
-            for view in &self.bundle.views {
+            for view in &self.bundle().views {
                 self.ctx.device.destroy_image_view(*view, None);
             }
             self.swapchain_loader
@@ -1100,42 +1186,25 @@ impl Renderer {
         }
         self.format = new.format;
         self.extent = new.extent;
-        self.bundle = new;
+        self.bundle = Some(new);
         self.needs_recreate = false;
         self.old_retired = false;
         Ok(())
     }
 
-    /// Dibuja un frame. `angle` en radianes (determinista en captura).
-    pub fn render(
-        &mut self,
-        width: u32,
-        height: u32,
-        capture: bool,
+    /// UBO de cámara y matriz de la luz del frame (D80: compartido por el
+    /// camino de swapchain y por el offscreen del editor para que ambos
+    /// dibujen exactamente igual). Devuelve también si las sombras están
+    /// activas y la matriz de la luz calculada (sin aplicar ese filtro).
+    fn frame_uniform(
+        &self,
         camera: &Camera,
         draw_items: &[DrawItem],
-        dump_shadowmap: bool,
-    ) -> Result<RenderOutput> {
-        if width == 0 || height == 0 {
-            return Ok(RenderOutput::default());
-        }
-        if self.needs_recreate {
-            self.recreate(width, height, true)?;
-            return Ok(RenderOutput::default());
-        }
-
-        // Destrucción diferida: un frame lógico monotóno por render (D54).
-        self.frame_counter += 1;
-        let frame_actual = self.frame_counter;
-        self.collect_resources(frame_actual)?;
-        // Handles inválidos: aviso único y se omiten en el dibujo.
-        let valid_items = self.resolve_items(draw_items);
-
-        let frame = self.frame_index;
-
+        valid_items: &[(bool, bool)],
+        aspect: f32,
+    ) -> (CameraUniform, Option<Mat4>, bool) {
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
         let view_matrix = camera.view();
-        let aspect = self.extent.width as f32 / self.extent.height as f32;
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
         // + front_face CCW. `--no-helpers` NO cambia la proyección; solo apaga
         // rejilla y gizmo.
@@ -1203,6 +1272,46 @@ impl Renderer {
                 self.shadow_spread,
             ],
         };
+        (uniform, shadow_light, shadows_on)
+    }
+
+    /// Dibuja un frame. `angle` en radianes (determinista en captura).
+    pub fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        capture: bool,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+        dump_shadowmap: bool,
+    ) -> Result<RenderOutput> {
+        if width == 0 || height == 0 {
+            return Ok(RenderOutput::default());
+        }
+        if self.bundle.is_none() {
+            return Err(RhiError::MissingRequirement(
+                "render (swapchain) llamado en un Renderer sin swapchain; usa render_offscreen"
+                    .into(),
+            ));
+        }
+        if self.needs_recreate {
+            self.recreate(width, height, true)?;
+            return Ok(RenderOutput::default());
+        }
+
+        // Destrucción diferida: un frame lógico monotóno por render (D54).
+        self.frame_counter += 1;
+        let frame_actual = self.frame_counter;
+        self.collect_resources(frame_actual)?;
+        // Handles inválidos: aviso único y se omiten en el dibujo.
+        let valid_items = self.resolve_items(draw_items);
+
+        let frame = self.frame_index;
+
+        let aspect = self.extent.width as f32 / self.extent.height as f32;
+        let (uniform, shadow_light, shadows_on) =
+            self.frame_uniform(camera, draw_items, &valid_items, aspect);
+        let shadow_light = if shadows_on { shadow_light } else { None };
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -1243,7 +1352,7 @@ impl Renderer {
         let acquire_start = std::time::Instant::now();
         let (image_index, suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
-                self.bundle.handle,
+                self.bundle().handle,
                 u64::MAX,
                 self.acquire_semaphores[frame],
                 vk::Fence::null(),
@@ -1277,10 +1386,15 @@ impl Renderer {
             )?;
             self.record(
                 frame,
-                image_index,
+                self.bundle().images[image_index as usize],
+                self.bundle().views[image_index as usize],
+                &self.depths[frame],
+                self.extent,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::PRESENT_SRC_KHR,
                 readback.as_ref(),
                 shadow_readback.as_ref(),
-                if shadows_on { shadow_light } else { None },
+                shadow_light,
                 row_pitch,
                 camera,
                 draw_items,
@@ -1294,7 +1408,7 @@ impl Renderer {
             .wait_dst_stage_mask(&wait_stages)
             .command_buffers(slice::from_ref(&self.command_buffers[frame]))
             .signal_semaphores(slice::from_ref(
-                &self.bundle.render_finished[image_index as usize],
+                &self.bundle().render_finished[image_index as usize],
             ));
 
         // SAFETY: semáforos y command buffer válidos; fence reseteado.
@@ -1312,7 +1426,7 @@ impl Renderer {
         }
         let captured = if let Some(buffer) = readback {
             let pixels = self.allocator.read_bytes(&buffer)?;
-            let image = self.convert_capture(pixels, row_pitch);
+            let image = Self::convert_capture(pixels, row_pitch, self.extent, self.format);
             self.allocator.destroy_buffer(buffer)?;
             Some(image)
         } else {
@@ -1337,9 +1451,9 @@ impl Renderer {
 
         let present = vk::PresentInfoKHR::default()
             .wait_semaphores(slice::from_ref(
-                &self.bundle.render_finished[image_index as usize],
+                &self.bundle().render_finished[image_index as usize],
             ))
-            .swapchains(slice::from_ref(&self.bundle.handle))
+            .swapchains(slice::from_ref(&self.bundle().handle))
             .image_indices(slice::from_ref(&image_index));
         match unsafe {
             self.swapchain_loader
@@ -1364,12 +1478,235 @@ impl Renderer {
         })
     }
 
+    /// Dibuja la escena a una imagen offscreen del tamaño pedido y la lee de
+    /// vuelta a CPU (D80: Viewport del editor). Mismas pasadas y pipelines que
+    /// `render`; sin acquire/present, y el fence se espera siempre porque el
+    /// resultado se lee en CPU antes de volver. El destino se recrea solo si
+    /// cambia el tamaño.
+    pub fn render_offscreen(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+    ) -> Result<CapturedImage> {
+        if width == 0 || height == 0 {
+            return Err(RhiError::MissingRequirement(format!(
+                "render_offscreen con tamaño {width}x{height}: el viewport necesita un tamaño mayor que cero"
+            )));
+        }
+        self.ensure_offscreen_target(width, height)?;
+
+        // Destrucción diferida: un frame lógico monotóno por render (D54).
+        self.frame_counter += 1;
+        let frame_actual = self.frame_counter;
+        self.collect_resources(frame_actual)?;
+        let valid_items = self.resolve_items(draw_items);
+        let frame = self.frame_index;
+
+        let aspect = width as f32 / height as f32;
+        let (uniform, shadow_light, shadows_on) =
+            self.frame_uniform(camera, draw_items, &valid_items, aspect);
+        let shadow_light = if shadows_on { shadow_light } else { None };
+        self.allocator.write_bytes(
+            &mut self.uniform_buffers[frame],
+            bytemuck::bytes_of(&uniform),
+        )?;
+
+        let device = &self.ctx.device;
+        let row_pitch = align_up(width * 4, 256);
+        let readback = self
+            .allocator
+            .create_readback_buffer((row_pitch * height) as u64)?;
+        let target_extent = vk::Extent2D { width, height };
+
+        // SAFETY: fence propio del frame, ya esperado en el ciclo anterior;
+        // destino offscreen vivo del tamaño asegurado.
+        unsafe {
+            device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            device.reset_fences(slice::from_ref(&self.fences[frame]))?;
+            device.reset_command_buffer(
+                self.command_buffers[frame],
+                vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+            )?;
+            let target = self
+                .offscreen
+                .as_ref()
+                .expect("destino offscreen asegurado arriba");
+            self.record(
+                frame,
+                target.image,
+                target.view,
+                &self.offscreen_depths[frame],
+                target_extent,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                Some(&readback),
+                None,
+                shadow_light,
+                row_pitch,
+                camera,
+                draw_items,
+                &valid_items,
+            )?;
+        }
+
+        let submit = vk::SubmitInfo::default()
+            .command_buffers(slice::from_ref(&self.command_buffers[frame]));
+        // SAFETY: sin semáforos (no hay swapchain); fence reseteado.
+        unsafe {
+            device.queue_submit(self.ctx.queue, slice::from_ref(&submit), self.fences[frame])?;
+        }
+        // SAFETY: el resultado se lee en CPU; fence propio del submit actual.
+        unsafe {
+            device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+        }
+        let pixels = self.allocator.read_bytes(&readback);
+        let destroy_result = self.allocator.destroy_buffer(readback);
+        let pixels = pixels?;
+        destroy_result?;
+        self.frame_index = (frame + 1) % FRAMES_IN_FLIGHT;
+        Ok(Self::convert_capture(
+            pixels,
+            row_pitch,
+            target_extent,
+            self.format,
+        ))
+    }
+
+    /// Crea el destino offscreen (color + depth por frame) si falta o cambió
+    /// el tamaño; si no, no toca nada. Destruye el anterior tras `wait_idle`.
+    fn ensure_offscreen_target(&mut self, width: u32, height: u32) -> Result<()> {
+        let extent = vk::Extent2D { width, height };
+        if self
+            .offscreen
+            .as_ref()
+            .is_some_and(|target| target.extent == extent)
+            && self.offscreen_depths.len() == FRAMES_IN_FLIGHT
+        {
+            self.extent = extent;
+            return Ok(());
+        }
+        // SAFETY: sin trabajo en vuelo antes de destruir el destino viejo.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        self.destroy_offscreen_target()?;
+
+        // SAFETY: consulta de propiedades de formato con dispositivo válido.
+        let features = unsafe {
+            self.ctx
+                .instance
+                .get_physical_device_format_properties(self.ctx.physical_device, self.format)
+                .optimal_tiling_features
+        };
+        let needed_features =
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+        if !features.contains(needed_features) {
+            return Err(RhiError::MissingRequirement(format!(
+                "el formato {:?} no soporta {needed_features:?} (tiene {features:?}) para el viewport offscreen",
+                self.format
+            )));
+        }
+
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(self.format)
+            .extent(extent.into())
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: estructura válida y dispositivo activo.
+        let image = unsafe { self.ctx.device.create_image(&info, None)? };
+        let requirements = unsafe { self.ctx.device.get_image_memory_requirements(image) };
+        let allocation = match self.allocator.allocate_image(requirements) {
+            Ok(allocation) => allocation,
+            Err(err) => {
+                // SAFETY: imagen recién creada y sin uso.
+                unsafe { self.ctx.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+        // SAFETY: memoria y offset son los que gpu-allocator reservó para `image`.
+        if let Err(err) = unsafe {
+            self.ctx
+                .device
+                .bind_image_memory(image, allocation.memory(), allocation.offset())
+        } {
+            // SAFETY: imagen sin uso; se libera la memoria reservada.
+            unsafe { self.ctx.device.destroy_image(image, None) };
+            let _ = self.allocator.free_image(allocation);
+            return Err(err.into());
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(self.format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        // SAFETY: imagen y formato válidos; la view se guarda hasta destruirla.
+        let view = match unsafe { self.ctx.device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(err) => {
+                // SAFETY: imagen sin uso; se libera la memoria reservada.
+                unsafe { self.ctx.device.destroy_image(image, None) };
+                let _ = self.allocator.free_image(allocation);
+                return Err(err.into());
+            }
+        };
+
+        self.offscreen = Some(OffscreenTarget {
+            image,
+            view,
+            allocation,
+            extent,
+        });
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let depth = create_depth(&self.ctx, &mut self.allocator, self.depth_format, extent)?;
+            self.offscreen_depths.push(depth);
+        }
+        self.extent = extent;
+        Ok(())
+    }
+
+    /// Destruye el destino offscreen y sus depths. Exige `wait_idle` previo
+    /// (o un renderer recién creado, sin trabajo en vuelo).
+    fn destroy_offscreen_target(&mut self) -> Result<()> {
+        if let Some(target) = self.offscreen.take() {
+            // SAFETY: sin trabajo en vuelo (wait_idle del llamador).
+            unsafe {
+                self.ctx.device.destroy_image_view(target.view, None);
+                self.ctx.device.destroy_image(target.image, None);
+            }
+            self.allocator.free_image(target.allocation)?;
+        }
+        for depth in self.offscreen_depths.drain(..) {
+            destroy_depth(&self.ctx, &mut self.allocator, depth)?;
+        }
+        Ok(())
+    }
+
     /// Graba barreras, push constants, draw indexado y copia opcional.
     #[allow(clippy::too_many_arguments)] // parámetros del frame + lista de validez
+    #[allow(clippy::too_many_arguments)] // destino + frame, igual que antes
     unsafe fn record(
         &self,
         frame: usize,
-        image_index: u32,
+        image: vk::Image,
+        view: vk::ImageView,
+        depth: &DepthImage,
+        extent: vk::Extent2D,
+        color_old_layout: vk::ImageLayout,
+        final_layout: vk::ImageLayout,
         readback: Option<&GpuBuffer>,
         shadow_readback: Option<&GpuBuffer>,
         shadow_light: Option<Mat4>,
@@ -1380,9 +1717,6 @@ impl Renderer {
     ) -> Result<()> {
         let device = &self.ctx.device;
         let command_buffer = self.command_buffers[frame];
-        let image = self.bundle.images[image_index as usize];
-        let view = self.bundle.views[image_index as usize];
-        let depth = &self.depths[frame];
         let color_range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(0)
@@ -1425,7 +1759,7 @@ impl Renderer {
                 .src_access_mask(vk::AccessFlags2::NONE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .old_layout(color_old_layout)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -1474,7 +1808,7 @@ impl Renderer {
             let rendering = vk::RenderingInfo::default()
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
+                    extent,
                 })
                 .layer_count(1)
                 .color_attachments(slice::from_ref(&color_attachment))
@@ -1486,13 +1820,13 @@ impl Renderer {
             let viewport = vk::Viewport::default()
                 .x(0.0)
                 .y(0.0)
-                .width(self.extent.width as f32)
-                .height(self.extent.height as f32)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
                 .min_depth(0.0)
                 .max_depth(1.0);
             let scissor = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
+                extent,
             };
             device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
             device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
@@ -1590,7 +1924,7 @@ impl Renderer {
                 let copy = vk::BufferImageCopy::default()
                     .buffer_offset(0)
                     .buffer_row_length(row_pitch / 4)
-                    .buffer_image_height(self.extent.height)
+                    .buffer_image_height(extent.height)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -1599,7 +1933,7 @@ impl Renderer {
                             .layer_count(1),
                     )
                     .image_offset(vk::Offset3D::default())
-                    .image_extent(self.extent.into());
+                    .image_extent(extent.into());
                 device.cmd_copy_image_to_buffer(
                     command_buffer,
                     image,
@@ -1626,7 +1960,7 @@ impl Renderer {
                 .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
                 .dst_access_mask(vk::AccessFlags2::NONE)
                 .old_layout(source_layout)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .new_layout(final_layout)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
@@ -1966,11 +2300,16 @@ impl Renderer {
     }
 
     /// BGR→RGB y quita padding. Los bytes ya están en sRGB.
-    fn convert_capture(&self, raw: Vec<u8>, row_pitch: u32) -> CapturedImage {
-        let width = self.extent.width;
-        let height = self.extent.height;
+    fn convert_capture(
+        raw: Vec<u8>,
+        row_pitch: u32,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> CapturedImage {
+        let width = extent.width;
+        let height = extent.height;
         let bgra = matches!(
-            self.format,
+            format,
             vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
         );
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
@@ -2045,6 +2384,17 @@ impl Drop for Renderer {
                 destroy_depth(&self.ctx, &mut self.allocator, shadow)
                     .expect("no se pudo liberar un mapa de sombras");
             }
+            for depth in self.offscreen_depths.drain(..) {
+                destroy_depth(&self.ctx, &mut self.allocator, depth)
+                    .expect("no se pudo liberar el depth offscreen");
+            }
+            if let Some(target) = self.offscreen.take() {
+                device.destroy_image_view(target.view, None);
+                device.destroy_image(target.image, None);
+                self.allocator
+                    .free_image(target.allocation)
+                    .expect("no se pudo liberar la imagen offscreen");
+            }
             device.destroy_sampler(self.shadow_sampler, None);
             for buffer in self.uniform_buffers.drain(..) {
                 self.allocator
@@ -2084,14 +2434,15 @@ impl Drop for Renderer {
                 device.destroy_fence(*fence, None);
             }
             device.destroy_command_pool(self.command_pool, None);
-            for semaphore in &self.bundle.render_finished {
-                device.destroy_semaphore(*semaphore, None);
+            if let Some(bundle) = &self.bundle {
+                for semaphore in &bundle.render_finished {
+                    device.destroy_semaphore(*semaphore, None);
+                }
+                for view in &bundle.views {
+                    device.destroy_image_view(*view, None);
+                }
+                self.swapchain_loader.destroy_swapchain(bundle.handle, None);
             }
-            for view in &self.bundle.views {
-                device.destroy_image_view(*view, None);
-            }
-            self.swapchain_loader
-                .destroy_swapchain(self.bundle.handle, None);
         }
         // `allocator` se suelta aquí, antes de que `Context` destruya el device.
     }
@@ -2467,5 +2818,106 @@ mod swapchain_tests {
     #[test]
     fn zero_extent_never_recreates() {
         assert!(!should_recreate_swapchain((1280, 720), (0, 0), true));
+    }
+}
+
+#[cfg(test)]
+mod offscreen_tests {
+    use std::sync::Arc;
+
+    use gn_core::Camera;
+    use gn_math::{Mat4, Vec3};
+
+    use super::{DrawItem, Renderer};
+    use crate::Context;
+
+    fn srgb_8bit(linear: f32) -> u8 {
+        // Misma codificación IEC 61966-2-1 que gn-app/src/pixel.rs.
+        let linear = linear.clamp(0.0, 1.0);
+        let srgb = if linear <= 0.0031308 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+    }
+
+    fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y * width + x) * 4) as usize;
+        [
+            rgba[index],
+            rgba[index + 1],
+            rgba[index + 2],
+            rgba[index + 3],
+        ]
+    }
+
+    /// D80: el viewport del editor dibuja sin ventana ni swapchain y lee la
+    /// imagen de vuelta: esquina = color de clear, centro = cubo tapándolo.
+    #[test]
+    fn offscreen_render_shows_cube_over_clear_color() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        // El `Arc` externo mantiene vivo el contexto hasta que el renderer
+        // (declarado después, destruido antes) libera el allocator, igual
+        // que en `gn-app`: si no, el device se destruye con memoria viva.
+        let context = Arc::new(
+            Context::new_headless().expect("no se pudo crear el contexto de Vulkan sin superficie"),
+        );
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("no se pudo crear el renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let items = vec![DrawItem {
+            mesh: renderer.cube_mesh(),
+            material: renderer.default_material(),
+            model: Mat4::IDENTITY,
+        }];
+        let image = renderer
+            .render_offscreen(64, 64, &camera, &items)
+            .expect("falló el render offscreen");
+        assert_eq!((image.width, image.height), (64, 64));
+        assert_eq!(image.rgba.len(), 64 * 64 * 4);
+
+        let expected_clear = [srgb_8bit(0.39), srgb_8bit(0.58), srgb_8bit(0.93), 255];
+        let corner = pixel(&image.rgba, 64, 2, 2);
+        for channel in 0..3 {
+            assert!(
+                corner[channel].abs_diff(expected_clear[channel]) <= 2,
+                "esquina={corner:?} esperaba ~= {expected_clear:?}"
+            );
+        }
+        let center = pixel(&image.rgba, 64, 32, 32);
+        let differs = (0..3).any(|channel| center[channel].abs_diff(expected_clear[channel]) > 2);
+        assert!(
+            differs,
+            "el centro debe ser el cubo y no el fondo: centro={center:?} fondo={expected_clear:?}"
+        );
+        gn_log::assert_clean("test offscreen_render_shows_cube_over_clear_color");
+    }
+
+    /// Tamaño 0 y swapchain sobre un renderer sin superficie: errores claros.
+    #[test]
+    fn offscreen_rejects_zero_size_and_swapchain_path() {
+        gn_log::init();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let err = renderer
+            .render_offscreen(0, 64, &camera, &[])
+            .err()
+            .expect("0 de ancho debe fallar");
+        assert!(
+            err.to_string().contains("tamaño 0x64"),
+            "error sin diagnóstico: {err}"
+        );
+        let err = renderer
+            .render(64, 64, true, &camera, &[], false)
+            .err()
+            .expect("render de swapchain sin bundle debe fallar");
+        assert!(
+            err.to_string().contains("render_offscreen"),
+            "error sin diagnóstico: {err}"
+        );
     }
 }

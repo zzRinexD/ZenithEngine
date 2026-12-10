@@ -417,6 +417,56 @@ impl World {
             .collect()
     }
 
+    /// Todas las entidades vivas, ordenadas por índice (orden estable para
+    /// listados como la Jerarquía del editor, D80).
+    pub fn entities(&self) -> Vec<Entity> {
+        let mut entities: Vec<Entity> = self
+            .to_hecs
+            .keys()
+            .copied()
+            .filter_map(|index| {
+                let generation = *self.generations.get(index as usize)?;
+                Some(Entity { index, generation })
+            })
+            .collect();
+        entities.sort_by_key(|entity| entity.index);
+        entities
+    }
+
+    /// `true` si la entidad existe (handle no obsoleto ni liberado).
+    pub fn contains(&self, entity: Entity) -> bool {
+        self.he(entity).is_ok()
+    }
+
+    /// Raíces de la jerarquía: entidades vivas sin padre, en orden de índice.
+    pub fn roots(&self) -> Vec<Entity> {
+        self.entities()
+            .into_iter()
+            .filter(|entity| self.parent_of(*entity).is_none())
+            .collect()
+    }
+
+    /// Hijos directos de `entity` en el orden en que se emparentaron.
+    /// Vacío si no existe o no tiene hijos.
+    pub fn children(&self, entity: Entity) -> Vec<Entity> {
+        self.children_of(entity)
+    }
+
+    /// Nombre legible de la entidad (`Name`), si existe y lo tiene.
+    /// `None` si la entidad no existe o nunca se le dio nombre.
+    pub fn name_of(&self, entity: Entity) -> Option<String> {
+        let handle = self.he(entity).ok()?;
+        let name = self.inner.get::<&Name>(handle).ok()?;
+        Some(name.0.clone())
+    }
+
+    /// Transform local de la entidad, si existe.
+    pub fn transform_of(&self, entity: Entity) -> Option<Transform> {
+        let handle = self.he(entity).ok()?;
+        let transform = self.inner.get::<&Transform>(handle).ok()?;
+        Some(*transform)
+    }
+
     /// Primera luz direccional del mundo (D59). Dirección = -Z local de la
     /// entidad; si no tiene Transform se usa (0,0,-1). Con varias luces se
     /// toma la primera; sin luces devuelve None.
@@ -804,5 +854,47 @@ mod light_world_tests {
         world.propagate();
         let l = world.directional_light().unwrap();
         assert_eq!(l.intensity, 0.8);
+    }
+}
+
+#[cfg(test)]
+mod editor_api_tests {
+    use super::*;
+
+    #[test]
+    fn entities_roots_children_name_and_transform() {
+        let mut world = World::new();
+        let root = world.spawn();
+        world.insert(root, Name("raíz".into())).unwrap();
+        let child = world.spawn();
+        world.insert(child, Name("hija".into())).unwrap();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let lone = world.spawn();
+        world.set_parent(child, root).unwrap();
+
+        assert_eq!(world.entities(), vec![root, child, lone]);
+        assert_eq!(world.roots(), vec![root, lone]);
+        assert_eq!(world.children(root), vec![child]);
+        assert!(world.children(lone).is_empty());
+        assert!(world.contains(child));
+        assert_eq!(world.name_of(child).as_deref(), Some("hija"));
+        assert_eq!(world.name_of(lone).as_deref(), Some(""));
+        let transform = world.transform_of(child).expect("transform de la hija");
+        assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
+
+        world.despawn(root);
+        assert!(!world.contains(root));
+        assert!(!world.contains(child), "el hijo cae con el padre");
+        assert!(world.name_of(child).is_none());
+        assert!(world.transform_of(child).is_none());
+        assert_eq!(world.entities(), vec![lone]);
     }
 }

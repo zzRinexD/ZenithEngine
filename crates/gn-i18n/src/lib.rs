@@ -1,0 +1,152 @@
+//! Internacionalización de textos visibles al usuario (D66/D80).
+//!
+//! Ningún literal visible al usuario vive en `gn-editor`: todo pasa por un
+//! [`TextKey`] resuelto aquí. El español es el idioma inicial y único por
+//! ahora; añadir un idioma es añadir una variante a [`Locale`] y su tabla.
+//! Sin dependencias: compila en cualquier destino del motor.
+
+/// Idiomas disponibles. Solo español en 5a (etapa 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Locale {
+    /// Español (único idioma implementado en esta etapa).
+    #[default]
+    Spanish,
+}
+
+impl Locale {
+    /// Código corto del idioma (`"es"`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Locale::Spanish => "es",
+        }
+    }
+}
+
+/// Clave de un texto visible al usuario. El conjunto es cerrado y tipado:
+/// añadir un texto nuevo exige una clave aquí y su traducción en `spanish`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextKey {
+    /// Título de la ventana del editor.
+    AppTitle,
+    /// Panel de jerarquía de la escena (`docs/EDITOR_DESIGN.md`).
+    Hierarchy,
+    /// Panel de explorador de archivos del proyecto.
+    Explorer,
+    /// Panel de componentes/inspector de la entidad seleccionada.
+    Components,
+    /// Panel central con la escena 3D.
+    Viewport,
+    /// Marcador del Explorador mientras no lista archivos (etapa 1).
+    ExplorerPlaceholder,
+    /// Marcador del inspector sin selección (etapas 1-2).
+    NoSelection,
+    /// Nombre de la entidad plano de la escena de demostración.
+    DemoPlane,
+    /// Nombre de la entidad cubo de la escena de demostración.
+    DemoCube,
+    /// Nombre de la entidad luz de la escena de demostración.
+    DemoLight,
+}
+
+impl TextKey {
+    /// Todas las claves, para tests de cobertura de traducción.
+    pub const ALL: [TextKey; 10] = [
+        TextKey::AppTitle,
+        TextKey::Hierarchy,
+        TextKey::Explorer,
+        TextKey::Components,
+        TextKey::Viewport,
+        TextKey::ExplorerPlaceholder,
+        TextKey::NoSelection,
+        TextKey::DemoPlane,
+        TextKey::DemoCube,
+        TextKey::DemoLight,
+    ];
+}
+
+/// Traductor mínimo: resuelve [`TextKey`] a texto según el [`Locale`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct I18n {
+    locale: Locale,
+}
+
+impl I18n {
+    pub fn new(locale: Locale) -> Self {
+        Self { locale }
+    }
+
+    /// Español, el idioma por defecto del editor.
+    pub fn spanish() -> Self {
+        Self::new(Locale::Spanish)
+    }
+
+    pub fn locale(self) -> Locale {
+        self.locale
+    }
+
+    /// Texto de `key` en el idioma actual.
+    pub fn t(self, key: TextKey) -> &'static str {
+        match self.locale {
+            Locale::Spanish => spanish(key),
+        }
+    }
+}
+
+fn spanish(key: TextKey) -> &'static str {
+    match key {
+        TextKey::AppTitle => "GameDitor",
+        TextKey::Hierarchy => "Jerarquía",
+        TextKey::Explorer => "Explorador",
+        TextKey::Components => "Componentes",
+        TextKey::Viewport => "Viewport",
+        TextKey::ExplorerPlaceholder => "Sin archivos todavía",
+        TextKey::NoSelection => "Nada seleccionado",
+        TextKey::DemoPlane => "Plano",
+        TextKey::DemoCube => "Cubo",
+        TextKey::DemoLight => "Luz direccional",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_espanol() {
+        let i18n = I18n::spanish();
+        for key in TextKey::ALL {
+            assert!(
+                !i18n.t(key).is_empty(),
+                "la clave {key:?} no tiene texto en español"
+            );
+        }
+    }
+
+    #[test]
+    fn titulos_de_panel_en_espanol() {
+        let i18n = I18n::spanish();
+        assert_eq!(i18n.locale(), Locale::Spanish);
+        assert_eq!(Locale::Spanish.code(), "es");
+        assert_eq!(i18n.t(TextKey::Hierarchy), "Jerarquía");
+        assert_eq!(i18n.t(TextKey::Explorer), "Explorador");
+        assert_eq!(i18n.t(TextKey::Components), "Componentes");
+        assert_eq!(i18n.t(TextKey::Viewport), "Viewport");
+    }
+
+    #[test]
+    fn claves_de_panel_distintas() {
+        let i18n = I18n::spanish();
+        let panels = [
+            i18n.t(TextKey::Hierarchy),
+            i18n.t(TextKey::Explorer),
+            i18n.t(TextKey::Components),
+            i18n.t(TextKey::Viewport),
+        ];
+        for (index, title) in panels.iter().enumerate() {
+            assert!(
+                !panels[..index].contains(title),
+                "el título {title:?} se repite entre paneles"
+            );
+        }
+    }
+}
