@@ -69,6 +69,25 @@ fn winit_code(key: egui::Key) -> Option<KeyCode> {
     })
 }
 
+/// ¿Hay que recrear la textura del viewport en vez de actualizarla con
+/// `TextureHandle::set`? Sí cuando el tamaño cambia: `set` con una imagen
+/// de otro tamaño deja las filas desplazadas en egui-wgpu (D81, visto en
+/// ventana real: franja de cielo y banda negra sobre la escena).
+fn texture_recreate_needed(current: (u32, u32), new: (u32, u32)) -> bool {
+    current != new
+}
+
+/// Delta de ratón para la cámara: el movimiento relativo (`MouseMoved`)
+/// manda cuando el cursor está capturado por grab (ahí la posición no se
+/// mueve); si no hay eventos relativos, se usa el delta del puntero.
+fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32) {
+    if mouse_moved != (0.0, 0.0) {
+        mouse_moved
+    } else {
+        pointer_delta
+    }
+}
+
 pub struct EditorApp {
     i18n: I18n,
     // Orden de declaración = orden de destrucción: el renderer (con el
@@ -82,6 +101,10 @@ pub struct EditorApp {
     nav: ViewportNav,
     draw_items: Vec<DrawItem>,
     viewport_texture: Option<egui::TextureHandle>,
+    /// Tamaño de la textura de egui actual (D81: `set` solo si no cambia).
+    texture_size: (u32, u32),
+    /// Último `CursorGrab` enviado a la ventana (D81).
+    cursor_grabbed: bool,
     viewport_size: (u32, u32),
     viewport_dirty: bool,
     viewport_renders: u64,
@@ -93,6 +116,11 @@ impl EditorApp {
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
         let context = Arc::new(Context::new_headless()?);
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)?;
+        // D81: sin sombras en el editor por ahora. El pase de 4096² + PCF de
+        // 32 taps en cada frame del viewport (más el readback síncrono) era
+        // inusable en ventana real (lag); la caché de sombras es 4c.6. La
+        // luz Lambert se mantiene; volverán cuando exista caché.
+        renderer.set_shadows_enabled(false);
 
         let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 1.0, 1.0) else {
             return Err(gn_rhi::RhiError::MissingRequirement(
@@ -127,6 +155,8 @@ impl EditorApp {
             nav: ViewportNav::new(),
             draw_items,
             viewport_texture: None,
+            texture_size: (0, 0),
+            cursor_grabbed: false,
             viewport_size: (0, 0),
             viewport_dirty: true,
             viewport_renders: 0,
@@ -150,12 +180,13 @@ impl EditorApp {
                     [width as usize, height as usize],
                     &image.rgba,
                 );
-                match &mut self.viewport_texture {
-                    Some(texture) => texture.set(color, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.viewport_texture =
-                            Some(ctx.load_texture("viewport", color, egui::TextureOptions::LINEAR));
-                    }
+                if texture_recreate_needed(self.texture_size, (width, height)) {
+                    self.viewport_texture =
+                        Some(ctx.load_texture("viewport", color, egui::TextureOptions::LINEAR));
+                    self.texture_size = (width, height);
+                    debug!("viewport: textura recreada {}x{}", width, height);
+                } else if let Some(texture) = &mut self.viewport_texture {
+                    texture.set(color, egui::TextureOptions::LINEAR);
                 }
                 self.viewport_size = (width, height);
                 self.viewport_dirty = false;
@@ -214,10 +245,10 @@ impl eframe::App for EditorApp {
             let rect = ui.available_rect_before_wrap();
 
             let (keys, right_down, delta, pointer_pos, dt) = ctx.input(|input| {
-                let keys: Vec<KeyEvent> = input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
+                let mut keys = Vec::new();
+                let mut mouse_moved = (0.0f32, 0.0f32);
+                for event in &input.events {
+                    match event {
                         egui::Event::Key {
                             key,
                             physical_key,
@@ -226,21 +257,28 @@ impl eframe::App for EditorApp {
                             ..
                         } => {
                             let key = physical_key.unwrap_or(*key);
-                            winit_code(key).map(|code| KeyEvent {
-                                code,
-                                pressed: *pressed,
-                                repeat: *repeat,
-                                synthetic: false,
-                            })
+                            if let Some(code) = winit_code(key) {
+                                keys.push(KeyEvent {
+                                    code,
+                                    pressed: *pressed,
+                                    repeat: *repeat,
+                                    synthetic: false,
+                                });
+                            }
                         }
-                        _ => None,
-                    })
-                    .collect();
-                let delta = input.pointer.delta();
+                        egui::Event::MouseMoved(delta) => {
+                            mouse_moved.0 += delta.x;
+                            mouse_moved.1 += delta.y;
+                        }
+                        _ => {}
+                    }
+                }
+                let pointer_delta = input.pointer.delta();
+                let delta = choose_delta(mouse_moved, (pointer_delta.x, pointer_delta.y));
                 (
                     keys,
                     input.pointer.secondary_down(),
-                    (delta.x, delta.y),
+                    delta,
                     input.pointer.latest_pos(),
                     input.predicted_dt,
                 )
@@ -262,6 +300,18 @@ impl eframe::App for EditorApp {
             if self.nav.is_captured() {
                 // Acción sostenida: mientras se navega se repinta cada frame.
                 ctx.request_repaint();
+            }
+            // D81: capturar el cursor del sistema mientras dura la
+            // navegación (Locked, como `gn-app`); soltar al terminar. Sin
+            // esto el ratón salía del panel y el giro moría en los bordes.
+            let want_grab = self.nav.is_captured();
+            if want_grab != self.cursor_grabbed {
+                self.cursor_grabbed = want_grab;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
+                    egui::CursorGrab::Locked
+                } else {
+                    egui::CursorGrab::None
+                }));
             }
 
             let pixels_per_point = ctx.pixels_per_point();
@@ -371,6 +421,21 @@ mod tests {
         }
         assert_eq!(winit_code(E::F1), None);
         assert_eq!(winit_code(E::ShiftRight), None);
+    }
+
+    #[test]
+    fn texture_recreate_only_on_size_change() {
+        assert!(texture_recreate_needed((0, 0), (980, 673)));
+        assert!(texture_recreate_needed((980, 673), (980, 780)));
+        assert!(texture_recreate_needed((980, 780), (800, 780)));
+        assert!(!texture_recreate_needed((980, 780), (980, 780)));
+    }
+
+    #[test]
+    fn choose_delta_prefers_relative_motion() {
+        assert_eq!(choose_delta((3.0, -2.0), (9.0, 9.0)), (3.0, -2.0));
+        assert_eq!(choose_delta((0.0, 0.0), (9.0, 9.0)), (9.0, 9.0));
+        assert_eq!(choose_delta((0.0, 0.0), (0.0, 0.0)), (0.0, 0.0));
     }
 
     /// La escena demo dibuja algo en el centro y el fondo en la esquina,
