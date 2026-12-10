@@ -222,6 +222,9 @@ Vogel sobre mapa de 4096 y sampler lineal comprobado.
   ven los texels; disco Vogel de 32 taps con sampler lineal comprobado
   sobre mapa de 4096, aprobado a ojo por el usuario en ventana real con el
   encuadre cercano repetible de D78.
+- **Bug de captura tras Alt+Tab (D79)**: corregido; al volver con el botón ya
+  suelto fuera no se recaptura, y con el botón aún apretado se reengancha
+  como en D71.
 - **4c.6**: caché/invalidación del mapa de sombras: no redibujar si no cambian
   las luces ni los casters, con invalidación explícita.
 - **Material como recurso y 4b PBR siguen pospuestos** (decisión del usuario): no

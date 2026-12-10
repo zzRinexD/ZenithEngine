@@ -17,7 +17,7 @@ use gn_core::redraw::{
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop},
     keyboard::KeyCode,
     window::{CursorGrabMode, Window, WindowAttributes},
 };
@@ -580,7 +580,7 @@ impl<A: App> Host<A> {
         if button == MouseButton::Right {
             // Sincroniza la pista física con el evento de ventana: si el evento
             // crudo se perdió, aquí se recupera el estado real del botón.
-            self.raw_right_down = state == ElementState::Pressed;
+            self.note_raw_right_button(state == ElementState::Pressed);
             let changed = self.capture.right_button(state == ElementState::Pressed);
             if changed {
                 let target = self.capture.is_captured();
@@ -826,6 +826,26 @@ impl<A: App> Host<A> {
         self.last_capture_attempt = Some(Instant::now());
     }
 
+    /// Anota el estado físico del botón derecho según la pista cruda.
+    fn note_raw_right_button(&mut self, pressed: bool) {
+        self.raw_right_down = pressed;
+    }
+
+    /// Escucha de eventos de dispositivo según el estado (D79): con foco,
+    /// solo con foco; sin foco, siempre mientras el botón derecho siga
+    /// pulsado, para enterarse de la suelta fuera de la ventana y no
+    /// recapturar al volver con el botón ya suelto. Con traza, siempre.
+    fn update_device_listening(&self, event_loop: &ActiveEventLoop) {
+        let mode = if self.desc.debug_key_trace
+            || (self.raw_right_down && (!self.focused || self.minimized))
+        {
+            DeviceEvents::Always
+        } else {
+            DeviceEvents::WhenFocused
+        };
+        event_loop.listen_device_events(mode);
+    }
+
     /// Reintenta la captura si el botón derecho sigue físicamente pulsado y la
     /// ventana tiene foco. Se llama al mover el ratón y al recuperar el foco;
     /// el intervalo mínimo evita repetir `set_cursor_grab` en cada evento.
@@ -905,10 +925,7 @@ impl<A: App> ApplicationHandler for Host<A> {
         let window = event_loop
             .create_window(attrs)
             .expect("no se pudo crear la ventana");
-        if self.desc.debug_key_trace {
-            // Solo con el flag: ver también los botones crudos del ratón.
-            event_loop.listen_device_events(winit::event_loop::DeviceEvents::Always);
-        }
+        self.update_device_listening(event_loop);
         self.app.on_start(&window);
         gn_log::info!(
             "redraw: modo={:?} grace={}ms",
@@ -1014,6 +1031,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                     gn_log::info!("foco: perdido");
                     self.focus_gained_at = None;
                     self.release_all();
+                    self.update_device_listening(event_loop);
                 }
                 if *focused && changed {
                     self.set_mouse_captured(self.capture.is_captured());
@@ -1023,6 +1041,7 @@ impl<A: App> ApplicationHandler for Host<A> {
                     // derecho pulsado: al volver el foco se reintenta.
                     self.last_capture_attempt = None;
                     self.retry_capture(Instant::now());
+                    self.update_device_listening(event_loop);
                 }
                 if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
@@ -1031,10 +1050,12 @@ impl<A: App> ApplicationHandler for Host<A> {
             WindowEvent::Occluded(true) => {
                 self.minimized = true;
                 self.release_all();
+                self.update_device_listening(event_loop);
                 self.app.on_occlusion(true);
             }
             WindowEvent::Occluded(false) => {
                 self.minimized = false;
+                self.update_device_listening(event_loop);
                 self.redraw.request(RedrawReason::OsRepaint, 1);
                 self.app.on_occlusion(false);
             }
@@ -1092,7 +1113,7 @@ impl<A: App> ApplicationHandler for Host<A> {
 
     fn device_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
@@ -1115,7 +1136,10 @@ impl<A: App> ApplicationHandler for Host<A> {
         if let DeviceEvent::Button { button, state } = &event
             && *button == RAW_RIGHT_BUTTON
         {
-            self.raw_right_down = *state == ElementState::Pressed;
+            self.note_raw_right_button(*state == ElementState::Pressed);
+            if !self.focused {
+                self.update_device_listening(event_loop);
+            }
         }
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.input.mouse_captured {
@@ -1821,6 +1845,54 @@ mod tests {
         assert_eq!(
             movement_axes(&host.input.keys, host.input.mouse_captured).forward,
             1.0
+        );
+    }
+
+    /// Alt+Tab con el derecho apretado, suelta fuera de la ventana (aquí
+    /// entregada por la pista cruda, como con la escucha global activa sin
+    /// foco) y vuelta: no debe recapturar ni mover con WASD hasta volver a
+    /// pulsar dentro. Antes del arreglo, la pista cruda quedaba a true.
+    #[test]
+    fn host_focus_regain_after_release_outside_does_not_recapture() {
+        let mut host = Host::new(WindowDesc::default(), DummyApp);
+        host.focused = true;
+        host.capture.focus(true);
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(host.input.mouse_captured);
+        assert!(host.raw_right_down);
+        // Foco perdido: mismo camino que el evento Focused(false) del Host.
+        host.focused = false;
+        host.capture.focus(false);
+        host.release_all();
+        assert!(!host.input.mouse_captured, "al perder foco se libera");
+        assert!(!host.capture.is_captured());
+        // La suelta ocurre fuera de la ventana y llega por el dispositivo.
+        host.note_raw_right_button(false);
+        // Foco recuperado: el reintento no debe recapturar.
+        host.focused = true;
+        host.capture.focus(true);
+        host.last_capture_attempt = None;
+        host.retry_capture(Instant::now());
+        assert!(
+            !host.input.mouse_captured,
+            "sin botón pulsado no se recaptura al recuperar el foco"
+        );
+        host.handle_key(key(KeyCode::KeyW, true));
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured),
+            MoveAxes::default(),
+            "W no mueve hasta volver a pulsar el botón derecho"
+        );
+        // Una pulsación nueva dentro de la ventana sí captura y mueve.
+        host.handle_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(host.input.mouse_captured);
+        assert_eq!(
+            movement_axes(&host.input.keys, host.input.mouse_captured).forward,
+            1.0
+        );
+        eprintln!(
+            "tras recuperar foco y repulsar: capturado={} raw={} forward=1",
+            host.input.mouse_captured, host.raw_right_down
         );
     }
 

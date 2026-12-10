@@ -240,7 +240,10 @@ Tests en `tests/capture.rs`.
   apretado (`DeviceEvent::Button`) y la ventana recupera el foco, se reintenta la
   captura sin exigir soltarlo; un fallo de `set_cursor_grab` ya no olvida el
   botón. En `about_to_wait`, una captura activa sin foco real se libera (evento
-  `Focused(false)` perdido).
+  `Focused(false)` perdido). La escucha de eventos de dispositivo es dinámica
+  (D79): sin foco solo sigue activa mientras el botón derecho sigue pulsado,
+  para enterarse de la suelta fuera de la ventana y no recapturar al volver si
+  ya se soltó.
 - `gn-app` usa `movement_axes` y construye `CameraInput`; no lee teclas
   directamente.
 ## Redibujado bajo demanda (3e)
