@@ -13,12 +13,12 @@ use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
     Aabb, CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
-    GridVertex, LinePipeline, LineVertex, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
-    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex,
-    choose_depth_format, clip_per_world, create_depth, create_depth_with_usage, create_sampler,
-    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
-    destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices, line_vertices_bytes,
-    mip_level_count, procedural_pixels, texel_world_size,
+    GridVertex, LinePipeline, LineVertex, PickingPipeline, PushConstants, Result, RhiError,
+    SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush,
+    Texture, Vertex, choose_depth_format, clip_per_world, create_depth, create_depth_with_usage,
+    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
+    line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -227,6 +227,18 @@ pub struct DrawItem {
     pub model: Mat4,
 }
 
+/// Ítem del pass de picking del editor (D84): el ítem a dibujar y el color
+/// plano que lo identifica (`[0,0,0]` está reservado para el fondo).
+#[derive(Debug, Clone)]
+pub struct PickItem {
+    pub item: DrawItem,
+    pub id: [u8; 3],
+}
+
+/// Formato del destino de picking: UNORM, para leer el código exacto sin
+/// la conversión sRGB del framebuffer principal.
+const PICKING_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
 /// Malla en GPU: valor del `Store<GpuMesh>`.
 pub struct GpuMesh {
     vertex: GpuBuffer,
@@ -256,6 +268,10 @@ pub struct Renderer {
     /// Destino offscreen (solo renderer sin swapchain) y su depth por frame.
     offscreen: Option<OffscreenTarget>,
     offscreen_depths: Vec<DepthImage>,
+    /// Pass de picking del editor (D84) y su destino UNORM + depths.
+    picking_pipeline: PickingPipeline,
+    picking_target: Option<OffscreenTarget>,
+    picking_depths: Vec<DepthImage>,
     format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
@@ -433,6 +449,12 @@ impl Renderer {
             GridPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
         let line_pipeline =
             LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
+        let picking_pipeline = PickingPipeline::new(
+            &ctx,
+            PICKING_FORMAT,
+            depth_format,
+            pipeline.descriptor_layout,
+        )?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
@@ -725,6 +747,9 @@ impl Renderer {
             pipeline,
             grid_pipeline,
             line_pipeline,
+            picking_pipeline,
+            picking_target: None,
+            picking_depths: Vec::new(),
             descriptor_pool,
             descriptor_sets,
             uniform_buffers,
@@ -1594,11 +1619,44 @@ impl Renderer {
         unsafe { self.ctx.device.device_wait_idle()? };
         self.destroy_offscreen_target()?;
 
+        self.offscreen = Some(self.make_color_target(self.format, extent)?);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let depth = create_depth(&self.ctx, &mut self.allocator, self.depth_format, extent)?;
+            self.offscreen_depths.push(depth);
+        }
+        self.extent = extent;
+        Ok(())
+    }
+
+    /// Destruye el destino offscreen y sus depths. Exige `wait_idle` previo
+    /// (o un renderer recién creado, sin trabajo en vuelo).
+    fn destroy_offscreen_target(&mut self) -> Result<()> {
+        if let Some(target) = self.offscreen.take() {
+            // SAFETY: sin trabajo en vuelo (wait_idle del llamador).
+            unsafe {
+                self.ctx.device.destroy_image_view(target.view, None);
+                self.ctx.device.destroy_image(target.image, None);
+            }
+            self.allocator.free_image(target.allocation)?;
+        }
+        for depth in self.offscreen_depths.drain(..) {
+            destroy_depth(&self.ctx, &mut self.allocator, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Crea una imagen de color (`COLOR_ATTACHMENT | TRANSFER_SRC`) con su
+    /// memoria y vista, para el viewport o para el picking (D84, UNORM).
+    fn make_color_target(
+        &mut self,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<OffscreenTarget> {
         // SAFETY: consulta de propiedades de formato con dispositivo válido.
         let features = unsafe {
             self.ctx
                 .instance
-                .get_physical_device_format_properties(self.ctx.physical_device, self.format)
+                .get_physical_device_format_properties(self.ctx.physical_device, format)
                 .optimal_tiling_features
         };
         let needed_features =
@@ -1606,14 +1664,13 @@ impl Renderer {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
         if !features.contains(needed_features) {
             return Err(RhiError::MissingRequirement(format!(
-                "el formato {:?} no soporta {needed_features:?} (tiene {features:?}) para el viewport offscreen",
-                self.format
+                "el formato {format:?} no soporta {needed_features:?} (tiene {features:?}) para un destino offscreen"
             )));
         }
 
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(self.format)
+            .format(format)
             .extent(extent.into())
             .mip_levels(1)
             .array_layers(1)
@@ -1647,7 +1704,7 @@ impl Renderer {
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(self.format)
+            .format(format)
             .subresource_range(
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -1666,25 +1723,40 @@ impl Renderer {
                 return Err(err.into());
             }
         };
-
-        self.offscreen = Some(OffscreenTarget {
+        Ok(OffscreenTarget {
             image,
             view,
             allocation,
             extent,
-        });
+        })
+    }
+
+    /// Destino de picking (D84): igual que el offscreen pero UNORM; se
+    /// recrea solo al cambiar el tamaño.
+    fn ensure_picking_target(&mut self, width: u32, height: u32) -> Result<()> {
+        let extent = vk::Extent2D { width, height };
+        if self
+            .picking_target
+            .as_ref()
+            .is_some_and(|target| target.extent == extent)
+            && self.picking_depths.len() == FRAMES_IN_FLIGHT
+        {
+            return Ok(());
+        }
+        // SAFETY: sin trabajo en vuelo antes de destruir el destino viejo.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        self.destroy_picking_target()?;
+        self.picking_target = Some(self.make_color_target(PICKING_FORMAT, extent)?);
         for _ in 0..FRAMES_IN_FLIGHT {
             let depth = create_depth(&self.ctx, &mut self.allocator, self.depth_format, extent)?;
-            self.offscreen_depths.push(depth);
+            self.picking_depths.push(depth);
         }
-        self.extent = extent;
         Ok(())
     }
 
-    /// Destruye el destino offscreen y sus depths. Exige `wait_idle` previo
-    /// (o un renderer recién creado, sin trabajo en vuelo).
-    fn destroy_offscreen_target(&mut self) -> Result<()> {
-        if let Some(target) = self.offscreen.take() {
+    /// Destruye el destino de picking y sus depths. Exige `wait_idle` previo.
+    fn destroy_picking_target(&mut self) -> Result<()> {
+        if let Some(target) = self.picking_target.take() {
             // SAFETY: sin trabajo en vuelo (wait_idle del llamador).
             unsafe {
                 self.ctx.device.destroy_image_view(target.view, None);
@@ -1692,8 +1764,320 @@ impl Renderer {
             }
             self.allocator.free_image(target.allocation)?;
         }
-        for depth in self.offscreen_depths.drain(..) {
+        for depth in self.picking_depths.drain(..) {
             destroy_depth(&self.ctx, &mut self.allocator, depth)?;
+        }
+        Ok(())
+    }
+
+    /// Dibuja los ítems de picking con su color plano sobre el destino
+    /// UNORM y lee la imagen de vuelta (D84). Solo se llama al hacer click
+    /// en el Viewport: nunca por frame. Fondo negro = sin entidad.
+    pub fn render_picking(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        items: &[PickItem],
+    ) -> Result<CapturedImage> {
+        if width == 0 || height == 0 {
+            return Err(RhiError::MissingRequirement(format!(
+                "render_picking con tamaño {width}x{height}: el viewport necesita un tamaño mayor que cero"
+            )));
+        }
+        self.ensure_picking_target(width, height)?;
+
+        self.frame_counter += 1;
+        let frame_actual = self.frame_counter;
+        self.collect_resources(frame_actual)?;
+        let draw_items: Vec<DrawItem> = items.iter().map(|pick| pick.item.clone()).collect();
+        let valid_items = self.resolve_items(&draw_items);
+        let frame = self.frame_index;
+
+        let aspect = width as f32 / height as f32;
+        let (uniform, _, _) = self.frame_uniform(camera, &draw_items, &valid_items, aspect);
+        self.allocator.write_bytes(
+            &mut self.uniform_buffers[frame],
+            bytemuck::bytes_of(&uniform),
+        )?;
+
+        let device = &self.ctx.device;
+        let row_pitch = align_up(width * 4, 256);
+        let readback = self
+            .allocator
+            .create_readback_buffer((row_pitch * height) as u64)?;
+        let target_extent = vk::Extent2D { width, height };
+
+        // SAFETY: fence propio del frame, ya esperado en el ciclo anterior;
+        // destino de picking vivo del tamaño asegurado.
+        unsafe {
+            device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            device.reset_fences(slice::from_ref(&self.fences[frame]))?;
+            device.reset_command_buffer(
+                self.command_buffers[frame],
+                vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+            )?;
+            let target = self
+                .picking_target
+                .as_ref()
+                .expect("destino de picking asegurado arriba");
+            self.record_picking(
+                frame,
+                target.image,
+                target.view,
+                &self.picking_depths[frame],
+                target_extent,
+                &readback,
+                row_pitch,
+                items,
+                &valid_items,
+            )?;
+        }
+
+        let submit = vk::SubmitInfo::default()
+            .command_buffers(slice::from_ref(&self.command_buffers[frame]));
+        // SAFETY: sin semáforos; fence reseteado.
+        unsafe {
+            device.queue_submit(self.ctx.queue, slice::from_ref(&submit), self.fences[frame])?;
+        }
+        // SAFETY: el resultado se lee en CPU; fence propio del submit actual.
+        unsafe {
+            device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+        }
+        let pixels = self.allocator.read_bytes(&readback);
+        let destroy_result = self.allocator.destroy_buffer(readback);
+        let pixels = pixels?;
+        destroy_result?;
+        self.frame_index = (frame + 1) % FRAMES_IN_FLIGHT;
+        Ok(Self::convert_capture(
+            pixels,
+            row_pitch,
+            target_extent,
+            PICKING_FORMAT,
+            true,
+        ))
+    }
+
+    /// Graba el pase de picking: fondo negro, cada ítem con su color plano,
+    /// copia a `readback` y vuelta a `COLOR_ATTACHMENT_OPTIMAL`.
+    #[allow(clippy::too_many_arguments)] // destino + frame, igual que `record`
+    unsafe fn record_picking(
+        &self,
+        frame: usize,
+        image: vk::Image,
+        view: vk::ImageView,
+        depth: &DepthImage,
+        extent: vk::Extent2D,
+        readback: &GpuBuffer,
+        row_pitch: u32,
+        items: &[PickItem],
+        valid_items: &[(bool, bool)],
+    ) -> Result<()> {
+        let device = &self.ctx.device;
+        let command_buffer = self.command_buffers[frame];
+        let color_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let depth_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+
+        // SAFETY: command buffer reseteado; destino y depth vivos del tamaño
+        // asegurado; synchronization2 activo.
+        unsafe {
+            device.begin_command_buffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+
+            let color_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            let depth_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS)
+                .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(depth.image)
+                .subresource_range(depth_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(&[color_barrier, depth_barrier]),
+            );
+
+            let color_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                });
+            let depth_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(depth.view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 0.0, // reverse-Z: lejos = 0
+                        stencil: 0,
+                    },
+                });
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(slice::from_ref(&color_attachment))
+                .depth_attachment(&depth_attachment);
+            device.cmd_begin_rendering(command_buffer, &rendering);
+
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(0.0)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.picking_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.picking_pipeline.layout,
+                0,
+                slice::from_ref(&self.descriptor_sets[frame]),
+                &[],
+            );
+            for (pick, (mesh_ok, _)) in items.iter().zip(valid_items.iter()) {
+                if !mesh_ok {
+                    continue;
+                }
+                let Some(mesh) = self.meshes.get_by_key(&pick.item.mesh) else {
+                    continue;
+                };
+                let push = PushConstants {
+                    model: pick.item.model,
+                    color: [
+                        pick.id[0] as f32 / 255.0,
+                        pick.id[1] as f32 / 255.0,
+                        pick.id[2] as f32 / 255.0,
+                        1.0,
+                    ],
+                };
+                let bytes: &[u8] = slice::from_raw_parts(
+                    &push as *const PushConstants as *const u8,
+                    std::mem::size_of::<PushConstants>(),
+                );
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.picking_pipeline.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytes,
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    slice::from_ref(&mesh.vertex.buffer),
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    mesh.index.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+            }
+
+            device.cmd_end_rendering(command_buffer);
+
+            let to_transfer = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_transfer)),
+            );
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(row_pitch / 4)
+                .buffer_image_height(extent.height)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D::default())
+                .image_extent(extent.into());
+            device.cmd_copy_image_to_buffer(
+                command_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback.buffer,
+                slice::from_ref(&copy),
+            );
+            let back = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .dst_access_mask(vk::AccessFlags2::NONE)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&back)),
+            );
+
+            device.end_command_buffer(command_buffer)?;
         }
         Ok(())
     }
@@ -2416,6 +2800,17 @@ impl Drop for Renderer {
                     .free_image(target.allocation)
                     .expect("no se pudo liberar la imagen offscreen");
             }
+            for depth in self.picking_depths.drain(..) {
+                destroy_depth(&self.ctx, &mut self.allocator, depth)
+                    .expect("no se pudo liberar el depth de picking");
+            }
+            if let Some(target) = self.picking_target.take() {
+                device.destroy_image_view(target.view, None);
+                device.destroy_image(target.image, None);
+                self.allocator
+                    .free_image(target.allocation)
+                    .expect("no se pudo liberar la imagen de picking");
+            }
             device.destroy_sampler(self.shadow_sampler, None);
             for buffer in self.uniform_buffers.drain(..) {
                 self.allocator
@@ -2435,6 +2830,7 @@ impl Drop for Renderer {
                     .expect("no se pudo liberar el line vertex buffer");
             }
             self.line_pipeline.destroy(device);
+            self.picking_pipeline.destroy(device);
             self.shadow_pipeline.destroy(device);
             for mesh in leftover_meshes {
                 self.allocator
@@ -2949,5 +3345,33 @@ mod offscreen_tests {
             err.to_string().contains("render_offscreen"),
             "error sin diagnóstico: {err}"
         );
+    }
+
+    /// D84: el pass de picking pinta el color plano exacto del ítem en el
+    /// centro (UNORM, sin conversión sRGB) y negro fuera.
+    #[test]
+    fn picking_paints_exact_id_color_at_center() {
+        use super::{DrawItem, PickItem};
+
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let items = vec![PickItem {
+            item: DrawItem {
+                mesh: renderer.cube_mesh(),
+                material: renderer.default_material(),
+                model: Mat4::IDENTITY,
+            },
+            id: [10, 20, 30],
+        }];
+        let image = renderer
+            .render_picking(64, 64, &camera, &items)
+            .expect("falló el render de picking");
+        assert_eq!(pixel(&image.rgba, 64, 32, 32), [10, 20, 30, 255]);
+        assert_eq!(pixel(&image.rgba, 64, 2, 2), [0, 0, 0, 255]);
+        gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
     }
 }
