@@ -12,13 +12,14 @@ use gn_math::{Mat4, Vec3};
 use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
-    Aabb, CameraUniform, Context, CubePipeline, DepthImage, GpuAllocator, GpuBuffer, GridPipeline,
-    GridVertex, LinePipeline, LineVertex, PickingPipeline, PushConstants, Result, RhiError,
-    SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush,
-    Texture, Vertex, choose_depth_format, clip_per_world, create_depth, create_depth_with_usage,
-    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
-    destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
-    line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
+    Aabb, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage, GpuAllocator,
+    GpuBuffer, GridPipeline, GridVertex, LinePipeline, LineVertex, PickingPipeline, PushConstants,
+    Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump,
+    ShadowPipeline, ShadowPush, Texture, Vertex, choose_depth_format, clip_per_world,
+    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
+    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
+    destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices, line_vertices_bytes,
+    mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -139,6 +140,7 @@ struct OffscreenTarget {
     view: vk::ImageView,
     allocation: Allocation,
     extent: vk::Extent2D,
+    format: vk::Format,
 }
 
 /// Recursos que se recrean al cambiar el tamaño o invalidarse el swapchain.
@@ -239,6 +241,16 @@ pub struct PickItem {
 /// la conversión sRGB del framebuffer principal.
 const PICKING_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// Contorno de selección para `render_offscreen_with_outline` (D87): los
+/// ítems de picking, el color que identifica a la entidad seleccionada y
+/// el grosor del anillo en píxeles del render.
+#[derive(Debug, Clone, Copy)]
+pub struct OutlineSpec<'a> {
+    pub items: &'a [PickItem],
+    pub selected_id: [u8; 3],
+    pub thickness_px: u32,
+}
+
 /// Malla en GPU: valor del `Store<GpuMesh>`.
 pub struct GpuMesh {
     vertex: GpuBuffer,
@@ -272,6 +284,11 @@ pub struct Renderer {
     picking_pipeline: PickingPipeline,
     picking_target: Option<OffscreenTarget>,
     picking_depths: Vec<DepthImage>,
+    /// Composición del contorno en GPU (D87): pipeline, destino de salida
+    /// (mismo formato que la escena) y su descriptor set (escena + máscara).
+    composite_pipeline: CompositePipeline,
+    composite_set: vk::DescriptorSet,
+    composite_target: Option<OffscreenTarget>,
     format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
@@ -455,6 +472,7 @@ impl Renderer {
             depth_format,
             pipeline.descriptor_layout,
         )?;
+        let composite_pipeline = CompositePipeline::new(&ctx, format)?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
@@ -501,6 +519,15 @@ impl Renderer {
             .set_layouts(&material_layouts);
         // SAFETY: pool y layout vivos; se pide un set.
         let material_set = unsafe { ctx.device.allocate_descriptor_sets(&material_allocate)?[0] };
+
+        // Set de composición del contorno (D87): escena + máscara, sin
+        // sampler (texelFetch). Se actualiza en cada render con contorno.
+        let composite_layouts = [composite_pipeline.set_layout];
+        let composite_allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&composite_layouts);
+        // SAFETY: pool y layout vivos; se pide un set.
+        let composite_set = unsafe { ctx.device.allocate_descriptor_sets(&composite_allocate)?[0] };
 
         let mut uniform_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -750,6 +777,9 @@ impl Renderer {
             picking_pipeline,
             picking_target: None,
             picking_depths: Vec::new(),
+            composite_pipeline,
+            composite_set,
+            composite_target: None,
             descriptor_pool,
             descriptor_sets,
             uniform_buffers,
@@ -1517,12 +1547,48 @@ impl Renderer {
         camera: &Camera,
         draw_items: &[DrawItem],
     ) -> Result<CapturedImage> {
+        self.render_offscreen_inner(width, height, camera, draw_items, None)
+    }
+
+    /// Como `render_offscreen`, pero componiendo en GPU el contorno de la
+    /// entidad seleccionada (D87): la escena y la máscara de picking se
+    /// muestrean en un pass a pantalla completa que pinta el anillo
+    /// dilatando la silueta visible. Solo en el renderer sin swapchain
+    /// (su formato no cambia); con swapchain es un error claro.
+    pub fn render_offscreen_with_outline(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+        outline: Option<OutlineSpec<'_>>,
+    ) -> Result<CapturedImage> {
+        if outline.is_some() && self.bundle.is_some() {
+            return Err(RhiError::MissingRequirement(
+                "el contorno solo está disponible en el renderer sin swapchain (editor)".into(),
+            ));
+        }
+        self.render_offscreen_inner(width, height, camera, draw_items, outline)
+    }
+
+    fn render_offscreen_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+        outline: Option<OutlineSpec<'_>>,
+    ) -> Result<CapturedImage> {
         if width == 0 || height == 0 {
             return Err(RhiError::MissingRequirement(format!(
                 "render_offscreen con tamaño {width}x{height}: el viewport necesita un tamaño mayor que cero"
             )));
         }
         self.ensure_offscreen_target(width, height)?;
+        if outline.is_some() {
+            self.ensure_picking_target(width, height)?;
+            self.ensure_composite_target(width, height)?;
+        }
 
         // Destrucción diferida: un frame lógico monotóno por render (D54).
         self.frame_counter += 1;
@@ -1567,8 +1633,17 @@ impl Renderer {
                 &self.offscreen_depths[frame],
                 target_extent,
                 vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                Some(&readback),
+                if outline.is_some() {
+                    // La escena se muestrea en el pass de composición.
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                },
+                if outline.is_some() {
+                    None
+                } else {
+                    Some(&readback)
+                },
                 None,
                 shadow_light,
                 row_pitch,
@@ -1588,6 +1663,92 @@ impl Renderer {
         unsafe {
             device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
         }
+
+        if let Some(spec) = outline {
+            self.update_composite_descriptors();
+
+            // Pass de picking hacia SHADER_READ_ONLY (sin readback).
+            // SAFETY: fence ya esperado y reseteado en el submit anterior
+            // (vuelve a estar en estado señalado tras la espera).
+            unsafe {
+                device.reset_fences(slice::from_ref(&self.fences[frame]))?;
+                device.reset_command_buffer(
+                    self.command_buffers[frame],
+                    vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+                )?;
+                let target = self
+                    .picking_target
+                    .as_ref()
+                    .expect("destino de picking asegurado arriba");
+                self.record_picking(
+                    frame,
+                    target.image,
+                    target.view,
+                    &self.picking_depths[frame],
+                    target_extent,
+                    None,
+                    row_pitch,
+                    spec.items,
+                    &valid_items,
+                )?;
+            }
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(slice::from_ref(&self.command_buffers[frame]));
+            // SAFETY: fence reseteado; sin semáforos.
+            unsafe {
+                device.queue_submit(
+                    self.ctx.queue,
+                    slice::from_ref(&submit),
+                    self.fences[frame],
+                )?;
+                device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            }
+
+            // Pass de composición hacia el destino de salida, con readback.
+            let push = CompositePush {
+                thickness: spec.thickness_px as f32,
+                _padding: [0.0; 3],
+                id: [
+                    spec.selected_id[0] as f32 / 255.0,
+                    spec.selected_id[1] as f32 / 255.0,
+                    spec.selected_id[2] as f32 / 255.0,
+                    1.0,
+                ],
+            };
+            // SAFETY: fence en estado señalado tras la espera anterior.
+            unsafe {
+                device.reset_fences(slice::from_ref(&self.fences[frame]))?;
+                device.reset_command_buffer(
+                    self.command_buffers[frame],
+                    vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+                )?;
+                let target = self
+                    .composite_target
+                    .as_ref()
+                    .expect("destino de composición asegurado arriba");
+                self.record_composite(
+                    frame,
+                    target.image,
+                    target.view,
+                    target_extent,
+                    &push,
+                    &readback,
+                    row_pitch,
+                )?;
+            }
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(slice::from_ref(&self.command_buffers[frame]));
+            // SAFETY: fence reseteado; sin semáforos.
+            unsafe {
+                device.queue_submit(
+                    self.ctx.queue,
+                    slice::from_ref(&submit),
+                    self.fences[frame],
+                )?;
+                device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            }
+        }
+
         let pixels = self.allocator.read_bytes(&readback);
         let destroy_result = self.allocator.destroy_buffer(readback);
         let pixels = pixels?;
@@ -1598,7 +1759,7 @@ impl Renderer {
             row_pitch,
             target_extent,
             self.format,
-            true,
+            outline.is_none(),
         ))
     }
 
@@ -1659,9 +1820,15 @@ impl Renderer {
                 .get_physical_device_format_properties(self.ctx.physical_device, format)
                 .optimal_tiling_features
         };
-        let needed_features =
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+        let needed_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        // SAMPLED además: la escena y la máscara se muestrean en el pass de
+        // composición del contorno (D87); sin ese uso, la validación
+        // rechaza los layouts SHADER_READ_ONLY y los descriptores.
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::SAMPLED;
         if !features.contains(needed_features) {
             return Err(RhiError::MissingRequirement(format!(
                 "el formato {format:?} no soporta {needed_features:?} (tiene {features:?}) para un destino offscreen"
@@ -1728,6 +1895,7 @@ impl Renderer {
             view,
             allocation,
             extent,
+            format,
         })
     }
 
@@ -1827,7 +1995,7 @@ impl Renderer {
                 target.view,
                 &self.picking_depths[frame],
                 target_extent,
-                &readback,
+                Some(&readback),
                 row_pitch,
                 items,
                 &valid_items,
@@ -1849,17 +2017,21 @@ impl Renderer {
         let pixels = pixels?;
         destroy_result?;
         self.frame_index = (frame + 1) % FRAMES_IN_FLIGHT;
+        // Sin forzar alfa (D87): a la máscara solo le importan los RGB del
+        // código, y forzar el alfa costeaba un bucle por píxel por frame.
         Ok(Self::convert_capture(
             pixels,
             row_pitch,
             target_extent,
             PICKING_FORMAT,
-            true,
+            false,
         ))
     }
 
-    /// Graba el pase de picking: fondo negro, cada ítem con su color plano,
-    /// copia a `readback` y vuelta a `COLOR_ATTACHMENT_OPTIMAL`.
+    /// Graba el pase de picking: fondo negro, cada ítem con su color plano.
+    /// Con `readback` copia a CPU y vuelve a `COLOR_ATTACHMENT_OPTIMAL`;
+    /// sin él deja la imagen en `SHADER_READ_ONLY_OPTIMAL` para el pass de
+    /// composición (D87).
     #[allow(clippy::too_many_arguments)] // destino + frame, igual que `record`
     unsafe fn record_picking(
         &self,
@@ -1868,7 +2040,7 @@ impl Renderer {
         view: vk::ImageView,
         depth: &DepthImage,
         extent: vk::Extent2D,
-        readback: &GpuBuffer,
+        readback: Option<&GpuBuffer>,
         row_pitch: u32,
         items: &[PickItem],
         valid_items: &[(bool, bool)],
@@ -2024,6 +2196,258 @@ impl Renderer {
                 device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
             }
 
+            device.cmd_end_rendering(command_buffer);
+
+            if let Some(buffer) = readback {
+                let to_transfer = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(slice::from_ref(&to_transfer)),
+                );
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(row_pitch / 4)
+                    .buffer_image_height(extent.height)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D::default())
+                    .image_extent(extent.into());
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer.buffer,
+                    slice::from_ref(&copy),
+                );
+                let back = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&back)),
+                );
+            } else {
+                let to_read = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_read)),
+                );
+            }
+
+            device.end_command_buffer(command_buffer)?;
+        }
+        Ok(())
+    }
+
+    /// Destino de composición (D87): mismo formato que la escena, sin
+    /// depth (el pass es a pantalla completa sin profundidad).
+    fn ensure_composite_target(&mut self, width: u32, height: u32) -> Result<()> {
+        let extent = vk::Extent2D { width, height };
+        if self
+            .composite_target
+            .as_ref()
+            .is_some_and(|target| target.extent == extent && target.format == self.format)
+        {
+            return Ok(());
+        }
+        // SAFETY: sin trabajo en vuelo antes de destruir el destino viejo.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        self.destroy_composite_target()?;
+        self.composite_target = Some(self.make_color_target(self.format, extent)?);
+        Ok(())
+    }
+
+    /// Destruye el destino de composición. Exige `wait_idle` previo.
+    fn destroy_composite_target(&mut self) -> Result<()> {
+        if let Some(target) = self.composite_target.take() {
+            // SAFETY: sin trabajo en vuelo (wait_idle del llamador).
+            unsafe {
+                self.ctx.device.destroy_image_view(target.view, None);
+                self.ctx.device.destroy_image(target.image, None);
+            }
+            self.allocator.free_image(target.allocation)?;
+        }
+        Ok(())
+    }
+
+    /// Apunta el set de composición a la escena y la máscara actuales (en
+    /// `SHADER_READ_ONLY_OPTIMAL`, el layout en que quedan tras sus pases).
+    /// Se llama antes de grabar, con la GPU esperando en el fence del slot.
+    fn update_composite_descriptors(&self) {
+        let scene = self
+            .offscreen
+            .as_ref()
+            .expect("destino offscreen asegurado arriba");
+        let mask = self
+            .picking_target
+            .as_ref()
+            .expect("destino de picking asegurado arriba");
+        let infos = [
+            vk::DescriptorImageInfo::default()
+                .image_view(scene.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            vk::DescriptorImageInfo::default()
+                .image_view(mask.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        ];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&infos[0])),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&infos[1])),
+        ];
+        // SAFETY: set vivo y sin submits en vuelo que lo lean (fence del
+        // slot ya esperado); vistas vivas en el layout escrito.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Graba el pass de composición: pantalla completa sobre el destino
+    /// de salida, copia a `readback` y vuelta a `COLOR_ATTACHMENT_OPTIMAL`.
+    #[allow(clippy::too_many_arguments)] // destino + frame, igual que `record`
+    unsafe fn record_composite(
+        &self,
+        frame: usize,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+        push: &CompositePush,
+        readback: &GpuBuffer,
+        row_pitch: u32,
+    ) -> Result<()> {
+        let device = &self.ctx.device;
+        let command_buffer = self.command_buffers[frame];
+        let color_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+
+        // SAFETY: command buffer reseteado; destino vivo; escena y máscara
+        // en SHADER_READ_ONLY por sus barreras de fin de pase.
+        unsafe {
+            device.begin_command_buffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+
+            let to_attachment = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(slice::from_ref(&to_attachment)),
+            );
+
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                });
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(slice::from_ref(&attachment));
+            device.cmd_begin_rendering(command_buffer, &rendering);
+
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(0.0)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.composite_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.composite_pipeline.layout,
+                0,
+                slice::from_ref(&self.composite_set),
+                &[],
+            );
+            let bytes: &[u8] = slice::from_raw_parts(
+                push as *const CompositePush as *const u8,
+                std::mem::size_of::<CompositePush>(),
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                self.composite_pipeline.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytes,
+            );
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
             device.cmd_end_rendering(command_buffer);
 
             let to_transfer = vk::ImageMemoryBarrier2::default()
@@ -2777,6 +3201,10 @@ impl Drop for Renderer {
                     .free_descriptor_sets(self.descriptor_pool, &material_sets)
                     .expect("no se pudieron liberar los descriptor sets de materiales");
             }
+            // SAFETY: set vivo, pool vivo, sin submits en vuelo.
+            device
+                .free_descriptor_sets(self.descriptor_pool, &[self.composite_set])
+                .expect("no se pudo liberar el descriptor set de composición");
             for texture in leftover_textures {
                 destroy_texture(&self.ctx, &mut self.allocator, texture)
                     .expect("no se pudo liberar una textura");
@@ -2811,6 +3239,13 @@ impl Drop for Renderer {
                     .free_image(target.allocation)
                     .expect("no se pudo liberar la imagen de picking");
             }
+            if let Some(target) = self.composite_target.take() {
+                device.destroy_image_view(target.view, None);
+                device.destroy_image(target.image, None);
+                self.allocator
+                    .free_image(target.allocation)
+                    .expect("no se pudo liberar la imagen de composición");
+            }
             device.destroy_sampler(self.shadow_sampler, None);
             for buffer in self.uniform_buffers.drain(..) {
                 self.allocator
@@ -2831,6 +3266,7 @@ impl Drop for Renderer {
             }
             self.line_pipeline.destroy(device);
             self.picking_pipeline.destroy(device);
+            self.composite_pipeline.destroy(device);
             self.shadow_pipeline.destroy(device);
             for mesh in leftover_meshes {
                 self.allocator
