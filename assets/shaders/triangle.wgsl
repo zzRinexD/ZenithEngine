@@ -83,23 +83,51 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
                 2.0,
             );
-            // Bias base + pendiente + el desplazamiento de los taps del kernel,
-            // con el tope documentado de 0.05 unidades de mundo (D76).
-            let bias_world = min(
-                camera.shadow_params.z
-                    + camera.shadow_params.w * tan_theta
-                    + camera.shadow_pcf.x * camera.shadow_pcf.z * tan_theta,
+            // Bias constante + pendiente (total ≤ 0.05, D76/D77).
+            let bias = min(
+                camera.shadow_params.z + camera.shadow_params.w * tan_theta,
                 0.05,
-            );
-            let z_ref = light_ndc.z - bias_world * camera.shadow_params.y;
+            ) * camera.shadow_params.y;
+
+            // Sesgo de plano receptor (D77): gradiente de profundidad de clip
+            // de luz por unidad de uv, a partir de la normal y de las filas de
+            // la matriz. La proyección es ortográfica (afín), así que el
+            // gradiente es constante sobre el plano del receptor.
+            let m = camera.light_view_proj;
+            let r0 = vec3f(m[0][0], m[1][0], m[2][0]);
+            let r1 = vec3f(m[0][1], m[1][1], m[2][1]);
+            let r2 = vec3f(m[0][2], m[1][2], m[2][2]);
+            let dir_u = cross(r1, n);
+            let dir_v = cross(r0, n);
+            let den_u = dot(r0, dir_u);
+            let den_v = dot(r1, dir_v);
+            var grad = vec2f(0.0);
+            if (abs(den_u) > 1e-9) {
+                grad.x = 2.0 * dot(r2, dir_u) / den_u;
+            }
+            if (abs(den_v) > 1e-9) {
+                grad.y = -2.0 * dot(r2, dir_v) / den_v;
+            }
+            // Clamp de caras rasantes: equivale a tanθ ≤ 5.
+            let max_grad = 5.0 * camera.shadow_pcf.z * camera.shadow_params.y
+                / camera.shadow_pcf.y;
+            grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
+
             let radius = i32(camera.shadow_pcf.x);
+            let step_uv = camera.shadow_pcf.y * camera.shadow_pcf.w;
             var sum = 0.0;
             var taps = 0.0;
             for (var y = -radius; y <= radius; y = y + 1) {
                 for (var x = -radius; x <= radius; x = x + 1) {
-                    let tap_uv = uv + vec2f(f32(x), f32(y)) * camera.shadow_pcf.y;
+                    // Taps separados `spread` texels (D77); con spread 1 es la
+                    // rejilla contigua de D76.
+                    let off = vec2f(f32(x), f32(y)) * step_uv;
+                    let tap_uv = uv + off;
                     taps = taps + 1.0;
                     if (all(tap_uv >= vec2f(0.0)) && all(tap_uv <= vec2f(1.0))) {
+                        // Profundidad de referencia del plano receptor en el uv
+                        // de ESTE tap.
+                        let z_ref = light_ndc.z + dot(grad, off) - bias;
                         sum = sum + textureSampleCompare(
                             shadow_map,
                             shadow_sampler,

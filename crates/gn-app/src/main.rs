@@ -69,6 +69,8 @@ struct DemoApp {
     shadows_enabled: bool,
     /// Radio del kernel PCF (`--shadow-pcf`, D76).
     shadow_pcf: u32,
+    /// Separación entre taps del PCF (`--shadow-spread`, D77).
+    shadow_spread: f32,
     orbit: bool,
     fixed_camera: bool,
     camera: Camera,
@@ -367,6 +369,7 @@ impl App for DemoApp {
             );
             renderer.set_shadows_enabled(self.shadows_enabled);
             renderer.set_shadow_pcf(self.shadow_pcf);
+            renderer.set_shadow_spread(self.shadow_spread);
             match renderer.render(
                 width,
                 height,
@@ -1308,6 +1311,7 @@ fn main() {
         no_vsync: args.no_vsync,
         shadows_enabled: !args.no_shadows,
         shadow_pcf: args.shadow_pcf.unwrap_or(2),
+        shadow_spread: args.shadow_spread.unwrap_or(2.0),
         orbit: args.orbit
             || (!shadows_scene
                 && args.no_helpers

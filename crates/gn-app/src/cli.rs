@@ -37,6 +37,8 @@ pub struct Args {
     pub no_shadows: bool,
     /// Radio del kernel PCF de sombras (0..=3, D76); `None` = valor por defecto.
     pub shadow_pcf: Option<u32>,
+    /// Separación entre taps del PCF (1.0..=8.0, D77); `None` = por defecto.
+    pub shadow_spread: Option<f32>,
     /// Política de fondo: `N` fps, `0` pausa, `off` a tope.
     pub background_fps: Option<String>,
     /// Depuración: oculta el modelo (mantiene helpers).
@@ -107,6 +109,7 @@ Opciones:
   --no-vsync                   Desactiva vsync (MAILBOX/IMMEDIATE; si no, FIFO).
   --no-shadows                 Desactiva el pase y el muestreo de sombras.
   --shadow-pcf <N>             Radio del PCF de sombras (0..3; 0 = sombra dura; por defecto 2).
+  --shadow-spread <S>          Separación entre taps del PCF en texels (1.0..=6.0; con pcf >= 1, pcf*spread <= 6; por defecto 2.0).
   --background-fps <N|0|off>   Política sin foco: N fps, 0 pausa, off a tope.
   --debug-reload <N>           Carga y suelta el modelo COMPLETO N veces (frames entre).
   --debug-stale-mesh           Añade un handle de malla obsoleto (aviso único).
@@ -226,6 +229,16 @@ pub fn parse() -> Args {
                     die("--shadow-pcf debe estar entre 0 y 3");
                 }
                 args.shadow_pcf = Some(radius);
+            }
+            "--shadow-spread" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--shadow-spread necesita un número"));
+                let spread: f32 = value
+                    .to_string_lossy()
+                    .parse()
+                    .unwrap_or_else(|_| die("--shadow-spread: número inválido"));
+                args.shadow_spread = Some(spread);
             }
             "--background-fps" => {
                 let value = iter
@@ -408,8 +421,35 @@ pub fn parse() -> Args {
         }
     }
 
+    // Regla del filtro de sombras (D77), después de leer ambos flags: el
+    // orden de los argumentos no importa. Un valor inválido es error de uso
+    // aunque se pase --no-shadows.
+    let pcf = args.shadow_pcf.unwrap_or(2);
+    let spread = args.shadow_spread.unwrap_or(2.0);
+    if let Err(message) = validate_shadow_filter(pcf, spread) {
+        die(&message);
+    }
     args
 }
+
+/// Regla del filtro de sombras (D77): `spread` en 1.0..=6.0 y, con `pcf >= 1`,
+/// `pcf*spread <= 6` (huella máxima de 6 texels).
+pub fn validate_shadow_filter(pcf: u32, spread: f32) -> Result<(), String> {
+    if !spread.is_finite() || !(1.0..=6.0).contains(&spread) {
+        return Err(format!(
+            "--shadow-spread debe estar entre 1.0 y 6.0 (recibido {spread})"
+        ));
+    }
+    if pcf >= 1 && (pcf as f32) * spread > 6.0 {
+        return Err(format!(
+            "--shadow-pcf {pcf} con --shadow-spread {spread} da una huella de {:.2} texels; el límite es 6.0 (pcf*spread <= 6): baja el spread o el pcf",
+            pcf as f32 * spread
+        ));
+    }
+    Ok(())
+}
+
+
 
 fn parse_size(text: &str) -> (u32, u32) {
     let (width, height) = text
@@ -474,4 +514,35 @@ pub fn die(message: &str) -> ! {
     eprintln!("error: {message}\n");
     eprint!("{HELP}");
     process::exit(2);
+}
+
+#[cfg(test)]
+mod shadow_filter_tests {
+    use super::validate_shadow_filter;
+
+    #[test]
+    fn validate_shadow_filter_table() {
+        let cases: &[(u32, f32, bool)] = &[
+            (2, 0.5, false),
+            (0, 1.0, true),
+            (0, 6.0, true),
+            (0, 6.5, false),
+            (2, f32::NAN, false),
+            (2, f32::INFINITY, false),
+            (2, 3.0, true),
+            (2, 3.5, false),
+            (3, 2.0, true),
+            (3, 2.5, false),
+            (1, 6.0, true),
+            (0, 6.0, true),
+            (0, 6.5, false),
+            (2, 4.0, false),
+            (2, 2.0, true),
+        ];
+        for (pcf, spread, expected) in cases {
+            let result = validate_shadow_filter(*pcf, *spread);
+            eprintln!("validate({pcf}, {spread}) = {result:?}");
+            assert_eq!(result.is_ok(), *expected, "caso ({pcf}, {spread})");
+        }
+    }
 }
