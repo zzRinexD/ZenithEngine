@@ -8,6 +8,7 @@
 use std::slice;
 
 use ash::vk;
+use gn_log::warn;
 use gn_math::{Mat4, Vec3};
 
 use crate::{Context, Result, RhiError};
@@ -115,15 +116,41 @@ pub struct ShadowPush {
     pub light_view_proj: Mat4,
 }
 
+/// Filtro del sampler de comparación según el soporte del formato (4c.5).
+fn shadow_compare_filter(linear_supported: bool) -> vk::Filter {
+    if linear_supported {
+        vk::Filter::LINEAR
+    } else {
+        vk::Filter::NEAREST
+    }
+}
+
 /// Sampler de comparación del mapa de sombras (D75/D77): LINEAR para que
-/// cada tap del PCF filtre bilineal en hardware (4c.5), comparación
-/// `LESS_OR_EQUAL` y borde blanco opaco, de modo que cualquier uv fuera
-/// del mapa devuelve "iluminado".
+/// cada tap del PCF filtre bilineal en hardware (4c.5) cuando el formato
+/// lo soporta; si no, NEAREST con aviso. Comparación `LESS_OR_EQUAL` y
+/// borde blanco opaco, de modo que cualquier uv fuera del mapa devuelve
+/// "iluminado".
 pub fn create_shadow_sampler(ctx: &Context) -> Result<vk::Sampler> {
+    // SAFETY: consulta de propiedades de formato con dispositivo válido.
+    let linear_supported = unsafe {
+        ctx.instance
+            .get_physical_device_format_properties(ctx.physical_device, vk::Format::D32_SFLOAT)
+            .optimal_tiling_features
+    }
+    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+    if !linear_supported {
+        warn!("sombras: D32_SFLOAT sin SAMPLED_IMAGE_FILTER_LINEAR; sampler de comparación NEAREST en vez de PCF bilineal (usa una GPU o controlador con filtrado lineal en profundidad para bordes suaves)");
+    }
+    let filter = shadow_compare_filter(linear_supported);
+    let mipmap_mode = if filter == vk::Filter::LINEAR {
+        vk::SamplerMipmapMode::LINEAR
+    } else {
+        vk::SamplerMipmapMode::NEAREST
+    };
     let info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::LINEAR)
-        .min_filter(vk::Filter::LINEAR)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .mag_filter(filter)
+        .min_filter(filter)
+        .mipmap_mode(mipmap_mode)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
@@ -389,5 +416,12 @@ mod tests {
         let t_big = texel_world_size(big);
         assert!(t_small > 0.0 && t_small < 0.1, "{t_small}");
         assert!(t_big > t_small * 5.0, "{t_big} vs {t_small}");
+    }
+
+    /// El filtro lineal solo se usa con soporte del formato (4c.5).
+    #[test]
+    fn shadow_compare_filter_follows_format_support() {
+        assert_eq!(shadow_compare_filter(true), vk::Filter::LINEAR);
+        assert_eq!(shadow_compare_filter(false), vk::Filter::NEAREST);
     }
 }

@@ -1989,12 +1989,12 @@ fn no_shadows_flag_matches_all_goldens() {
     }
 }
 
-/// 4c.1: el mapa de sombras volcado (`--debug-dump-shadowmap`, f32 LE 2048²)
+/// 4c.1: el mapa de sombras volcado (`--debug-dump-shadowmap`, f32 LE 4096²)
 /// tiene cubos claramente más cerca que el plano, y la profundidad de la cara
 /// superior del cubo A y de un punto del plano coincide con `light_view_proj`.
 #[test]
 fn shadowmap_dump_has_expected_depths() {
-    const SIZE: usize = 2048;
+    const SIZE: usize = 4096;
     let raw = std::env::temp_dir().join(format!("gn_shadow_{}.raw", std::process::id()));
     let png = temp_png("shadowmap_scene");
     let log = run_app_logs(&[
@@ -2007,7 +2007,7 @@ fn shadowmap_dump_has_expected_depths() {
         "--debug-dump-shadowmap",
         &raw.to_string_lossy(),
     ]);
-    assert!(log.contains("shadowmap: 2048x2048"), "{log}");
+    assert!(log.contains("shadowmap: 4096x4096"), "{log}");
     let bytes = fs::read(&raw).expect("dump del mapa de sombras");
     assert_eq!(bytes.len(), SIZE * SIZE * 4, "bytes del volcado");
     let depths: Vec<f32> = bytes
@@ -2701,18 +2701,19 @@ fn factor_edge_mask(img: &Decoded, reference: &Decoded) -> Vec<(u32, u32)> {
     edges
 }
 
-/// 4c.4 (D77): `spread 1` reproduce el golden de 4c.3 y `pcf 0` ignora el
-/// spread (idéntico al golden duro de 4c.2).
+/// 4c.5 (D78): `spread 1` reproduce su golden actual (el de 4c.3 quedó
+/// atrás al pasar el PCF a disco Vogel sobre mapa de 4096) y `pcf 0`
+/// ignora el spread (idéntico al golden duro actual).
 #[test]
-fn spread1_matches_4c3_golden() {
+fn spread1_matches_its_golden() {
     let shot = capture_plain(
         "spread1_golden",
         &["--scene", "shadows", "--shadow-pcf", "2", "--shadow-spread", "1"],
     );
     let golden_img = decode(&golden("shadows_pcf2_spread1_900x600.png"));
     let diff = max_channel_diff(&shot, &golden_img);
-    eprintln!("spread1 vs golden 4c.3: max_channel_diff={diff}");
-    assert!(diff <= 3, "spread1 difiere de 4c.3: {diff} (tol 3)");
+    eprintln!("spread1 vs golden actual: max_channel_diff={diff}");
+    assert!(diff <= 3, "spread1 difiere de su golden: {diff} (tol 3)");
 
     let hard = capture_plain(
         "spread6_pcf0",
@@ -2720,7 +2721,7 @@ fn spread1_matches_4c3_golden() {
     );
     let golden0 = decode(&golden("shadows_pcf0_900x600.png"));
     let diff0 = max_channel_diff(&hard, &golden0);
-    eprintln!("pcf0 spread6 vs golden duro 4c.2: max_channel_diff={diff0}");
+    eprintln!("pcf0 spread6 vs golden duro actual: max_channel_diff={diff0}");
     assert!(diff0 <= 3, "pcf0 con spread difiere del duro: {diff0} (tol 3)");
 }
 
@@ -2808,7 +2809,7 @@ fn pcf0_matches_hard_shadow_golden() {
     let shot = capture_plain("pcf0_golden", &["--scene", "shadows", "--shadow-pcf", "0"]);
     let golden = decode(&golden("shadows_pcf0_900x600.png"));
     let diff = max_channel_diff(&shot, &golden);
-    eprintln!("pcf0 vs golden duro 4c.2: max_channel_diff={diff}");
+    eprintln!("pcf0 vs golden duro actual: max_channel_diff={diff}");
     assert!(diff <= 3, "pcf0 difiere del golden duro: {diff} (tol 3)");
 }
 

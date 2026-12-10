@@ -114,20 +114,22 @@ Tests en `tests/capture.rs`.
    copia a readback.
 5. Barrera a `PRESENT_SRC_KHR`, submit, present (semáforo por imagen).
 
-## Mapa de sombras (4c.1/4c.2, D74/D75)
+## Mapa de sombras (4c.1 a 4c.5, D74 a D78)
 
 - `Renderer::record_shadow_pass` (`gn-rhi`) graba el pase de profundidad desde
   la luz ANTES del pase principal, solo con luz direccional activa y sombras
-  habilitadas: ciega el mapa **2048² D32_SFLOAT**, dibuja todas las mallas
+  habilitadas: ciega el mapa **4096² D32_SFLOAT**, dibuja todas las mallas
   válidas con `ShadowPipeline` (push constants de 128 B: modelo +
   `light_view_proj`) y lo deja en `SHADER_READ_ONLY_OPTIMAL`.
 - **Un mapa por frame en vuelo** (2): evita que el frame N+1 reescriba el mapa
   que la GPU aún lee para el frame N. Las imágenes se crean ya en
   `SHADER_READ_ONLY_OPTIMAL` con fondo 1.0.
 - El shader principal (`triangle.wgsl`) muestrea el mapa con sampler de
-  comparación NEAREST (`LESS_OR_EQUAL`, borde blanco) y aplica `shadow` solo al
-  término direccional; el ambiente no se sombrea. PCF de `(2r+1)²` taps con
-  `--shadow-pcf` (0..3, por defecto 2, D76). Bias en unidades de mundo:
+  comparación LINEAR si el formato lo soporta y NEAREST con aviso si no
+  (`LESS_OR_EQUAL`, borde blanco) y aplica `shadow` solo al término
+  direccional; el ambiente no se sombrea. PCF con disco Vogel de 32 taps
+  dentro de la huella `--shadow-pcf` por `--shadow-spread` (D78), duro con
+  `--shadow-pcf 0`. Bias en unidades de mundo:
   `min(0.01 + 0.02·min(tanθ, 2) + r·texel·tanθ, 0.05)`.
 - **4c.4 (D77):** `--shadow-spread` (por defecto 2.0) separa los taps del PCF
   en `triangle.wgsl`: `tap_uv = uv + (i,j)·texel·spread`. La regla, en
@@ -136,12 +138,18 @@ Tests en `tests/capture.rs`.
   `shadow_pcf.w`. El sesgo pasa a ser de plano receptor analítico, con
   clamp de pendiente tanθ ≤ 5 y bias restante máximo 0.05.
   Detalles, mediciones y limitaciones: D77.
+- **4c.5 (D78):** el mapa pasa a 4096² y los taps de rejilla de D76/D77 pasan a
+  un disco Vogel fijo de 32 taps, con la huella `2·r·spread` en texels de
+  4096 para conservar la anchura de penumbra en mundo; con `r=0` el tap se
+  centra en su texel y la sombra sigue dura. El sampler lineal se comprueba
+  al crearlo y cae a NEAREST con aviso si falta soporte. Detalles, causa,
+  coste medido y limitaciones: D78.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
 - El mapa se redibuja cada frame y se destruye al cerrar.
   `--debug-dump-shadowmap <ruta>` lo copia a un fichero f32 LE crudo
-  (2048×2048, sin cabecera). `--no-shadows` apaga el pase y el muestreo.
+  (4096×4096, sin cabecera). `--no-shadows` apaga el pase y el muestreo.
 
 ## Escena y rejilla
 
