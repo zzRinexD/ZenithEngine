@@ -2908,7 +2908,12 @@ mod offscreen_tests {
             );
         }
         assert!(
-            image.rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 255),
+            image
+                .rgba
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .all(|alpha| *alpha == 255),
             "el readback offscreen fuerza alfa opaco (D82: la rejilla deja alfa 0)"
         );
         let center = pixel(&image.rgba, 64, 32, 32);
