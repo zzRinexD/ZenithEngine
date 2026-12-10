@@ -70,9 +70,7 @@ fn winit_code(key: egui::Key) -> Option<KeyCode> {
 }
 
 /// ¿Hay que recrear la textura del viewport en vez de actualizarla con
-/// `TextureHandle::set`? Sí cuando el tamaño cambia: `set` con una imagen
-/// de otro tamaño deja las filas desplazadas en egui-wgpu (D81, visto en
-/// ventana real: franja de cielo y banda negra sobre la escena).
+/// `TextureHandle::set`? Sí cuando el tamaño cambia (D81).
 fn texture_recreate_needed(current: (u32, u32), new: (u32, u32)) -> bool {
     current != new
 }
