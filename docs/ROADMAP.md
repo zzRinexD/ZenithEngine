@@ -205,8 +205,9 @@ ortográfica ajustada a la escena, redibujado cada frame y volcado con
 con sombra dura (sampler de comparación NEAREST), un mapa por frame en vuelo,
 bias en unidades de mundo y `--no-shadows`.
 **4c.3 HECHO** (D76): PCF de rejilla `(2r+1)²` con `--shadow-pcf 0..3` (por
-defecto 2). **4c.4 HECHO** (D77, etiqueta pendiente): PCF ancho con
-`--shadow-spread` y sesgo de plano receptor.
+defecto 2). **4c.4 HECHO** (D77): PCF ancho con `--shadow-spread` y sesgo de
+plano receptor. **4c.5 HECHO** (D78): bordes suaves de verdad con disco
+Vogel sobre mapa de 4096 y sampler lineal comprobado.
 
 - ~~**4c.2**: muestrear el mapa en el shader principal (PCF básico)~~ **HECHO**
   sin PCF (sombra dura, D75); el PCF pasa a 4c.3.
@@ -215,17 +216,19 @@ defecto 2). **4c.4 HECHO** (D77, etiqueta pendiente): PCF ancho con
   `--shadow-pcf 0..3` (por defecto 2); pendiente el ajuste fino de resolución y
   penumbra variable, que no se han hecho.
 - ~~**4c.4**: PCF ancho con taps separados y sesgo de plano receptor~~ **HECHO**
-  (D77, etiqueta pendiente): `--shadow-spread` (por defecto 2.0) y sesgo de
+  (D77): `--shadow-spread` (por defecto 2.0) y sesgo de
   plano receptor analítico.
-- **4c.5**: bordes suaves de verdad: de cerca aún se ven los texels (zigzag y
-  bandas); criterio visual con el encuadre del usuario, antes/después; filtro
-  bilineal de comparación u otro, causas sin verificar (ver D77).
+- ~~**4c.5**: bordes suaves de verdad~~ **HECHO** (D78): de cerca ya no se
+  ven los texels; disco Vogel de 32 taps con sampler lineal comprobado
+  sobre mapa de 4096, aprobado a ojo por el usuario en ventana real con el
+  encuadre cercano repetible de D78.
 - **4c.6**: caché/invalidación del mapa de sombras: no redibujar si no cambian
   las luces ni los casters, con invalidación explícita.
 - **Material como recurso y 4b PBR siguen pospuestos** (decisión del usuario): no
   se tocan en 4c.
-- **Coste en GPU no medido**: la GPU del usuario (Intel UHD, 12 EUs) paga 2048² de
-  escritura de profundidad por frame; falta medirlo.
+- **Coste de las sombras medido en FPS (D78)**: con el mapa de 4096² el FPS
+  por defecto baja a 123.9/141.0 frente a 345.4/335.0 en 4c.4; el coste
+  formal con timestamps de GPU sigue sin medir.
 - **Flake de tests de ventana (4c.1)**: una ejecución completa de `capture` falló
   una vez y el nombre del test no se capturó en el informe. Repetida 10 veces:
   **10/10 en verde**, flake **no identificado**. Una ejecución tardó 590.5 s (carga
