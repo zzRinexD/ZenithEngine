@@ -67,6 +67,16 @@ pub fn entity_at_color(rgb: [u8; 3], entities: &[Entity]) -> Option<Entity> {
     entities.get((value - 1) as usize).copied()
 }
 
+/// Color de picking de `entity` según su posición en `World::entities()`
+/// (lo mismo que le asigna [`pick_items`]). `None` si no está en el mundo.
+pub fn pick_color_for(world: &World, entity: Entity) -> Option<[u8; 3]> {
+    let position = world
+        .entities()
+        .iter()
+        .position(|candidate| *candidate == entity)?;
+    pick_color(position)
+}
+
 /// Ítems a dibujar en el pass de picking: una entrada por entidad con
 /// `MeshRenderer` y matriz global; la luz (sin malla) nunca aparece.
 pub fn pick_items(world: &World) -> Vec<PickItem> {
@@ -201,6 +211,12 @@ mod tests {
             entity_at_color(items[0].id, &entities),
             Some(cube),
             "el color decodifica a la entidad correcta"
+        );
+        assert_eq!(pick_color_for(&world, cube), Some(items[0].id));
+        assert_eq!(
+            pick_color_for(&world, light),
+            pick_color(0),
+            "la luz tiene color en la enumeración, aunque sin ítem que dibujar"
         );
     }
 
