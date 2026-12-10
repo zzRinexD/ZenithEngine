@@ -3314,4 +3314,24 @@ fn shadow_filter_rule_e2e() {
     ]);
     eprintln!("pcf 2 spread 3: exit={} | orden invertido: exit={}", ok.status, ok_rev.status);
     assert!(ok.status.success() && ok_rev.status.success());
+    let shot_path = std::env::temp_dir().join("gn_shadow_pcf1_spread6.png");
+    let _ = std::fs::remove_file(&shot_path);
+    let shot_str = shot_path.to_string_lossy();
+    let p1s6 = run(&[
+        "--scene", "shadows", "--shadow-pcf", "1", "--shadow-spread", "6",
+        "--frames", "1", "--screenshot", &shot_str,
+    ]);
+    eprintln!(
+        "pcf 1 spread 6: exit={} shot={} bytes={}",
+        p1s6.status,
+        shot_str,
+        std::fs::metadata(&shot_path).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(p1s6.status.success(), "pcf 1 spread 6 debia salir con exit 0");
+    assert!(
+        shot_path.exists()
+            && std::fs::metadata(&shot_path).map(|m| m.len() > 0).unwrap_or(false),
+        "pcf 1 spread 6 debia crear un PNG no vacio en {}",
+        shot_str
+    );
 }
