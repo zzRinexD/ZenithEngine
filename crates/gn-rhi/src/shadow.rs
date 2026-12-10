@@ -1,6 +1,6 @@
 //! Mapa de sombras de la luz direccional (4c.1).
 //!
-//! Un solo mapa de 2048² D32_SFLOAT, proyección ortográfica ajustada a la caja
+//! Un solo mapa de 4096² D32_SFLOAT, proyección ortográfica ajustada a la caja
 //! envolvente de la escena y redibujado cada frame. En 4c.1 solo se escribe el
 //! pase de profundidad desde la luz: todavía NO se muestrea en el shader
 //! principal (eso llega en 4c.2).
@@ -13,7 +13,7 @@ use gn_math::{Mat4, Vec3};
 use crate::{Context, Result, RhiError};
 
 /// Lado del mapa de sombras (potencia de 2, un solo mapa sin cascadas).
-pub const SHADOW_MAP_SIZE: u32 = 2048;
+pub const SHADOW_MAP_SIZE: u32 = 4096;
 
 /// Bias base del muestreo de sombras, en unidades de mundo (D75).
 pub const SHADOW_BIAS_BASE: f32 = 0.01;
