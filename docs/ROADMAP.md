@@ -204,6 +204,9 @@ ortográfica ajustada a la escena, redibujado cada frame y volcado con
 `--debug-dump-shadowmap`. **4c.2 HECHO** (D75): el shader principal lo muestrea
 con sombra dura (sampler de comparación NEAREST), un mapa por frame en vuelo,
 bias en unidades de mundo y `--no-shadows`.
+**4c.3 HECHO** (D76): PCF de rejilla `(2r+1)²` con `--shadow-pcf 0..3` (por
+defecto 2). **4c.4 HECHO** (D77, etiqueta pendiente): PCF ancho con
+`--shadow-spread` y sesgo de plano receptor.
 
 - ~~**4c.2**: muestrear el mapa en el shader principal (PCF básico)~~ **HECHO**
   sin PCF (sombra dura, D75); el PCF pasa a 4c.3.
@@ -211,8 +214,14 @@ bias en unidades de mundo y `--no-shadows`.
   ajuste de resolución del mapa)~~ **HECHO** (D76): PCF de rejilla `(2r+1)²` con
   `--shadow-pcf 0..3` (por defecto 2); pendiente el ajuste fino de resolución y
   penumbra variable, que no se han hecho.
-- **4c.4**: caché del mapa: no redibujar si no cambian las luces ni los casters,
-  con invalidación explícita.
+- ~~**4c.4**: PCF ancho con taps separados y sesgo de plano receptor~~ **HECHO**
+  (D77, etiqueta pendiente): `--shadow-spread` (por defecto 2.0) y sesgo de
+  plano receptor analítico.
+- **4c.5**: bordes suaves de verdad: de cerca aún se ven los texels (zigzag y
+  bandas); criterio visual con el encuadre del usuario, antes/después; filtro
+  bilineal de comparación u otro, causas sin verificar (ver D77).
+- **4c.6**: caché/invalidación del mapa de sombras: no redibujar si no cambian
+  las luces ni los casters, con invalidación explícita.
 - **Material como recurso y 4b PBR siguen pospuestos** (decisión del usuario): no
   se tocan en 4c.
 - **Coste en GPU no medido**: la GPU del usuario (Intel UHD, 12 EUs) paga 2048² de
@@ -221,5 +230,10 @@ bias en unidades de mundo y `--no-shadows`.
   una vez y el nombre del test no se capturó en el informe. Repetida 10 veces:
   **10/10 en verde**, flake **no identificado**. Una ejecución tardó 590.5 s (carga
   de la máquina); el resto ~136 s.
+- **Pendientes tras 4c.4 (D77)**: SYNC-HAZARD y ERROR de sync validation
+  preexistentes (16 ERROR / 12 SYNC-HAZARD, idénticos en 4c.3 y 4c.4, ver D77);
+  flake de un test de ventana de 4c.1 sin causa; coste GPU del pase de sombras
+  sin medir formalmente; la medición de FPS sin sombras no es comparable con la
+  del cierre 1.
 - `--debug-dump-shadowmap` se omite con `--no-light` (línea de log clara, sin
   fichero): sin pase de sombras no hay nada que volcar.
