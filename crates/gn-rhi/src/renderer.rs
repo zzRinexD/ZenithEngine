@@ -342,8 +342,10 @@ impl Renderer {
 
     /// Sin swapchain ni superficie (D80): el frame se dibuja a una imagen
     /// offscreen con `render_offscreen`. El formato de color es
-    /// `B8G8R8A8_SRGB`; si el dispositivo no lo soporta como destino de
-    /// render, `render_offscreen` falla con un error claro.
+    /// `R8G8B8A8_SRGB` (sin swap R/B al leer a CPU: medido, el camino BGRA
+    /// por píxel costaba ~90 ms/frame en debug a 980x780, D82); si el
+    /// dispositivo no lo soporta como destino de render,
+    /// `render_offscreen` falla con un error claro.
     pub fn new_headless(
         ctx: Arc<Context>,
         width: u32,
@@ -405,7 +407,7 @@ impl Renderer {
         let (bundle, format, extent) = if headless {
             (
                 None,
-                vk::Format::B8G8R8A8_SRGB,
+                vk::Format::R8G8B8A8_SRGB,
                 vk::Extent2D {
                     width: width.max(1),
                     height: height.max(1),
@@ -1426,7 +1428,7 @@ impl Renderer {
         }
         let captured = if let Some(buffer) = readback {
             let pixels = self.allocator.read_bytes(&buffer)?;
-            let image = Self::convert_capture(pixels, row_pitch, self.extent, self.format);
+            let image = Self::convert_capture(pixels, row_pitch, self.extent, self.format, false);
             self.allocator.destroy_buffer(buffer)?;
             Some(image)
         } else {
@@ -1571,6 +1573,7 @@ impl Renderer {
             row_pitch,
             target_extent,
             self.format,
+            true,
         ))
     }
 
@@ -2300,11 +2303,16 @@ impl Renderer {
     }
 
     /// BGR→RGB y quita padding. Los bytes ya están en sRGB.
+    /// `force_opaque_alpha`: el readback offscreen del editor fuerza alfa
+    /// 255 (D82) porque la rejilla escribe alfa 0 fuera de sus líneas y
+    /// egui premultiplica al subir la textura, dejando ver el panel; el
+    /// camino de swapchain no lo fuerza para no tocar los PNG de captura.
     fn convert_capture(
         raw: Vec<u8>,
         row_pitch: u32,
         extent: vk::Extent2D,
         format: vk::Format,
+        force_opaque_alpha: bool,
     ) -> CapturedImage {
         let width = extent.width;
         let height = extent.height;
@@ -2313,16 +2321,29 @@ impl Renderer {
             vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
         );
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let row_bytes = (width * 4) as usize;
         for y in 0..height {
             let row = &raw[(y * row_pitch) as usize..((y + 1) * row_pitch) as usize];
-            for x in 0..width {
-                let index = (x * 4) as usize;
-                let pixel = if bgra {
-                    [row[index + 2], row[index + 1], row[index], row[index + 3]]
-                } else {
-                    [row[index], row[index + 1], row[index + 2], row[index + 3]]
-                };
-                rgba.extend_from_slice(&pixel);
+            let row = &row[..row_bytes];
+            if bgra {
+                // Swapchain (capturas puntuales): intercambio R/B por píxel.
+                for pixel in row.chunks(4) {
+                    let alpha = if force_opaque_alpha { 255 } else { pixel[3] };
+                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+                }
+            } else {
+                // RGBA (offscreen del editor, por frame): copia por filas.
+                // El bucle por píxel medía ~90 ms/frame en debug a 980x780
+                // (D82); la copia por filas baja a ~1 ms.
+                let start = rgba.len();
+                rgba.extend_from_slice(row);
+                if force_opaque_alpha {
+                    let mut index = start + 3;
+                    while index < rgba.len() {
+                        rgba[index] = 255;
+                        index += 4;
+                    }
+                }
             }
         }
         let center_index = ((height / 2 * width + width / 2) * 4) as usize;
@@ -2886,6 +2907,10 @@ mod offscreen_tests {
                 "esquina={corner:?} esperaba ~= {expected_clear:?}"
             );
         }
+        assert!(
+            image.rgba.iter().skip(3).step_by(4).all(|alpha| *alpha == 255),
+            "el readback offscreen fuerza alfa opaco (D82: la rejilla deja alfa 0)"
+        );
         let center = pixel(&image.rgba, 64, 32, 32);
         let differs = (0..3).any(|channel| center[channel].abs_diff(expected_clear[channel]) > 2);
         assert!(
