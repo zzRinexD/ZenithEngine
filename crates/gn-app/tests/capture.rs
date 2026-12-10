@@ -1,5 +1,4 @@
 //! Tests end-to-end del cubo con helpers (2d): escena, ejes, regresión sin helpers.
-#![allow(clippy::chunks_exact_to_as_chunks)] // conversiones de readback en tests; pendiente de limpieza
 
 use std::{
     fs::{self, File},
@@ -2454,25 +2453,41 @@ fn light_dir_lambert_end_to_end() {
     );
 }
 
-// TEMPORAL: matriz de medicion de D2 (no se commitea).
-#[ignore = "temporal, mide configuraciones ya no lanzables por CLI; se retira en 6b"]
+/// 4c.4 (D77): caras laterales iluminadas del cubo A sin autosombra, con las
+/// configuraciones permitidas por la regla de huella.
+///
+/// Camaras: (a) luz por defecto: `--cam-pos -5,4,-2` (caras -X, -Z, +Y);
+/// (b) `--light-dir -0.5,-1,-0.2`: `--cam-pos 5,4,2` (caras +X, +Z, +Y).
+///
+/// Definiciones literales:
+/// - `e(r,s) = min(1.5*r*s*texel_mundo + 0.02, 0.12)`, `texel_mundo = 0.0105`.
+/// - Residuo = pixel interior de la cara (a >= 2 px del borde en pantalla y a >= 0.1 unidades de mundo del borde) mas oscuro que con `--no-shadows` por mas de 0.02, que el trazado de rayos CPU clasifica como NO tapado, y a mas de `e(r,s)` de la frontera de la sombra legitima del cubo B (frontera hallada desplazando en el plano de la cara en pasos de 0.005 hasta 0.3).
+///
+/// Honestidad: la capacidad de deteccion se demostro con celdas extremas
+/// (r3 s8 daba 125 residuos, r2 s8 63, r1 s8 11, r2 s4 1) que la regla de
+/// huella ya no permite lanzar por CLI. Este test NO cubre el oscurecimiento
+/// a menos de 0.1 de las aristas de las caras (medido informativamente: con el
+/// defecto, 3 px con la luz por defecto y 2 + 5 con la segunda).
 #[test]
-#[allow(clippy::type_complexity)]
-fn temp_d2_matriz() {
+#[allow(clippy::chunks_exact_to_as_chunks)] // readback f32 en el volcado del mapa
+#[allow(clippy::type_complexity)] // tabla de casos del test
+fn lateral_faces_have_no_self_shadowing() {
     let cases: Vec<(&str, &str, Vec<(usize, f32)>, Option<&str>)> = vec![
         ("luz1", "-5,4,-2", vec![(0, -0.5), (2, -0.5), (1, 1.0)], None),
         ("luz2", "5,4,2", vec![(0, 0.5), (2, 0.5), (1, 1.0)], Some("-0.5,-1,-0.2")),
     ];
-    let mut configs: Vec<(u32, f32)> = vec![(0, 1.0)];
-    for r in 1..=3u32 {
-        for s in [1.0f32, 2.0, 3.0, 4.0, 6.0, 8.0] {
-            configs.push((r, s));
-        }
-    }
-    configs.push((1, 5.5));
-    configs.push((2, 2.5));
-    configs.push((3, 1.5));
-    // texel_mundo: 0.0105 (X) y 0.0094 (Z); se usa el mayor (conservador).
+    let configs: Vec<(u32, f32)> = vec![
+        (0, 2.0),
+        (1, 6.0),
+        (1, 5.5),
+        (2, 1.0),
+        (2, 2.0),
+        (2, 2.5),
+        (2, 3.0),
+        (3, 1.0),
+        (3, 1.5),
+        (3, 2.0),
+    ];    // texel_mundo: 0.0105 (X) y 0.0094 (Z); se usa el mayor (conservador).
     let texel = 0.0105f32;
     let cubes = [
         (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
@@ -2530,8 +2545,8 @@ fn temp_d2_matriz() {
                 let mut pixels: std::collections::HashMap<(u32, u32), Vec3> = std::collections::HashMap::new();
                 for i in 0..20 {
                     for j in 0..20 {
-                        let a = -0.48 + i as f32 * 0.96 / 19.0;
-                        let bb = -0.48 + j as f32 * 0.96 / 19.0;
+                        let a = -0.4 + i as f32 * 0.8 / 19.0;
+                        let bb = -0.4 + j as f32 * 0.8 / 19.0;
                         let mut p = Vec3::new(0.0, 0.5, 0.0);
                         p[*axis] = *value;
                         p[ax1] += a;
@@ -2572,7 +2587,15 @@ fn temp_d2_matriz() {
                         rows.push(format!("px({x},{y}) cara_eje{axis}={value} u={u:.3} v={v:.3} borde={d_border:.3}({border}) dB={d_b:.3} factor={factor:.3}"));
                     }
                 }
-                eprintln!("{case_label} r={r} s={s} eje{axis}={value} px={} oscuros={darker} B={from_b} A={from_a} excluidos_e={excluded} residuos={residual} borde_cara={face_border} sin_explicar={unexplained}", pixels.len());
+                let face_label = match (*axis, *value < 0.0) {
+                    (0, true) => "-X",
+                    (0, false) => "+X",
+                    (2, true) => "-Z",
+                    (2, false) => "+Z",
+                    _ => "+Y",
+                };
+                eprintln!("{case_label} r={r} s={s} {face_label} px={} oscuros={darker} B={from_b} A={from_a} excluidos={excluded} residuos={residual} borde_cara={face_border} sin_explicar={unexplained}", pixels.len());
+                assert_eq!(residual, 0, "{case_label} r={r} s={s} {face_label}");
                 if !rows.is_empty() {
                     let path = std::env::temp_dir().join(format!("gn_d2_res_{case_label}_{r}_{s}_{axis}.txt"));
                     std::fs::write(&path, rows.join("\n") + "\n").expect("residuos");
@@ -2742,8 +2765,10 @@ fn shadow_spread_flag_e2e() {
     let b = capture_plain("spread_flag4", &["--scene", "shadows", "--shadow-spread", "3"]);
     let differing = a
         .rgba
-        .chunks_exact(4)
-        .zip(b.rgba.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0.iter())
         .filter(|(pa, pb)| pa != pb)
         .count();
     eprintln!("spread 1 vs 4: {differing} píxeles distintos");
@@ -3065,8 +3090,10 @@ fn shadow_pcf_flag_e2e() {
     let b = capture_plain("pcf_flag3", &["--scene", "shadows", "--shadow-pcf", "3"]);
     let differing = a
         .rgba
-        .chunks_exact(4)
-        .zip(b.rgba.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0.iter())
         .filter(|(pa, pb)| pa != pb)
         .count();
     eprintln!("pcf 0 vs 3: {differing} píxeles distintos");
@@ -3178,7 +3205,7 @@ fn lateral_lit_faces_have_no_self_shadow_dense() {
                 for i in 0..20 {
                     for j in 0..20 {
                         // Margen 0.1 del borde (≈7 px): interior a ≥2 px.
-                        let a = -0.48 + i as f32 * 0.96 / 19.0;
+                        let a = -0.4 + i as f32 * 0.8 / 19.0;
                         let b = -0.4 + j as f32 * 0.8 / 19.0;
                         let mut p = Vec3::new(0.0, 0.5, 0.0);
                         p[face.axis] = face.value;
