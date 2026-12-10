@@ -696,7 +696,7 @@ fn gltf_hierarchy_world_position_matches_hand_calc() {
       "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
       "nodes":[
         {"name":"padre","translation":[1,0,0],"children":[1]},
-        {"name":"hijo","translation":[0,1,0],"rotation":[0,0,std::f32::consts::FRAC_1_SQRT_2068,std::f32::consts::FRAC_1_SQRT_2068],"scale":[2,2,2],"children":[2]},
+        {"name":"hijo","translation":[0,1,0],"rotation":[0,0,0.7071068,0.7071068],"scale":[2,2,2],"children":[2]},
         {"name":"quad","translation":[1,0,0],"mesh":0}
       ],"scenes":[{"nodes":[0]}],"scene":0}"#;
     write_synced(&dir.join("model.gltf"), gltf.as_bytes());
