@@ -814,6 +814,43 @@ mod tests {
         gn_log::assert_clean("test selection_outline_is_exactly_two_pixels_thick");
     }
 
+    /// D92: de lejos el anillo del cubo sigue ahí (comparar contra el alfa
+    /// cuantizado de la máscara lo apagaba: a 8x la profundidad del cubo y
+    /// la del plano tras él caen en el mismo byte).
+    #[test]
+    fn outline_stays_visible_from_far() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+        app.camera.position *= 8.0;
+
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        let items = crate::selection::pick_items(&app.world);
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items)
+            .expect("hay contorno para el cubo");
+        let image = renderer
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno de lejos");
+        let white = image
+            .rgba
+            .chunks(4)
+            .filter(|pixel| *pixel == crate::outline::OUTLINE_RGBA)
+            .count();
+        assert!(
+            white > 0,
+            "el anillo del cubo debe seguir visible alejando la cámara"
+        );
+        gn_log::assert_clean("test outline_stays_visible_from_far");
+    }
+
     /// D86: sin selección no hay contorno: la imagen queda idéntica.
     #[test]
     fn no_selection_leaves_image_identical() {

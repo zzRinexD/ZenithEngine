@@ -45,9 +45,11 @@ fn fs_main(input: VSOut) -> FSOut {
     // el orden entre píxeles se conserva aunque no sea el z_ndc exacto.
     let depth = clamp(0.1 / max(input.view_dist, 0.1), 0.0, 1.0);
     var out: FSOut;
-    // El alfa lleva la misma profundidad monótona (D91): la composición la
-    // usa para no generar bordes donde otra entidad tapa a la seleccionada.
-    out.color = vec4f(push.color.rgb, depth);
+    // El alfa vuelve a ser 1 (D92): la composición ya no usa la profundidad
+    // de la máscara (cuantizada a 8 bits se aplana de lejos), sino que
+    // muestrea el depth real de la escena. frag_depth sí sigue siendo la
+    // profundidad monótona para el test del propio pass.
+    out.color = vec4f(push.color.rgb, push.color.a);
     out.depth = depth;
     return out;
 }

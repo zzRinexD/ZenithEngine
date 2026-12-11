@@ -288,6 +288,9 @@ pub struct Renderer {
     /// (mismo formato que la escena) y su descriptor set (escena + máscara).
     composite_pipeline: CompositePipeline,
     composite_set: vk::DescriptorSet,
+    /// Pool propio del set de composición (D92): sin comer capacidad al
+    /// pool de materiales de la escena.
+    composite_pool: vk::DescriptorPool,
     composite_target: Option<OffscreenTarget>,
     format: vk::Format,
     depth_format: vk::Format,
@@ -520,11 +523,24 @@ impl Renderer {
         // SAFETY: pool y layout vivos; se pide un set.
         let material_set = unsafe { ctx.device.allocate_descriptor_sets(&material_allocate)?[0] };
 
-        // Set de composición del contorno (D87): escena + máscara, sin
-        // sampler (texelFetch). Se actualiza en cada render con contorno.
+        // Set de composición del contorno (D87/D92): escena + máscara +
+        // depth, sin sampler (texelFetch), en un pool propio para no comer
+        // capacidad al pool de materiales. Se actualiza en cada render.
+        let composite_pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(3)];
+        let composite_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&composite_pool_sizes)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+        // SAFETY: estructura válida.
+        let composite_pool = unsafe {
+            ctx.device
+                .create_descriptor_pool(&composite_pool_info, None)?
+        };
         let composite_layouts = [composite_pipeline.set_layout];
         let composite_allocate = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(descriptor_pool)
+            .descriptor_pool(composite_pool)
             .set_layouts(&composite_layouts);
         // SAFETY: pool y layout vivos; se pide un set.
         let composite_set = unsafe { ctx.device.allocate_descriptor_sets(&composite_allocate)?[0] };
@@ -779,6 +795,7 @@ impl Renderer {
             picking_depths: Vec::new(),
             composite_pipeline,
             composite_set,
+            composite_pool,
             composite_target: None,
             descriptor_pool,
             descriptor_sets,
@@ -1665,7 +1682,7 @@ impl Renderer {
         }
 
         if let Some(spec) = outline {
-            self.update_composite_descriptors();
+            self.update_composite_descriptors(frame);
 
             // Pass de picking hacia SHADER_READ_ONLY (sin readback).
             // SAFETY: fence ya esperado y reseteado en el submit anterior
@@ -1782,7 +1799,15 @@ impl Renderer {
 
         self.offscreen = Some(self.make_color_target(self.format, extent)?);
         for _ in 0..FRAMES_IN_FLIGHT {
-            let depth = create_depth(&self.ctx, &mut self.allocator, self.depth_format, extent)?;
+            // SAMPLED además de attachment: la composición lee el depth
+            // real de la escena por slot (D92).
+            let depth = create_depth_with_usage(
+                &self.ctx,
+                &mut self.allocator,
+                self.depth_format,
+                extent,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            )?;
             self.offscreen_depths.push(depth);
         }
         self.extent = extent;
@@ -2304,10 +2329,11 @@ impl Renderer {
         Ok(())
     }
 
-    /// Apunta el set de composición a la escena y la máscara actuales (en
-    /// `SHADER_READ_ONLY_OPTIMAL`, el layout en que quedan tras sus pases).
-    /// Se llama antes de grabar, con la GPU esperando en el fence del slot.
-    fn update_composite_descriptors(&self) {
+    /// Apunta el set de composición a la escena, la máscara y el depth del
+    /// slot actuales (en `SHADER_READ_ONLY_OPTIMAL`, el layout en que
+    /// quedan tras sus pases). Se llama antes de grabar, con la GPU
+    /// esperando en el fence del slot.
+    fn update_composite_descriptors(&self, frame: usize) {
         let scene = self
             .offscreen
             .as_ref()
@@ -2316,12 +2342,16 @@ impl Renderer {
             .picking_target
             .as_ref()
             .expect("destino de picking asegurado arriba");
+        let depth = &self.offscreen_depths[frame];
         let infos = [
             vk::DescriptorImageInfo::default()
                 .image_view(scene.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             vk::DescriptorImageInfo::default()
                 .image_view(mask.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            vk::DescriptorImageInfo::default()
+                .image_view(depth.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
         ];
         let writes = [
@@ -2337,6 +2367,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&infos[1])),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.composite_set)
+                .dst_binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&infos[2])),
         ];
         // SAFETY: set vivo y sin submits en vuelo que lo lean (fence del
         // slot ya esperado); vistas vivas en el layout escrito.
@@ -2782,6 +2818,28 @@ impl Renderer {
                     .image_memory_barriers(slice::from_ref(&final_barrier)),
             );
 
+            // D92: con contorno, la composición muestrea también el depth
+            // real de la escena en el siguiente submit; se deja en
+            // SHADER_READ_ONLY (el siguiente pase lo retoma con UNDEFINED).
+            if final_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                let depth_barrier = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(depth.image)
+                    .subresource_range(depth_range);
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(slice::from_ref(&depth_barrier)),
+                );
+            }
+
             device.end_command_buffer(command_buffer)?;
         }
         Ok(())
@@ -3201,10 +3259,11 @@ impl Drop for Renderer {
                     .free_descriptor_sets(self.descriptor_pool, &material_sets)
                     .expect("no se pudieron liberar los descriptor sets de materiales");
             }
-            // SAFETY: set vivo, pool vivo, sin submits en vuelo.
+            // SAFETY: set vivo, pool propio vivo, sin submits en vuelo.
             device
-                .free_descriptor_sets(self.descriptor_pool, &[self.composite_set])
+                .free_descriptor_sets(self.composite_pool, &[self.composite_set])
                 .expect("no se pudo liberar el descriptor set de composición");
+            device.destroy_descriptor_pool(self.composite_pool, None);
             for texture in leftover_textures {
                 destroy_texture(&self.ctx, &mut self.allocator, texture)
                     .expect("no se pudo liberar una textura");
@@ -3806,16 +3865,7 @@ mod offscreen_tests {
         let image = renderer
             .render_picking(64, 64, &camera, &items)
             .expect("falló el render de picking");
-        let center = pixel(&image.rgba, 64, 32, 32);
-        assert_eq!(
-            &center[..3],
-            [10, 20, 30],
-            "el centro debe ser el color exacto del ítem"
-        );
-        assert!(
-            center[3] > 0 && center[3] < 255,
-            "el alfa codifica la profundidad monótona (D91): {center:?}"
-        );
+        assert_eq!(pixel(&image.rgba, 64, 32, 32), [10, 20, 30, 255]);
         assert_eq!(pixel(&image.rgba, 64, 2, 2), [0, 0, 0, 255]);
         gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
     }
