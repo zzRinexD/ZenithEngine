@@ -1,13 +1,14 @@
-// Pass de composición del contorno de selección del editor (D87/D90).
-// Lee la escena ya renderizada y la máscara de picking (UNORM: RGB =
-// entidad) y pinta el anillo blanco de 2 px alrededor de la silueta
-// visible de la seleccionada, con una regla asimétrica que nunca pinta
-// sobre otra entidad:
+// Pass de composición del contorno de selección del editor (D87/D92).
+// Lee la escena ya renderizada, la máscara de picking (UNORM: RGB =
+// entidad) y el depth real de la escena (D32: comparar contra el alfa
+// cuantizado de la máscara fallaba de lejos) y pinta el anillo blanco
+// de 2 px alrededor de la silueta visible de la seleccionada, con una
+// regla asimétrica que nunca pinta sobre otra entidad:
 //   - hacia fuera, solo sobre fondo;
 //   - hacia dentro (sobre la propia entidad) solo junto a entidades que
-//     quedan DETRÁS de la seleccionada (alfa menor: más lejos). Junto a
-//     una entidad que la tapa no se pinta nada: ese borde lo genera la
-//     superposición, no la silueta de la seleccionada (D91).
+//     quedan DETRÁS de la seleccionada (depth menor: más lejos, en
+//     reverse-Z). Junto a una entidad que la tapa no se pinta nada: ese
+//     borde lo genera la superposición, no la silueta (D91).
 // Alfa de salida siempre 1 (la escena puede traer alfa 0 donde la
 // rejilla no pinta, y egui premultiplica al subir la textura: ver D82).
 
@@ -23,6 +24,7 @@ var<immediate> push: Push;
 
 @group(0) @binding(0) var scene_img: texture_2d<f32>;
 @group(0) @binding(1) var mask_img: texture_2d<f32>;
+@group(0) @binding(2) var depth_img: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -32,6 +34,10 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 
 fn load_mask(c: vec2i) -> vec4f {
     return textureLoad(mask_img, c, 0);
+}
+
+fn load_depth(c: vec2i) -> f32 {
+    return textureLoad(depth_img, c, 0).r;
 }
 
 fn is_selected_rgb(rgb: vec3f) -> bool {
@@ -72,7 +78,10 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 if (is_background(n.rgb)) {
                     break;
                 }
-                if (n.a < center.a) {
+                // Vecina detrás (depth menor en reverse-Z) o igualada por
+                // cuantización a lo lejos: se pinta. Vecina delante
+                // (depth mayor): borde de superposición, no se pinta.
+                if (load_depth(c) <= load_depth(coord)) {
                     return vec4f(1.0, 1.0, 1.0, 1.0);
                 }
                 break;
