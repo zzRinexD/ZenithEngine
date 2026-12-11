@@ -4,11 +4,10 @@
 // visible de la seleccionada, con una regla asimétrica que nunca pinta
 // sobre otra entidad:
 //   - hacia fuera, solo sobre fondo;
-//   - hacia dentro (sobre la propia entidad) junto a cualquier otra
-//     entidad a distancia <= thickness en dirección cardinal.
-// Comparar profundidades entre entidades no sirve en los contactos
-// (p. ej. la base del cubo sobre el plano: el plano es más cercano por
-// abajo y más lejano por los lados; D89 lo pintaba mal en un caso).
+//   - hacia dentro (sobre la propia entidad) solo junto a entidades que
+//     quedan DETRÁS de la seleccionada (alfa menor: más lejos). Junto a
+//     una entidad que la tapa no se pinta nada: ese borde lo genera la
+//     superposición, no la silueta de la seleccionada (D91).
 // Alfa de salida siempre 1 (la escena puede traer alfa 0 donde la
 // rejilla no pinta, y egui premultiplica al subir la textura: ver D82).
 
@@ -57,8 +56,9 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     var dirs = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
 
     if (is_selected_rgb(center.rgb)) {
-        // Dentro: pintar junto a cualquier otra entidad (rayos cardinales
-        // hasta el primer píxel no seleccionado de cada dirección).
+        // Dentro: pintar solo junto a una entidad que queda detrás
+        // (alfa menor = más lejos). Si la vecina tapa a esta (alfa
+        // mayor), el borde lo genera la superposición: no se pinta.
         for (var d = 0; d < 4; d = d + 1) {
             for (var s = 1; s <= t; s = s + 1) {
                 let c = coord + dirs[d] * s;
@@ -72,7 +72,10 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 if (is_background(n.rgb)) {
                     break;
                 }
-                return vec4f(1.0, 1.0, 1.0, 1.0);
+                if (n.a < center.a) {
+                    return vec4f(1.0, 1.0, 1.0, 1.0);
+                }
+                break;
             }
         }
         return vec4f(scene, 1.0);

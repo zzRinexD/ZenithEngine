@@ -888,8 +888,9 @@ mod tests {
         };
 
         // Por cada adyacencia cubo-plano en la máscara se comprueban los
-        // dos píxeles: el del cubo queda como en el render plano (±1 por
-        // muestreo sRGB) y el del plano se contornea por dentro (D89).
+        // dos píxeles: con el plano seleccionado el cubo tapa al plano en
+        // ese borde, así que no se pinta trabado: ni el cubo ni el plano
+        // junto al cubo cambian (D91, bordes por superposición fuera).
         let mut checked_adjacency = false;
         for y in 1..mask.height - 1 {
             for x in 1..mask.width - 1 {
@@ -924,10 +925,22 @@ mod tests {
                 );
 
                 let (px, py) = plane_xy;
-                assert_eq!(
-                    pixel(&outlined.rgba, px, py),
+                let out_plane = pixel(&outlined.rgba, px, py);
+                let before_plane = pixel(&plain.rgba, px, py);
+                let diff_plane = out_plane
+                    .iter()
+                    .zip(before_plane.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    diff_plane <= 1,
+                    "sin anillo donde el cubo tapa al plano en ({px}, {py}): difiere {diff_plane}"
+                );
+                assert_ne!(
+                    out_plane,
                     crate::outline::OUTLINE_RGBA,
-                    "el plano debe contornearse por dentro junto al cubo en ({px}, {py})"
+                    "sin blanco de contorno sobre el plano junto al cubo en ({px}, {py})"
                 );
             }
         }
@@ -936,8 +949,9 @@ mod tests {
             "debe haber adyacencias cubo-plano en la máscara"
         );
 
-        // Al revés (D90): con el cubo seleccionado, su píxel inferior
-        // pegado al plano se pinta por dentro y el del plano no se toca.
+        // Al revés (D91): con el cubo seleccionado, sus laterales contra el
+        // plano (que queda detrás) se pintan por dentro, y ningún píxel
+        // del plano se toca en ninguna adyacencia.
         let mut cube_selection = crate::selection::Selection::new();
         cube_selection.select(Some(cube));
         let cube_spec = crate::outline::outline_spec(&app.world, cube_selection, &items)
@@ -946,15 +960,43 @@ mod tests {
             .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(cube_spec))
             .expect("render con contorno del cubo");
         let mut checked_vertical = false;
+        let mut checked_base_middle = false;
+        let mut white_cube_side_pixels = 0usize;
+        let (mut cube_min_x, mut cube_max_x) = (u32::MAX, 0u32);
+        for y in 0..mask.height {
+            for x in 0..mask.width {
+                if mask_rgb(x, y) == cube_color {
+                    cube_min_x = cube_min_x.min(x);
+                    cube_max_x = cube_max_x.max(x);
+                }
+            }
+        }
+        let cube_span = cube_max_x - cube_min_x;
         for y in 1..mask.height - 1 {
             for x in 1..mask.width - 1 {
+                // Vertical: cubo sobre plano (el suelo delantero tapa la
+                // base: ese tramo no se pinta en ningún lado, D91). Las
+                // esquinas sí pueden pintarse por el rayo lateral contra
+                // el plano de detrás; el tramo central, no.
                 if mask_rgb(x, y) == cube_color && mask_rgb(x, y + 1) == plane_color {
                     checked_vertical = true;
-                    assert_eq!(
-                        pixel(&outlined_cube.rgba, x, y),
-                        crate::outline::OUTLINE_RGBA,
-                        "la base del cubo debe contornearse por dentro en ({x}, {y})"
-                    );
+                    if (cube_min_x + cube_span / 3..=cube_max_x.saturating_sub(cube_span / 3))
+                        .contains(&x)
+                    {
+                        checked_base_middle = true;
+                        let above = pixel(&outlined_cube.rgba, x, y);
+                        let before_above = pixel(&plain.rgba, x, y);
+                        let diff = above
+                            .iter()
+                            .zip(before_above.iter())
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max()
+                            .unwrap_or(0);
+                        assert!(
+                            diff <= 1,
+                            "sin anillo en la base delantera del cubo en ({x}, {y}): difiere {diff}"
+                        );
+                    }
                     let below = pixel(&outlined_cube.rgba, x, y + 1);
                     let before_below = pixel(&plain.rgba, x, y + 1);
                     let diff = below
@@ -970,11 +1012,35 @@ mod tests {
                         y + 1
                     );
                 }
+                // Horizontal: lateral del cubo contra el plano que queda
+                // detrás: el píxel del cubo se pinta por dentro.
+                let here = mask_rgb(x, y);
+                let right = mask_rgb(x + 1, y);
+                let cube_side = if here == cube_color && right == plane_color {
+                    Some((x, y))
+                } else if here == plane_color && right == cube_color {
+                    Some((x + 1, y))
+                } else {
+                    None
+                };
+                if let Some((cx, cy)) = cube_side
+                    && pixel(&outlined_cube.rgba, cx, cy) == crate::outline::OUTLINE_RGBA
+                {
+                    white_cube_side_pixels += 1;
+                }
             }
         }
         assert!(
+            white_cube_side_pixels > 0,
+            "el lateral del cubo contra el plano de detrás debe contornearse por dentro"
+        );
+        assert!(
             checked_vertical,
             "debe haber adyacencias verticales cubo-sobre-plano en la máscara"
+        );
+        assert!(
+            checked_base_middle,
+            "debe haber adyacencias en el tramo central de la base del cubo"
         );
         gn_log::assert_clean("test outline_with_plane_selected_does_not_paint_over_cube");
     }
