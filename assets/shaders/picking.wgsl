@@ -1,6 +1,8 @@
-// Pass de picking del editor (D84): cada ítem se dibuja con un color plano
-// único (sin textura ni luz) en un destino UNORM; el píxel leído bajo el
-// cursor codifica la entidad. Mismo UBO de cámara que el pase principal.
+// Pass de picking del editor (D84/D89): cada ítem se dibuja con un color
+// plano único (sin textura ni luz) en un destino UNORM; el píxel leído
+// bajo el cursor codifica la entidad y el alfa la profundidad monótona
+// (reverse-Z: cerca = valor mayor), que el contorno usa para decidir en
+// qué lado de la silueta pintar. Mismo UBO de cámara que la escena.
 
 struct Camera {
     view: mat4x4f,
@@ -18,12 +20,32 @@ struct Push {
 
 var<immediate> push: Push;
 
+struct VSOut {
+    @builtin(position) position: vec4f,
+    @location(0) view_dist: f32,
+}
+
 @vertex
-fn vs_main(@location(0) position: vec3f) -> @builtin(position) vec4f {
-    return camera.view_proj * (push.model * vec4f(position, 1.0));
+fn vs_main(@location(0) position: vec3f) -> VSOut {
+    var out: VSOut;
+    let world = push.model * vec4f(position, 1.0);
+    out.position = camera.view_proj * world;
+    out.view_dist = -(camera.view * world).z;
+    return out;
+}
+
+struct FSOut {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
 }
 
 @fragment
-fn fs_main() -> @location(0) vec4f {
-    return push.color;
+fn fs_main(input: VSOut) -> FSOut {
+    // El mismo valor monótono va al alfa y a la profundidad real del pass:
+    // el orden entre píxeles se conserva aunque no sea el z_ndc exacto.
+    let depth = clamp(0.1 / max(input.view_dist, 0.1), 0.0, 1.0);
+    var out: FSOut;
+    out.color = vec4f(push.color.rgb, depth);
+    out.depth = depth;
+    return out;
 }
