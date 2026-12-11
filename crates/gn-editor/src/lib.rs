@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod hierarchy;
+pub mod inspector;
 pub mod nav;
 pub mod outline;
 pub mod scene;
