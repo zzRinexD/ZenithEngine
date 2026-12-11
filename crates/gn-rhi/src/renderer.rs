@@ -282,6 +282,8 @@ pub struct Renderer {
     offscreen_depths: Vec<DepthImage>,
     /// Pass de picking del editor (D84) y su destino UNORM + depths.
     picking_pipeline: PickingPipeline,
+    /// Variante sin depth para la silueta perpetua (D94).
+    picking_pipeline_flat: PickingPipeline,
     picking_target: Option<OffscreenTarget>,
     picking_depths: Vec<DepthImage>,
     /// Composición del contorno en GPU (D87): pipeline, destino de salida
@@ -474,6 +476,16 @@ impl Renderer {
             PICKING_FORMAT,
             depth_format,
             pipeline.descriptor_layout,
+            true,
+        )?;
+        // Variante sin test de profundidad para la silueta perpetua (D94):
+        // dibuja la entidad seleccionada entera aunque esté tapada.
+        let picking_pipeline_flat = PickingPipeline::new(
+            &ctx,
+            PICKING_FORMAT,
+            vk::Format::UNDEFINED,
+            pipeline.descriptor_layout,
+            false,
         )?;
         let composite_pipeline = CompositePipeline::new(&ctx, format)?;
 
@@ -528,7 +540,7 @@ impl Renderer {
         // capacidad al pool de materiales. Se actualiza en cada render.
         let composite_pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLED_IMAGE)
-            .descriptor_count(3)];
+            .descriptor_count(2)];
         let composite_pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&composite_pool_sizes)
@@ -791,6 +803,7 @@ impl Renderer {
             grid_pipeline,
             line_pipeline,
             picking_pipeline,
+            picking_pipeline_flat,
             picking_target: None,
             picking_depths: Vec::new(),
             composite_pipeline,
@@ -1585,6 +1598,10 @@ impl Renderer {
                 "el contorno solo está disponible en el renderer sin swapchain (editor)".into(),
             ));
         }
+        // Sin ítem para la entidad pedida no hay silueta que dibujar: se
+        // degrada al render plano en vez de fallar (D94).
+        let outline =
+            outline.filter(|spec| spec.items.iter().any(|item| item.id == spec.selected_id));
         self.render_offscreen_inner(width, height, camera, draw_items, outline)
     }
 
@@ -1682,9 +1699,10 @@ impl Renderer {
         }
 
         if let Some(spec) = outline {
-            self.update_composite_descriptors(frame);
+            self.update_composite_descriptors();
 
-            // Pass de picking hacia SHADER_READ_ONLY (sin readback).
+            // Silueta perpetua (D94): solo la entidad seleccionada, sin
+            // test de profundidad, hacia SHADER_READ_ONLY (sin readback).
             // SAFETY: fence ya esperado y reseteado en el submit anterior
             // (vuelve a estar en estado señalado tras la espera).
             unsafe {
@@ -1697,16 +1715,17 @@ impl Renderer {
                     .picking_target
                     .as_ref()
                     .expect("destino de picking asegurado arriba");
-                self.record_picking(
+                let selected_item = spec
+                    .items
+                    .iter()
+                    .find(|item| item.id == spec.selected_id)
+                    .expect("el wrapper garantiza el ítem seleccionado");
+                self.record_silhouette(
                     frame,
                     target.image,
                     target.view,
-                    &self.picking_depths[frame],
                     target_extent,
-                    None,
-                    row_pitch,
-                    spec.items,
-                    &valid_items,
+                    selected_item,
                 )?;
             }
             let submit = vk::SubmitInfo::default()
@@ -1799,15 +1818,7 @@ impl Renderer {
 
         self.offscreen = Some(self.make_color_target(self.format, extent)?);
         for _ in 0..FRAMES_IN_FLIGHT {
-            // SAMPLED además de attachment: la composición lee el depth
-            // real de la escena por slot (D92).
-            let depth = create_depth_with_usage(
-                &self.ctx,
-                &mut self.allocator,
-                self.depth_format,
-                extent,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            )?;
+            let depth = create_depth(&self.ctx, &mut self.allocator, self.depth_format, extent)?;
             self.offscreen_depths.push(depth);
         }
         self.extent = extent;
@@ -2329,11 +2340,10 @@ impl Renderer {
         Ok(())
     }
 
-    /// Apunta el set de composición a la escena, la máscara y el depth del
-    /// slot actuales (en `SHADER_READ_ONLY_OPTIMAL`, el layout en que
-    /// quedan tras sus pases). Se llama antes de grabar, con la GPU
-    /// esperando en el fence del slot.
-    fn update_composite_descriptors(&self, frame: usize) {
+    /// Apunta el set de composición a la escena y la silueta actuales (en
+    /// `SHADER_READ_ONLY_OPTIMAL`, el layout en que quedan tras sus pases).
+    /// Se llama antes de grabar, con la GPU esperando en el fence del slot.
+    fn update_composite_descriptors(&self) {
         let scene = self
             .offscreen
             .as_ref()
@@ -2342,16 +2352,12 @@ impl Renderer {
             .picking_target
             .as_ref()
             .expect("destino de picking asegurado arriba");
-        let depth = &self.offscreen_depths[frame];
         let infos = [
             vk::DescriptorImageInfo::default()
                 .image_view(scene.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             vk::DescriptorImageInfo::default()
                 .image_view(mask.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-            vk::DescriptorImageInfo::default()
-                .image_view(depth.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
         ];
         let writes = [
@@ -2367,16 +2373,159 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&infos[1])),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.composite_set)
-                .dst_binding(2)
-                .descriptor_count(1)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(slice::from_ref(&infos[2])),
         ];
         // SAFETY: set vivo y sin submits en vuelo que lo lean (fence del
         // slot ya esperado); vistas vivas en el layout escrito.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Graba la silueta perpetua (D94): solo el ítem dado, con su color
+    /// plano, sin attachment de profundidad ni test — su proyección
+    /// completa, aunque esté tapada — y deja la imagen en
+    /// `SHADER_READ_ONLY_OPTIMAL` para la composición.
+    unsafe fn record_silhouette(
+        &self,
+        frame: usize,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+        item: &PickItem,
+    ) -> Result<()> {
+        let device = &self.ctx.device;
+        let command_buffer = self.command_buffers[frame];
+        let color_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+
+        // SAFETY: command buffer reseteado; destino vivo; synchronization2.
+        unsafe {
+            device.begin_command_buffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+
+            let to_attachment = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(slice::from_ref(&to_attachment)),
+            );
+
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                });
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(slice::from_ref(&attachment));
+            device.cmd_begin_rendering(command_buffer, &rendering);
+
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(0.0)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.picking_pipeline_flat.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.picking_pipeline_flat.layout,
+                0,
+                slice::from_ref(&self.descriptor_sets[frame]),
+                &[],
+            );
+            if let Some(mesh) = self.meshes.get_by_key(&item.item.mesh) {
+                let push = PushConstants {
+                    model: item.item.model,
+                    color: [
+                        item.id[0] as f32 / 255.0,
+                        item.id[1] as f32 / 255.0,
+                        item.id[2] as f32 / 255.0,
+                        1.0,
+                    ],
+                };
+                let bytes: &[u8] = slice::from_raw_parts(
+                    &push as *const PushConstants as *const u8,
+                    std::mem::size_of::<PushConstants>(),
+                );
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.picking_pipeline_flat.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytes,
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    slice::from_ref(&mesh.vertex.buffer),
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    mesh.index.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+            }
+            device.cmd_end_rendering(command_buffer);
+
+            let to_read = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_read)),
+            );
+
+            device.end_command_buffer(command_buffer)?;
+        }
+        Ok(())
     }
 
     /// Graba el pass de composición: pantalla completa sobre el destino
@@ -2817,28 +2966,6 @@ impl Renderer {
                 &vk::DependencyInfo::default()
                     .image_memory_barriers(slice::from_ref(&final_barrier)),
             );
-
-            // D92: con contorno, la composición muestrea también el depth
-            // real de la escena en el siguiente submit; se deja en
-            // SHADER_READ_ONLY (el siguiente pase lo retoma con UNDEFINED).
-            if final_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-                let depth_barrier = vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
-                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(depth.image)
-                    .subresource_range(depth_range);
-                device.cmd_pipeline_barrier2(
-                    command_buffer,
-                    &vk::DependencyInfo::default()
-                        .image_memory_barriers(slice::from_ref(&depth_barrier)),
-                );
-            }
 
             device.end_command_buffer(command_buffer)?;
         }
@@ -3325,6 +3452,7 @@ impl Drop for Renderer {
             }
             self.line_pipeline.destroy(device);
             self.picking_pipeline.destroy(device);
+            self.picking_pipeline_flat.destroy(device);
             self.composite_pipeline.destroy(device);
             self.shadow_pipeline.destroy(device);
             for mesh in leftover_meshes {
