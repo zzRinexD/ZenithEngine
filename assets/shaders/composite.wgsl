@@ -1,15 +1,14 @@
-// Pass de composición del contorno de selección del editor (D87/D89).
+// Pass de composición del contorno de selección del editor (D87/D90).
 // Lee la escena ya renderizada y la máscara de picking (UNORM: RGB =
-// entidad, alfa = profundidad reverse-Z monótona) y pinta el anillo
-// blanco de 2 px alrededor de la silueta visible de la seleccionada:
-//   - hacia fuera, sobre fondo o sobre entidades que quedan detrás;
-//   - hacia dentro (sobre la propia entidad) junto a entidades que la
-//     tapan, para que el anillo no se interrumpa ni pinte a la otra.
-// La comparación de profundidad es direccional (rayos cardinales): un
-// píxel de otra entidad solo se pinta si la seleccionada está delante de
-// él en esa dirección; cualquier píxel de la ventana en diagonal o de
-// otra zona no cuenta (D89: el plano delante-abajo del cubo no debe
-// contornear al cubo).
+// entidad) y pinta el anillo blanco de 2 px alrededor de la silueta
+// visible de la seleccionada, con una regla asimétrica que nunca pinta
+// sobre otra entidad:
+//   - hacia fuera, solo sobre fondo;
+//   - hacia dentro (sobre la propia entidad) junto a cualquier otra
+//     entidad a distancia <= thickness en dirección cardinal.
+// Comparar profundidades entre entidades no sirve en los contactos
+// (p. ej. la base del cubo sobre el plano: el plano es más cercano por
+// abajo y más lejano por los lados; D89 lo pintaba mal en un caso).
 // Alfa de salida siempre 1 (la escena puede traer alfa 0 donde la
 // rejilla no pinta, y egui premultiplica al subir la textura: ver D82).
 
@@ -58,9 +57,8 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     var dirs = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
 
     if (is_selected_rgb(center.rgb)) {
-        // Dentro: pintar solo junto a otra entidad que tapa (más cerca),
-        // siguiendo los rayos cardinales hasta el primer píxel no
-        // seleccionado de cada dirección.
+        // Dentro: pintar junto a cualquier otra entidad (rayos cardinales
+        // hasta el primer píxel no seleccionado de cada dirección).
         for (var d = 0; d < 4; d = d + 1) {
             for (var s = 1; s <= t; s = s + 1) {
                 let c = coord + dirs[d] * s;
@@ -74,10 +72,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 if (is_background(n.rgb)) {
                     break;
                 }
-                if (n.a > center.a) {
-                    return vec4f(1.0, 1.0, 1.0, 1.0);
-                }
-                break;
+                return vec4f(1.0, 1.0, 1.0, 1.0);
             }
         }
         return vec4f(scene, 1.0);
@@ -97,28 +92,6 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         return vec4f(scene, 1.0);
     }
 
-    // Otra entidad: pintar solo si en alguna dirección cardinal la
-    // seleccionada está delante de este píxel antes de que aparezca
-    // fondo u otra entidad.
-    for (var d = 0; d < 4; d = d + 1) {
-        for (var s = 1; s <= t; s = s + 1) {
-            let c = coord + dirs[d] * s;
-            if (!in_bounds(c, dims)) {
-                break;
-            }
-            let n = load_mask(c);
-            if (is_background(n.rgb)) {
-                break;
-            }
-            if (is_selected_rgb(n.rgb)) {
-                if (n.a > center.a) {
-                    return vec4f(1.0, 1.0, 1.0, 1.0);
-                }
-                break;
-            }
-            // Otra entidad distinta: seguir el rayo (puede haber una
-            // franja fina de otra entidad delante de la seleccionada).
-        }
-    }
+    // Otra entidad: nunca se pinta (D88/D90).
     return vec4f(scene, 1.0);
 }
