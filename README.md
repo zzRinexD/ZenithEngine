@@ -2,9 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **hito 5a en curso** (primer editor: etapas 1 y 2 hechas, etapa 3 pendiente; D80-D94).
-> Último hito cerrado: **4c.5** (bordes de sombra suaves, D78).
-> 52 tags locales y 295 tests en verde.
+> Estado: **último hito cerrado: 5a** (primer editor: ventana con paneles, selección por click con outline perpetuo e Inspector de posición; D80-D95).
+> 53 tags locales y 301 tests en verde.
 
 ## Nombres (D65)
 
@@ -80,11 +79,11 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **3c.6** — Caché por contenido, `unload_model` y cierre del gestor.
 - [x] **3d** — Movimiento de cámara solo con captura (`movement_axes`, D57).
 
-### Hito 5a — Primer editor (en curso, sin tag hasta cerrarlo)
+### Hito 5a — Primer editor (hecho, tag 5a)
 
 - [x] **5a etapa 1** — Ventana del editor con Jerarquía, Explorador y Componentes (marcadores) alrededor del Viewport offscreen; `gn-i18n` en español desde el inicio (D80, correcciones D81-D83).
 - [x] **5a etapa 2** — Selección por click en el Viewport con picking en GPU y contorno perpetuo blanco de la entidad seleccionada (D84-D94). La Jerarquía sigue de solo lectura a propósito hasta la pasada de interfaz.
-- [ ] **5a etapa 3** — Inspector que edita la posición de la entidad seleccionada y se ve el cambio en el Viewport.
+- [x] **5a etapa 3** — Inspector que edita la posición de la entidad seleccionada y se ve el cambio en el Viewport (operación pura `inspector::set_position` sobre el Transform local, D95).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`) y click en la Jerarquía (también ahí se seleccionará la luz, que no tiene malla ni contorno).
 
 ### Hitos posteriores

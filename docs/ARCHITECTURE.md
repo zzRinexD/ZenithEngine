@@ -261,7 +261,7 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a, en curso)
+## Editor (5a, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
@@ -287,6 +287,14 @@ Tests en `tests/capture.rs`.
   un pass a pantalla completa en `gn-rhi` la dilata 2 px pintando el
   anillo **siempre encima de todo**, sin comparar profundidades. Las
   reglas anteriores por oclusión/contacto (D88-D93) quedan como histórico.
-- Pendiente (etapa 3 y siguientes): el Inspector editará la posición de la
-  selección; el click en la Jerarquía y el contraste dinámico del outline
-  quedan para la pasada de interfaz (ver `docs/ROADMAP.md`).
+- Inspector (etapa 3, D95): Componentes muestra el nombre de la selección
+  y su Posición (X/Y/Z) editable por teclado y arrastre; Rotación y Escala
+  en solo lectura. La edición es la operación pura
+  `gn_editor::inspector::set_position` sobre el `Transform` local (la
+  global se deriva con `propagate()`), lista para envolverse en undo; al
+  aplicar se reconstruyen los ítems de dibujo y se invalida la caché de
+  picking. Valores no finitos se rechazan sin tocar el mundo.
+- Pendiente tras la 5a (ver `docs/ROADMAP.md`): click en la Jerarquía (y
+  con ella seleccionar la luz), rehacer la interfaz, contraste dinámico
+  del outline, Rotación/Escala editables, gizmos, undo/redo, guardar y
+  cargar escenas y Explorador con archivos.
