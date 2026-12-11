@@ -99,14 +99,16 @@ decidir:
    solo parcial ≈ 0,55 esperado, por máscara de rayos) y 4d presets de calidad.
 6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`. **HECHO**
    con la 5a etapa 1 (`gn-i18n` creado junto al primer editor, D80/D86).
-7. Fase 5a (primer editor, en curso; sin tag hasta cerrarla): etapas 1 (ventana +
-   paneles + Viewport offscreen) y 2 (selección por click en el Viewport con
-   picking GPU y outline perpetuo blanco, D80-D94) **HECHAS**; etapa 3
-   (Inspector que edita la posición de la seleccionada) **PENDIENTE**.
-   Pendientes anotados de la 5a: contraste dinámico del outline (hoy blanco
-   fijo en `OUTLINE_RGBA`; mejora futura, D86/D94) y click en la Jerarquía
-   (hoy de solo lectura a propósito hasta la pasada de interfaz; desde ahí se
-   seleccionará también la luz, que no tiene malla ni outline).
+7. Fase 5a (primer editor): **HECHA** (etapas 1-3, D80-D95, tag `5a`).
+   Pendientes anotados tras el cierre, sin fase nueva inventada todavía:
+   Jerarquía clicable (y con ella seleccionar la luz, hoy sin selección
+   posible), rehacer la interfaz (hoy primitiva a propósito), contraste
+   dinámico del outline (hoy blanco fijo en `OUTLINE_RGBA`), Rotación y
+   Escala editables (hoy solo lectura en el Inspector), gizmos, undo/redo,
+   guardar/cargar escenas, Explorador con archivos, caché del mapa de
+   sombras (4c.6), coste de las sombras de 4c.5 y `cargo fmt` de los 3
+   ficheros ajenos (`cli.rs`, `capture.rs`, `gn-rhi/src/shadow.rs`) en
+   commit aparte.
 
 ### Observaciones del 3e.7 (2026-12-08)
 
