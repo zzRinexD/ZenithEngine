@@ -45,7 +45,10 @@ fn fs_main(input: VSOut) -> FSOut {
     // el orden entre píxeles se conserva aunque no sea el z_ndc exacto.
     let depth = clamp(0.1 / max(input.view_dist, 0.1), 0.0, 1.0);
     var out: FSOut;
-    out.color = vec4f(push.color.rgb, depth);
+    // El alfa vuelve a ser el del push (1): la composición ya no compara
+    // profundidades entre entidades (D90); frag_depth sí sigue siendo la
+    // profundidad monótona para el test de profundidad del propio pass.
+    out.color = vec4f(push.color.rgb, push.color.a);
     out.depth = depth;
     return out;
 }

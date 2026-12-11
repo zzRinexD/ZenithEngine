@@ -891,7 +891,6 @@ mod tests {
         // dos píxeles: el del cubo queda como en el render plano (±1 por
         // muestreo sRGB) y el del plano se contornea por dentro (D89).
         let mut checked_adjacency = false;
-        let mut white_plane_neighbors = 0usize;
         for y in 1..mask.height - 1 {
             for x in 1..mask.width - 1 {
                 let here = mask_rgb(x, y);
@@ -925,18 +924,57 @@ mod tests {
                 );
 
                 let (px, py) = plane_xy;
-                if pixel(&outlined.rgba, px, py) == crate::outline::OUTLINE_RGBA {
-                    white_plane_neighbors += 1;
-                }
+                assert_eq!(
+                    pixel(&outlined.rgba, px, py),
+                    crate::outline::OUTLINE_RGBA,
+                    "el plano debe contornearse por dentro junto al cubo en ({px}, {py})"
+                );
             }
         }
         assert!(
             checked_adjacency,
             "debe haber adyacencias cubo-plano en la máscara"
         );
+
+        // Al revés (D90): con el cubo seleccionado, su píxel inferior
+        // pegado al plano se pinta por dentro y el del plano no se toca.
+        let mut cube_selection = crate::selection::Selection::new();
+        cube_selection.select(Some(cube));
+        let cube_spec = crate::outline::outline_spec(&app.world, cube_selection, &items)
+            .expect("hay contorno para el cubo");
+        let outlined_cube = renderer
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(cube_spec))
+            .expect("render con contorno del cubo");
+        let mut checked_vertical = false;
+        for y in 1..mask.height - 1 {
+            for x in 1..mask.width - 1 {
+                if mask_rgb(x, y) == cube_color && mask_rgb(x, y + 1) == plane_color {
+                    checked_vertical = true;
+                    assert_eq!(
+                        pixel(&outlined_cube.rgba, x, y),
+                        crate::outline::OUTLINE_RGBA,
+                        "la base del cubo debe contornearse por dentro en ({x}, {y})"
+                    );
+                    let below = pixel(&outlined_cube.rgba, x, y + 1);
+                    let before_below = pixel(&plain.rgba, x, y + 1);
+                    let diff = below
+                        .iter()
+                        .zip(before_below.iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        diff <= 1,
+                        "el contorno del cubo no debe pintar el plano debajo en ({}, {}): difiere {diff}",
+                        x,
+                        y + 1
+                    );
+                }
+            }
+        }
         assert!(
-            white_plane_neighbors > 0,
-            "el plano debe contornearse por dentro junto al cubo en algún píxel"
+            checked_vertical,
+            "debe haber adyacencias verticales cubo-sobre-plano en la máscara"
         );
         gn_log::assert_clean("test outline_with_plane_selected_does_not_paint_over_cube");
     }
