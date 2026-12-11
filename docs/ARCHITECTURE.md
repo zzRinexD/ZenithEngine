@@ -260,3 +260,33 @@ Tests en `tests/capture.rs`.
 - `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
+
+## Editor (5a, en curso)
+
+- Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
+  (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
+  `gn-rhi`). Tres paneles (Jerarquía, Explorador y Componentes) alrededor
+  del Viewport central; la Jerarquía es de solo lectura hasta la pasada de
+  interfaz y el Explorador es un marcador. Todo texto visible pasa por
+  `gn-i18n` (claves `TextKey`, español inicial).
+- El Viewport renderiza offscreen con `gn-rhi` (`Context::new_headless` +
+  `Renderer::new_headless` + `render_offscreen`): mismas pasadas que el
+  runtime, imagen leída a CPU por frame pedido y subida como textura a
+  egui. Bajo demanda: solo se repinta con la cámara en movimiento, resize
+  o cambio de selección; navegando con click derecho se pide repintado
+  continuo (equivalente a la acción sostenida de `gn-app`).
+- Cámara del Viewport: click derecho + WASD reutilizando
+  `movement_axes`/`InputState`/`Camera` puros; el cursor se captura con
+  `CursorGrab::Locked` y se oculta mientras dura la navegación (D83).
+- Selección por click en el Viewport (`gn-editor/src/selection.rs`): pass
+  de picking en GPU (`render_picking`, color plano por entidad en destino
+  UNORM) ejecutado solo al hacer click; el `Entity` generacional vive en
+  `Selection` y se valida contra el `World` cada frame.
+- Contorno de la selección **perpetuo** (D94, vigente): se renderiza la
+  silueta completa de la entidad seleccionada sin test de profundidad y
+  un pass a pantalla completa en `gn-rhi` la dilata 2 px pintando el
+  anillo **siempre encima de todo**, sin comparar profundidades. Las
+  reglas anteriores por oclusión/contacto (D88-D93) quedan como histórico.
+- Pendiente (etapa 3 y siguientes): el Inspector editará la posición de la
+  selección; el click en la Jerarquía y el contraste dinámico del outline
+  quedan para la pasada de interfaz (ver `docs/ROADMAP.md`).
