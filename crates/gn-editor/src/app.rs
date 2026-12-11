@@ -887,54 +887,56 @@ mod tests {
             ]
         };
 
-        // Busca adyacencias cubo-plano en la máscara: en todos los píxeles
-        // del cubo pegados al plano (y al revés), el render con contorno
-        // debe coincidir con el plano (±1 por muestreo sRGB).
-        let mut checked_cube_side = false;
-        let mut checked_plane_side = false;
+        // Por cada adyacencia cubo-plano en la máscara se comprueban los
+        // dos píxeles: el del cubo queda como en el render plano (±1 por
+        // muestreo sRGB) y el del plano se contornea por dentro (D89).
+        let mut checked_adjacency = false;
+        let mut white_plane_neighbors = 0usize;
         for y in 1..mask.height - 1 {
             for x in 1..mask.width - 1 {
                 let here = mask_rgb(x, y);
                 let right = mask_rgb(x + 1, y);
-                let (probe, on_cube_side) = if here == cube_color && right == plane_color {
-                    ((x + 1, y), false)
+                let (cube_xy, plane_xy) = if here == cube_color && right == plane_color {
+                    ((x, y), (x + 1, y))
                 } else if here == plane_color && right == cube_color {
-                    ((x, y), true)
+                    ((x + 1, y), (x, y))
                 } else {
                     continue;
                 };
-                let (px, py) = probe;
-                let out = pixel(&outlined.rgba, px, py);
-                let before = pixel(&plain.rgba, px, py);
-                let diff = out
+                checked_adjacency = true;
+
+                let (cx, cy) = cube_xy;
+                let out_cube = pixel(&outlined.rgba, cx, cy);
+                let before_cube = pixel(&plain.rgba, cx, cy);
+                let diff = out_cube
                     .iter()
-                    .zip(before.iter())
+                    .zip(before_cube.iter())
                     .map(|(a, b)| a.abs_diff(*b))
                     .max()
                     .unwrap_or(0);
                 assert!(
                     diff <= 1,
-                    "el contorno del plano no debe pintar sobre el cubo en ({px}, {py}): difiere {diff}"
+                    "el contorno del plano no debe pintar sobre el cubo en ({cx}, {cy}): difiere {diff}"
                 );
                 assert_ne!(
-                    out,
+                    out_cube,
                     crate::outline::OUTLINE_RGBA,
-                    "sin anillo blanco sobre la otra entidad en ({px}, {py})"
+                    "sin anillo blanco sobre el cubo en ({cx}, {cy})"
                 );
-                if on_cube_side {
-                    checked_cube_side = true;
-                } else {
-                    checked_plane_side = true;
+
+                let (px, py) = plane_xy;
+                if pixel(&outlined.rgba, px, py) == crate::outline::OUTLINE_RGBA {
+                    white_plane_neighbors += 1;
                 }
             }
         }
         assert!(
-            checked_cube_side,
-            "debe haber adyacencia cubo→plano en la máscara"
+            checked_adjacency,
+            "debe haber adyacencias cubo-plano en la máscara"
         );
         assert!(
-            checked_plane_side,
-            "debe haber adyacencia plano→cubo en la máscara"
+            white_plane_neighbors > 0,
+            "el plano debe contornearse por dentro junto al cubo en algún píxel"
         );
         gn_log::assert_clean("test outline_with_plane_selected_does_not_paint_over_cube");
     }
