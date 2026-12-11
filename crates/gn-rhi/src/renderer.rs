@@ -3806,7 +3806,16 @@ mod offscreen_tests {
         let image = renderer
             .render_picking(64, 64, &camera, &items)
             .expect("falló el render de picking");
-        assert_eq!(pixel(&image.rgba, 64, 32, 32), [10, 20, 30, 255]);
+        let center = pixel(&image.rgba, 64, 32, 32);
+        assert_eq!(
+            &center[..3],
+            [10, 20, 30],
+            "el centro debe ser el color exacto del ítem"
+        );
+        assert!(
+            center[3] > 0 && center[3] < 255,
+            "el alfa codifica la profundidad monótona (D91): {center:?}"
+        );
         assert_eq!(pixel(&image.rgba, 64, 2, 2), [0, 0, 0, 255]);
         gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
     }
