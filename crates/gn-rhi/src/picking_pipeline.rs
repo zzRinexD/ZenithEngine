@@ -29,6 +29,7 @@ impl PickingPipeline {
         color_format: vk::Format,
         depth_format: vk::Format,
         camera_layout: vk::DescriptorSetLayout,
+        depth_test_enabled: bool,
     ) -> Result<Self> {
         let device = &ctx.device;
         let vertex_words = spirv_words(include_bytes!(concat!(
@@ -86,8 +87,8 @@ impl PickingPipeline {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(true)
-            .depth_write_enable(true)
+            .depth_test_enable(depth_test_enabled)
+            .depth_write_enable(depth_test_enabled)
             .depth_compare_op(vk::CompareOp::GREATER);
         let color_attachment = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(
