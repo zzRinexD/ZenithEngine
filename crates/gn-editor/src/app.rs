@@ -180,6 +180,34 @@ impl EditorApp {
         })
     }
 
+    /// Aplica una edición de posición del Inspector (etapa 3): operación
+    /// pura sobre el mundo y, si cambió algo, se reconstruyen los ítems
+    /// de dibujo, se invalida la caché de picking y se ensucia el
+    /// viewport para repintarlo este mismo frame (y volver a reposar).
+    fn apply_position_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        axis: usize,
+        value: f32,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_position(&mut self.world, entity, axis, value)?;
+        if changed {
+            self.draw_items = self
+                .world
+                .instances()
+                .into_iter()
+                .map(|(model, mesh, material)| DrawItem {
+                    mesh,
+                    material,
+                    model,
+                })
+                .collect();
+            self.pick_items_cache = None;
+            self.viewport_dirty = true;
+        }
+        Ok(changed)
+    }
+
     /// Ítems de picking cacheados (D87): se construyen una vez y se
     /// reutilizan en cada click y en cada composición del contorno.
     fn pick_items_cached<'a>(
@@ -318,22 +346,73 @@ impl eframe::App for EditorApp {
                 }
             });
 
-        egui::Panel::right("componentes")
+        // Etapa 3: el Inspector edita solo la Posición (arrastrando o
+        // tecleando); Rotación y Escala se muestran en solo lectura. La
+        // edición vuelve del panel como petición y se aplica tras él con
+        // la operación pura de `inspector::set_position`.
+        let edit_request = egui::Panel::right("componentes")
             .resizable(true)
             .default_size(260.0)
-            .show(ui, |ui| {
+            .show(ui, |ui| -> Option<(gn_scene::Entity, usize, f32)> {
                 ui.heading(self.i18n.t(TextKey::Components));
                 ui.separator();
-                // Etapa 2: solo se muestra el nombre; editarlo llega en la 3.
-                match self.selection.selected() {
-                    Some(entity) => {
-                        ui.label(self.world.name_of(entity).unwrap_or_default());
-                    }
-                    None => {
-                        ui.label(self.i18n.t(TextKey::NoSelection));
-                    }
+                let Some(entity) = self.selection.selected() else {
+                    ui.label(self.i18n.t(TextKey::NoSelection));
+                    return None;
+                };
+                ui.label(self.world.name_of(entity).unwrap_or_default());
+                ui.add_space(6.0);
+                ui.label(self.i18n.t(TextKey::Position));
+
+                let transform = self.world.transform_of(entity);
+                let mut position = transform.map_or([0.0; 3], |t| t.translation.to_array());
+                let mut edit = None;
+                for (axis, key) in [
+                    (0usize, TextKey::AxisX),
+                    (1usize, TextKey::AxisY),
+                    (2usize, TextKey::AxisZ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(self.i18n.t(key));
+                        let response = ui.add(
+                            egui::DragValue::new(&mut position[axis])
+                                .speed(0.1)
+                                .max_decimals(3),
+                        );
+                        if response.changed() {
+                            edit = Some((entity, axis, position[axis]));
+                        }
+                    });
                 }
-            });
+
+                if let Some(transform) = transform {
+                    ui.add_space(6.0);
+                    let rotation = transform.rotation;
+                    ui.label(format!(
+                        "{}: ({:.2}, {:.2}, {:.2}, {:.2})",
+                        self.i18n.t(TextKey::Rotation),
+                        rotation.x,
+                        rotation.y,
+                        rotation.z,
+                        rotation.w
+                    ));
+                    let scale = transform.scale;
+                    ui.label(format!(
+                        "{}: ({:.2}, {:.2}, {:.2})",
+                        self.i18n.t(TextKey::Scale),
+                        scale.x,
+                        scale.y,
+                        scale.z
+                    ));
+                }
+                edit
+            })
+            .inner;
+        if let Some((entity, axis, value)) = edit_request
+            && let Err(err) = self.apply_position_edit(entity, axis, value)
+        {
+            error!("inspector: no se pudo aplicar la posición: {err}");
+        }
 
         egui::Panel::bottom("explorador")
             .resizable(true)
@@ -956,5 +1035,140 @@ mod tests {
             "la silueta perpetua del cubo debe verse sobre el plano"
         );
         gn_log::assert_clean("test perpetual_outline_draws_over_occluders");
+    }
+
+    /// Etapa 3: editar la posición mueve el cubo en el render, el picking
+    /// lo encuentra en la posición nueva (y no en la vieja) y el contorno
+    /// lo sigue; un valor inválido no cambia nada.
+    #[test]
+    fn moving_cube_updates_render_picking_and_outline() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        let plane = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Plano"))
+            .expect("la escena demo tiene un Plano");
+        app.selection.select(Some(cube));
+
+        let plain_before = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render antes de mover");
+        let old_center = (160u32, 106u32);
+        let mask_at = |mask: &gn_rhi::CapturedImage, x: u32, y: u32| {
+            let index = ((y * mask.width + x) * 4) as usize;
+            [mask.rgba[index], mask.rgba[index + 1], mask.rgba[index + 2]]
+        };
+        let items_before = crate::selection::pick_items(&app.world);
+        let mask_before = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_picking(320, 240, &app.camera, &items_before)
+            .expect("picking antes de mover");
+        let entities = app.world.entities();
+        let cube_color =
+            crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
+        assert_eq!(
+            entity_at_color(mask_at(&mask_before, old_center.0, old_center.1), &entities),
+            Some(cube),
+            "antes de mover, el centro debe ser el cubo"
+        );
+
+        // Mover +2 en X por la misma operación que usa el Inspector.
+        assert!(app.apply_position_edit(cube, 0, 2.0).unwrap());
+        assert_eq!(
+            crate::inspector::position_of(&app.world, cube),
+            Some([2.0, 0.5, 0.0])
+        );
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección se mantiene"
+        );
+
+        // La imagen cambia.
+        let plain_after = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render después de mover");
+        assert_ne!(
+            plain_after.rgba, plain_before.rgba,
+            "mover el cubo debe cambiar la imagen"
+        );
+
+        // Picking: en la posición vieja ya no está el cubo; en la nueva sí.
+        let items_after = crate::selection::pick_items(&app.world);
+        let mask_after = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_picking(320, 240, &app.camera, &items_after)
+            .expect("picking después de mover");
+        assert_eq!(
+            entity_at_color(mask_at(&mask_after, old_center.0, old_center.1), &entities),
+            Some(plane),
+            "en la posición vieja ahora se recoge el plano"
+        );
+        let (mut sum_x, mut sum_y, mut count) = (0u64, 0u64, 0u64);
+        for y in 0..mask_after.height {
+            for x in 0..mask_after.width {
+                if mask_at(&mask_after, x, y) == cube_color {
+                    sum_x += u64::from(x);
+                    sum_y += u64::from(y);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0, "el cubo debe seguir en la máscara tras moverlo");
+        let (new_x, new_y) = ((sum_x / count) as u32, (sum_y / count) as u32);
+        assert_eq!(
+            entity_at_color(mask_at(&mask_after, new_x, new_y), &entities),
+            Some(cube),
+            "en la posición nueva se recoge el cubo"
+        );
+        assert!(
+            new_x > old_center.0,
+            "el cubo debe haberse desplazado a la derecha: {new_x} vs {}",
+            old_center.0
+        );
+
+        // El contorno sigue al cubo en su posición nueva.
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items_after)
+            .expect("hay contorno para el cubo movido");
+        let outlined = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno tras mover");
+        let white = outlined
+            .rgba
+            .chunks(4)
+            .filter(|pixel| *pixel == crate::outline::OUTLINE_RGBA)
+            .count();
+        assert!(white > 0, "el contorno debe seguir al cubo movido");
+
+        // Valor inválido: error y la posición no se toca.
+        assert!(app.apply_position_edit(cube, 0, f32::NAN).is_err());
+        assert_eq!(
+            crate::inspector::position_of(&app.world, cube),
+            Some([2.0, 0.5, 0.0])
+        );
+        gn_log::assert_clean("test moving_cube_updates_render_picking_and_outline");
     }
 }

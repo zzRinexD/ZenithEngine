@@ -46,11 +46,21 @@ pub enum TextKey {
     DemoCube,
     /// Nombre de la entidad luz de la escena de demostración.
     DemoLight,
+    /// Etiqueta de la posición editable en el Inspector (etapa 3).
+    Position,
+    /// Ejes de la posición editable.
+    AxisX,
+    AxisY,
+    AxisZ,
+    /// Etiqueta de la rotación mostrada en solo lectura.
+    Rotation,
+    /// Etiqueta de la escala mostrada en solo lectura.
+    Scale,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 10] = [
+    pub const ALL: [TextKey; 16] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -61,6 +71,12 @@ impl TextKey {
         TextKey::DemoPlane,
         TextKey::DemoCube,
         TextKey::DemoLight,
+        TextKey::Position,
+        TextKey::AxisX,
+        TextKey::AxisY,
+        TextKey::AxisZ,
+        TextKey::Rotation,
+        TextKey::Scale,
     ];
 }
 
@@ -104,6 +120,12 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoPlane => "Plano",
         TextKey::DemoCube => "Cubo",
         TextKey::DemoLight => "Luz direccional",
+        TextKey::Position => "Posición",
+        TextKey::AxisX => "X",
+        TextKey::AxisY => "Y",
+        TextKey::AxisZ => "Z",
+        TextKey::Rotation => "Rotación",
+        TextKey::Scale => "Escala",
     }
 }
 
