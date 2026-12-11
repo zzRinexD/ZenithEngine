@@ -97,7 +97,16 @@ decidir:
 5. Fase 4: decidir Material como recurso, luego 4b PBR, 4c sombras
    direccionales (caché e invalidación; criterio principal S_B ≈ 0,15 y S_A
    solo parcial ≈ 0,55 esperado, por máscara de rayos) y 4d presets de calidad.
-6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`.
+6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`. **HECHO**
+   con la 5a etapa 1 (`gn-i18n` creado junto al primer editor, D80/D86).
+7. Fase 5a (primer editor, en curso; sin tag hasta cerrarla): etapas 1 (ventana +
+   paneles + Viewport offscreen) y 2 (selección por click en el Viewport con
+   picking GPU y outline perpetuo blanco, D80-D94) **HECHAS**; etapa 3
+   (Inspector que edita la posición de la seleccionada) **PENDIENTE**.
+   Pendientes anotados de la 5a: contraste dinámico del outline (hoy blanco
+   fijo en `OUTLINE_RGBA`; mejora futura, D86/D94) y click en la Jerarquía
+   (hoy de solo lectura a propósito hasta la pasada de interfaz; desde ahí se
+   seleccionará también la luz, que no tiene malla ni outline).
 
 ### Observaciones del 3e.7 (2026-12-08)
 
