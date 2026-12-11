@@ -6,9 +6,10 @@
 // regla asimétrica que nunca pinta sobre otra entidad:
 //   - hacia fuera, solo sobre fondo;
 //   - hacia dentro (sobre la propia entidad) solo junto a entidades que
-//     quedan DETRÁS de la seleccionada (depth menor: más lejos, en
-//     reverse-Z). Junto a una entidad que la tapa no se pinta nada: ese
-//     borde lo genera la superposición, no la silueta (D91).
+//     quedan DETRÁS de la seleccionada de sobra (depth menor: más lejos,
+//     en reverse-Z, con margen del 8 %: la vecina «pegada» en un contacto
+//     no cuenta, D93). Junto a una entidad que la tapa no se pinta nada:
+//     ese borde lo genera la superposición, no la silueta (D91).
 // Alfa de salida siempre 1 (la escena puede traer alfa 0 donde la
 // rejilla no pinta, y egui premultiplica al subir la textura: ver D82).
 
@@ -78,10 +79,11 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
                 if (is_background(n.rgb)) {
                     break;
                 }
-                // Vecina detrás (depth menor en reverse-Z) o igualada por
-                // cuantización a lo lejos: se pinta. Vecina delante
-                // (depth mayor): borde de superposición, no se pinta.
-                if (load_depth(c) <= load_depth(coord)) {
+                // Vecina detrás de sobra (depth menor en reverse-Z por un
+                // margen relativo del 8 %): se pinta. Vecina pegada en un
+                // contacto (depth casi igual) o delante (depth mayor):
+                // borde de contacto/superposición, no se pinta (D93).
+                if (load_depth(c) < load_depth(coord) * 0.92) {
                     return vec4f(1.0, 1.0, 1.0, 1.0);
                 }
                 break;
