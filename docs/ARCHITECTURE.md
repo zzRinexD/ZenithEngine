@@ -261,14 +261,30 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a-5c, hecho)
+## Editor (5a-5d, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
   `gn-rhi`). Tres paneles (Jerarquía, Explorador y Componentes) alrededor
-  del Viewport central; la Jerarquía es de solo lectura hasta la pasada de
-  interfaz y el Explorador es un marcador. Todo texto visible pasa por
+  del Viewport central; el Explorador es un marcador. Todo texto visible pasa por
   `gn-i18n` (claves `TextKey`, español inicial).
+- Jerarquía (5d, D101): árbol clicable de las entidades del `World` con
+  selección compartida con el Viewport, el Inspector, el contorno y el
+  gizmo (una sola `Selection`, sin selección paralela). El módulo puro
+  `gn-editor/src/hierarchy.rs` decide la lista visible
+  (`visible_rows(world, estado)`: orden en profundidad, profundidad y
+  plegados, con `rows(world)` como atajo sin plegar), el tipo de icono
+  por entidad (`icon_kind`: malla, luz o vacía) y el nombre a mostrar
+  (`display_label`, con «Sin nombre» por gn-i18n si no tiene nombre);
+  el estado de plegado vive en `HierarchyState`. La flecha pliega y
+  despliega sin cambiar la selección; si la selección queda oculta, la
+  fila del ancestro plegado la marca (punto y flecha naranjas, tooltip
+  «Contiene la selección»). Los iconos de malla, luz y vacía se dibujan
+  con el painter de egui (cubo isométrico de tres caras, sol con rayos
+  y círculo hueco), sin glifos de fuente. La luz, sin malla, ya se
+  selecciona desde aquí; sigue sin contorno ni gizmo. Pasar el cursor
+  por las filas no ensucia el Viewport; seleccionar marca
+  `viewport_dirty` y repinta una vez (bajo demanda, como el resto).
 - El Viewport renderiza offscreen con `gn-rhi` (`Context::new_headless` +
   `Renderer::new_headless` + `render_offscreen_with_outline`): mismas pasadas que el
   runtime, imagen leída a CPU por frame pedido y subida como textura a
@@ -281,7 +297,9 @@ Tests en `tests/capture.rs`.
 - Selección por click en el Viewport (`gn-editor/src/selection.rs`): pass
   de picking en GPU (`render_picking`, color plano por entidad en destino
   UNORM) ejecutado solo al hacer click; el `Entity` generacional vive en
-  `Selection` y se valida contra el `World` cada frame.
+  `Selection` y se valida contra el `World` cada frame. Desde 5d la
+  Jerarquía selecciona sobre esa misma `Selection` (incluidas las
+  entidades sin malla, como la luz, que el picking nunca recoge).
 - Contorno de la selección **perpetuo** (D94, vigente): se renderiza la
   silueta completa de la entidad seleccionada sin test de profundidad y
   un pass a pantalla completa en `gn-rhi` la dilata 2 px pintando el
@@ -317,9 +335,13 @@ Tests en `tests/capture.rs`.
   picking, igual que las ediciones del Inspector. Cada arrastre es
   una sola operación lógica (foto inicial al agarrar y objetivo
   absoluto por frame), preparada para agruparse en undo cuando exista.
-- Pendiente tras la 5c.1 (ver `docs/ROADMAP.md`): click en la
-  Jerarquía (y con ella seleccionar la luz), redimensionar el ancho
+- Pendiente tras la 5d (ver `docs/ROADMAP.md`): representar la luz
+  direccional en el mundo 3D (icono con indicador de dirección,
+  seleccionable con click en el Viewport y con gizmos de Mover y
+  Rotar; Escalar no aplica), redimensionar el ancho
   del panel Componentes, contraste dinámico del outline, extras del
-  gizmo (manijas de plano en Mover, conmutador Global/Local, gizmo
-  para la luz), undo/redo, guardar y cargar escenas, Explorador con
+  gizmo y de la Jerarquía (manijas de plano en Mover, conmutador
+  Global/Local, renombrar, crear, borrar, duplicar, reparentar
+  arrastrando, multiselección, buscador, menú contextual),
+  undo/redo, guardar y cargar escenas, Explorador con
   archivos y añadir/quitar componentes.
