@@ -88,10 +88,15 @@ pub fn build_demo_scene(
         .ok();
     let rotation =
         light_rotation_from_dir(Vec3::new(0.4, -1.0, 0.3)).unwrap_or(gn_math::Quat::IDENTITY);
+    // 5e: la luz vive en el mundo 3D del editor (marcador, click y
+    // gizmos), a la derecha y por encima del cubo, donde se ve sin
+    // estorbar. La posición no cambia la iluminación direccional (solo
+    // depende de la rotación), así que la sombra de 5c.1 no se mueve.
     world
         .insert(
             light,
             Transform {
+                translation: Vec3::new(2.2, 1.6, 0.0),
                 rotation,
                 ..Default::default()
             },
@@ -140,6 +145,12 @@ mod tests {
             .directional_light()
             .expect("luz direccional de la demo");
         assert!((light.intensity - 0.85).abs() < 1e-6);
+        // 5e: la luz tiene posición visible en el mundo (fuera del
+        // cubo), sin cambiar su dirección (abajo se exige la misma).
+        let light_transform = world
+            .transform_of(entities.light)
+            .expect("transform de la luz");
+        assert_eq!(light_transform.translation, Vec3::new(2.2, 1.6, 0.0));
         let direction = Vec3::from(light.direction);
         let expected = Vec3::new(0.4, -1.0, 0.3).normalize();
         assert!(

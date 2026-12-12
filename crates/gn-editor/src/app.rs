@@ -325,6 +325,59 @@ fn draw_scale_handles(
     }
 }
 
+/// Pinta el marcador de una luz direccional en el Viewport (5e):
+/// disco solar amarillo con borde oscuro y una flecha en la dirección
+/// de la luz (triángulo en la punta). Mismo overlay que el gizmo
+/// (D97): tamaño constante en pantalla y siempre encima de la escena.
+/// Seleccionada lleva un anillo blanco exterior y el disco crece un
+/// poco; bajo el cursor (sin seleccionar) lleva un anillo fino claro.
+fn draw_light_marker(
+    painter: &egui::Painter,
+    marker: &crate::gizmo::LightMarker,
+    selected: bool,
+    hovered: bool,
+) {
+    let yellow = egui::Color32::from_rgb(250, 210, 90);
+    let center = egui::pos2(marker.center.x, marker.center.y);
+    let end = egui::pos2(marker.arrow_end.x, marker.arrow_end.y);
+    let delta = end - center;
+    if delta.length() > 2.0 {
+        let dir = delta / delta.length();
+        painter.line_segment(
+            [center + dir * 6.0, end],
+            egui::Stroke::new(if selected { 4.5 } else { 3.5 }, yellow),
+        );
+        let tip = end;
+        let base = end - dir * 9.0;
+        let perp = egui::vec2(-dir.y, dir.x) * 5.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + perp, base - perp],
+            yellow,
+            egui::Stroke::new(1.0, egui::Color32::BLACK),
+        ));
+    }
+    let radius = if selected {
+        crate::gizmo::LIGHT_MARKER_RADIUS_PX + 2.0
+    } else {
+        crate::gizmo::LIGHT_MARKER_RADIUS_PX
+    };
+    if selected {
+        painter.circle_stroke(
+            center,
+            radius + 3.0,
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+        );
+    } else if hovered {
+        painter.circle_stroke(
+            center,
+            radius + 2.0,
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+    }
+    painter.circle_filled(center, radius, yellow);
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.5, egui::Color32::BLACK));
+}
+
 /// Sección plegable del Inspector (5b): cabecera con flecha animada,
 /// icono de componente, nombre y botón opcional a la derecha; click en la
 /// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
@@ -805,9 +858,13 @@ impl EditorApp {
     }
 
     /// Tras una edición del Transform que cambió algo: se reconstruyen
-    /// los ítems de dibujo, se invalida la caché de picking y se ensucia
-    /// el viewport para repintarlo este mismo frame (y volver a reposar).
-    fn refresh_after_transform_edit(&mut self) {
+    /// los ítems de dibujo y se invalida la caché de picking. Si la
+    /// edición afecta a la textura del Viewport (`texture_affected`),
+    /// se ensucia para repintarla este mismo frame (y volver a reposar);
+    /// si no (mover una luz: la iluminación direccional solo depende de
+    /// su rotación, 5e), solo cambia el overlay de egui y la textura
+    /// queda intacta, sin re-render.
+    fn refresh_after_transform_edit(&mut self, texture_affected: bool) {
         self.draw_items = self
             .world
             .instances()
@@ -819,7 +876,25 @@ impl EditorApp {
             })
             .collect();
         self.pick_items_cache = None;
-        self.viewport_dirty = true;
+        if texture_affected {
+            self.viewport_dirty = true;
+        }
+    }
+
+    /// ¿Esta entidad se dibuja en la textura del Viewport (5e)? Solo
+    /// si tiene malla: la posición o la escala de una luz no aparecen
+    /// en la imagen (su marcador es overlay de egui), y mover o
+    /// escalar entidades sin malla tampoco dibuja nada nuevo.
+    fn draws_in_texture(&self, entity: gn_scene::Entity) -> bool {
+        self.world.mesh_renderer_of(entity).is_some()
+    }
+
+    /// ¿Rotar esta entidad cambia la textura del Viewport (5e)? Si
+    /// tiene malla (su silueta gira) o luz direccional (su dirección
+    /// cambia la iluminación y la sombra, como ya pasaba en 5d).
+    fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
+        self.world.mesh_renderer_of(entity).is_some()
+            || self.world.directional_light_of(entity).is_some()
     }
 
     /// Aplica una edición de posición del Inspector (etapa 3).
@@ -831,7 +906,8 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_position(&mut self.world, entity, axis, value)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -845,7 +921,8 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_global_position(&mut self.world, entity, target)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -860,13 +937,35 @@ impl EditorApp {
         )
     }
 
-    /// Origen global del gizmo para la selección actual, si tiene malla
-    /// (la luz no tiene gizmo): ancla de flechas y de anillos (5c).
+    /// Origen global del gizmo para la selección actual (5c, 5e): las
+    /// entidades con algo visible en el mundo 3D —malla o luz
+    /// direccional— y con posición en sus propiedades del Transform.
+    /// La luz tiene gizmo de Mover y Rotar anclado en su posición
+    /// global; el de Escalar lo descarta `gizmo_scale_segments` por sus
+    /// propiedades. Una entidad vacía (sin malla ni luz) sigue sin
+    /// gizmo, como hasta hoy.
     fn gizmo_origin(&self) -> Option<gn_scene::Entity> {
         let entity = self.selection.selected()?;
-        self.world.mesh_renderer_of(entity)?;
+        if self.world.mesh_renderer_of(entity).is_none()
+            && self.world.directional_light_of(entity).is_none()
+        {
+            return None;
+        }
+        if !self.world.transform_properties(entity)?.position {
+            return None;
+        }
         crate::inspector::global_position_of(&self.world, entity)?;
         Some(entity)
+    }
+
+    /// Marcadores en pantalla de las luces del mundo para esta vista
+    /// (5e): uno por entidad con `DirectionalLight`, siguiendo su
+    /// posición y dirección globales.
+    fn light_markers(
+        &self,
+        view: &crate::gizmo::GizmoView,
+    ) -> Vec<(gn_scene::Entity, crate::gizmo::LightMarker)> {
+        crate::gizmo::light_markers(&self.world, view)
     }
 
     /// Segmentos del gizmo de Mover en pantalla para la selección actual.
@@ -907,7 +1006,8 @@ impl EditorApp {
         let changed =
             crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.rotation_affects_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -926,6 +1026,15 @@ impl EditorApp {
         let Some(entity) = self.gizmo_origin() else {
             return Vec::new();
         };
+        // 5e: sin escala en sus propiedades (la luz) no hay manijas,
+        // aunque la herramienta activa sea Escalar.
+        if !self
+            .world
+            .transform_properties(entity)
+            .is_some_and(|props| props.scale)
+        {
+            return Vec::new();
+        }
         let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
             return Vec::new();
         };
@@ -944,7 +1053,8 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_scale_components(&mut self.world, entity, scales)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -959,7 +1069,8 @@ impl EditorApp {
         let changed =
             crate::inspector::set_rotation_degrees(&mut self.world, entity, axis, degrees)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.rotation_affects_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -973,7 +1084,8 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_scale(&mut self.world, entity, axis, value)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -985,7 +1097,8 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::reset_transform(&mut self.world, entity)?;
         if changed {
-            self.refresh_after_transform_edit();
+            let affected = self.rotation_affects_texture(entity);
+            self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
     }
@@ -1470,7 +1583,28 @@ impl EditorApp {
             None
         };
         if let Some(pos) = click_pos {
-            self.pick_at(&ctx, rect, pos);
+            // 5e: prioridad del click (decidida): 1) el gizmo agarrado
+            // arriba (consume la pulsación y aquí no se llega), 2) el
+            // marcador de una luz (es lo que se ve encima de todo en el
+            // overlay y se agarra tal cual está pintado), 3) el picking
+            // GPU de mallas de siempre. Click en vacío deselecciona.
+            let point = gn_math::Vec2::new(pos.x, pos.y);
+            let marker_hit = self
+                .light_markers(&view)
+                .into_iter()
+                .find(|(_, marker)| crate::gizmo::hit_light_marker(marker, point))
+                .map(|(entity, _)| entity);
+            if let Some(light_entity) = marker_hit {
+                if self.selection.select(Some(light_entity)) {
+                    self.viewport_dirty = true;
+                }
+                info!(
+                    "selección: {} (Viewport, marcador de luz)",
+                    self.world.name_of(light_entity).unwrap_or_default()
+                );
+            } else {
+                self.pick_at(&ctx, rect, pos);
+            }
         }
 
         let pixels_per_point = ctx.pixels_per_point();
@@ -1487,14 +1621,30 @@ impl EditorApp {
             ui.painter()
                 .image(texture.id(), rect, uv, egui::Color32::WHITE);
         }
-        // 5c: el gizmo se pinta tras la textura, recortado al rect del
-        // Viewport: siempre encima de la escena (sin test de profundidad
-        // posible en este overlay) y con los segmentos del estado actual
-        // del mundo, para que coincida siempre con el Inspector.
+        // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,
+        // recortados al rect del Viewport: siempre encima de la escena
+        // (sin test de profundidad posible en este overlay) y con la
+        // geometría del estado actual del mundo, para que coincida
+        // siempre con el Inspector. El marcador va debajo del gizmo:
+        // con la luz seleccionada, los ejes nacen de su disco.
         let draw_segments = self.gizmo_segments(&view);
         let rings_to_draw = self.gizmo_rings(&view);
         let scale_to_draw = self.gizmo_scale_segments(&view);
-        if !draw_segments.is_empty() || !rings_to_draw.is_empty() || !scale_to_draw.is_empty() {
+        let markers_to_draw = self.light_markers(&view);
+        let selected_entity = self.selection.selected();
+        if !markers_to_draw.is_empty()
+            || !draw_segments.is_empty()
+            || !rings_to_draw.is_empty()
+            || !scale_to_draw.is_empty()
+        {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            for (entity, marker) in &markers_to_draw {
+                let hovered = pointer_pos.is_some_and(|pos| {
+                    crate::gizmo::hit_light_marker(marker, gn_math::Vec2::new(pos.x, pos.y))
+                });
+                draw_light_marker(&painter, marker, selected_entity == Some(*entity), hovered);
+            }
             let active_axis =
                 self.gizmo_drag
                     .and_then(|drag| drag.active_axis())
@@ -1502,8 +1652,6 @@ impl EditorApp {
                         Some(crate::gizmo::GizmoHover::Axis(axis)) => Some(axis),
                         _ => None,
                     });
-            let mut painter = ui.painter().clone();
-            painter.set_clip_rect(rect);
             draw_gizmo(&painter, &draw_segments, active_axis);
             draw_rings(&painter, &rings_to_draw, active_axis);
             let center = scale_to_draw
@@ -3597,9 +3745,10 @@ mod tests {
         );
     }
 
-    /// 5d (ruta real de UI): el click en la fila de la luz la selecciona
+    /// 5d/5e (ruta real de UI): el click en la fila de la luz la selecciona
     /// (antes inalcanzable), el Inspector muestra Transform y Luz sin
-    /// contorno ni gizmo, W/E/R siguen cambiando la herramienta con el
+    /// contorno, con gizmo de Mover y Rotar (5e) pero nunca de Escalar,
+    /// W/E/R siguen cambiando la herramienta con el
     /// puntero en el Viewport, y las teclas sobre la Jerarquía no hacen
     /// nada (sin campos de texto ahí: nada que disparar).
     #[test]
@@ -3676,13 +3825,17 @@ mod tests {
             &mut app,
         );
 
-        // Sin malla: sin contorno y sin origen de gizmo.
+        // Sin malla: sin contorno, pero con origen de gizmo (5e).
         let items = crate::selection::pick_items(&app.world);
         assert!(
             crate::outline::outline_spec(&app.world, app.selection, &items).is_none(),
             "la luz no tiene contorno"
         );
-        assert_eq!(app.gizmo_origin(), None, "la luz no tiene gizmo");
+        assert_eq!(
+            app.gizmo_origin(),
+            Some(light),
+            "la luz seleccionada ancla el gizmo de Mover y Rotar (5e)"
+        );
 
         // El Inspector muestra su nombre, su Transform y su Luz.
         for step in 0..3 {
@@ -3711,8 +3864,8 @@ mod tests {
         );
 
         // W/E/R con el puntero sobre el Viewport siguen cambiando la
-        // herramienta, y con la luz seleccionada no se dibuja gizmo de
-        // ninguna herramienta ni se agarra nada.
+        // herramienta, y con la luz seleccionada se dibuja el gizmo de
+        // Mover y de Rotar, pero nunca el de Escalar (5e).
         for step in 0..3 {
             let _ = viewport_frame(&ctx, &mut app, Vec::new(), 20.0 + step as f64 * 0.016);
         }
@@ -3741,12 +3894,35 @@ mod tests {
                 20.064 + step as f64 * 0.016,
             );
             assert_eq!(app.tool, expected, "W/E/R sigue cambiando la herramienta");
-            assert!(
-                axis_line_colors(&output).is_empty() && axis_closed_line_colors(&output).is_empty(),
-                "con la luz seleccionada no debe dibujarse gizmo: {:?}",
-                axis_line_colors(&output)
-            );
-            assert!(app.gizmo_drag.is_none(), "nada que agarrar en la luz");
+            match expected {
+                crate::gizmo::GizmoTool::Move => {
+                    let colors = axis_line_colors(&output);
+                    for axis in 0..3 {
+                        assert!(
+                            colors.contains(&axis_color(axis)),
+                            "con la luz, Mover dibuja el eje {axis}: {colors:?}"
+                        );
+                    }
+                }
+                crate::gizmo::GizmoTool::Rotate => {
+                    let colors = axis_closed_line_colors(&output);
+                    for axis in 0..3 {
+                        assert!(
+                            colors.contains(&axis_color(axis)),
+                            "con la luz, Rotar dibuja el anillo del eje {axis}: {colors:?}"
+                        );
+                    }
+                }
+                crate::gizmo::GizmoTool::Scale => {
+                    assert!(
+                        axis_line_colors(&output).is_empty()
+                            && axis_closed_line_colors(&output).is_empty(),
+                        "con la luz no se dibuja gizmo de Escalar: {:?}",
+                        axis_line_colors(&output)
+                    );
+                }
+            }
+            assert!(app.gizmo_drag.is_none(), "sin pulsación no hay arrastre");
         }
         assert_eq!(
             app.world.transform_of(light),
@@ -4083,6 +4259,455 @@ mod tests {
         assert_eq!(after_rotation.scale, before_rotation.scale, "ni la escala");
         gn_log::assert_clean(
             "test editing_the_light_rotation_changes_the_viewport_light_and_its_shadow",
+        );
+    }
+
+    /// 5e (ruta real de UI): click en el marcador de la luz del
+    /// Viewport la selecciona y marca su fila; el marcador tiene
+    /// prioridad sobre la malla que haya debajo (es lo pintado encima
+    /// en el overlay), pero el click en la malla sigue seleccionándola
+    /// cuando no hay marcador encima.
+    #[test]
+    fn clicking_the_light_marker_in_the_viewport_selects_the_light() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        let cube = find_demo(&app, "Cubo");
+        let cube_origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del cubo");
+        let light_before = app.world.transform_of(light).expect("transform de la luz");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp, viewport: bool| {
+            time += 0.016;
+            if viewport {
+                viewport_frame(&ctx, app, events, time)
+            } else {
+                hierarchy_frame(&ctx, app, events, time)
+            }
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app, true);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let click =
+            |pos: egui::Pos2,
+             frame: &mut dyn FnMut(Vec<egui::Event>, &mut EditorApp, bool) -> egui::FullOutput,
+             app: &mut EditorApp| {
+                frame(vec![egui::Event::PointerMoved(pos)], app, true);
+                frame(vec![press(pos, true)], app, true);
+                frame(vec![press(pos, false)], app, true);
+            };
+        let marker_center = |app: &EditorApp| {
+            let view = app.gizmo_view(rect);
+            let markers = app.light_markers(&view);
+            let (_, marker) = markers
+                .iter()
+                .find(|(entity, _)| *entity == light)
+                .expect("la luz tiene marcador");
+            egui::pos2(marker.center.x, marker.center.y)
+        };
+
+        // Click en el disco solar: selecciona la luz y marca su fila.
+        click(marker_center(&app), &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(light),
+            "el click en el marcador selecciona la luz"
+        );
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(light_before),
+            "el click no mueve la luz"
+        );
+        frame(Vec::new(), &mut app, false);
+        assert!(
+            layout_row(&app, light).selected,
+            "la fila de la luz queda marcada"
+        );
+        assert!(!layout_row(&app, cube).selected);
+
+        // Prioridad: con la luz justo sobre el centro del cubo, el
+        // click ahí selecciona la luz (el marcador se pinta encima),
+        // no el cubo que el picking recogería.
+        assert!(app.apply_global_position_edit(light, cube_origin).unwrap());
+        let corner = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
+        click(corner, &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "click en vacío deselecciona"
+        );
+        frame(Vec::new(), &mut app, true);
+        let projected_cube = {
+            let view = app.gizmo_view(rect);
+            let point = view.project(cube_origin).expect("cubo delante");
+            egui::pos2(point.x, point.y)
+        };
+        click(projected_cube, &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(light),
+            "sobre el cubo y el marcador a la vez manda el marcador"
+        );
+
+        // Sin marcador encima (luz apartada), el click en la malla
+        // sigue seleccionando la malla como siempre.
+        assert!(
+            app.apply_global_position_edit(light, gn_math::Vec3::new(3.0, 2.0, 0.0))
+                .unwrap()
+        );
+        app.selection.select(None);
+        frame(Vec::new(), &mut app, true);
+        click(projected_cube, &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "sin marcador encima, el click selecciona el cubo"
+        );
+        frame(Vec::new(), &mut app, false);
+        assert!(
+            layout_row(&app, cube).selected,
+            "la fila del cubo queda marcada"
+        );
+        gn_log::assert_clean("test clicking_the_light_marker_in_the_viewport_selects_the_light");
+    }
+
+    /// 5e (ruta real de UI): arrastrar el eje X de Mover sobre la luz
+    /// cambia solo su posición global; la textura del Viewport no se
+    /// re-renderiza (la imagen queda idéntica: mover una luz
+    /// direccional no cambia su iluminación) y el click derecho no
+    /// mueve nada.
+    #[test]
+    fn dragging_the_move_gizmo_on_the_light_moves_only_position_and_keeps_the_texture() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let before = app.world.transform_of(light).expect("transform antes");
+        let direction_before = app.world.directional_light().expect("luz del mundo");
+
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let image_before = render_with_world_light(&mut app, 800, 600);
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        app.viewport_dirty = false;
+        app.viewport_renders = 0;
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, light).expect("origen de la luz");
+        let segments = view.segments(origin);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("segmento X");
+        let grab = egui::pos2(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.55,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.55,
+        );
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Axis(0)),
+            "el hover marca el eje X de la luz"
+        );
+        frame(vec![press(grab, true)], &mut app);
+        assert!(
+            app.gizmo_drag.is_some(),
+            "la pulsación agarra el eje de la luz"
+        );
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    grab + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(grab + egui::vec2(40.0, 0.0), false)], &mut app);
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after = app.world.transform_of(light).expect("transform tras mover");
+        assert!(
+            after.translation.x > before.translation.x + 0.3,
+            "arrastrar la X de la luz debe moverla en X: {before:?} -> {after:?}"
+        );
+        assert!(
+            (after.translation.y - before.translation.y).abs() < 1e-4
+                && (after.translation.z - before.translation.z).abs() < 1e-4,
+            "solo cambia X: {before:?} -> {after:?}"
+        );
+        assert_eq!(after.rotation, before.rotation, "la rotación no cambia");
+        assert_eq!(after.scale, before.scale, "la escala no cambia");
+        assert_eq!(
+            app.selection.selected(),
+            Some(light),
+            "la selección se conserva"
+        );
+        assert!(
+            !app.viewport_dirty && app.viewport_renders == 0,
+            "mover la luz solo cambia el overlay: sin re-render de la textura"
+        );
+
+        let image_after = render_with_world_light(&mut app, 800, 600);
+        assert_eq!(
+            image_after.rgba, image_before.rgba,
+            "mover la luz no cambia la iluminación: la imagen queda idéntica"
+        );
+        let direction_after = app.world.directional_light().expect("luz del mundo");
+        assert_eq!(
+            direction_after.direction, direction_before.direction,
+            "la dirección no cambia al mover"
+        );
+
+        // Click derecho + arrastre: solo cámara, la luz no se mueve.
+        let center = rect.center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 0.0))],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(30.0, 0.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(after),
+            "el click derecho no mueve la luz"
+        );
+        gn_log::assert_clean(
+            "test dragging_the_move_gizmo_on_the_light_moves_only_position_and_keeps_the_texture",
+        );
+    }
+
+    /// 5e (ruta real de UI): arrastrar el anillo Y de Rotar sobre la
+    /// luz cambia su cuaternión y con él la dirección y la sombra en
+    /// vivo, sin tocar posición ni escala; el click derecho no gira.
+    #[test]
+    fn dragging_the_rotate_ring_on_the_light_rotates_it_and_moves_the_shadow() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        app.tool = crate::gizmo::GizmoTool::Rotate;
+        let before = app.world.transform_of(light).expect("transform antes");
+        let direction_before = gn_math::Vec3::from(
+            app.world
+                .directional_light()
+                .expect("luz del mundo")
+                .direction,
+        );
+
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let image_before = render_with_world_light(&mut app, 800, 600);
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(false);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let off_before = render_with_world_light(&mut app, 800, 600);
+        let shadow_before = shadow_bbox(&image_before, &off_before);
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, light).expect("origen de la luz");
+        // Anillo Y (yaw): con la luz descentrada a la derecha, el rayo
+        // lleva componente X y el anillo X usa el método exacto por
+        // plano, donde el ángulo apenas cambia hasta el centro
+        // (medido); el anillo Z giraría la luz hacia arriba y la
+        // sombra saldría del plano. El Y gira en horizontal: la
+        // componente hacia abajo se conserva y la sombra se desplaza
+        // sobre el plano, que es lo que este test exige.
+        let rings = view.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 1).expect("anillo Y");
+        let (grab_index, _) = x_ring
+            .points
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).expect("y finita"))
+            .expect("punto inferior del anillo Y");
+        let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
+        let grab = to_pos(x_ring.points[grab_index]);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Axis(1)),
+            "el hover marca el anillo Y de la luz"
+        );
+        frame(vec![press(grab, true)], &mut app);
+        assert!(
+            matches!(app.gizmo_drag, Some(crate::gizmo::GizmoDrag::Rotate(_))),
+            "la pulsación agarra el anillo de la luz: {:?}",
+            app.gizmo_drag
+        );
+        let mut last = grab;
+        for step in 1..=6 {
+            let index = (grab_index + step * 2) % x_ring.points.len();
+            last = to_pos(x_ring.points[index]);
+            frame(vec![egui::Event::PointerMoved(last)], &mut app);
+        }
+        frame(vec![press(last, false)], &mut app);
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after = app.world.transform_of(light).expect("transform tras rotar");
+        let dot = (before.rotation.dot(after.rotation).abs()).clamp(0.0, 1.0);
+        let angle_degrees = 2.0 * dot.acos().to_degrees();
+        assert!(
+            angle_degrees > 20.0 && angle_degrees < 170.0,
+            "arrastrar el anillo debe girar la luz: {angle_degrees} grados"
+        );
+        assert_eq!(
+            after.translation, before.translation,
+            "la posición no cambia"
+        );
+        assert_eq!(after.scale, before.scale, "la escala no cambia");
+        assert_eq!(
+            app.selection.selected(),
+            Some(light),
+            "la selección se conserva"
+        );
+
+        let direction_after = gn_math::Vec3::from(
+            app.world
+                .directional_light()
+                .expect("luz del mundo")
+                .direction,
+        );
+        let direction_dot = direction_before.dot(direction_after).clamp(-1.0, 1.0);
+        // Yaw puro: la componente Y de la dirección no cambia, así que
+        // el coseno no baja de 0.8 aunque el giro sea de 45 grados; el
+        // ángulo del cuaternión de arriba ya exigió más de 20 grados.
+        assert!(
+            direction_dot < 0.97,
+            "la dirección de la luz gira con el gizmo: {direction_before:?} -> {direction_after:?} (cos {direction_dot})"
+        );
+
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(true);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let image_after = render_with_world_light(&mut app, 800, 600);
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(false);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let off_after = render_with_world_light(&mut app, 800, 600);
+        let shadow_after = shadow_bbox(&image_after, &off_after);
+        assert!(
+            shadow_after.0 >= 500,
+            "la sombra sigue ahí tras girar la luz: {shadow_after:?}"
+        );
+        let moved = (shadow_before.1.abs_diff(shadow_after.1) >= 5)
+            || (shadow_before.2.abs_diff(shadow_after.2) >= 5)
+            || (shadow_before.3.abs_diff(shadow_after.3) >= 5)
+            || (shadow_before.4.abs_diff(shadow_after.4) >= 5);
+        assert!(
+            moved,
+            "la sombra se desplaza al rotar la luz: antes {shadow_before:?}, después {shadow_after:?}"
+        );
+
+        // Click derecho + arrastre: solo cámara, la luz no gira.
+        let center = rect.center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 0.0))],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(30.0, 0.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(after),
+            "el click derecho no gira la luz"
+        );
+        gn_log::assert_clean(
+            "test dragging_the_rotate_ring_on_the_light_rotates_it_and_moves_the_shadow",
         );
     }
 }
