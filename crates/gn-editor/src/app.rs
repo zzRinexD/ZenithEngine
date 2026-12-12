@@ -491,11 +491,14 @@ impl EditorApp {
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
         let context = Arc::new(Context::new_headless()?);
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)?;
-        // D81: sin sombras en el editor por ahora. El pase de 4096² + PCF de
-        // 32 taps en cada frame del viewport (más el readback síncrono) era
-        // inusable en ventana real (lag); la caché de sombras es 4c.6. La
-        // luz Lambert se mantiene; volverán cuando exista caché.
-        renderer.set_shadows_enabled(false);
+        // 5c.1 (D100): con sombras, como en gn-app y con la misma
+        // calidad de 4c.5 (el renderer nace con el flag activo, PCF 2 y
+        // spread 2.0, y aquí no se toca ninguno). El pase de 4096² + PCF
+        // de 32 taps se paga solo en los renders del Viewport bajo
+        // demanda: en reposo no se re-renderiza, contra lo que temía
+        // D81, cuyo lag dominante era `convert_capture` (D82). La caché
+        // de sombras sigue siendo 4c.6.
+        renderer.set_shadows_enabled(true);
 
         let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 1.0, 1.0) else {
             return Err(gn_rhi::RhiError::MissingRequirement(
@@ -1462,6 +1465,90 @@ mod tests {
         let center = pixel(32, 32);
         assert_ne!(center, corner, "el centro debe diferir del fondo");
         gn_log::assert_clean("test demo_scene_renders_offscreen");
+    }
+
+    /// 5c.1 (regresión): el editor tal como se construye en la app real
+    /// (`EditorApp::new`, sin tocar el flag) proyecta la sombra del cubo
+    /// sobre el plano en el render del Viewport. Comprueba píxeles
+    /// oscurecidos en la huella esperada (franja corta junto a la base,
+    /// hacia la derecha y el frente; a 800x600 la sonda de diagnóstico
+    /// midió la caja (364,299)-(470,327) con 1235 píxeles a más de 10 de
+    /// diferencia) frente al mismo render con las sombras apagadas a
+    /// propósito, y ninguno aclarado. Con el flag apagado en la
+    /// construcción (el arreglo provisional de D81) no hay ningún
+    /// píxel oscurecido y este test falla. Los tiempos por render se
+    /// imprimen para la medición de coste debug/release (mismo tamaño
+    /// en las dos pasadas).
+    #[test]
+    fn demo_scene_viewport_shows_cube_shadow() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = app.world.directional_light();
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        // Misma llamada que `render_viewport`: luz del mundo y ruta
+        // offscreen con contorno (sin selección en esta prueba).
+        let render =
+            |renderer: &mut Renderer, camera: &gn_core::Camera, draw_items: &[DrawItem]| {
+                if let Some(light) = light {
+                    renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
+                }
+                let started = std::time::Instant::now();
+                let image = renderer
+                    .render_offscreen_with_outline(800, 600, camera, draw_items, None)
+                    .expect("render offscreen de la escena demo");
+                (image, started.elapsed().as_secs_f64() * 1000.0)
+            };
+        let _ = render(renderer, &app.camera, &app.draw_items);
+        let (as_constructed, ms_as_constructed) = render(renderer, &app.camera, &app.draw_items);
+        renderer.set_shadows_enabled(false);
+        let _ = render(renderer, &app.camera, &app.draw_items);
+        let (shadows_off, ms_shadows_off) = render(renderer, &app.camera, &app.draw_items);
+        eprintln!(
+            "shadow_timing_ms: as_constructed={ms_as_constructed:.2} shadows_off={ms_shadows_off:.2}"
+        );
+
+        let mut darkened = 0usize;
+        let mut brightened = 0usize;
+        let (mut min_x, mut min_y) = (u32::MAX, u32::MAX);
+        let (mut max_x, mut max_y) = (0u32, 0u32);
+        for y in 0..as_constructed.height {
+            for x in 0..as_constructed.width {
+                let index = ((y * as_constructed.width + x) * 4) as usize;
+                let mut darken = 0i32;
+                let mut lighten = 0i32;
+                for channel in 0..3 {
+                    let off = shadows_off.rgba[index + channel] as i32;
+                    let on = as_constructed.rgba[index + channel] as i32;
+                    darken = darken.max(off - on);
+                    lighten = lighten.max(on - off);
+                }
+                if darken > 10 {
+                    darkened += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if lighten > 10 {
+                    brightened += 1;
+                }
+            }
+        }
+        assert!(
+            darkened >= 1000,
+            "el Viewport debe mostrar la sombra del cubo: pixeles oscurecidos={darkened} (esperados >= 1000 en la huella), aclarados={brightened}, bbox=({min_x},{min_y})-({max_x},{max_y})"
+        );
+        assert_eq!(
+            brightened, 0,
+            "activar las sombras solo oscurece: aclarados={brightened}"
+        );
+        assert!(
+            min_x >= 330 && max_x <= 500 && min_y >= 280 && max_y <= 350,
+            "la sombra debe caer junto a la base del cubo, a la derecha y el frente: bbox=({min_x},{min_y})-({max_x},{max_y})"
+        );
+        gn_log::assert_clean("test demo_scene_viewport_shows_cube_shadow");
     }
 
     /// D85: con el cubo seleccionado, la composición pinta el anillo blanco
