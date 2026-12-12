@@ -32,8 +32,8 @@ pub use line_pipeline::{
 pub use picking_pipeline::PickingPipeline;
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
 pub use renderer::{
-    CapturedImage, DrawItem, Material, MaterialHandle, Mesh, OutlineSpec, PickItem, RenderOutput,
-    Renderer,
+    CapturedImage, DrawItem, FOV_Y, Material, MaterialHandle, Mesh, OutlineSpec, PickItem,
+    RenderOutput, Renderer,
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,

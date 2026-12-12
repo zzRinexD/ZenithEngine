@@ -109,6 +109,43 @@ fn axis_color(axis: usize) -> egui::Color32 {
     }
 }
 
+/// Pinta los segmentos del gizmo (5c) sobre el Viewport: línea gruesa y
+/// punta de flecha por eje, con el eje activo (resaltado o agarrado) en
+/// trazo más grueso. En overlay 2D de egui tras la textura: antialiased,
+/// de tamaño constante en pantalla y siempre encima de la escena (D97).
+fn draw_gizmo(
+    painter: &egui::Painter,
+    segments: &[crate::gizmo::AxisSegment],
+    active: Option<usize>,
+) {
+    for segment in segments {
+        let color = axis_color(segment.axis);
+        let width = if active == Some(segment.axis) {
+            5.0
+        } else {
+            3.0
+        };
+        let from = egui::pos2(segment.from.x, segment.from.y);
+        let to = egui::pos2(segment.to.x, segment.to.y);
+        painter.line_segment([from, to], egui::Stroke::new(width, color));
+        let delta = to - from;
+        let len = delta.length();
+        if len < 2.0 {
+            painter.circle_filled(from, 3.0, color);
+            continue;
+        }
+        let dir = delta / len;
+        let tip = to + dir * 3.0;
+        let base = to - dir * 9.0;
+        let perp = egui::vec2(-dir.y, dir.x) * 5.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + perp, base - perp],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
 /// Sección plegable del Inspector (5b): cabecera con flecha animada,
 /// icono de componente, nombre y botón opcional a la derecha; click en la
 /// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
@@ -257,6 +294,16 @@ pub struct EditorApp {
     /// Posición de la última pulsación izquierda (para distinguir click de
     /// arrastre): sin desplazamiento al soltar = selección.
     click_press: Option<egui::Pos2>,
+    /// Herramienta activa del gizmo del Viewport (5c): Mover, Rotar, Escalar.
+    tool: crate::gizmo::GizmoTool,
+    /// Eje del gizmo bajo el cursor en este frame (resaltado), si lo hay.
+    gizmo_hover: Option<usize>,
+    /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
+    /// intervalo es una sola operación lógica (futura unidad de undo, D97).
+    gizmo_drag: Option<crate::gizmo::MoveDrag>,
+    /// Último rect del Viewport en puntos de egui: ancla la proyección del
+    /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
+    viewport_rect: Option<egui::Rect>,
     /// Ítems de picking cacheados (D87): la escena no cambia en la etapa 2;
     /// la etapa 3 lo invalidará al editar transformaciones.
     pick_items_cache: Option<Vec<PickItem>>,
@@ -418,6 +465,10 @@ impl EditorApp {
             cursor_grabbed: false,
             selection: Selection::new(),
             click_press: None,
+            tool: crate::gizmo::GizmoTool::Move,
+            gizmo_hover: None,
+            gizmo_drag: None,
+            viewport_rect: None,
             pick_items_cache: None,
             viewport_size: (0, 0),
             viewport_dirty: true,
@@ -457,6 +508,50 @@ impl EditorApp {
             self.refresh_after_transform_edit();
         }
         Ok(changed)
+    }
+
+    /// Aplica un objetivo de posición global del gizmo de Mover (5c): la
+    /// misma operación pura con refresco que las ediciones del Inspector.
+    fn apply_global_position_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        target: gn_math::Vec3,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_global_position(&mut self.world, entity, target)?;
+        if changed {
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
+    }
+
+    /// Vista del gizmo para el rect actual del Viewport (5c).
+    fn gizmo_view(&self, rect: egui::Rect) -> crate::gizmo::GizmoView {
+        crate::gizmo::GizmoView::from_camera(
+            &self.camera,
+            gn_math::Vec2::new(rect.min.x, rect.min.y),
+            gn_math::Vec2::new(rect.width(), rect.height()),
+            gn_rhi::FOV_Y,
+        )
+    }
+
+    /// Segmentos del gizmo en pantalla para la selección actual (5c):
+    /// solo con entidad seleccionada CON malla (la luz no tiene gizmo) y,
+    /// en la etapa 1, solo para la herramienta Mover; Rotar y Escalar
+    /// dibujan los suyos en las etapas siguientes.
+    fn gizmo_segments(&self, view: &crate::gizmo::GizmoView) -> Vec<crate::gizmo::AxisSegment> {
+        if self.tool != crate::gizmo::GizmoTool::Move {
+            return Vec::new();
+        }
+        let Some(entity) = self.selection.selected() else {
+            return Vec::new();
+        };
+        if self.world.mesh_renderer_of(entity).is_none() {
+            return Vec::new();
+        }
+        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+            return Vec::new();
+        };
+        view.segments(origin)
     }
 
     /// Aplica una edición de rotación (grados) del Inspector (5b).
@@ -616,6 +711,280 @@ impl EditorApp {
             }
         }
     }
+    /// Panel central del Viewport (5c): extraído de `ui()` para poder
+    /// probarlo headless con eventos sintéticos por la ruta real de la UI
+    /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
+    fn viewport_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.heading(self.i18n.t(TextKey::Viewport));
+        // 5c: selector de herramienta del gizmo (también W/E/R si el
+        // Viewport tiene el foco). Sus textos salen de gn-i18n.
+        ui.horizontal(|ui| {
+            for (tool, key) in [
+                (crate::gizmo::GizmoTool::Move, TextKey::ToolMove),
+                (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate),
+                (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale),
+            ] {
+                if ui
+                    .selectable_label(self.tool == tool, self.i18n.t(key))
+                    .clicked()
+                {
+                    self.tool = tool;
+                }
+            }
+        });
+        let rect = ui.available_rect_before_wrap();
+        self.viewport_rect = Some(rect);
+
+        let (
+            keys,
+            pressed_keys,
+            ctrl_down,
+            right_down,
+            delta,
+            pointer_pos,
+            primary_pressed,
+            primary_released,
+            dt,
+        ) = ctx.input(|input| {
+            let mut keys = Vec::new();
+            let mut pressed_keys = Vec::new();
+            let mut mouse_moved = (0.0f32, 0.0f32);
+            for event in &input.events {
+                match event {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        repeat,
+                        ..
+                    } => {
+                        let key = physical_key.unwrap_or(*key);
+                        if *pressed && !*repeat {
+                            pressed_keys.push(key);
+                        }
+                        if let Some(code) = winit_code(key) {
+                            keys.push(KeyEvent {
+                                code,
+                                pressed: *pressed,
+                                repeat: *repeat,
+                                synthetic: false,
+                            });
+                        }
+                    }
+                    egui::Event::MouseMoved(delta) => {
+                        mouse_moved.0 += delta.x;
+                        mouse_moved.1 += delta.y;
+                    }
+                    _ => {}
+                }
+            }
+            let pointer_delta = input.pointer.delta();
+            let delta = choose_delta(mouse_moved, (pointer_delta.x, pointer_delta.y));
+            (
+                keys,
+                pressed_keys,
+                input.modifiers.ctrl,
+                input.pointer.secondary_down(),
+                delta,
+                input.pointer.latest_pos(),
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                input.predicted_dt,
+            )
+        });
+        let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
+        // 5c: W/E/R cambian la herramienta solo con el puntero sobre el
+        // Viewport, sin captura de cámara ni arrastre del gizmo en curso,
+        // y nunca mientras un campo de texto tiene el foco (p. ej. el
+        // Inspector): teclear «e» en un número no debe cambiar de
+        // herramienta.
+        if pointer_over_viewport
+            && self.gizmo_drag.is_none()
+            && !self.nav.is_captured()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            for key in &pressed_keys {
+                if let Some(tool) = crate::gizmo::tool_for_key(*key) {
+                    self.tool = tool;
+                }
+            }
+        }
+        // Con un arrastre del gizmo en curso la cámara no se alimenta: el
+        // click derecho no debe interferir con el arrastre (5c).
+        let changed = if self.gizmo_drag.is_some() {
+            false
+        } else {
+            self.nav.apply(
+                &mut self.camera,
+                &crate::nav::NavEvent {
+                    keys,
+                    right_down,
+                    pointer_over_viewport,
+                    pointer_delta: delta,
+                },
+                dt,
+            )
+        };
+        if changed {
+            self.viewport_dirty = true;
+        }
+        if self.nav.is_captured() {
+            // Acción sostenida: mientras se navega se repinta cada frame.
+            ctx.request_repaint();
+        }
+        // D81: capturar el cursor del sistema mientras dura la
+        // navegación (Locked, como `gn-app`); soltar al terminar. Sin
+        // esto el ratón salía del panel y el giro moría en los bordes.
+        let want_grab = self.nav.is_captured();
+        if want_grab != self.cursor_grabbed {
+            self.cursor_grabbed = want_grab;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
+                egui::CursorGrab::Locked
+            } else {
+                egui::CursorGrab::None
+            }));
+            // D83: ocultar el cursor mientras dura la captura, como en
+            // `gn-app` (`set_cursor_visible(false)` tras el grab). El
+            // grab por sí solo lo deja visible en el centro en Windows
+            // y se percibe como «no capturado».
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_grab));
+            info!(
+                "viewport: cursor {} (grab del sistema)",
+                if want_grab { "capturado" } else { "liberado" }
+            );
+        }
+
+        // 5c: gizmo de Mover sobre la selección. El hover resalta el eje
+        // más cercano al cursor (repinta una vez al cambiar); pulsar
+        // sobre un eje agarra el arrastre y consume el click (la
+        // selección no cambia); arrastrar aplica el objetivo global de
+        // cada frame como una sola operación por arrastre, con inicio y
+        // fin registrados para el futuro undo agrupado (D97).
+        if let Some(drag) = self.gizmo_drag
+            && self.selection.selected() != Some(drag.entity)
+        {
+            self.gizmo_drag = None;
+        }
+        let view = self.gizmo_view(rect);
+        let segments = self.gizmo_segments(&view);
+        if self.gizmo_drag.is_none() {
+            let hover = if pointer_over_viewport {
+                pointer_pos.and_then(|pos| {
+                    crate::gizmo::hit_test(
+                        &segments,
+                        gn_math::Vec2::new(pos.x, pos.y),
+                        crate::gizmo::HIT_TOLERANCE_PX,
+                    )
+                })
+            } else {
+                None
+            };
+            if hover != self.gizmo_hover {
+                self.gizmo_hover = hover;
+                ctx.request_repaint();
+            }
+        }
+        let mut started_drag = false;
+        if primary_pressed
+            && self.gizmo_drag.is_none()
+            && !self.nav.is_captured()
+            && pointer_over_viewport
+            && let (Some(axis), Some(pos), Some(entity)) =
+                (self.gizmo_hover, pointer_pos, self.selection.selected())
+            && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
+            && let Some(drag) = crate::gizmo::MoveDrag::begin(
+                entity,
+                axis,
+                origin,
+                &view,
+                gn_math::Vec2::new(pos.x, pos.y),
+            )
+        {
+            info!(
+                "gizmo: inicio arrastre {} eje {}",
+                self.world.name_of(entity).unwrap_or_default(),
+                axis
+            );
+            self.gizmo_drag = Some(drag);
+            started_drag = true;
+            ctx.request_repaint();
+        }
+        if let Some(drag) = self.gizmo_drag {
+            if let Some(pos) = pointer_pos
+                && let Some(target) =
+                    drag.target(&view, gn_math::Vec2::new(pos.x, pos.y), ctrl_down)
+            {
+                match self.apply_global_position_edit(drag.entity, target) {
+                    Ok(changed) if changed => ctx.request_repaint(),
+                    Ok(_) => {}
+                    Err(err) => error!("gizmo: no se pudo mover la entidad: {err}"),
+                }
+            }
+            if primary_released {
+                self.gizmo_drag = None;
+                let end = crate::inspector::global_position_of(&self.world, drag.entity);
+                info!(
+                    "gizmo: fin arrastre {} eje {} de {:?} a {:?}",
+                    self.world.name_of(drag.entity).unwrap_or_default(),
+                    drag.axis,
+                    drag.start_global,
+                    end
+                );
+            }
+        }
+
+        // Etapa 2 (D84): click izquierdo sin arrastrar sobre el
+        // Viewport = seleccionar lo que hay bajo el cursor (o nada si
+        // es el fondo). Si el gizmo agarró la pulsación, el click queda
+        // consumido y la selección no cambia (5c); el botón derecho sigue
+        // siendo solo cámara.
+        let click_pos = if primary_pressed {
+            self.click_press = if started_drag { None } else { pointer_pos };
+            None
+        } else if primary_released {
+            let start = self.click_press.take();
+            match (start, pointer_pos) {
+                (Some(a), Some(b))
+                    if rect.contains(a) && rect.contains(b) && a.distance(b) <= 6.0 =>
+                {
+                    Some(b)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(pos) = click_pos {
+            self.pick_at(&ctx, rect, pos);
+        }
+
+        let pixels_per_point = ctx.pixels_per_point();
+        let width = ((rect.width() * pixels_per_point) as u32).clamp(1, 4096);
+        let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
+        if (width, height) != self.viewport_size {
+            self.viewport_dirty = true;
+        }
+        if self.viewport_dirty {
+            self.render_viewport(&ctx, width, height);
+        }
+        if let Some(texture) = &self.viewport_texture {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, egui::Color32::WHITE);
+        }
+        // 5c: el gizmo se pinta tras la textura, recortado al rect del
+        // Viewport: siempre encima de la escena (sin test de profundidad
+        // posible en este overlay) y con los segmentos del estado actual
+        // del mundo, para que coincida siempre con el Inspector.
+        let draw_segments = self.gizmo_segments(&view);
+        if !draw_segments.is_empty() {
+            let active_axis = self.gizmo_drag.map(|drag| drag.axis).or(self.gizmo_hover);
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            draw_gizmo(&painter, &draw_segments, active_axis);
+        }
+    }
 }
 
 impl eframe::App for EditorApp {
@@ -677,131 +1046,7 @@ impl eframe::App for EditorApp {
                 ui.add_space(12.0);
             });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(self.i18n.t(TextKey::Viewport));
-            let rect = ui.available_rect_before_wrap();
-
-            let (keys, right_down, delta, pointer_pos, primary_pressed, primary_released, dt) = ctx
-                .input(|input| {
-                    let mut keys = Vec::new();
-                    let mut mouse_moved = (0.0f32, 0.0f32);
-                    for event in &input.events {
-                        match event {
-                            egui::Event::Key {
-                                key,
-                                physical_key,
-                                pressed,
-                                repeat,
-                                ..
-                            } => {
-                                let key = physical_key.unwrap_or(*key);
-                                if let Some(code) = winit_code(key) {
-                                    keys.push(KeyEvent {
-                                        code,
-                                        pressed: *pressed,
-                                        repeat: *repeat,
-                                        synthetic: false,
-                                    });
-                                }
-                            }
-                            egui::Event::MouseMoved(delta) => {
-                                mouse_moved.0 += delta.x;
-                                mouse_moved.1 += delta.y;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let pointer_delta = input.pointer.delta();
-                    let delta = choose_delta(mouse_moved, (pointer_delta.x, pointer_delta.y));
-                    (
-                        keys,
-                        input.pointer.secondary_down(),
-                        delta,
-                        input.pointer.latest_pos(),
-                        input.pointer.button_pressed(egui::PointerButton::Primary),
-                        input.pointer.button_released(egui::PointerButton::Primary),
-                        input.predicted_dt,
-                    )
-                });
-            let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
-            let changed = self.nav.apply(
-                &mut self.camera,
-                &crate::nav::NavEvent {
-                    keys,
-                    right_down,
-                    pointer_over_viewport,
-                    pointer_delta: delta,
-                },
-                dt,
-            );
-            if changed {
-                self.viewport_dirty = true;
-            }
-            if self.nav.is_captured() {
-                // Acción sostenida: mientras se navega se repinta cada frame.
-                ctx.request_repaint();
-            }
-            // D81: capturar el cursor del sistema mientras dura la
-            // navegación (Locked, como `gn-app`); soltar al terminar. Sin
-            // esto el ratón salía del panel y el giro moría en los bordes.
-            let want_grab = self.nav.is_captured();
-            if want_grab != self.cursor_grabbed {
-                self.cursor_grabbed = want_grab;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
-                    egui::CursorGrab::Locked
-                } else {
-                    egui::CursorGrab::None
-                }));
-                // D83: ocultar el cursor mientras dura la captura, como en
-                // `gn-app` (`set_cursor_visible(false)` tras el grab). El
-                // grab por sí solo lo deja visible en el centro en Windows
-                // y se percibe como «no capturado».
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_grab));
-                info!(
-                    "viewport: cursor {} (grab del sistema)",
-                    if want_grab { "capturado" } else { "liberado" }
-                );
-            }
-
-            // Etapa 2 (D84): click izquierdo sin arrastrar sobre el
-            // Viewport = seleccionar lo que hay bajo el cursor (o nada si
-            // es el fondo). El arrastre queda libre para futuras
-            // herramientas; el botón derecho sigue siendo solo cámara.
-            let click_pos = if primary_pressed {
-                self.click_press = pointer_pos;
-                None
-            } else if primary_released {
-                let start = self.click_press.take();
-                match (start, pointer_pos) {
-                    (Some(a), Some(b))
-                        if rect.contains(a) && rect.contains(b) && a.distance(b) <= 6.0 =>
-                    {
-                        Some(b)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(pos) = click_pos {
-                self.pick_at(&ctx, rect, pos);
-            }
-
-            let pixels_per_point = ctx.pixels_per_point();
-            let width = ((rect.width() * pixels_per_point) as u32).clamp(1, 4096);
-            let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
-            if (width, height) != self.viewport_size {
-                self.viewport_dirty = true;
-            }
-            if self.viewport_dirty {
-                self.render_viewport(&ctx, width, height);
-            }
-            if let Some(texture) = &self.viewport_texture {
-                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
-                ui.painter()
-                    .image(texture.id(), rect, uv, egui::Color32::WHITE);
-            }
-        });
+        egui::CentralPanel::default().show(ui, |ui| self.viewport_panel(ui));
 
         if self
             .exit_after_frames
@@ -1828,5 +2073,286 @@ mod tests {
         gn_log::assert_clean(
             "test typing_zero_point_five_into_the_scale_x_field_changes_the_world",
         );
+    }
+
+    /// Un frame headless del panel del Viewport con eventos dados (5c):
+    /// la ruta real de la UI — botones, cámara, selección y gizmo —
+    /// sobre un `CentralPanel` de 800x600, sin ventana.
+    fn viewport_frame(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.viewport_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn find_cube(app: &EditorApp) -> gn_scene::Entity {
+        app.world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo")
+    }
+
+    fn axis_line_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+                _ => None,
+            })
+            .filter(|color| (0..3).any(|axis| *color == axis_color(axis)))
+            .collect()
+    }
+
+    /// 5c (GPU/pintado): sin selección no hay gizmo en la salida; con el
+    /// cubo seleccionado aparecen los tres ejes en sus colores, pintados
+    /// tras la imagen del Viewport (encima de la escena por construcción,
+    /// también con el plano seleccionado y el cubo delante).
+    #[test]
+    fn gizmo_shapes_appear_only_with_a_mesh_selected() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = viewport_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+        }
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 0.048);
+        assert!(
+            axis_line_colors(&output).is_empty(),
+            "sin selección no debe haber gizmo: {:?}",
+            axis_line_colors(&output)
+        );
+
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 0.064);
+        let colors = axis_line_colors(&output);
+        for axis in 0..3 {
+            assert!(
+                colors.contains(&axis_color(axis)),
+                "con el cubo seleccionado debe aparecer el eje {axis}: {colors:?}"
+            );
+        }
+        // (El orden «tras la imagen» lo garantiza el código: el overlay
+        // se pinta después de la textura en el mismo painter. En la
+        // salida de egui 0.38 la imagen no es una variante distinguible,
+        // así que aquí se exige la presencia de las líneas.)
+
+        // También con el plano seleccionado (su origen queda bajo el cubo):
+        // el overlay no tiene profundidad, así que sigue visible encima.
+        let plane = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Plano"))
+            .expect("la escena demo tiene un Plano");
+        app.selection.select(Some(plane));
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 0.08);
+        assert!(
+            !axis_line_colors(&output).is_empty(),
+            "con el plano seleccionado el gizmo sigue encima del cubo"
+        );
+        gn_log::assert_clean("test gizmo_shapes_appear_only_with_a_mesh_selected");
+    }
+
+    /// 5c (ruta real de UI): hover sobre el eje X, pulsar, arrastrar y
+    /// soltar mueve solo la X en el mundo, conserva la selección y el
+    /// click derecho posterior no mueve nada (solo gira la cámara).
+    #[test]
+    fn dragging_the_move_gizmo_x_axis_moves_only_x_and_keeps_selection() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let before =
+            crate::inspector::position_of(&app.world, cube).expect("posición antes de arrastrar");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let segments = view.segments(origin);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("segmento X");
+        let grab = egui::pos2(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.55,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.55,
+        );
+        let modifiers = egui::Modifiers::default();
+
+        // Hover: el eje X queda resaltado (registrado en el estado).
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        assert_eq!(app.gizmo_hover, Some(0), "el hover debe marcar el eje X");
+
+        // Pulsar sobre el eje, arrastrar a la derecha y soltar.
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: grab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert!(app.gizmo_drag.is_some(), "la pulsación agarra el gizmo");
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    grab + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: grab + egui::vec2(40.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after =
+            crate::inspector::position_of(&app.world, cube).expect("posición tras arrastrar");
+        assert!(
+            after[0] > before[0] + 0.3,
+            "arrastrar el eje X debe mover X: antes {before:?}, después {after:?}"
+        );
+        assert!(
+            (after[1] - before[1]).abs() < 1e-4,
+            "Y no se toca: {after:?}"
+        );
+        assert!(
+            (after[2] - before[2]).abs() < 1e-4,
+            "Z no se toca: {after:?}"
+        );
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección se conserva"
+        );
+
+        // Click derecho + arrastre: solo cámara, el mundo no se mueve.
+        let center = rect.center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 0.0))],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(30.0, 0.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        let after_right =
+            crate::inspector::position_of(&app.world, cube).expect("posición tras click derecho");
+        assert_eq!(after_right, after, "el click derecho no mueve la entidad");
+        assert!(
+            app.gizmo_drag.is_none(),
+            "el click derecho no agarra el gizmo"
+        );
+        gn_log::assert_clean(
+            "test dragging_the_move_gizmo_x_axis_moves_only_x_and_keeps_selection",
+        );
+    }
+
+    /// 5c (ruta real de UI): W/E/R cambian la herramienta solo con el
+    /// puntero sobre el Viewport.
+    #[test]
+    fn gizmo_tool_keys_switch_only_with_the_pointer_over_the_viewport() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        app.selection.select(Some(find_cube(&app)));
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..3 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        frame(
+            vec![egui::Event::PointerMoved(rect.center()), key(egui::Key::E)],
+            &mut app,
+        );
+        assert_eq!(app.tool, crate::gizmo::GizmoTool::Rotate);
+
+        let outside = egui::pos2(rect.min.x, rect.min.y - 20.0);
+        frame(
+            vec![egui::Event::PointerMoved(outside), key(egui::Key::R)],
+            &mut app,
+        );
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Rotate,
+            "fuera del Viewport la tecla no cambia la herramienta"
+        );
+
+        frame(
+            vec![egui::Event::PointerMoved(rect.center()), key(egui::Key::W)],
+            &mut app,
+        );
+        assert_eq!(app.tool, crate::gizmo::GizmoTool::Move);
+        gn_log::assert_clean("test gizmo_tool_keys_switch_only_with_the_pointer_over_the_viewport");
     }
 }

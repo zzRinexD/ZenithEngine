@@ -258,7 +258,9 @@ impl World {
         }
     }
 
-    fn parent_of(&self, e: Entity) -> Option<Entity> {
+    /// Padre de la entidad, si lo tiene (aditivo para el gizmo 5c: convertir
+    /// posiciones globales a locales sin exponer `hecs`).
+    pub fn parent_of(&self, e: Entity) -> Option<Entity> {
         let handle = self.to_hecs.get(&e.index).copied()?;
         self.inner.get::<&Parent>(handle).ok().map(|p| p.0)
     }
