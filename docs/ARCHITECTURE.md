@@ -261,7 +261,7 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a-5d, hecho)
+## Editor (5a-5e, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
@@ -335,10 +335,29 @@ Tests en `tests/capture.rs`.
   picking, igual que las ediciones del Inspector. Cada arrastre es
   una sola operación lógica (foto inicial al agarrar y objetivo
   absoluto por frame), preparada para agruparse en undo cuando exista.
-- Pendiente tras la 5d (ver `docs/ROADMAP.md`): representar la luz
-  direccional en el mundo 3D (icono con indicador de dirección,
-  seleccionable con click en el Viewport y con gizmos de Mover y
-  Rotar; Escalar no aplica), redimensionar el ancho
+- Luz en el mundo 3D (5e, D102): cada `DirectionalLight` se dibuja en
+  el mismo overlay 2D de egui como un disco solar con una flecha en su
+  dirección global (tamaño constante en pantalla, siempre encima; la
+  geometría es pura: `GizmoView::light_marker`, `hit_light_marker` y
+  `light_markers` en `gn-editor/src/gizmo.rs`, con la posición y la
+  dirección de la `GlobalTransform`, también con padre). Prioridad de
+  click en el Viewport: gizmo agarrado, marcador de luz, picking GPU
+  de mallas. La luz seleccionada tiene gizmo de Mover y Rotar (mismas
+  operaciones globales de 5c) y nunca de Escalar: qué propiedades del
+  `Transform` tienen sentido por entidad lo decide la función pura
+  `World::transform_properties` de `gn-scene` (posición y rotación
+  siempre; escala nunca con luz direccional), consumida por Inspector
+  (sin fila de Escala para la luz; Restablecer solo toca lo mostrado,
+  vía `reset_transform_shown`), gizmos (sin manijas de escala) y el
+  botón/tecla de Escalar (deshabilitados con la luz). Mover una luz no
+  re-renderiza la textura (solo cambia el overlay); rotarla sí
+  (cambia dirección, iluminación y sombra). La luz de la demo vive en
+  (2.2, 1.6, 0) con su dirección intacta de 5c.1.
+- Pendiente tras la 5e (ver `docs/ROADMAP.md`): otros tipos de luz
+  (puntual, foco), luz ambiental como componente propio (hoy es el
+  parámetro `--ambient`), componente cámara (usará
+  `transform_properties`), gizmo para intensidad y color,
+  redimensionar el ancho
   del panel Componentes, contraste dinámico del outline, extras del
   gizmo y de la Jerarquía (manijas de plano en Mover, conmutador
   Global/Local, renombrar, crear, borrar, duplicar, reparentar

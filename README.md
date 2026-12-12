@@ -2,8 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 5d** (Jerarquía clicable y con buen aspecto; D101).
-> 57 tags locales y 351 tests en verde.
+> Estado: **último hito cerrado: 5e** (la luz direccional existe en el mundo 3D del editor; D102).
+> 58 tags locales y 362 tests en verde.
 
 ## Nombres (D65)
 
@@ -88,6 +88,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **5c** — Gizmo del Viewport: Mover, Rotar y Escalar sobre la selección, en overlay 2D de egui sin entrar en el render de gn-rhi (D97-D99).
 - [x] **5c.1** — Sombras en el Viewport del editor, como en gn-app y con la misma calidad de 4c.5 (D100).
 - [x] **5d** — Jerarquía clicable y con buen aspecto: árbol con selección compartida con el Viewport (también la luz, sin malla ni contorno), plegado con aviso de selección oculta e iconos dibujados por tipo (D101).
+- [x] **5e** — La luz direccional existe en el mundo 3D del editor: marcador con flecha de dirección clicable, gizmos de Mover y Rotar (nunca Escalar) y propiedades del Transform por tipo de entidad en `gn-scene` (D102).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 
 ### Hitos posteriores

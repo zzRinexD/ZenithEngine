@@ -88,9 +88,9 @@ en las notas anteriores:
   `inspector::set_scale_components`, con foto inicial al agarrar y
   objetivo absoluto por frame (una operación lógica por arrastre,
   lista para agrupar en undo). No hechos: manijas de plano y central
-  en Mover, conmutador Global/Local, gizmo para entidades sin malla
-  (la luz se selecciona desde la Jerarquía desde 5d, pero sin malla
-  sigue sin gizmo ni contorno).
+  en Mover, conmutador Global/Local. La luz direccional tiene marcador
+  en el mundo 3D y gizmos de Mover y Rotar desde 5e (abajo), pero
+  sigue sin contorno de silueta (no tiene malla) ni gizmo de Escalar.
 
 ## Jerarquía (5d, hecho)
 
@@ -102,8 +102,8 @@ Estado real tras D101:
 - **Selección compartida**: click en una fila selecciona esa entidad
   en la misma selección que usa el Viewport (contorno, gizmo e
   Inspector); click en el Viewport marca su fila y click en vacío la
-  desmarca. Así se selecciona también la luz direccional, sin malla,
-  que sigue sin contorno ni gizmo. Seleccionar repinta el Viewport una
+  desmarca. Así se selecciona también la luz direccional, sin malla
+  y sin contorno (con marcador y gizmo desde 5e, abajo). Seleccionar repinta el Viewport una
   vez (bajo demanda); pasar el cursor no lo re-renderiza.
 - **Lógica pura** en `gn-editor/src/hierarchy.rs`: `visible_rows`
   (filas visibles según el estado de plegado `HierarchyState`),
@@ -116,6 +116,29 @@ Estado real tras D101:
   tras un ancestro plegado, se conserva y la fila visible de ese
   ancestro lo indica (flecha y punto naranjas, tooltip «Contiene la
   selección»); al desplegar, la fila aparece marcada.
+
+## Luz en el mundo 3D (5e, hecho)
+
+Estado real tras D102:
+
+- **Representación**: cada luz direccional se dibuja como overlay 2D
+  de egui (como el gizmo, D97): disco solar amarillo en su posición
+  global y flecha en su dirección global, a tamaño constante en
+  pantalla y siempre encima de la escena. Seleccionada lleva anillo
+  blanco exterior. Sin marcador ni click si queda tras la cámara o en
+  su plano; muy lejos sigue finita y de tamaño constante.
+- **Click**: prioridad gizmo agarrado, marcador de luz, picking de
+  mallas. Click en vacío deselecciona; el derecho solo mueve la cámara.
+- **Gizmos**: Mover y Rotar funcionan como con una malla (operaciones
+  globales de 5c, también con padre); Escalar no aplica nunca a una
+  luz (botón deshabilitado y tecla R sin efecto con ella seleccionada).
+- **Propiedades por tipo**: `World::transform_properties` (`gn-scene`)
+  dice qué propiedades del Transform tienen sentido según los
+  componentes (la luz no se escala). El Inspector no pinta la fila de
+  Escala de una luz y Restablecer solo toca lo mostrado.
+- **Bajo demanda**: mover la luz solo cambia el overlay (sin
+  re-renderizar la textura); rotarla sí cambia la textura (dirección,
+  iluminación y sombra).
 
 ## Regla futura (NO vigente todavía)
 

@@ -128,13 +128,21 @@ decidir:
     clicable con la selección compartida con el Viewport, también para
     la luz sin malla; plegado con aviso de selección oculta; iconos
     dibujados por tipo y nombre por defecto por gn-i18n, D101, tag
-    `5d`). Pendientes reales anotados tras el cierre, sin inventar fases:
-    representar la luz direccional en el mundo 3D (icono con indicador
-    de dirección, seleccionable con click en el Viewport, con gizmos de
-    Mover y Rotar; Escalar no aplica) y los extras de Jerarquía no
+    `5d`). Pendiente anotado tras el cierre: los extras de Jerarquía no
     hechos (renombrar, crear, borrar, duplicar, reparentar arrastrando,
-    multiselección, buscador, menú contextual). El resto de pendientes
-    anteriores sigue vigente.
+    multiselección, buscador, menú contextual).
+12. Fase 5e (luz direccional en el mundo 3D): **HECHA** (marcador con
+    flecha de dirección en overlay de egui, selección por click en el
+    Viewport con prioridad sobre el picking de mallas, gizmos de Mover
+    y Rotar reutilizando las operaciones globales de 5c, nunca Escalar,
+    y `World::transform_properties` en `gn-scene` como fuente única de
+    qué propiedades del Transform tienen sentido por entidad, D102,
+    tag `5e`). Pendientes reales anotados tras el cierre, sin inventar
+    fases: otros tipos de luz (puntual, foco), luz ambiental como
+    componente propio (hoy es el parámetro `--ambient` del render),
+    componente cámara (usará `transform_properties`) y gizmo para la
+    intensidad y el color. El resto de pendientes anteriores sigue
+    vigente.
 
 ### Observaciones del 3e.7 (2026-12-08)
 
