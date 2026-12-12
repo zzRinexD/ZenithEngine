@@ -261,7 +261,7 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a, hecho)
+## Editor (5a-5b, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
@@ -287,14 +287,23 @@ Tests en `tests/capture.rs`.
   un pass a pantalla completa en `gn-rhi` la dilata 2 px pintando el
   anillo **siempre encima de todo**, sin comparar profundidades. Las
   reglas anteriores por oclusión/contacto (D88-D93) quedan como histórico.
-- Inspector (etapa 3, D95): Componentes muestra el nombre de la selección
-  y su Posición (X/Y/Z) editable por teclado y arrastre; Rotación y Escala
-  en solo lectura. La edición es la operación pura
-  `gn_editor::inspector::set_position` sobre el `Transform` local (la
-  global se deriva con `propagate()`), lista para envolverse en undo; al
-  aplicar se reconstruyen los ítems de dibujo y se invalida la caché de
-  picking. Valores no finitos se rechazan sin tocar el mundo.
-- Pendiente tras la 5a (ver `docs/ROADMAP.md`): click en la Jerarquía (y
-  con ella seleccionar la luz), rehacer la interfaz, contraste dinámico
-  del outline, Rotación/Escala editables, gizmos, undo/redo, guardar y
-  cargar escenas y Explorador con archivos.
+- Inspector (etapas 3 de 5a y 5b, D95/D96): Componentes muestra el nombre
+  de la selección y una sección plegable por componente presente, al
+  estilo Unity (Transform primero siempre; Malla y Luz direccional en
+  solo lectura si la entidad los tiene). El Transform edita Posición,
+  Rotación y Escala (X/Y/Z en una línea, letra de eje en color) por
+  teclado y arrastre, con botón Restablecer en su cabecera. La rotación
+  se muestra en grados (convención YXZ, pitch limitado a ±90 grados)
+  aunque el motor guarda el cuaternión; la escala solo admite valores
+  finitos mayores que cero (0 y negativos rechazados, ver D96). La
+  edición son operaciones puras sobre el `Transform` local
+  (`gn_editor::inspector::set_position`/`set_rotation_degrees`/
+  `set_scale`/`reset_transform`; la global se deriva con `propagate()`),
+  listas para envolverse en undo; al aplicar se reconstruyen los ítems
+  de dibujo y se invalida la caché de picking. Valores no finitos se
+  rechazan sin tocar el mundo.
+- Pendiente tras la 5b (ver `docs/ROADMAP.md`): click en la Jerarquía (y
+  con ella seleccionar la luz), redimensionar el ancho del panel
+  Componentes, contraste dinámico del outline, gizmos, undo/redo,
+  guardar y cargar escenas, Explorador con archivos y añadir/quitar
+  componentes.
