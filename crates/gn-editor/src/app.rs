@@ -985,7 +985,7 @@ impl EditorApp {
             Some(entity) => self
                 .world
                 .transform_properties(entity)
-                .map_or(true, |props| props.scale),
+                .is_none_or(|props| props.scale),
         }
     }
 
