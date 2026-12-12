@@ -76,11 +76,15 @@ pub enum TextKey {
     ToolRotate,
     /// Herramienta de escalar del gizmo del Viewport (5c).
     ToolScale,
+    /// Nombre mostrado para una entidad sin nombre en la Jerarquía (5d).
+    UnnamedEntity,
+    /// Aviso de que la selección está dentro de una fila plegada (5d).
+    HierarchySelectedHidden,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 26] = [
+    pub const ALL: [TextKey; 28] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -107,6 +111,8 @@ impl TextKey {
         TextKey::ToolMove,
         TextKey::ToolRotate,
         TextKey::ToolScale,
+        TextKey::UnnamedEntity,
+        TextKey::HierarchySelectedHidden,
     ];
 }
 
@@ -166,6 +172,8 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ToolMove => "Mover",
         TextKey::ToolRotate => "Rotar",
         TextKey::ToolScale => "Escalar",
+        TextKey::UnnamedEntity => "Sin nombre",
+        TextKey::HierarchySelectedHidden => "Contiene la selección",
     }
 }
 
@@ -193,6 +201,11 @@ mod tests {
         assert_eq!(i18n.t(TextKey::Explorer), "Explorador");
         assert_eq!(i18n.t(TextKey::Components), "Componentes");
         assert_eq!(i18n.t(TextKey::Viewport), "Viewport");
+        assert_eq!(i18n.t(TextKey::UnnamedEntity), "Sin nombre");
+        assert_eq!(
+            i18n.t(TextKey::HierarchySelectedHidden),
+            "Contiene la selección"
+        );
     }
 
     #[test]

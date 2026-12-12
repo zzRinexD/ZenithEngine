@@ -100,6 +100,88 @@ enum InspectorEdit {
     Reset,
 }
 
+/// Altura de una fila de la Jerarquía en puntos (5d): cómoda para
+/// leer y para acertar con el cursor, sin ser una lista de líneas.
+const HIERARCHY_ROW_HEIGHT: f32 = 24.0;
+
+/// Indentación por nivel de profundidad en la Jerarquía (5d).
+const HIERARCHY_INDENT: f32 = 16.0;
+
+/// Última geometría pintada de la Jerarquía: rects de cada fila visible
+/// tal como quedaron en pantalla, para que los tests de UI apunten a
+/// filas y flechas reales sin buscar textos en la salida de egui.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct HierarchyLayoutRow {
+    entity: gn_scene::Entity,
+    rect: egui::Rect,
+    arrow_rect: Option<egui::Rect>,
+    icon_rect: egui::Rect,
+    selected: bool,
+    /// La fila está plegada y la selección vive dentro de ella.
+    selected_hidden: bool,
+}
+
+/// Flecha de plegar/desplegar de una fila con hijos (5d): triángulo
+/// pintado (sin glifos de fuente), a la derecha si está plegada y
+/// hacia abajo si está desplegada.
+fn draw_hierarchy_arrow(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    collapsed: bool,
+    color: egui::Color32,
+) {
+    let center = rect.center();
+    let points = if collapsed {
+        vec![
+            egui::pos2(center.x - 2.0, center.y - 4.0),
+            egui::pos2(center.x - 2.0, center.y + 4.0),
+            egui::pos2(center.x + 4.0, center.y),
+        ]
+    } else {
+        vec![
+            egui::pos2(center.x - 4.0, center.y - 2.0),
+            egui::pos2(center.x + 4.0, center.y - 2.0),
+            egui::pos2(center.x, center.y + 4.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Icono pequeño por tipo de entidad (5d), dibujado con el painter:
+/// nada de glifos que la fuente de egui pudiera no tener (saldrían
+/// cuadrados). Cada tipo se distingue a simple vista por forma y color.
+fn draw_hierarchy_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    kind: crate::hierarchy::HierarchyIconKind,
+) {
+    use crate::hierarchy::HierarchyIconKind;
+    match kind {
+        HierarchyIconKind::Mesh => {
+            painter.rect_filled(
+                rect.shrink(2.0),
+                egui::CornerRadius::same(3),
+                egui::Color32::from_rgb(110, 160, 220),
+            );
+        }
+        HierarchyIconKind::Light => {
+            painter.circle_filled(rect.center(), 6.0, egui::Color32::from_rgb(250, 210, 90));
+        }
+        HierarchyIconKind::Empty => {
+            painter.circle_stroke(
+                rect.center(),
+                5.0,
+                egui::Stroke::new(1.5, egui::Color32::from_gray(160)),
+            );
+        }
+    }
+}
+
 /// Color por eje en el Inspector: X rojo, Y verde, Z azul.
 fn axis_color(axis: usize) -> egui::Color32 {
     match axis {
@@ -357,9 +439,16 @@ pub struct EditorApp {
     texture_size: (u32, u32),
     /// Último `CursorGrab` enviado a la ventana (D81).
     cursor_grabbed: bool,
-    /// Selección por click en el Viewport (etapa 2, D84). La Jerarquía
-    /// sigue de solo lectura hasta la pasada de interfaz.
+    /// Selección única del editor (D84/D97): la pone el click en el
+    /// Viewport o en una fila de la Jerarquía (5d) y la leen ambas, el
+    /// Inspector, el contorno y el gizmo. No hay selección paralela.
     selection: Selection,
+    /// Plegados de la Jerarquía (5d etapa 1): qué filas con hijos están
+    /// plegadas. Plegar no cambia la selección.
+    hierarchy_state: crate::hierarchy::HierarchyState,
+    /// Geometría de la última pasada de la Jerarquía (tests de UI).
+    #[allow(dead_code)]
+    hierarchy_layout: Vec<HierarchyLayoutRow>,
     /// Posición de la última pulsación izquierda (para distinguir click de
     /// arrastre): sin desplazamiento al soltar = selección.
     click_press: Option<egui::Pos2>,
@@ -384,6 +473,117 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
+    /// Panel Jerarquía (5d): una fila por entidad visible, clicable.
+    /// Click en la fila selecciona esa entidad en la selección única
+    /// (la misma que usa el Viewport: contorno, gizmo e Inspector) y
+    /// marca el Viewport sucio para repintarlo este mismo frame;
+    /// pasar el cursor solo pinta el resaltado de hover en egui y no
+    /// ensucia el Viewport ni pide repintado de la escena. Click en la
+    /// flecha pliega/despliega sin tocar la selección: si la selección
+    /// queda oculta, su fila ancestro plegada lo marca
+    /// (`selected_hidden`) y la selección se conserva.
+    fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.i18n.t(TextKey::Hierarchy));
+        ui.separator();
+        let unnamed = self.i18n.t(TextKey::UnnamedEntity);
+        let rows = hierarchy::visible_rows(&self.world, &self.hierarchy_state);
+        let selected = self.selection.selected();
+        let pointer_pos = ui.ctx().input(|input| input.pointer.interact_pos());
+        self.hierarchy_layout.clear();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in &rows {
+                    let width = ui.available_width().max(1.0);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(width, HIERARCHY_ROW_HEIGHT),
+                        egui::Sense::click(),
+                    );
+                    let is_selected = selected == Some(row.entity);
+                    let selected_hidden = selected.is_some_and(|entity| {
+                        self.hierarchy_state.is_collapsed(row.entity)
+                            && hierarchy::is_ancestor_of(&self.world, row.entity, entity)
+                    });
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(3),
+                            ui.visuals().selection.bg_fill,
+                        );
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(3),
+                            ui.visuals().widgets.hovered.weak_bg_fill,
+                        );
+                    }
+                    let indent = row.depth as f32 * HIERARCHY_INDENT;
+                    let arrow_rect = row.has_children.then(|| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 9.0),
+                            egui::vec2(18.0, 18.0),
+                        )
+                    });
+                    if let Some(arrow) = arrow_rect {
+                        draw_hierarchy_arrow(
+                            ui.painter(),
+                            arrow,
+                            self.hierarchy_state.is_collapsed(row.entity),
+                            ui.visuals().strong_text_color(),
+                        );
+                    }
+                    let icon_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + indent + 21.0, rect.center().y - 8.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    draw_hierarchy_icon(ui.painter(), icon_rect, row.kind);
+                    let label = hierarchy::display_label(&self.world, row.entity, unnamed);
+                    let text_color = if is_selected {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().strong_text_color()
+                    };
+                    ui.painter().text(
+                        egui::pos2(icon_rect.max.x + 6.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label.as_str(),
+                        egui::FontId::proportional(14.0),
+                        text_color,
+                    );
+                    self.hierarchy_layout.push(HierarchyLayoutRow {
+                        entity: row.entity,
+                        rect,
+                        arrow_rect,
+                        icon_rect,
+                        selected: is_selected,
+                        selected_hidden,
+                    });
+                    if response.clicked() {
+                        // La fila no se queda con el foco de teclado: la
+                        // Jerarquía no tiene entrada de teclado y, con el
+                        // foco aquí, `egui_wants_keyboard_input` bloquearía
+                        // los atajos W/E/R del Viewport (5d).
+                        response.surrender_focus();
+                        let on_arrow = arrow_rect.is_some_and(|arrow| {
+                            pointer_pos.is_some_and(|pos| arrow.contains(pos))
+                        });
+                        if on_arrow {
+                            self.hierarchy_state.toggle(row.entity);
+                            // La lista cambia al frame siguiente: se pide
+                            // un repintado de UI para verlo en el acto (el
+                            // Viewport no se ensucia: la selección no cambió).
+                            ui.ctx().request_repaint();
+                        } else if self.selection.select(Some(row.entity)) {
+                            // Mismo arreglo que en el Viewport (D86): el
+                            // contorno y el gizmo nuevos se ven este frame.
+                            self.viewport_dirty = true;
+                            info!("selección: {label} (Jerarquía)");
+                        }
+                    }
+                }
+            });
+    }
+
     /// Panel Componentes (Inspector 5b): nombre y secciones plegables
     /// (Transform editable; Malla y Luz en solo lectura). Devuelve la
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
@@ -395,7 +595,11 @@ impl EditorApp {
             ui.label(self.i18n.t(TextKey::NoSelection));
             return None;
         };
-        ui.heading(self.world.name_of(entity).unwrap_or_default());
+        ui.heading(hierarchy::display_label(
+            &self.world,
+            entity,
+            self.i18n.t(TextKey::UnnamedEntity),
+        ));
         ui.separator();
 
         if let Some(transform) = self.world.transform_of(entity) {
@@ -536,6 +740,8 @@ impl EditorApp {
             texture_size: (0, 0),
             cursor_grabbed: false,
             selection: Selection::new(),
+            hierarchy_state: crate::hierarchy::HierarchyState::new(),
+            hierarchy_layout: Vec::new(),
             click_press: None,
             tool: crate::gizmo::GizmoTool::Move,
             gizmo_hover: None,
@@ -1273,18 +1479,12 @@ impl eframe::App for EditorApp {
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
         }
-        let rows = hierarchy::rows(&self.world);
+        self.hierarchy_state.prune(&self.world);
 
         egui::Panel::left("jerarquia")
             .resizable(true)
             .default_size(220.0)
-            .show(ui, |ui| {
-                ui.heading(self.i18n.t(TextKey::Hierarchy));
-                ui.separator();
-                for row in &rows {
-                    ui.label(format!("{}{}", "  ".repeat(row.depth), row.label));
-                }
-            });
+            .show(ui, |ui| self.hierarchy_panel(ui));
 
         // 5b: Inspector por secciones plegables estilo Unity (ver
         // inspector_panel): la edicion vuelve como peticion y se
@@ -3166,6 +3366,675 @@ mod tests {
         );
         gn_log::assert_clean(
             "test dragging_the_scale_handles_changes_only_scale_and_keeps_selection",
+        );
+    }
+
+    /// Un frame headless del panel Jerarquía con eventos dados (5d):
+    /// la ruta real de la UI — filas, flechas y scroll — sobre un
+    /// `CentralPanel` de 300x600, sin ventana.
+    fn hierarchy_frame(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.hierarchy_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn output_texts(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn find_demo(app: &EditorApp, name: &str) -> gn_scene::Entity {
+        app.world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("la escena demo tiene {name}"))
+    }
+
+    fn layout_row(app: &EditorApp, entity: gn_scene::Entity) -> HierarchyLayoutRow {
+        app.hierarchy_layout
+            .iter()
+            .find(|row| row.entity == entity)
+            .copied()
+            .unwrap_or_else(|| {
+                panic!(
+                    "la entidad debe tener fila visible; filas: {:?}",
+                    app.hierarchy_layout
+                        .iter()
+                        .map(|row| row.entity)
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn render_with_world_light(
+        app: &mut EditorApp,
+        width: u32,
+        height: u32,
+    ) -> gn_rhi::CapturedImage {
+        let light = app.world.directional_light();
+        let renderer = app.renderer.as_mut().expect("renderer creado");
+        if let Some(light) = light {
+            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
+        }
+        renderer
+            .render_offscreen_with_outline(width, height, &app.camera, &app.draw_items, None)
+            .expect("render por la ruta del Viewport")
+    }
+
+    fn shadow_bbox(
+        with_shadows: &gn_rhi::CapturedImage,
+        shadows_off: &gn_rhi::CapturedImage,
+    ) -> (usize, u32, u32, u32, u32) {
+        let (mut count, mut min_x, mut min_y) = (0usize, u32::MAX, u32::MAX);
+        let (mut max_x, mut max_y) = (0u32, 0u32);
+        for y in 0..with_shadows.height {
+            for x in 0..with_shadows.width {
+                let index = ((y * with_shadows.width + x) * 4) as usize;
+                let mut darken = 0i32;
+                for channel in 0..3 {
+                    let off = shadows_off.rgba[index + channel] as i32;
+                    let on = with_shadows.rgba[index + channel] as i32;
+                    darken = darken.max(off - on);
+                }
+                if darken > 10 {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (count, min_x, min_y, max_x, max_y)
+    }
+
+    /// 5d (ruta real de UI): pasar el cursor por la fila del Cubo no
+    /// selecciona ni ensucia el Viewport; el click selecciona en la
+    /// selección única, ensucia el Viewport una vez y no mueve nada.
+    #[test]
+    fn clicking_the_cube_hierarchy_row_selects_it_and_dirties_the_viewport() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_demo(&app, "Cubo");
+        let plane = find_demo(&app, "Plano");
+        let light = find_demo(&app, "Luz direccional");
+        let cube_before = app.world.transform_of(cube).expect("transform del cubo");
+        let light_before = app.world.transform_of(light).expect("transform de la luz");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            hierarchy_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let row = layout_row(&app, cube);
+        assert!(!row.selected, "sin selección al empezar");
+        app.viewport_dirty = false;
+        app.viewport_renders = 0;
+
+        // Hover: ni selección ni repintado del Viewport.
+        frame(vec![egui::Event::PointerMoved(row.rect.center())], &mut app);
+        assert_eq!(app.selection.selected(), None, "el hover no selecciona");
+        assert!(
+            !app.viewport_dirty && app.viewport_renders == 0,
+            "el hover no debe re-renderizar el Viewport"
+        );
+
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![press(row.rect.center(), true)], &mut app);
+        frame(vec![press(row.rect.center(), false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "el click en la fila del Cubo lo selecciona"
+        );
+        assert!(
+            app.viewport_dirty,
+            "seleccionar desde la Jerarquía pide repintar el Viewport (contorno y gizmo)"
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(cube_before),
+            "el click no mueve al cubo"
+        );
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(light_before),
+            "el click no toca a la luz"
+        );
+
+        frame(Vec::new(), &mut app);
+        assert!(
+            layout_row(&app, cube).selected,
+            "la fila del Cubo queda marcada"
+        );
+        assert!(!layout_row(&app, plane).selected);
+        assert!(!layout_row(&app, light).selected);
+        gn_log::assert_clean(
+            "test clicking_the_cube_hierarchy_row_selects_it_and_dirties_the_viewport",
+        );
+    }
+
+    /// 5d (ruta real de UI): el click en la fila de la luz la selecciona
+    /// (antes inalcanzable), el Inspector muestra Transform y Luz sin
+    /// contorno ni gizmo, W/E/R siguen cambiando la herramienta con el
+    /// puntero en el Viewport, y las teclas sobre la Jerarquía no hacen
+    /// nada (sin campos de texto ahí: nada que disparar).
+    #[test]
+    fn clicking_the_light_hierarchy_row_selects_it_for_the_inspector_without_gizmo() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        let light_before = app.world.transform_of(light).expect("transform de la luz");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            hierarchy_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let row = layout_row(&app, light);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![press(row.rect.center(), true)], &mut app);
+        frame(vec![press(row.rect.center(), false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(light),
+            "el click en la fila de la luz la selecciona"
+        );
+        assert!(app.viewport_dirty, "la selección pide repintar el Viewport");
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(light_before),
+            "el click no mueve ni gira la luz"
+        );
+
+        // Teclas W/E/R con el puntero sobre la Jerarquía: sin efecto.
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        frame(
+            vec![
+                egui::Event::PointerMoved(row.rect.center()),
+                key(egui::Key::E),
+            ],
+            &mut app,
+        );
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Move,
+            "la Jerarquía no consume atajos de herramienta"
+        );
+        assert_eq!(app.selection.selected(), Some(light));
+        // Soltar la E: si quedara pulsada, egui marcaría repetida la
+        // siguiente pulsación en el Viewport y no cambiaría de herramienta.
+        frame(
+            vec![egui::Event::Key {
+                key: egui::Key::E,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+
+        // Sin malla: sin contorno y sin origen de gizmo.
+        let items = crate::selection::pick_items(&app.world);
+        assert!(
+            crate::outline::outline_spec(&app.world, app.selection, &items).is_none(),
+            "la luz no tiene contorno"
+        );
+        assert_eq!(app.gizmo_origin(), None, "la luz no tiene gizmo");
+
+        // El Inspector muestra su nombre, su Transform y su Luz.
+        for step in 0..3 {
+            let _ = inspector_frame(&ctx, &mut app, Vec::new(), 10.0 + step as f64 * 0.016);
+        }
+        let (_, texts) = inspector_frame(&ctx, &mut app, Vec::new(), 10.064);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.trim() == "Luz direccional"),
+            "el Inspector debe encabezar con el nombre de la luz: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "Posición"),
+            "el Inspector debe mostrar el Transform de la luz: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.starts_with("Color:")),
+            "el Inspector debe mostrar el color de la luz: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.starts_with("Intensidad:")),
+            "el Inspector debe mostrar la intensidad de la luz: {texts:?}"
+        );
+
+        // W/E/R con el puntero sobre el Viewport siguen cambiando la
+        // herramienta, y con la luz seleccionada no se dibuja gizmo de
+        // ninguna herramienta ni se agarra nada.
+        for step in 0..3 {
+            let _ = viewport_frame(&ctx, &mut app, Vec::new(), 20.0 + step as f64 * 0.016);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        for (step, (key_code, expected)) in [
+            (egui::Key::E, crate::gizmo::GizmoTool::Rotate),
+            (egui::Key::R, crate::gizmo::GizmoTool::Scale),
+            (egui::Key::W, crate::gizmo::GizmoTool::Move),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = viewport_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::Key {
+                        key: key_code,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                20.064 + step as f64 * 0.016,
+            );
+            assert_eq!(app.tool, expected, "W/E/R sigue cambiando la herramienta");
+            assert!(
+                axis_line_colors(&output).is_empty() && axis_closed_line_colors(&output).is_empty(),
+                "con la luz seleccionada no debe dibujarse gizmo: {:?}",
+                axis_line_colors(&output)
+            );
+            assert!(app.gizmo_drag.is_none(), "nada que agarrar en la luz");
+        }
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(light_before),
+            "los atajos no tocan la luz"
+        );
+        gn_log::assert_clean(
+            "test clicking_the_light_hierarchy_row_selects_it_for_the_inspector_without_gizmo",
+        );
+    }
+
+    /// 5d (ruta real de UI): click en el Cubo del Viewport marca su fila
+    /// de la Jerarquía (misma selección), y click en vacío la desmarca.
+    #[test]
+    fn viewport_clicks_mark_and_clear_the_hierarchy_row() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_demo(&app, "Cubo");
+        let plane = find_demo(&app, "Plano");
+        let light = find_demo(&app, "Luz direccional");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        // Un solo reloj para los dos paneles: egui no acepta tiempos
+        // que retrocedan al alternar Viewport y Jerarquía en el mismo ctx.
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp, viewport: bool| {
+            time += 0.016;
+            if viewport {
+                viewport_frame(&ctx, app, events, time)
+            } else {
+                hierarchy_frame(&ctx, app, events, time)
+            }
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app, true);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del cubo");
+        let projected = view.project(origin).expect("el cubo delante de la cámara");
+        let cube_px = egui::pos2(projected.x, projected.y);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(cube_px)], &mut app, true);
+        frame(vec![press(cube_px, true)], &mut app, true);
+        frame(vec![press(cube_px, false)], &mut app, true);
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "el click en el Cubo del Viewport lo selecciona"
+        );
+
+        frame(Vec::new(), &mut app, false);
+        assert!(
+            layout_row(&app, cube).selected,
+            "la fila del Cubo queda marcada tras el click en el Viewport"
+        );
+        assert!(!layout_row(&app, plane).selected);
+        assert!(!layout_row(&app, light).selected);
+
+        let corner = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
+        frame(vec![egui::Event::PointerMoved(corner)], &mut app, true);
+        frame(vec![press(corner, true)], &mut app, true);
+        frame(vec![press(corner, false)], &mut app, true);
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "el click en vacío del Viewport deselecciona"
+        );
+
+        frame(Vec::new(), &mut app, false);
+        assert!(
+            app.hierarchy_layout.iter().all(|row| !row.selected),
+            "ninguna fila queda marcada tras deseleccionar"
+        );
+        gn_log::assert_clean("test viewport_clicks_mark_and_clear_the_hierarchy_row");
+    }
+
+    /// 5d (ruta real de UI): un árbol de dos niveles se pliega y se
+    /// despliega desde la flecha sin cambiar la selección; la fila del
+    /// ancestro plegado marca que contiene a la seleccionada oculta;
+    /// un hijo se selecciona por su fila, todo sin mover nada, y una
+    /// entidad sin nombre se muestra con el texto por defecto de i18n.
+    #[test]
+    fn hierarchy_tree_collapses_without_changing_the_selection() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let parent = app.world.spawn();
+        app.world
+            .insert(parent, gn_scene::Name("Padre".into()))
+            .unwrap();
+        let child = app.world.spawn();
+        app.world
+            .insert(child, gn_scene::Name("Hija".into()))
+            .unwrap();
+        let grandchild = app.world.spawn();
+        app.world
+            .insert(grandchild, gn_scene::Name("Nieta".into()))
+            .unwrap();
+        let unnamed = app.world.spawn();
+        app.world.set_parent(child, parent).unwrap();
+        app.world.set_parent(grandchild, child).unwrap();
+        app.world.propagate();
+        let child_before = app.world.transform_of(child).expect("transform de la hija");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            hierarchy_frame(&ctx, app, events, time)
+        };
+        let mut output = hierarchy_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for _ in 0..3 {
+            output = frame(Vec::new(), &mut app);
+        }
+        assert!(
+            output_texts(&output)
+                .iter()
+                .any(|text| text.trim() == I18n::spanish().t(TextKey::UnnamedEntity)),
+            "la entidad sin nombre debe mostrar el texto por defecto: {:?}",
+            output_texts(&output)
+        );
+        let _ = unnamed;
+        let parent_row = layout_row(&app, parent);
+        let child_row = layout_row(&app, child);
+        let grandchild_row = layout_row(&app, grandchild);
+        assert!(
+            parent_row.icon_rect.min.x < child_row.icon_rect.min.x
+                && child_row.icon_rect.min.x < grandchild_row.icon_rect.min.x,
+            "la indentación crece con la profundidad: {} < {} < {}",
+            parent_row.icon_rect.min.x,
+            child_row.icon_rect.min.x,
+            grandchild_row.icon_rect.min.x
+        );
+        assert!(parent_row.arrow_rect.is_some() && child_row.arrow_rect.is_some());
+        assert!(
+            grandchild_row.arrow_rect.is_none(),
+            "la hoja no lleva flecha"
+        );
+
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let click =
+            |pos: egui::Pos2,
+             frame: &mut dyn FnMut(Vec<egui::Event>, &mut EditorApp) -> egui::FullOutput,
+             app: &mut EditorApp| {
+                frame(vec![egui::Event::PointerMoved(pos)], app);
+                frame(vec![press(pos, true)], app);
+                frame(vec![press(pos, false)], app);
+            };
+
+        // Seleccionar a la nieta por su fila.
+        click(grandchild_row.rect.center(), &mut frame, &mut app);
+        assert_eq!(app.selection.selected(), Some(grandchild));
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_before),
+            "el click en la Jerarquía no mueve a nadie"
+        );
+
+        // Plegar el Padre: la nieta queda oculta y sigue seleccionada.
+        app.viewport_dirty = false;
+        let arrow = layout_row(&app, parent)
+            .arrow_rect
+            .expect("flecha del Padre");
+        click(arrow.center(), &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(grandchild),
+            "plegar no cambia la selección"
+        );
+        assert!(
+            !app.viewport_dirty,
+            "plegar no cambia contorno ni gizmo: el Viewport no se repinta"
+        );
+        frame(Vec::new(), &mut app);
+        assert!(
+            layout_row(&app, parent).selected_hidden,
+            "la fila plegada que contiene a la seleccionada lo indica"
+        );
+        assert!(
+            !layout_row(&app, parent).selected,
+            "el Padre no es el seleccionado"
+        );
+        assert!(
+            app.hierarchy_layout.iter().all(|row| row.entity != child),
+            "la hija queda oculta tras plegar"
+        );
+        assert!(
+            app.hierarchy_layout
+                .iter()
+                .all(|row| row.entity != grandchild),
+            "la nieta queda oculta tras plegar"
+        );
+
+        // Desplegar el Padre, seleccionar a la hija por su fila y plegar
+        // la hija: la selección (la propia hija, visible) no cambia.
+        let arrow = layout_row(&app, parent)
+            .arrow_rect
+            .expect("flecha del Padre");
+        click(arrow.center(), &mut frame, &mut app);
+        frame(Vec::new(), &mut app);
+        let child_row = layout_row(&app, child);
+        click(child_row.rect.center(), &mut frame, &mut app);
+        assert_eq!(app.selection.selected(), Some(child));
+        let arrow = layout_row(&app, child)
+            .arrow_rect
+            .expect("flecha de la Hija");
+        click(arrow.center(), &mut frame, &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(child),
+            "plegar la hija no la deselecciona"
+        );
+        frame(Vec::new(), &mut app);
+        assert!(layout_row(&app, child).selected, "su fila sigue marcada");
+        assert!(
+            app.hierarchy_layout
+                .iter()
+                .all(|row| row.entity != grandchild),
+            "la nieta queda oculta bajo la hija plegada"
+        );
+        gn_log::assert_clean("test hierarchy_tree_collapses_without_changing_the_selection");
+    }
+
+    /// 5d (luz, GPU): editar la Rotación de la luz en el Inspector
+    /// (la misma operación pura que llama `ui()`) cambia la dirección
+    /// que lee `render_viewport` de `World::directional_light` y, con
+    /// ella, la sombra del cubo en el Viewport.
+    #[test]
+    fn editing_the_light_rotation_changes_the_viewport_light_and_its_shadow() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let before_direction = app
+            .world
+            .directional_light()
+            .expect("luz del mundo")
+            .direction;
+        let before_rotation = app.world.transform_of(light).expect("transform de la luz");
+
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let image_before = render_with_world_light(&mut app, 800, 600);
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(false);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let off_before = render_with_world_light(&mut app, 800, 600);
+        let shadow_before = shadow_bbox(&image_before, &off_before);
+
+        // Yaw +90 por el mismo camino que el campo Rotación del Inspector.
+        app.viewport_dirty = false;
+        assert!(app.apply_rotation_edit(light, 1, 90.0).unwrap());
+        assert!(
+            app.viewport_dirty,
+            "la edición ensucia el Viewport como en el Inspector"
+        );
+        let after_direction = app
+            .world
+            .directional_light()
+            .expect("luz del mundo")
+            .direction;
+        let dot = gn_math::Vec3::from(before_direction)
+            .dot(gn_math::Vec3::from(after_direction))
+            .clamp(-1.0, 1.0);
+        assert!(
+            dot < 0.9,
+            "la dirección debe girar de verdad: antes {before_direction:?}, después {after_direction:?} (cos {dot})"
+        );
+
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(true);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let image_after = render_with_world_light(&mut app, 800, 600);
+        app.renderer
+            .as_mut()
+            .expect("renderer creado")
+            .set_shadows_enabled(false);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let off_after = render_with_world_light(&mut app, 800, 600);
+        let shadow_after = shadow_bbox(&image_after, &off_after);
+
+        let mut differing = 0usize;
+        for (before_pixel, after_pixel) in
+            image_before.rgba.chunks(4).zip(image_after.rgba.chunks(4))
+        {
+            if (0..3).any(|channel| before_pixel[channel].abs_diff(after_pixel[channel]) > 10) {
+                differing += 1;
+            }
+        }
+        assert!(
+            differing > 500,
+            "girar la luz debe cambiar la imagen del Viewport: {differing} píxeles"
+        );
+        assert!(
+            shadow_after.0 >= 500,
+            "la sombra sigue ahí tras girar la luz: {shadow_after:?}"
+        );
+        let moved = (shadow_before.1.abs_diff(shadow_after.1) >= 5)
+            || (shadow_before.2.abs_diff(shadow_after.2) >= 5)
+            || (shadow_before.3.abs_diff(shadow_after.3) >= 5)
+            || (shadow_before.4.abs_diff(shadow_after.4) >= 5);
+        assert!(
+            moved,
+            "la sombra debe desplazarse al girar la luz: antes {shadow_before:?}, después {shadow_after:?}"
+        );
+        let after_rotation = app.world.transform_of(light).expect("transform de la luz");
+        assert_eq!(
+            after_rotation.translation, before_rotation.translation,
+            "la rotación no toca la posición"
+        );
+        assert_eq!(after_rotation.scale, before_rotation.scale, "ni la escala");
+        gn_log::assert_clean(
+            "test editing_the_light_rotation_changes_the_viewport_light_and_its_shadow",
         );
     }
 }

@@ -691,6 +691,38 @@ mod tests {
         }
     }
 
+    /// 5d: la luz no tiene malla, pero su Rotación del Inspector manda
+    /// sobre la dirección del mundo: identidad apunta a -Z y yaw de
+    /// 90 grados a -X (la dirección es el -Z global de la entidad,
+    /// D59). Es la misma fuente que lee `render_viewport`.
+    #[test]
+    fn editing_the_light_rotation_changes_the_world_light_direction() {
+        use gn_scene::DirectionalLight;
+
+        let mut world = World::new();
+        let light = world.spawn();
+        world.insert(light, Transform::default()).unwrap();
+        world.insert(light, DirectionalLight::default()).unwrap();
+        world.propagate();
+
+        let before = world.directional_light().expect("luz del mundo");
+        assert!(
+            close(before.direction, [0.0, 0.0, -1.0]),
+            "identidad = -Z: {:?}",
+            before.direction
+        );
+
+        assert!(set_rotation_degrees(&mut world, light, 1, 90.0).unwrap());
+        let after = world.directional_light().expect("luz del mundo");
+        assert!(
+            close(after.direction, [-1.0, 0.0, 0.0]),
+            "yaw 90 debe girar la dirección a -X: {:?}",
+            after.direction
+        );
+        let angle = Vec3::from(before.direction).angle_between(Vec3::from(after.direction));
+        assert!(angle > 1.0, "la dirección gira de verdad: {angle} rad");
+    }
+
     #[test]
     fn parse_position_value_only_accepts_finite_numbers() {
         assert_eq!(parse_position_value("1.5"), Some(1.5));
