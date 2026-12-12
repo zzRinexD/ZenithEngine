@@ -204,6 +204,10 @@ fn vec3_edit_row(
             // El DragValue crece para llenar el ancho disponible (su
             // átomo de valor es grow): sin scope con ancho fijo se come
             // el resto de la fila y desborda el panel.
+            // El `changed` del DragValue va en la respuesta interna del
+            // scope (`.inner`), no en la del contenedor (`.response`):
+            // leer la segunda perdía toda edición y el valor saltaba
+            // atrás al soltar (arreglo 5b, verificado headless).
             let response = ui
                 .scope(|ui| {
                     ui.set_width(field_width);
@@ -214,7 +218,7 @@ fn vec3_edit_row(
                             .min_size(egui::vec2(0.0, 0.0)),
                     )
                 })
-                .response;
+                .inner;
             if response.changed() && changed.is_none() {
                 changed = Some((axis, *value));
             }
@@ -257,6 +261,110 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
+    /// Panel Componentes (Inspector 5b): nombre y secciones plegables
+    /// (Transform editable; Malla y Luz en solo lectura). Devuelve la
+    /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
+    /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
+    fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
+        ui.heading(self.i18n.t(TextKey::Components));
+        ui.separator();
+        let Some(entity) = self.selection.selected() else {
+            ui.label(self.i18n.t(TextKey::NoSelection));
+            return None;
+        };
+        ui.heading(self.world.name_of(entity).unwrap_or_default());
+        ui.separator();
+
+        if let Some(transform) = self.world.transform_of(entity) {
+            let mut position = transform.translation.to_array();
+            let mut rotation =
+                crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default();
+            let mut scale = transform.scale.to_array();
+            let i18n = self.i18n;
+            let (transform_edit, reset_clicked) = collapsible_section(
+                ui,
+                "inspector_transform",
+                egui::Color32::from_rgb(90, 150, 255),
+                i18n.t(TextKey::ComponentTransform),
+                Some(i18n.t(TextKey::Reset)),
+                |ui| {
+                    let mut edit = None;
+                    if let Some((axis, value)) =
+                        vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
+                    {
+                        edit = Some(InspectorEdit::Position(axis, value));
+                    }
+                    if let Some((axis, value)) =
+                        vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
+                    {
+                        edit = Some(InspectorEdit::Rotation(axis, value));
+                    }
+                    if let Some((axis, value)) = vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
+                    {
+                        edit = Some(InspectorEdit::Scale(axis, value));
+                    }
+                    edit
+                },
+            );
+            if reset_clicked {
+                return Some((entity, InspectorEdit::Reset));
+            }
+            if let Some(edit) = transform_edit.flatten() {
+                return Some((entity, edit));
+            }
+        }
+
+        if let Some(renderer) = self.world.mesh_renderer_of(entity) {
+            let i18n = self.i18n;
+            collapsible_section(
+                ui,
+                "inspector_mesh",
+                egui::Color32::from_rgb(170, 170, 170),
+                i18n.t(TextKey::ComponentMesh),
+                None,
+                |ui| {
+                    ui.label(format!(
+                        "{}: {}",
+                        i18n.t(TextKey::ComponentMesh),
+                        renderer.mesh.key().0
+                    ));
+                    ui.label(format!(
+                        "{}: {}",
+                        i18n.t(TextKey::ComponentMaterial),
+                        renderer.material.key().0
+                    ));
+                },
+            );
+        }
+
+        if let Some(light) = self.world.directional_light_of(entity) {
+            let i18n = self.i18n;
+            collapsible_section(
+                ui,
+                "inspector_light",
+                egui::Color32::from_rgb(250, 210, 90),
+                i18n.t(TextKey::ComponentLight),
+                None,
+                |ui| {
+                    ui.label(format!(
+                        "{}: ({:.2}, {:.2}, {:.2})",
+                        i18n.t(TextKey::LightColor),
+                        light.color[0],
+                        light.color[1],
+                        light.color[2]
+                    ));
+                    ui.label(format!(
+                        "{}: {:.2}",
+                        i18n.t(TextKey::LightIntensity),
+                        light.intensity
+                    ));
+                },
+            );
+        }
+
+        None
+    }
+
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
         let context = Arc::new(Context::new_headless()?);
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)?;
@@ -523,115 +631,14 @@ impl eframe::App for EditorApp {
                 }
             });
 
-        // 5b: Inspector por secciones plegables estilo Unity. Transform
-        // (Posición/Rotación/Escala editables) primero; Malla y Luz en
-        // solo lectura si la entidad las tiene. La edición vuelve del
-        // panel como petición y se aplica tras él con las operaciones
-        // puras de `inspector`.
+        // 5b: Inspector por secciones plegables estilo Unity (ver
+        // inspector_panel): la edicion vuelve como peticion y se
+        // aplica tras el panel con las operaciones puras de inspector.
         let edit_request = egui::Panel::right("componentes")
             .resizable(true)
             .default_size(300.0)
             .min_size(300.0)
-            .show(ui, |ui| -> Option<(gn_scene::Entity, InspectorEdit)> {
-                ui.heading(self.i18n.t(TextKey::Components));
-                ui.separator();
-                let Some(entity) = self.selection.selected() else {
-                    ui.label(self.i18n.t(TextKey::NoSelection));
-                    return None;
-                };
-                ui.heading(self.world.name_of(entity).unwrap_or_default());
-                ui.separator();
-
-                if let Some(transform) = self.world.transform_of(entity) {
-                    let mut position = transform.translation.to_array();
-                    let mut rotation = crate::inspector::rotation_degrees_of(&self.world, entity)
-                        .unwrap_or_default();
-                    let mut scale = transform.scale.to_array();
-                    let i18n = self.i18n;
-                    let (transform_edit, reset_clicked) = collapsible_section(
-                        ui,
-                        "inspector_transform",
-                        egui::Color32::from_rgb(90, 150, 255),
-                        i18n.t(TextKey::ComponentTransform),
-                        Some(i18n.t(TextKey::Reset)),
-                        |ui| {
-                            let mut edit = None;
-                            if let Some((axis, value)) =
-                                vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
-                            {
-                                edit = Some(InspectorEdit::Position(axis, value));
-                            }
-                            if let Some((axis, value)) =
-                                vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
-                            {
-                                edit = Some(InspectorEdit::Rotation(axis, value));
-                            }
-                            if let Some((axis, value)) =
-                                vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
-                            {
-                                edit = Some(InspectorEdit::Scale(axis, value));
-                            }
-                            edit
-                        },
-                    );
-                    if reset_clicked {
-                        return Some((entity, InspectorEdit::Reset));
-                    }
-                    if let Some(edit) = transform_edit.flatten() {
-                        return Some((entity, edit));
-                    }
-                }
-
-                if let Some(renderer) = self.world.mesh_renderer_of(entity) {
-                    let i18n = self.i18n;
-                    collapsible_section(
-                        ui,
-                        "inspector_mesh",
-                        egui::Color32::from_rgb(170, 170, 170),
-                        i18n.t(TextKey::ComponentMesh),
-                        None,
-                        |ui| {
-                            ui.label(format!(
-                                "{}: {}",
-                                i18n.t(TextKey::ComponentMesh),
-                                renderer.mesh.key().0
-                            ));
-                            ui.label(format!(
-                                "{}: {}",
-                                i18n.t(TextKey::ComponentMaterial),
-                                renderer.material.key().0
-                            ));
-                        },
-                    );
-                }
-
-                if let Some(light) = self.world.directional_light_of(entity) {
-                    let i18n = self.i18n;
-                    collapsible_section(
-                        ui,
-                        "inspector_light",
-                        egui::Color32::from_rgb(250, 210, 90),
-                        i18n.t(TextKey::ComponentLight),
-                        None,
-                        |ui| {
-                            ui.label(format!(
-                                "{}: ({:.2}, {:.2}, {:.2})",
-                                i18n.t(TextKey::LightColor),
-                                light.color[0],
-                                light.color[1],
-                                light.color[2]
-                            ));
-                            ui.label(format!(
-                                "{}: {:.2}",
-                                i18n.t(TextKey::LightIntensity),
-                                light.intensity
-                            ));
-                        },
-                    );
-                }
-
-                None
-            })
+            .show(ui, |ui| self.inspector_panel(ui))
             .inner;
         if let Some((entity, edit)) = edit_request {
             let result = match edit {
@@ -1524,5 +1531,166 @@ mod tests {
             "el contorno debe seguir al cubo rotado y escalado"
         );
         gn_log::assert_clean("test rotating_and_scaling_cube_updates_render_picking_and_outline");
+    }
+
+    /// Un frame headless del Inspector con eventos dados; devuelve la
+    /// petición de edición del panel y la salida completa de egui.
+    type InspectorFrameResult = (
+        Option<(gn_scene::Entity, InspectorEdit)>,
+        Vec<(String, egui::Pos2)>,
+    );
+
+    fn inspector_frame(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> InspectorFrameResult {
+        let mut edit = None;
+        let input = egui::RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            edit = egui::CentralPanel::default()
+                .show(ctx, |ui| app.inspector_panel(ui))
+                .inner;
+        });
+        let texts: Vec<(String, egui::Pos2)> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((
+                    text.galley.text().to_string(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                _ => None,
+            })
+            .collect();
+        // Soltar un FullOutput con deltas sin aplicar entra en pánico:
+        // este harness no sube texturas, así que se limpian a mano.
+        output.textures_delta.clear();
+        (edit, texts)
+    }
+
+    fn apply_inspector_edit(app: &mut EditorApp, edit: Option<(gn_scene::Entity, InspectorEdit)>) {
+        if let Some((entity, edit)) = edit {
+            let result = match edit {
+                InspectorEdit::Position(axis, value) => {
+                    app.apply_position_edit(entity, axis, value)
+                }
+                InspectorEdit::Rotation(axis, value) => {
+                    app.apply_rotation_edit(entity, axis, value)
+                }
+                InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
+                InspectorEdit::Reset => app.apply_reset_transform(entity),
+            };
+            assert!(
+                result.is_ok(),
+                "la edicion simulada debe aplicarse: {result:?}"
+            );
+        }
+    }
+
+    /// 5b-bis (regresión): arrastrar el campo X de Posición en el panel
+    /// real (eventos de puntero egui, sin ventana) mueve la entidad en
+    /// el mundo. La lectura de `.response` del scope en vez de
+    /// `.inner` perdía toda edición: el valor saltaba atrás al soltar.
+    #[test]
+    fn dragging_the_position_x_field_changes_the_world() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+        let before = crate::inspector::position_of(&app.world, cube).expect("posición del cubo");
+
+        let ctx = egui::Context::default();
+        // Frames de asentamiento: la animación de apertura de las
+        // secciones y el primer layout (el primer frame sin eventos
+        // no pinta todo el cuerpo desplegado).
+        for step in 0..3 {
+            let _ = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+        }
+        // Localizar el campo X de Posición: el texto numérico con
+        // valor 0.0 más arriba y a la izquierda de la primera fila.
+        let (_, texts) = inspector_frame(&ctx, &mut app, Vec::new(), 0.064);
+        let seen: Vec<String> = texts.iter().map(|(label, _)| label.clone()).collect();
+        let mut candidates: Vec<egui::Pos2> = texts
+            .iter()
+            .filter(|(label, _)| label.trim().parse::<f32>().ok() == Some(0.0))
+            .map(|(_, center)| *center)
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let no_field_message =
+            format!("el campo X debe pintarse con un 0; textos vistos: {seen:?}");
+        let center = candidates.first().copied().expect(&no_field_message);
+        let modifiers = egui::Modifiers::default();
+
+        // Hover, pulsar el campo y arrastrar a la derecha en 10 frames.
+        let (edit, _) = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            0.08,
+        );
+        apply_inspector_edit(&mut app, edit);
+        let (edit, _) = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.096,
+        );
+        apply_inspector_edit(&mut app, edit);
+        for step in 1..=10 {
+            let pos = center + egui::vec2(8.0 * step as f32, 0.0);
+            let (edit, _) = inspector_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos)],
+                0.096 + step as f64 * 0.016,
+            );
+            apply_inspector_edit(&mut app, edit);
+        }
+        let (edit, _) = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(80.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.3,
+        );
+        apply_inspector_edit(&mut app, edit);
+
+        let after =
+            crate::inspector::position_of(&app.world, cube).expect("posición tras arrastrar");
+        assert!(
+            after[0] > before[0] + 0.5,
+            "arrastrar el campo X debe mover el cubo en el mundo: antes {before:?}, después {after:?}"
+        );
+        gn_log::assert_clean("test dragging_the_position_x_field_changes_the_world");
     }
 }
