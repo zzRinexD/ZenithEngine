@@ -2,8 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 5c** (gizmo del Viewport con Mover, Rotar y Escalar en overlay 2D de egui; D97-D99).
-> 55 tags locales y 339 tests en verde.
+> Estado: **último hito cerrado: 5c.1** (sombras en el Viewport del editor, como en gn-app; D100).
+> 56 tags locales y 340 tests en verde.
 
 ## Nombres (D65)
 
@@ -86,6 +86,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **5a etapa 3** — Inspector que edita la posición de la entidad seleccionada y se ve el cambio en el Viewport (operación pura `inspector::set_position` sobre el Transform local, D95).
 - [x] **5b** — Inspector por secciones plegables estilo Unity, con Posición, Rotación en grados (YXZ) y Escala editables (D96).
 - [x] **5c** — Gizmo del Viewport: Mover, Rotar y Escalar sobre la selección, en overlay 2D de egui sin entrar en el render de gn-rhi (D97-D99).
+- [x] **5c.1** — Sombras en el Viewport del editor, como en gn-app y con la misma calidad de 4c.5 (D100).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`) y click en la Jerarquía (también ahí se seleccionará la luz, que no tiene malla ni contorno).
 
 ### Hitos posteriores

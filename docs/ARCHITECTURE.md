@@ -317,9 +317,7 @@ Tests en `tests/capture.rs`.
   picking, igual que las ediciones del Inspector. Cada arrastre es
   una sola operación lógica (foto inicial al agarrar y objetivo
   absoluto por frame), preparada para agruparse en undo cuando exista.
-- Pendiente tras la 5c (ver `docs/ROADMAP.md`): sombras en el Viewport
-  (apagadas de forma provisional en D81, `set_shadows_enabled(false)`
-  en `app.rs` línea 498, sin reevaluar desde entonces), click en la
+- Pendiente tras la 5c.1 (ver `docs/ROADMAP.md`): click en la
   Jerarquía (y con ella seleccionar la luz), redimensionar el ancho
   del panel Componentes, contraste dinámico del outline, extras del
   gizmo (manijas de plano en Mover, conmutador Global/Local, gizmo
