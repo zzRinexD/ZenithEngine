@@ -91,6 +91,138 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
     }
 }
 
+/// Edición pedida desde el Inspector (5b), aplicada tras pintar el panel.
+#[derive(Debug, Clone, Copy)]
+enum InspectorEdit {
+    Position(usize, f32),
+    Rotation(usize, f32),
+    Scale(usize, f32),
+    Reset,
+}
+
+/// Color por eje en el Inspector: X rojo, Y verde, Z azul.
+fn axis_color(axis: usize) -> egui::Color32 {
+    match axis {
+        0 => egui::Color32::from_rgb(255, 90, 90),
+        1 => egui::Color32::from_rgb(110, 230, 110),
+        _ => egui::Color32::from_rgb(110, 160, 255),
+    }
+}
+
+/// Sección plegable del Inspector (5b): cabecera con flecha animada,
+/// icono de componente, nombre y botón opcional a la derecha; click en la
+/// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
+/// el botón.
+fn collapsible_section<R>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    icon_color: egui::Color32,
+    title: &str,
+    reset_label: Option<&str>,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> (Option<R>, bool) {
+    let mut state = egui::containers::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.scope_id().with(salt),
+        true,
+    );
+    let mut reset_clicked = false;
+    let header = ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+        if response.clicked() {
+            state.toggle(ui);
+        }
+        let openness = state.openness(ui.ctx());
+        let center = rect.center();
+        let radius = 5.0;
+        let base = [
+            egui::vec2(-radius * 0.6, -radius),
+            egui::vec2(-radius * 0.6, radius),
+            egui::vec2(radius, 0.0),
+        ];
+        let angle = openness * std::f32::consts::FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let points: Vec<egui::Pos2> = base
+            .iter()
+            .map(|point| {
+                center + egui::vec2(point.x * cos - point.y * sin, point.x * sin + point.y * cos)
+            })
+            .collect();
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            ui.visuals().strong_text_color(),
+            egui::Stroke::NONE,
+        ));
+        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+        ui.painter().rect_filled(
+            icon_rect.shrink(1.0),
+            egui::CornerRadius::same(2),
+            icon_color,
+        );
+        ui.label(egui::RichText::new(title).strong());
+        if let Some(label) = reset_label {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(label).clicked() {
+                    reset_clicked = true;
+                }
+            });
+        }
+    });
+    let body_response = state.show_body_indented(&header.response, ui, body);
+    (body_response.map(|response| response.inner), reset_clicked)
+}
+
+/// Fila X/Y/Z del Inspector (5b): etiqueta a la izquierda y tres campos en
+/// horizontal con la letra de eje en color delante de cada campo. Los
+/// campos reparten el ancho disponible (se encogen con el panel) y las
+/// columnas quedan alineadas entre filas. Devuelve el primer eje cuyo
+/// valor cambió en este frame.
+fn vec3_edit_row(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    label: TextKey,
+    values: &mut [f32; 3],
+) -> Option<(usize, f32)> {
+    let mut changed = None;
+    ui.horizontal(|ui| {
+        // Ancho por campo calculado sobre la fila entera (etiqueta +
+        // 3 letras + 6 huecos) para que nada desborde al estrechar.
+        let spacing = ui.spacing().item_spacing.x;
+        let field_width =
+            ((ui.available_width() - 64.0 - 3.0 * 12.0 - 6.0 * spacing) / 3.0).max(20.0);
+        ui.add_sized([64.0, 0.0], egui::Label::new(i18n.t(label)));
+        for (axis, value) in values.iter_mut().enumerate() {
+            let key = match axis {
+                0 => TextKey::AxisX,
+                1 => TextKey::AxisY,
+                _ => TextKey::AxisZ,
+            };
+            ui.add_sized(
+                [12.0, 0.0],
+                egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
+            );
+            // El DragValue crece para llenar el ancho disponible (su
+            // átomo de valor es grow): sin scope con ancho fijo se come
+            // el resto de la fila y desborda el panel.
+            let response = ui
+                .scope(|ui| {
+                    ui.set_width(field_width);
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .speed(0.1)
+                            .max_decimals(3)
+                            .min_size(egui::vec2(0.0, 0.0)),
+                    )
+                })
+                .response;
+            if response.changed() && changed.is_none() {
+                changed = Some((axis, *value));
+            }
+        }
+    });
+    changed
+}
+
 pub struct EditorApp {
     i18n: I18n,
     // Orden de declaración = orden de destrucción: el renderer (con el
@@ -180,10 +312,25 @@ impl EditorApp {
         })
     }
 
-    /// Aplica una edición de posición del Inspector (etapa 3): operación
-    /// pura sobre el mundo y, si cambió algo, se reconstruyen los ítems
-    /// de dibujo, se invalida la caché de picking y se ensucia el
-    /// viewport para repintarlo este mismo frame (y volver a reposar).
+    /// Tras una edición del Transform que cambió algo: se reconstruyen
+    /// los ítems de dibujo, se invalida la caché de picking y se ensucia
+    /// el viewport para repintarlo este mismo frame (y volver a reposar).
+    fn refresh_after_transform_edit(&mut self) {
+        self.draw_items = self
+            .world
+            .instances()
+            .into_iter()
+            .map(|(model, mesh, material)| DrawItem {
+                mesh,
+                material,
+                model,
+            })
+            .collect();
+        self.pick_items_cache = None;
+        self.viewport_dirty = true;
+    }
+
+    /// Aplica una edición de posición del Inspector (etapa 3).
     fn apply_position_edit(
         &mut self,
         entity: gn_scene::Entity,
@@ -192,18 +339,48 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_position(&mut self.world, entity, axis, value)?;
         if changed {
-            self.draw_items = self
-                .world
-                .instances()
-                .into_iter()
-                .map(|(model, mesh, material)| DrawItem {
-                    mesh,
-                    material,
-                    model,
-                })
-                .collect();
-            self.pick_items_cache = None;
-            self.viewport_dirty = true;
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
+    }
+
+    /// Aplica una edición de rotación (grados) del Inspector (5b).
+    fn apply_rotation_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        axis: usize,
+        degrees: f32,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed =
+            crate::inspector::set_rotation_degrees(&mut self.world, entity, axis, degrees)?;
+        if changed {
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
+    }
+
+    /// Aplica una edición de escala del Inspector (5b).
+    fn apply_scale_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        axis: usize,
+        value: f32,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_scale(&mut self.world, entity, axis, value)?;
+        if changed {
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
+    }
+
+    /// Restablece el Transform del Inspector (5b).
+    fn apply_reset_transform(
+        &mut self,
+        entity: gn_scene::Entity,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::reset_transform(&mut self.world, entity)?;
+        if changed {
+            self.refresh_after_transform_edit();
         }
         Ok(changed)
     }
@@ -346,72 +523,130 @@ impl eframe::App for EditorApp {
                 }
             });
 
-        // Etapa 3: el Inspector edita solo la Posición (arrastrando o
-        // tecleando); Rotación y Escala se muestran en solo lectura. La
-        // edición vuelve del panel como petición y se aplica tras él con
-        // la operación pura de `inspector::set_position`.
+        // 5b: Inspector por secciones plegables estilo Unity. Transform
+        // (Posición/Rotación/Escala editables) primero; Malla y Luz en
+        // solo lectura si la entidad las tiene. La edición vuelve del
+        // panel como petición y se aplica tras él con las operaciones
+        // puras de `inspector`.
         let edit_request = egui::Panel::right("componentes")
             .resizable(true)
-            .default_size(260.0)
-            .show(ui, |ui| -> Option<(gn_scene::Entity, usize, f32)> {
+            .default_size(300.0)
+            .min_size(300.0)
+            .show(ui, |ui| -> Option<(gn_scene::Entity, InspectorEdit)> {
                 ui.heading(self.i18n.t(TextKey::Components));
                 ui.separator();
                 let Some(entity) = self.selection.selected() else {
                     ui.label(self.i18n.t(TextKey::NoSelection));
                     return None;
                 };
-                ui.label(self.world.name_of(entity).unwrap_or_default());
-                ui.add_space(6.0);
-                ui.label(self.i18n.t(TextKey::Position));
+                ui.heading(self.world.name_of(entity).unwrap_or_default());
+                ui.separator();
 
-                let transform = self.world.transform_of(entity);
-                let mut position = transform.map_or([0.0; 3], |t| t.translation.to_array());
-                let mut edit = None;
-                for (axis, key) in [
-                    (0usize, TextKey::AxisX),
-                    (1usize, TextKey::AxisY),
-                    (2usize, TextKey::AxisZ),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(self.i18n.t(key));
-                        let response = ui.add(
-                            egui::DragValue::new(&mut position[axis])
-                                .speed(0.1)
-                                .max_decimals(3),
-                        );
-                        if response.changed() {
-                            edit = Some((entity, axis, position[axis]));
-                        }
-                    });
+                if let Some(transform) = self.world.transform_of(entity) {
+                    let mut position = transform.translation.to_array();
+                    let mut rotation = crate::inspector::rotation_degrees_of(&self.world, entity)
+                        .unwrap_or_default();
+                    let mut scale = transform.scale.to_array();
+                    let i18n = self.i18n;
+                    let (transform_edit, reset_clicked) = collapsible_section(
+                        ui,
+                        "inspector_transform",
+                        egui::Color32::from_rgb(90, 150, 255),
+                        i18n.t(TextKey::ComponentTransform),
+                        Some(i18n.t(TextKey::Reset)),
+                        |ui| {
+                            let mut edit = None;
+                            if let Some((axis, value)) =
+                                vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
+                            {
+                                edit = Some(InspectorEdit::Position(axis, value));
+                            }
+                            if let Some((axis, value)) =
+                                vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
+                            {
+                                edit = Some(InspectorEdit::Rotation(axis, value));
+                            }
+                            if let Some((axis, value)) =
+                                vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
+                            {
+                                edit = Some(InspectorEdit::Scale(axis, value));
+                            }
+                            edit
+                        },
+                    );
+                    if reset_clicked {
+                        return Some((entity, InspectorEdit::Reset));
+                    }
+                    if let Some(edit) = transform_edit.flatten() {
+                        return Some((entity, edit));
+                    }
                 }
 
-                if let Some(transform) = transform {
-                    ui.add_space(6.0);
-                    let rotation = transform.rotation;
-                    ui.label(format!(
-                        "{}: ({:.2}, {:.2}, {:.2}, {:.2})",
-                        self.i18n.t(TextKey::Rotation),
-                        rotation.x,
-                        rotation.y,
-                        rotation.z,
-                        rotation.w
-                    ));
-                    let scale = transform.scale;
-                    ui.label(format!(
-                        "{}: ({:.2}, {:.2}, {:.2})",
-                        self.i18n.t(TextKey::Scale),
-                        scale.x,
-                        scale.y,
-                        scale.z
-                    ));
+                if let Some(renderer) = self.world.mesh_renderer_of(entity) {
+                    let i18n = self.i18n;
+                    collapsible_section(
+                        ui,
+                        "inspector_mesh",
+                        egui::Color32::from_rgb(170, 170, 170),
+                        i18n.t(TextKey::ComponentMesh),
+                        None,
+                        |ui| {
+                            ui.label(format!(
+                                "{}: {}",
+                                i18n.t(TextKey::ComponentMesh),
+                                renderer.mesh.key().0
+                            ));
+                            ui.label(format!(
+                                "{}: {}",
+                                i18n.t(TextKey::ComponentMaterial),
+                                renderer.material.key().0
+                            ));
+                        },
+                    );
                 }
-                edit
+
+                if let Some(light) = self.world.directional_light_of(entity) {
+                    let i18n = self.i18n;
+                    collapsible_section(
+                        ui,
+                        "inspector_light",
+                        egui::Color32::from_rgb(250, 210, 90),
+                        i18n.t(TextKey::ComponentLight),
+                        None,
+                        |ui| {
+                            ui.label(format!(
+                                "{}: ({:.2}, {:.2}, {:.2})",
+                                i18n.t(TextKey::LightColor),
+                                light.color[0],
+                                light.color[1],
+                                light.color[2]
+                            ));
+                            ui.label(format!(
+                                "{}: {:.2}",
+                                i18n.t(TextKey::LightIntensity),
+                                light.intensity
+                            ));
+                        },
+                    );
+                }
+
+                None
             })
             .inner;
-        if let Some((entity, axis, value)) = edit_request
-            && let Err(err) = self.apply_position_edit(entity, axis, value)
-        {
-            error!("inspector: no se pudo aplicar la posición: {err}");
+        if let Some((entity, edit)) = edit_request {
+            let result = match edit {
+                InspectorEdit::Position(axis, value) => {
+                    self.apply_position_edit(entity, axis, value)
+                }
+                InspectorEdit::Rotation(axis, value) => {
+                    self.apply_rotation_edit(entity, axis, value)
+                }
+                InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value),
+                InspectorEdit::Reset => self.apply_reset_transform(entity),
+            };
+            if let Err(err) = result {
+                error!("inspector: no se pudo aplicar la edición: {err}");
+            }
         }
 
         egui::Panel::bottom("explorador")
@@ -573,7 +808,10 @@ pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
     let i18n = I18n::spanish();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 720.0])
+            // 1024x560 pt (D96): a 1280x720 pt con escalado 1.25 el sistema
+            // recortaba la ventana física a la pantalla y egui layoutaba
+            // para 1597 px que no cabían, dejando el panel derecho fuera.
+            .with_inner_size([1024.0, 560.0])
             .with_title(i18n.t(TextKey::AppTitle)),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -1170,5 +1408,121 @@ mod tests {
             Some([2.0, 0.5, 0.0])
         );
         gn_log::assert_clean("test moving_cube_updates_render_picking_and_outline");
+    }
+
+    /// 5b: rotar y escalar el cubo cambia el render, el picking acierta
+    /// sobre la silueta nueva y el contorno lo sigue.
+    #[test]
+    fn rotating_and_scaling_cube_updates_render_picking_and_outline() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+        let cube_color =
+            crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
+
+        let plain_before = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render antes de rotar y escalar");
+        let items_before = crate::selection::pick_items(&app.world);
+        let mask_before = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_picking(320, 240, &app.camera, &items_before)
+            .expect("picking antes");
+        let cube_pixels_before = mask_before
+            .rgba
+            .chunks(4)
+            .filter(|pixel| pixel[..3] == cube_color)
+            .count();
+
+        // Rotar 45 grados en yaw y escalar x2 por las operaciones puras
+        // del Inspector, con su refresco de ítems/caché.
+        assert!(app.apply_rotation_edit(cube, 1, 45.0).unwrap());
+        assert!(app.apply_scale_edit(cube, 0, 2.0).unwrap());
+        assert!(app.apply_scale_edit(cube, 1, 2.0).unwrap());
+        assert!(app.apply_scale_edit(cube, 2, 2.0).unwrap());
+        assert_eq!(app.selection.selected(), Some(cube));
+
+        let plain_after = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen(320, 240, &app.camera, &app.draw_items)
+            .expect("render después de rotar y escalar");
+        assert_ne!(
+            plain_after.rgba, plain_before.rgba,
+            "rotar y escalar deben cambiar la imagen"
+        );
+
+        // Picking sobre la silueta nueva: más píxeles del cubo (escala x2)
+        // y su centroide decodifica al cubo.
+        let items_after = crate::selection::pick_items(&app.world);
+        let mask_after = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_picking(320, 240, &app.camera, &items_after)
+            .expect("picking después");
+        let mut count = 0u64;
+        let (mut sum_x, mut sum_y) = (0u64, 0u64);
+        for y in 0..mask_after.height {
+            for x in 0..mask_after.width {
+                let index = ((y * mask_after.width + x) * 4) as usize;
+                if mask_after.rgba[index..index + 3] == cube_color {
+                    sum_x += u64::from(x);
+                    sum_y += u64::from(y);
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            (count as usize) > cube_pixels_before,
+            "escalar x2 debe agrandar la silueta recogida: {count} vs {cube_pixels_before}"
+        );
+        let (cx, cy) = ((sum_x / count) as u32, (sum_y / count) as u32);
+        let entities = app.world.entities();
+        let index = ((cy * mask_after.width + cx) * 4) as usize;
+        let rgb = [
+            mask_after.rgba[index],
+            mask_after.rgba[index + 1],
+            mask_after.rgba[index + 2],
+        ];
+        assert_eq!(
+            entity_at_color(rgb, &entities),
+            Some(cube),
+            "el centroide de la silueta nueva debe recoger el cubo"
+        );
+
+        // El contorno sigue a la silueta rotada y escalada.
+        let spec = crate::outline::outline_spec(&app.world, app.selection, &items_after)
+            .expect("hay contorno para el cubo rotado y escalado");
+        let outlined = app
+            .renderer
+            .as_mut()
+            .expect("renderer creado")
+            .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+            .expect("render con contorno tras rotar y escalar");
+        let white = outlined
+            .rgba
+            .chunks(4)
+            .filter(|pixel| *pixel == crate::outline::OUTLINE_RGBA)
+            .count();
+        assert!(
+            white > 0,
+            "el contorno debe seguir al cubo rotado y escalado"
+        );
+        gn_log::assert_clean("test rotating_and_scaling_cube_updates_render_picking_and_outline");
     }
 }
