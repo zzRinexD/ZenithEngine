@@ -119,6 +119,66 @@ pub fn set_global_position(
     })
 }
 
+/// Pone la orientación **global** de `entity` a `global_rotation`
+/// reescribiendo su rotación local: `local = inversa(rotación global del
+/// padre) · global` (identidad en raíces). Es la operación del arrastre
+/// del gizmo de Rotar (5c etapa 2, D98): el arrastre gira en cuaterniones
+/// sobre el eje global sin pasar por ángulos, así que cruzar el polo de
+/// pitch no salta nada; el Inspector re-deriva sus grados YXZ después.
+///
+/// Límite con escalado no uniforme del padre: la matriz global de un hijo
+/// con padre escalado no uniforme lleva cizalladura y «la» rotación
+/// global no está definida de forma única. Aquí se usa la parte de
+/// rotación de la global del padre (`to_scale_rotation_translation`), exacta si el
+/// escalado del padre es uniforme y la mejor aproximación razonable si
+/// no lo es. Cuaternión no finito o degenerado es error sin tocar el
+/// mundo.
+pub fn set_global_rotation(
+    world: &mut World,
+    entity: Entity,
+    global_rotation: Quat,
+) -> Result<bool, EditError> {
+    for component in [
+        global_rotation.x,
+        global_rotation.y,
+        global_rotation.z,
+        global_rotation.w,
+    ] {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    if global_rotation.length_squared() < 1e-12 {
+        return Err(EditError::InvalidValue(global_rotation.x));
+    }
+    let parent_rotation = match world.parent_of(entity) {
+        Some(parent) => {
+            world
+                .global_transform_of(parent)
+                .ok_or(EditError::StaleEntity)?
+                .to_scale_rotation_translation()
+                .1
+        }
+        None => Quat::IDENTITY,
+    };
+    let local = (parent_rotation.inverse() * global_rotation.normalize()).normalize();
+    modify_transform(world, entity, |transform| {
+        transform.rotation = local;
+    })
+}
+
+/// Orientación global (extraída de la matriz global derivada) de la
+/// entidad, si existe. Es la foto inicial que guarda un arrastre de
+/// Rotar (5c etapa 2, D98).
+pub fn global_rotation_of(world: &World, entity: Entity) -> Option<Quat> {
+    Some(
+        world
+            .global_transform_of(entity)?
+            .to_scale_rotation_translation()
+            .1,
+    )
+}
+
 /// Rotación actual en grados por eje `[X, Y, Z]` (orden YXZ: X = pitch,
 /// Y = yaw, Z = roll), normalizada por `Quat::to_euler` (pitch en
 /// [-90, 90], yaw/roll en [-180, 180]).
@@ -490,6 +550,102 @@ mod tests {
         ));
         let after = global_position_of(&world, child).expect("global tras rechazo");
         assert!(close(after.to_array(), [2.0, 0.0, -1.0]));
+    }
+
+    fn quat_angle_degrees(a: Quat, b: Quat) -> f32 {
+        let dot = (a.dot(b).abs()).clamp(0.0, 1.0);
+        2.0 * dot.acos().to_degrees()
+    }
+
+    #[test]
+    fn set_global_rotation_on_root_sets_the_quaternion() {
+        let (mut world, entity) = world_with_entity();
+        let target = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(set_global_rotation(&mut world, entity, target).unwrap());
+        let local = world.transform_of(entity).unwrap().rotation;
+        assert!(quat_angle_degrees(local, target) < 1e-3, "local {local:?}");
+        let shown = rotation_degrees_of(&world, entity).unwrap();
+        assert!(
+            close(shown, [0.0, 90.0, 0.0]),
+            "yaw 90 en el Inspector: {shown:?}"
+        );
+        assert!(matches!(
+            set_global_rotation(&mut world, entity, Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0))
+                .unwrap_err(),
+            EditError::InvalidValue(_)
+        ));
+    }
+
+    #[test]
+    fn set_global_rotation_with_rotated_scaled_parent_converts_to_local() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let parent_rotation = Quat::from_euler(gn_math::EulerRot::YXZ, 0.4, 0.3, -0.2);
+        world
+            .insert(
+                parent,
+                Transform {
+                    rotation: parent_rotation,
+                    scale: Vec3::new(3.0, 3.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world.insert(child, Transform::default()).unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        // Con escalado uniforme del padre, la global pedida se cumple exacta.
+        let target = Quat::from_axis_angle(Vec3::X, 30f32.to_radians());
+        assert!(set_global_rotation(&mut world, child, target).unwrap());
+        let global = world
+            .global_transform_of(child)
+            .expect("global del hijo")
+            .to_scale_rotation_translation()
+            .1;
+        assert!(
+            quat_angle_degrees(global, target) < 0.1,
+            "global {global:?} vs objetivo {target:?}"
+        );
+        // Y la local es inversa(padre) · objetivo, como manda la fórmula.
+        let local = world.transform_of(child).unwrap().rotation;
+        let expected = (parent_rotation.inverse() * target).normalize();
+        assert!(quat_angle_degrees(local, expected) < 1e-3);
+    }
+
+    #[test]
+    fn set_global_rotation_with_nonuniform_parent_scale_uses_rotation_part() {
+        // Límite documentado en D98: con escalado no uniforme del padre la
+        // global lleva cizalladura y no hay una única rotación global; la
+        // operación usa la parte de rotación del padre. El test fija esa
+        // fórmula exacta para que el límite no se mueva en silencio.
+        let mut world = World::new();
+        let parent = world.spawn();
+        let parent_rotation = Quat::from_rotation_y(1.0);
+        world
+            .insert(
+                parent,
+                Transform {
+                    rotation: parent_rotation,
+                    scale: Vec3::new(3.0, 1.0, 1.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world.insert(child, Transform::default()).unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        let target = Quat::from_axis_angle(Vec3::Z, 20f32.to_radians());
+        assert!(set_global_rotation(&mut world, child, target).unwrap());
+        let local = world.transform_of(child).unwrap().rotation;
+        let expected = (parent_rotation.inverse() * target).normalize();
+        assert!(
+            quat_angle_degrees(local, expected) < 1e-3,
+            "local {local:?} vs inversa(padre)·objetivo {expected:?}"
+        );
     }
 
     #[test]
