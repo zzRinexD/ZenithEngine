@@ -56,11 +56,25 @@ pub enum TextKey {
     Rotation,
     /// Etiqueta de la escala mostrada en solo lectura.
     Scale,
+    /// Nombre del componente Transform en el Inspector (5b).
+    ComponentTransform,
+    /// Nombre del componente de malla en el Inspector.
+    ComponentMesh,
+    /// Material del componente de malla (solo lectura).
+    ComponentMaterial,
+    /// Nombre del componente de luz en el Inspector.
+    ComponentLight,
+    /// Color de la luz (solo lectura).
+    LightColor,
+    /// Intensidad de la luz (solo lectura).
+    LightIntensity,
+    /// Botón de restablecer el Transform.
+    Reset,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 16] = [
+    pub const ALL: [TextKey; 23] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -77,6 +91,13 @@ impl TextKey {
         TextKey::AxisZ,
         TextKey::Rotation,
         TextKey::Scale,
+        TextKey::ComponentTransform,
+        TextKey::ComponentMesh,
+        TextKey::ComponentMaterial,
+        TextKey::ComponentLight,
+        TextKey::LightColor,
+        TextKey::LightIntensity,
+        TextKey::Reset,
     ];
 }
 
@@ -126,6 +147,13 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::AxisZ => "Z",
         TextKey::Rotation => "Rotación",
         TextKey::Scale => "Escala",
+        TextKey::ComponentTransform => "Transform",
+        TextKey::ComponentMesh => "Malla",
+        TextKey::ComponentMaterial => "Material",
+        TextKey::ComponentLight => "Luz direccional",
+        TextKey::LightColor => "Color",
+        TextKey::LightIntensity => "Intensidad",
+        TextKey::Reset => "Restablecer",
     }
 }
 

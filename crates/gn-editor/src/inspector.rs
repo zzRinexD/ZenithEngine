@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use gn_scene::{Entity, SceneError, World};
+use gn_math::{EulerRot, Quat};
+use gn_scene::{Entity, SceneError, Transform, World};
 
 /// Error al intentar editar la posición de una entidad.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,10 +25,7 @@ impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EditError::InvalidValue(value) => {
-                write!(
-                    f,
-                    "valor de posición no válido ({value}): escribe un número finito"
-                )
+                write!(f, "valor no válido ({value}): escribe un número válido")
             }
             EditError::InvalidAxis(axis) => {
                 write!(f, "eje inválido ({axis}): debe ser 0, 1 o 2")
@@ -75,16 +73,129 @@ pub fn set_position(
     if axis > 2 {
         return Err(EditError::InvalidAxis(axis));
     }
-    let mut transform = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
-    let old = transform.translation;
-    match axis {
+    modify_transform(world, entity, |transform| match axis {
         0 => transform.translation.x = value,
         1 => transform.translation.y = value,
         _ => transform.translation.z = value,
+    })
+}
+
+/// Rotación actual en grados por eje `[X, Y, Z]` (orden YXZ: X = pitch,
+/// Y = yaw, Z = roll), normalizada por `Quat::to_euler` (pitch en
+/// [-90, 90], yaw/roll en [-180, 180]).
+pub fn rotation_degrees_of(world: &World, entity: Entity) -> Option<[f32; 3]> {
+    let transform = world.transform_of(entity)?;
+    Some(quat_to_degrees(transform.rotation))
+}
+
+/// Pone el eje `axis` (0=X/pitch, 1=Y/yaw, 2=Z/roll) de la rotación a
+/// `degrees` grados. La conversión parte de los ángulos actuales derivados
+/// del cuaternión y solo sustituye ese eje, así que editar un eje no mueve
+/// los valores mostrados de los otros (salvo normalización al rango de
+/// arriba). El pitch se limita a [-90, 90]: pedir más allá se clampea para
+/// no entrar en la zona de bloqueo de cardán con saltos de representación.
+/// Valores no finitos, ejes fuera de rango o entidades inexistentes
+/// devuelven error y no tocan el mundo.
+pub fn set_rotation_degrees(
+    world: &mut World,
+    entity: Entity,
+    axis: usize,
+    degrees: f32,
+) -> Result<bool, EditError> {
+    if !degrees.is_finite() {
+        return Err(EditError::InvalidValue(degrees));
     }
-    if transform.translation == old {
+    if axis > 2 {
+        return Err(EditError::InvalidAxis(axis));
+    }
+    let mut transform = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
+    let mut angles = quat_to_degrees(transform.rotation);
+    angles[axis] = if axis == 0 {
+        degrees.clamp(-90.0, 90.0)
+    } else {
+        degrees
+    };
+    transform.rotation = degrees_to_quat(angles);
+    commit_transform(world, entity, transform)
+}
+
+/// Escala actual `(x, y, z)` de la entidad, si existe.
+pub fn scale_of(world: &World, entity: Entity) -> Option<[f32; 3]> {
+    let transform = world.transform_of(entity)?;
+    Some(transform.scale.to_array())
+}
+
+/// Pone el componente `axis` de la escala local de `entity` a `value`.
+/// Solo se aceptan valores **finitos y > 0**: el 0 haría singular la
+/// matriz normal (inversa traspuesta indefinida) y los negativos
+/// invertirían el frente de caras sin que el renderer lo compense (el
+/// culling lo mostraría del revés). El resto de valores no finitos
+/// también se rechaza siempre, conservando el anterior.
+pub fn set_scale(
+    world: &mut World,
+    entity: Entity,
+    axis: usize,
+    value: f32,
+) -> Result<bool, EditError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(EditError::InvalidValue(value));
+    }
+    if axis > 2 {
+        return Err(EditError::InvalidAxis(axis));
+    }
+    modify_transform(world, entity, |transform| match axis {
+        0 => transform.scale.x = value,
+        1 => transform.scale.y = value,
+        _ => transform.scale.z = value,
+    })
+}
+
+/// Restablece el `Transform` local: posición (0,0,0), rotación identidad
+/// y escala (1,1,1). Devuelve `true` si algo cambió.
+pub fn reset_transform(world: &mut World, entity: Entity) -> Result<bool, EditError> {
+    modify_transform(world, entity, |transform| {
+        *transform = Transform::default();
+    })
+}
+
+fn quat_to_degrees(rotation: Quat) -> [f32; 3] {
+    let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
+    [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()]
+}
+
+fn degrees_to_quat(angles: [f32; 3]) -> Quat {
+    Quat::from_euler(
+        EulerRot::YXZ,
+        angles[1].to_radians(),
+        angles[0].to_radians(),
+        angles[2].to_radians(),
+    )
+}
+
+/// Aplica `edit` al `Transform` local y propaga; `Ok(false)` si la
+/// edición no cambió nada (no se escribe ni se propaga).
+fn modify_transform(
+    world: &mut World,
+    entity: Entity,
+    edit: impl FnOnce(&mut Transform),
+) -> Result<bool, EditError> {
+    let mut transform = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
+    let before = transform;
+    edit(&mut transform);
+    if transform.translation == before.translation
+        && transform.rotation == before.rotation
+        && transform.scale == before.scale
+    {
         return Ok(false);
     }
+    commit_transform(world, entity, transform)
+}
+
+fn commit_transform(
+    world: &mut World,
+    entity: Entity,
+    transform: Transform,
+) -> Result<bool, EditError> {
     world.insert(entity, transform).map_err(|err| match err {
         SceneError::MissingEntity | SceneError::StaleEntity => EditError::StaleEntity,
         SceneError::Cycle => EditError::StaleEntity,
@@ -167,6 +278,122 @@ mod tests {
             EditError::StaleEntity
         );
         assert_eq!(position_of(&world, entity), None);
+    }
+
+    fn close(actual: [f32; 3], expected: [f32; 3]) -> bool {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, e)| (a - e).abs() < 1e-3)
+    }
+
+    #[test]
+    fn rotation_degrees_roundtrip_and_axis_edit_is_isolated() {
+        let (mut world, entity) = world_with_entity();
+        // Partir de una rotación conocida (pitch 10, yaw 20, roll 30).
+        world
+            .insert(
+                entity,
+                Transform {
+                    rotation: degrees_to_quat([10.0, 20.0, 30.0]),
+                    ..world.transform_of(entity).unwrap()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let shown = rotation_degrees_of(&world, entity).unwrap();
+        assert!(close(shown, [10.0, 20.0, 30.0]), "ida y vuelta: {shown:?}");
+
+        // Editar solo el yaw (eje 1) no mueve los otros ejes mostrados.
+        assert!(set_rotation_degrees(&mut world, entity, 1, 80.0).unwrap());
+        let shown = rotation_degrees_of(&world, entity).unwrap();
+        assert!(close(shown, [10.0, 80.0, 30.0]), "tras yaw=80: {shown:?}");
+
+        // Y no toca posición ni escala.
+        let transform = world.transform_of(entity).unwrap();
+        assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(transform.scale, Vec3::new(2.0, 2.0, 2.0));
+    }
+
+    #[test]
+    fn rotation_pitch_is_clamped_and_invalid_values_rejected() {
+        let (mut world, entity) = world_with_entity();
+        assert!(set_rotation_degrees(&mut world, entity, 0, 120.0).unwrap());
+        let shown = rotation_degrees_of(&world, entity).unwrap();
+        assert!(
+            (shown[0] - 90.0).abs() < 1e-3,
+            "el pitch se clampea a 90: {shown:?}"
+        );
+
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                set_rotation_degrees(&mut world, entity, 1, bad).unwrap_err(),
+                EditError::InvalidValue(_)
+            ));
+        }
+        assert_eq!(
+            set_rotation_degrees(&mut world, entity, 3, 10.0).unwrap_err(),
+            EditError::InvalidAxis(3)
+        );
+
+        world.despawn(entity);
+        assert_eq!(
+            set_rotation_degrees(&mut world, entity, 1, 10.0).unwrap_err(),
+            EditError::StaleEntity
+        );
+    }
+
+    #[test]
+    fn rotation_at_gimbal_lock_stays_finite() {
+        let (mut world, entity) = world_with_entity();
+        assert!(set_rotation_degrees(&mut world, entity, 0, 90.0).unwrap());
+        assert!(set_rotation_degrees(&mut world, entity, 1, 45.0).unwrap());
+        let shown = rotation_degrees_of(&world, entity).unwrap();
+        assert!(
+            shown.iter().all(|angle| angle.is_finite()),
+            "en bloqueo de cardán los ángulos siguen siendo finitos: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn set_scale_accepts_positive_and_rejects_zero_negative_and_non_finite() {
+        let (mut world, entity) = world_with_entity();
+        assert!(set_scale(&mut world, entity, 0, 3.5).unwrap());
+        assert_eq!(scale_of(&world, entity), Some([3.5, 2.0, 2.0]));
+
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                set_scale(&mut world, entity, 0, bad).unwrap_err(),
+                EditError::InvalidValue(_)
+            ));
+        }
+        assert_eq!(scale_of(&world, entity), Some([3.5, 2.0, 2.0]));
+        assert_eq!(
+            set_scale(&mut world, entity, 5, 1.0).unwrap_err(),
+            EditError::InvalidAxis(5)
+        );
+
+        // Escala no toca posición ni rotación.
+        let transform = world.transform_of(entity).unwrap();
+        assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(transform.rotation, Quat::from_rotation_y(0.5));
+
+        world.despawn(entity);
+        assert_eq!(
+            set_scale(&mut world, entity, 0, 1.0).unwrap_err(),
+            EditError::StaleEntity
+        );
+    }
+
+    #[test]
+    fn reset_transform_restores_identity() {
+        let (mut world, entity) = world_with_entity();
+        assert!(reset_transform(&mut world, entity).unwrap());
+        let transform = world.transform_of(entity).unwrap();
+        assert_eq!(transform.translation, Vec3::ZERO);
+        assert_eq!(transform.rotation, Quat::IDENTITY);
+        assert_eq!(transform.scale, Vec3::ONE);
+        assert!(!reset_transform(&mut world, entity).unwrap());
     }
 
     #[test]

@@ -467,6 +467,14 @@ impl World {
         Some((*renderer).clone())
     }
 
+    /// Luz direccional de la entidad, si existe (para la sección de
+    /// componentes del Inspector, D96).
+    pub fn directional_light_of(&self, entity: Entity) -> Option<DirectionalLight> {
+        let handle = self.he(entity).ok()?;
+        let light = self.inner.get::<&DirectionalLight>(handle).ok()?;
+        Some(*light)
+    }
+
     /// Matriz global (mundo) de la entidad, si existe. Es la que pinta el
     /// renderer; para el picking por entidad del editor (D84).
     pub fn global_transform_of(&self, entity: Entity) -> Option<Mat4> {
@@ -921,6 +929,14 @@ mod editor_api_tests {
             .expect("MeshRenderer de la suelta");
         assert_eq!(renderer.mesh, mesh);
         assert_eq!(renderer.material, material);
+
+        assert!(world.directional_light_of(lone).is_none());
+        let light = DirectionalLight {
+            color: [1.0, 0.5, 0.25],
+            intensity: 0.7,
+        };
+        world.insert(lone, light).unwrap();
+        assert_eq!(world.directional_light_of(lone), Some(light));
 
         world.despawn(root);
         assert!(!world.contains(root));
