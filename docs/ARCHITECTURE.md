@@ -261,7 +261,7 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a-5b, hecho)
+## Editor (5a-5c, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
@@ -270,7 +270,7 @@ Tests en `tests/capture.rs`.
   interfaz y el Explorador es un marcador. Todo texto visible pasa por
   `gn-i18n` (claves `TextKey`, español inicial).
 - El Viewport renderiza offscreen con `gn-rhi` (`Context::new_headless` +
-  `Renderer::new_headless` + `render_offscreen`): mismas pasadas que el
+  `Renderer::new_headless` + `render_offscreen_with_outline`): mismas pasadas que el
   runtime, imagen leída a CPU por frame pedido y subida como textura a
   egui. Bajo demanda: solo se repinta con la cámara en movimiento, resize
   o cambio de selección; navegando con click derecho se pide repintado
@@ -302,8 +302,26 @@ Tests en `tests/capture.rs`.
   listas para envolverse en undo; al aplicar se reconstruyen los ítems
   de dibujo y se invalida la caché de picking. Valores no finitos se
   rechazan sin tocar el mundo.
-- Pendiente tras la 5b (ver `docs/ROADMAP.md`): click en la Jerarquía (y
-  con ella seleccionar la luz), redimensionar el ancho del panel
-  Componentes, contraste dinámico del outline, gizmos, undo/redo,
-  guardar y cargar escenas, Explorador con archivos y añadir/quitar
-  componentes.
+- Gizmo del Viewport (5c, D97-D99): overlay 2D de egui pintado tras la
+  textura del Viewport (`gn-editor/src/gizmo.rs`), fuera del render de
+  `gn-rhi` (la textura offscreen no cambia). Tres herramientas con
+  botones sobre el Viewport y atajos W/E/R (solo con el puntero sobre
+  el Viewport): Mover por ejes globales, Rotar con elipses en pantalla
+  y rotación global en cuaterniones (sin pasar por los ángulos del
+  Inspector) y Escalar sobre los ejes locales de la entidad, con
+  manija central. Las operaciones puras nuevas sobre el mundo son
+  `gn_editor::inspector::set_global_position`,
+  `set_global_rotation` y `set_scale_components`: reescriben el
+  `Transform` local desde un objetivo global y propagan; al aplicar
+  se reconstruyen los ítems de dibujo y se invalida la caché de
+  picking, igual que las ediciones del Inspector. Cada arrastre es
+  una sola operación lógica (foto inicial al agarrar y objetivo
+  absoluto por frame), preparada para agruparse en undo cuando exista.
+- Pendiente tras la 5c (ver `docs/ROADMAP.md`): sombras en el Viewport
+  (apagadas de forma provisional en D81, `set_shadows_enabled(false)`
+  en `app.rs` línea 498, sin reevaluar desde entonces), click en la
+  Jerarquía (y con ella seleccionar la luz), redimensionar el ancho
+  del panel Componentes, contraste dinámico del outline, extras del
+  gizmo (manijas de plano en Mover, conmutador Global/Local, gizmo
+  para la luz), undo/redo, guardar y cargar escenas, Explorador con
+  archivos y añadir/quitar componentes.

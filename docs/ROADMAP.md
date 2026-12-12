@@ -103,14 +103,26 @@ decidir:
 8. Fase 5b (Inspector por secciones): **HECHA** (secciones plegables
    estilo Unity, Rotación en grados YXZ y Escala > 0 editables, D96 con
    la corrección 5b-bis, tag `5b`).
+9. Fase 5c (gizmo del Viewport): **HECHA** (Mover por ejes globales,
+   Rotar con elipses en pantalla en cuaterniones globales y Escalar
+   sobre los ejes locales, overlay 2D de egui fuera del render de
+   `gn-rhi`, D97-D99, tag `5c`).
    Pendientes anotados tras el cierre, sin fase nueva inventada todavía:
-   Jerarquía clicable (y con ella seleccionar la luz, hoy sin selección
-   posible), poder redimensionar el ancho del panel Componentes (hoy
-   300 pt por defecto y por mínimo), contraste dinámico del outline
-   (hoy blanco fijo en `OUTLINE_RGBA`), gizmos, undo/redo,
-   guardar/cargar escenas, Explorador con archivos, añadir/quitar
-   componentes, caché del mapa de sombras (4c.6), coste de las sombras
-   de 4c.5 y `cargo fmt` de los 3 ficheros ajenos (`cli.rs`,
+   sombras en el Viewport del editor (D81 las apagó de forma provisional
+   y nunca se reevaluó; `crates/gn-editor/src/app.rs` línea 498,
+   `set_shadows_enabled(false)`); Jerarquía clicable (necesaria para
+   seleccionar la luz, hoy sin selección posible); pulido del Inspector
+   para casos de tecleo intermedio (vacío, `-`, `.`, basura, Escape);
+   extras de gizmo no hechos (manijas de plano en Mover, conmutador
+   Global/Local, gizmo de luz); posible desbordamiento del panel
+   Componentes con la ventana maximizada (visto en capturas de esta
+   sesión, no verificado); entidades con padre en ventana real (cubiertas
+   por tests unitarios, no verificadas en ventana); poder redimensionar
+   el ancho del panel Componentes (hoy 300 pt por defecto y por mínimo);
+   contraste dinámico del outline (hoy blanco fijo en `OUTLINE_RGBA`);
+   undo/redo, guardar/cargar escenas, Explorador con archivos,
+   añadir/quitar componentes, caché del mapa de sombras (4c.6), coste de
+   las sombras de 4c.5 y `cargo fmt` de los 3 ficheros ajenos (`cli.rs`,
    `capture.rs`, `gn-rhi/src/shadow.rs`) en commit aparte.
 
 ### Observaciones del 3e.7 (2026-12-08)
