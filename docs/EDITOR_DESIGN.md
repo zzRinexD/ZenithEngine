@@ -65,6 +65,30 @@ Existe hoy: `crates/gn-platform/src/lib.rs:95` marca `axes.boost` con
 `ShiftLeft`, y `crates/gn-core/src/camera.rs:77` multiplica la velocidad por
 `BOOST`. Solo el Shift izquierdo; el derecho no acelera.
 
+## Gizmo del Viewport (5c, hecho)
+
+Estado real tras D97-D99, que sustituye a las ideas de gizmo abiertas
+en las notas anteriores:
+
+- **Técnica**: overlay 2D de egui tras la textura del Viewport,
+  recortado al rect del panel. No entra en el render de `gn-rhi`: la
+  imagen offscreen es la misma de antes de la 5c. Tamaño constante en
+  pantalla y siempre encima por construcción; lo que se ve es lo que
+  se agarra.
+- **Herramientas**: Mover por ejes globales, Rotar con elipses en
+  pantalla sobre ejes globales (rotación en cuaterniones de mundo,
+  sin pasar por los ángulos del Inspector) y Escalar sobre los ejes
+  locales de la entidad (la escala es local; un eje global en un
+  objeto rotado sería cizalladura). Selector: botones sobre el
+  Viewport y atajos W/E/R solo con el puntero sobre el Viewport.
+- **Operaciones puras**: `inspector::set_global_position`,
+  `inspector::set_global_rotation` y
+  `inspector::set_scale_components`, con foto inicial al agarrar y
+  objetivo absoluto por frame (una operación lógica por arrastre,
+  lista para agrupar en undo). No hechos: manijas de plano y central
+  en Mover, conmutador Global/Local, gizmo para entidades sin malla
+  (la luz, hoy inseleccionable: hace falta la Jerarquía clicable).
+
 ## Regla futura (NO vigente todavía)
 
 Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en
