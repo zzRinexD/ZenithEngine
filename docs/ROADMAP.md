@@ -107,10 +107,11 @@ decidir:
    Rotar con elipses en pantalla en cuaterniones globales y Escalar
    sobre los ejes locales, overlay 2D de egui fuera del render de
    `gn-rhi`, D97-D99, tag `5c`).
+10. Fase 5c.1 (sombras en el Viewport del editor): **HECHA** (el editor
+   arranca con las sombras activadas, como gn-app y con la misma
+   calidad de 4c.5, D100, tag `5c.1`).
    Pendientes anotados tras el cierre, sin fase nueva inventada todavía:
-   sombras en el Viewport del editor (D81 las apagó de forma provisional
-   y nunca se reevaluó; `crates/gn-editor/src/app.rs` línea 498,
-   `set_shadows_enabled(false)`); Jerarquía clicable (necesaria para
+   Jerarquía clicable (necesaria para
    seleccionar la luz, hoy sin selección posible); pulido del Inspector
    para casos de tecleo intermedio (vacío, `-`, `.`, basura, Escape);
    extras de gizmo no hechos (manijas de plano en Mover, conmutador
