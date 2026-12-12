@@ -33,6 +33,18 @@ pub const RING_RADIUS_PX: f32 = 72.0;
 pub const RING_SAMPLES: usize = 48;
 /// Paso de ajuste con Ctrl en la herramienta Rotar (grados).
 pub const SNAP_ROTATE_STEP_DEGREES: f32 = 15.0;
+/// Escala mínima que produce el gizmo de Escalar (D99): positiva (regla
+/// D96) pero casi invisible. Arrastrar más allá se queda aquí y, al ser
+/// un objetivo absoluto desde la foto inicial, volver responde al
+/// instante sin quedarse atascado.
+pub const MIN_SCALE: f32 = 0.001;
+/// Paso de ajuste con Ctrl en la herramienta Escalar (sobre el valor de
+/// escala resultante de cada componente).
+pub const SNAP_SCALE_STEP: f32 = 0.1;
+/// Semilado en pantalla de la manija central de Escalar (el cuadrado del
+/// origen): manda en el hit-test sobre las manijas de eje, que nacen en
+/// el mismo punto.
+pub const CENTER_HANDLE_HALF_PX: f32 = 9.0;
 
 /// Herramienta activa del gizmo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,15 +197,19 @@ impl GizmoView {
     /// escorzo de la perspectiva. Un eje que apunta casi a la cámara se
     /// dibuja como un punto (segmento degenerado).
     pub fn segments(&self, origin_world: Vec3) -> Vec<AxisSegment> {
+        self.segments_along(origin_world, [Vec3::X, Vec3::Y, Vec3::Z])
+    }
+
+    /// Como [`Self::segments`] pero a lo largo de las direcciones dadas
+    /// (las manijas de Escalar siguen los ejes **locales** de la entidad
+    /// embebidos en su global, D99).
+    pub fn segments_along(&self, origin_world: Vec3, dirs: [Vec3; 3]) -> Vec<AxisSegment> {
         let Some(from) = self.project(origin_world) else {
             return Vec::new();
         };
         let mut segments = Vec::with_capacity(3);
-        for axis in 0..3 {
-            let Some(dir) = axis_direction(axis) else {
-                continue;
-            };
-            if let Some(head) = self.project(origin_world + dir) {
+        for (axis, dir) in dirs.iter().enumerate() {
+            if let Some(head) = self.project(origin_world + *dir) {
                 let delta = head - from;
                 let len = delta.length();
                 let to = if len < 1e-4 {
@@ -557,15 +573,171 @@ impl RotateDrag {
     }
 }
 
+/// Manija agarrada de la herramienta Escalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleHandle {
+    /// Manija de un eje local (0, 1 o 2).
+    Axis(usize),
+    /// Manija central: escala uniforme en los tres ejes.
+    Uniform,
+}
+
+/// Elemento del gizmo bajo el cursor (resaltado): un eje de cualquier
+/// herramienta, o la manija central de Escalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoHover {
+    /// Eje agarrado/resaltado (índice de eje).
+    Axis(usize),
+    /// Manija central de Escalar.
+    Uniform,
+}
+
+/// Direcciones globales de los ejes **locales** de la entidad: columnas
+/// de su matriz global normalizadas (incluyen la rotación y el sesgo del
+/// escalado del padre, D99). `None` si no hay global o alguna columna es
+/// degenerada (escala cero en el padre).
+pub fn local_axes_global(world: &gn_scene::World, entity: Entity) -> Option<[Vec3; 3]> {
+    let global = world.global_transform_of(entity)?;
+    let mut axes = [Vec3::ZERO; 3];
+    for (axis, slot) in axes.iter_mut().enumerate() {
+        let dir = axis_direction(axis)?;
+        let transformed = global.transform_vector3(dir);
+        if transformed.length_squared() < 1e-12 || !transformed.is_finite() {
+            return None;
+        }
+        *slot = transformed.normalize();
+    }
+    Some(axes)
+}
+
+/// Un arrastre completo de la herramienta Escalar (etapa 3, D99): foto
+/// inicial de escala y origen, y objetivo absoluto por frame.
+///
+/// - Manija de eje: factor por ratio `t/t0` del parámetro a lo largo de
+///   la dirección global del eje local (`axis_param` como en Mover), así
+///   alejando agranda y acercando encoge en proporción, partiendo de 1
+///   sin salto al agarrar. Agarrar pegado al origen (`t0` casi cero)
+///   haría el ratio inestable: no agarra.
+/// - Manija central: factor aditivo en pantalla
+///   `1 + (distancia recorrida − distancia al agarrar) / AXIS_LEN_PX`,
+///   porque agarrar en el centro haría cualquier ratio inestable.
+///   Alejando del centro crece, acercando encoge, sin salto al agarrar.
+///
+/// El resultado se clampea a `>= MIN_SCALE` (y con Ctrl se ajusta antes a
+/// la rejilla de 0.1): arrastrar más allá del cero deja el mínimo y, al
+/// ser absoluto desde la foto inicial, volver responde al instante.
+#[derive(Debug, Clone, Copy)]
+pub struct ScaleDrag {
+    /// Entidad arrastrada.
+    pub entity: Entity,
+    /// Manija agarrada.
+    pub handle: ScaleHandle,
+    /// Escala local al agarrar.
+    pub start_scale: [f32; 3],
+    start_global: Vec3,
+    axis_dir: Vec3,
+    grab_param: f32,
+    center_px: Vec2,
+    grab_radius_px: f32,
+}
+
+impl ScaleDrag {
+    /// Empieza el arrastre sobre `handle`. `axes_global` son las
+    /// direcciones globales de los ejes locales (de `local_axes_global`).
+    /// `None` si la manija de eje se agarra pegada al origen, el rayo va
+    /// paralelo al eje, o el origen queda tras la cámara.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        entity: Entity,
+        handle: ScaleHandle,
+        origin_world: Vec3,
+        axes_global: [Vec3; 3],
+        start_scale: [f32; 3],
+        view: &GizmoView,
+        cursor_px: Vec2,
+    ) -> Option<Self> {
+        let center_px = view.project(origin_world)?;
+        let (axis_dir, grab_param) = match handle {
+            ScaleHandle::Axis(axis) => {
+                let dir = axes_global.get(axis).copied()?;
+                let (ray_origin, ray_dir) = view.ray(cursor_px);
+                let t = axis_param(ray_origin, ray_dir, origin_world, dir)?;
+                if t.abs() < 0.05 {
+                    return None;
+                }
+                (dir, t)
+            }
+            ScaleHandle::Uniform => (Vec3::X, 0.0),
+        };
+        Some(Self {
+            entity,
+            handle,
+            start_scale,
+            start_global: origin_world,
+            axis_dir,
+            grab_param,
+            center_px,
+            grab_radius_px: cursor_px.distance(center_px),
+        })
+    }
+
+    /// Escala local objetivo para el cursor actual, ya clampeada a
+    /// `>= MIN_SCALE` (con ajuste a 0.1 antes del clamp si `snap`).
+    /// `None` si el rayo queda paralelo al eje o el factor no es finito.
+    pub fn target_scales(&self, view: &GizmoView, cursor_px: Vec2, snap: bool) -> Option<[f32; 3]> {
+        let finish = |mut scales: [f32; 3]| -> Option<[f32; 3]> {
+            for scale in &mut scales {
+                if snap {
+                    *scale = snap_value(*scale, SNAP_SCALE_STEP);
+                }
+                if !scale.is_finite() {
+                    // Un infinito por ratio desbordado se queda en el
+                    // mínimo en vez de romper: el arrastre sigue vivo.
+                    *scale = MIN_SCALE;
+                }
+                *scale = scale.max(MIN_SCALE);
+            }
+            Some(scales)
+        };
+        match self.handle {
+            ScaleHandle::Axis(axis) => {
+                let (ray_origin, ray_dir) = view.ray(cursor_px);
+                let t = axis_param(ray_origin, ray_dir, self.start_global, self.axis_dir)?;
+                let ratio = t / self.grab_param;
+                if !ratio.is_finite() {
+                    return None;
+                }
+                let mut scales = self.start_scale;
+                scales[axis] = self.start_scale[axis] * ratio;
+                finish(scales)
+            }
+            ScaleHandle::Uniform => {
+                let radius = cursor_px.distance(self.center_px);
+                let factor = 1.0 + (radius - self.grab_radius_px) / AXIS_LEN_PX;
+                if !factor.is_finite() {
+                    return None;
+                }
+                finish([
+                    self.start_scale[0] * factor,
+                    self.start_scale[1] * factor,
+                    self.start_scale[2] * factor,
+                ])
+            }
+        }
+    }
+}
+
 /// Arrastre del gizmo en curso, de cualquier herramienta que arrastra
-/// (Mover en la etapa 1, Rotar en esta). Una sola operación lógica por
-/// intervalo agarrar-soltar (D97/D98).
+/// (Mover en la etapa 1, Rotar en la 2, Escalar en esta). Una sola
+/// operación lógica por intervalo agarrar-soltar (D97/D98/D99).
 #[derive(Debug, Clone, Copy)]
 pub enum GizmoDrag {
     /// Arrastre de Mover.
     Move(MoveDrag),
     /// Arrastre de Rotar.
     Rotate(RotateDrag),
+    /// Arrastre de Escalar.
+    Scale(ScaleDrag),
 }
 
 impl GizmoDrag {
@@ -574,14 +746,20 @@ impl GizmoDrag {
         match self {
             GizmoDrag::Move(drag) => drag.entity,
             GizmoDrag::Rotate(drag) => drag.entity,
+            GizmoDrag::Scale(drag) => drag.entity,
         }
     }
 
-    /// Eje agarrado (0, 1 o 2).
-    pub fn axis(&self) -> usize {
+    /// Eje activo para resaltar en el dibujo: `None` para la manija
+    /// central de Escalar (se resalta ella misma, no un eje).
+    pub fn active_axis(&self) -> Option<usize> {
         match self {
-            GizmoDrag::Move(drag) => drag.axis,
-            GizmoDrag::Rotate(drag) => drag.axis,
+            GizmoDrag::Move(drag) => Some(drag.axis),
+            GizmoDrag::Rotate(drag) => Some(drag.axis),
+            GizmoDrag::Scale(drag) => match drag.handle {
+                ScaleHandle::Axis(axis) => Some(axis),
+                ScaleHandle::Uniform => None,
+            },
         }
     }
 }
@@ -959,6 +1137,232 @@ mod tests {
         assert!(
             angle > 3.0 && angle.is_finite(),
             "arrastrar a lo largo de la línea debe girar: {angle}°"
+        );
+    }
+
+    fn spawn_entity() -> (gn_scene::World, Entity) {
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        (world, entity)
+    }
+
+    #[test]
+    fn scale_axis_ratio_has_no_jump_clamps_and_recovers() {
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let (_, entity) = spawn_entity();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let grab = view.project(origin + Vec3::X).expect("punto de agarre");
+        let drag = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Axis(0),
+            origin,
+            axes,
+            [2.0, 1.0, 1.0],
+            &view,
+            grab,
+        )
+        .expect("agarra la manija X");
+        let at_grab = drag
+            .target_scales(&view, grab, false)
+            .expect("objetivo al agarrar");
+        assert!(
+            (at_grab[0] - 2.0).abs() < 1e-2 && at_grab[1] == 1.0 && at_grab[2] == 1.0,
+            "sin salto: {at_grab:?}"
+        );
+
+        let doubled_px = view.project(origin + Vec3::X * 2.0).expect("punto del eje");
+        let doubled = drag
+            .target_scales(&view, doubled_px, false)
+            .expect("objetivo");
+        assert!(
+            (doubled[0] - 4.0).abs() < 1e-2,
+            "ratio 2 desde 2.0: {doubled:?}"
+        );
+        assert_eq!([doubled[1], doubled[2]], [1.0, 1.0], "solo cambia X");
+
+        // Más allá del cero: se queda en el mínimo y al volver responde ya.
+        let behind_px = view.project(origin - Vec3::X).expect("tras el origen");
+        let clamped = drag
+            .target_scales(&view, behind_px, false)
+            .expect("objetivo");
+        assert_eq!(clamped[0], MIN_SCALE, "clamp al mínimo válido: {clamped:?}");
+        let recovered = drag
+            .target_scales(&view, doubled_px, false)
+            .expect("objetivo");
+        assert!(
+            (recovered[0] - 4.0).abs() < 1e-2,
+            "recupera al instante: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn scale_snap_and_uniform_center_handle() {
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let (_, entity) = spawn_entity();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let center = view.project(origin).expect("centro");
+
+        // Snap 0.1 sobre el valor resultante del eje.
+        let grab = view.project(origin + Vec3::X).expect("agarre");
+        let drag = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Axis(0),
+            origin,
+            axes,
+            [1.0, 1.0, 1.0],
+            &view,
+            grab,
+        )
+        .expect("agarra");
+        let cursor = view
+            .project(origin + Vec3::X * 1.37)
+            .expect("punto del eje");
+        let snapped = drag.target_scales(&view, cursor, true).expect("objetivo");
+        assert!(
+            (snapped[0] - 1.4).abs() < 1e-3,
+            "1.37 ajusta a 1.4: {snapped:?}"
+        );
+
+        // Central: sin salto, uniforme ×2 alejando 80 px, clamp y recuperación.
+        let drag = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Uniform,
+            origin,
+            axes,
+            [1.0, 2.0, 3.0],
+            &view,
+            center + Vec2::new(80.0, 0.0),
+        )
+        .expect("agarra el centro");
+        let at_grab = drag
+            .target_scales(&view, center + Vec2::new(80.0, 0.0), false)
+            .expect("objetivo al agarrar");
+        assert_eq!(at_grab, [1.0, 2.0, 3.0], "sin salto en la central");
+        let doubled = drag
+            .target_scales(&view, center + Vec2::new(160.0, 0.0), false)
+            .expect("objetivo");
+        assert!(
+            (doubled[0] - 2.0).abs() < 1e-3
+                && (doubled[1] - 4.0).abs() < 1e-3
+                && (doubled[2] - 6.0).abs() < 1e-3,
+            "uniforme ×2: {doubled:?}"
+        );
+        let clamped = drag.target_scales(&view, center, false).expect("objetivo");
+        assert_eq!(clamped, [MIN_SCALE, MIN_SCALE, MIN_SCALE], "clamp uniforme");
+        let recovered = drag
+            .target_scales(&view, center + Vec2::new(160.0, 0.0), false)
+            .expect("objetivo");
+        assert!((recovered[0] - 2.0).abs() < 1e-3, "recupera: {recovered:?}");
+    }
+
+    #[test]
+    fn scale_handles_follow_the_local_axes_of_a_rotated_entity() {
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let (_, entity) = spawn_entity();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        // Objeto rotado 90° en Y: su X local apunta a -Z en el mundo.
+        let axes = [Vec3::NEG_Z, Vec3::Y, Vec3::X];
+        let grab = view.project(origin + axes[0]).expect("agarre");
+        let drag = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Axis(0),
+            origin,
+            axes,
+            [1.0, 1.0, 1.0],
+            &view,
+            grab,
+        )
+        .expect("agarra");
+        let cursor = view.project(origin + axes[0] * 2.0).expect("punto del eje");
+        let target = drag.target_scales(&view, cursor, false).expect("objetivo");
+        assert!(
+            (target[0] - 2.0).abs() < 1e-2 && target[1] == 1.0 && target[2] == 1.0,
+            "escalar la X local con el objeto rotado: {target:?}"
+        );
+    }
+
+    #[test]
+    fn local_axes_global_include_parent_rotation_and_scale() {
+        let mut world = gn_scene::World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                gn_scene::Transform {
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::new(2.0, 1.0, 1.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world.insert(child, gn_scene::Transform::default()).unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        let axes = local_axes_global(&world, child).expect("ejes locales globales");
+        // X local del hijo: Ry(90°)·(2,0,0) normalizada = -Z.
+        assert!(
+            axes[0].distance(Vec3::NEG_Z) < 1e-4,
+            "X local: {:?}",
+            axes[0]
+        );
+        assert!(axes[1].distance(Vec3::Y) < 1e-4, "Y local: {:?}", axes[1]);
+        assert!(axes[2].distance(Vec3::X) < 1e-4, "Z local: {:?}", axes[2]);
+    }
+
+    #[test]
+    fn scale_drag_rejects_parallel_rays_and_nan_cursors() {
+        let view = test_view(&Camera::new(Vec3::ZERO, 0.0, 0.0));
+        let (_, entity) = spawn_entity();
+        let origin = Vec3::new(0.0, 0.0, -3.0);
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        // Rayo central paralelo al eje Z: la manija Z no agarra ahí.
+        let center = view.project(origin).expect("centro");
+        assert!(
+            ScaleDrag::begin(
+                entity,
+                ScaleHandle::Axis(2),
+                origin,
+                axes,
+                [1.0, 1.0, 1.0],
+                &view,
+                center
+            )
+            .is_none(),
+            "rayo paralelo al eje no agarra"
+        );
+        // Cursor NaN: ningún objetivo, el arrastre no rompe nada.
+        let grab = view.project(origin + Vec3::X).expect("agarre");
+        let drag = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Axis(0),
+            origin,
+            axes,
+            [1.0, 1.0, 1.0],
+            &view,
+            grab,
+        )
+        .expect("agarra");
+        assert_eq!(
+            drag.target_scales(&view, Vec2::new(f32::NAN, 0.0), false),
+            None
+        );
+        let uniform = ScaleDrag::begin(
+            entity,
+            ScaleHandle::Uniform,
+            origin,
+            axes,
+            [1.0, 1.0, 1.0],
+            &view,
+            center,
+        )
+        .expect("agarra el centro");
+        assert_eq!(
+            uniform.target_scales(&view, Vec2::new(f32::NAN, f32::NAN), false),
+            None
         );
     }
 }

@@ -165,6 +165,56 @@ fn draw_rings(painter: &egui::Painter, rings: &[crate::gizmo::RingSegment], acti
     }
 }
 
+/// Pinta las manijas de Escalar (5c etapa 3): línea por eje local con un
+/// cuadrado de color en la punta y el cuadrado central (gris, blanco al
+/// resaltarlo) bien distinguible de las de eje. Mismo overlay que Mover
+/// y Rotar (D99).
+#[allow(clippy::too_many_arguments)]
+fn draw_scale_handles(
+    painter: &egui::Painter,
+    segments: &[crate::gizmo::AxisSegment],
+    center: Option<egui::Pos2>,
+    hover: Option<crate::gizmo::GizmoHover>,
+    active_axis: Option<usize>,
+) {
+    for segment in segments {
+        let color = axis_color(segment.axis);
+        let width = if active_axis == Some(segment.axis) {
+            5.0
+        } else {
+            3.0
+        };
+        let from = egui::pos2(segment.from.x, segment.from.y);
+        let to = egui::pos2(segment.to.x, segment.to.y);
+        painter.line_segment([from, to], egui::Stroke::new(width, color));
+        let tip_rect = egui::Rect::from_center_size(to, egui::vec2(11.0, 11.0));
+        painter.rect_filled(tip_rect, egui::CornerRadius::same(2), color);
+        painter.rect_stroke(
+            tip_rect,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.5, egui::Color32::BLACK),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(center) = center {
+        let uniform_hovered = hover == Some(crate::gizmo::GizmoHover::Uniform);
+        let size = if uniform_hovered { 18.0 } else { 14.0 };
+        let fill = if uniform_hovered {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_gray(205)
+        };
+        let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
+        painter.rect_filled(rect, egui::CornerRadius::same(2), fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.5, egui::Color32::BLACK),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 /// Sección plegable del Inspector (5b): cabecera con flecha animada,
 /// icono de componente, nombre y botón opcional a la derecha; click en la
 /// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
@@ -315,8 +365,8 @@ pub struct EditorApp {
     click_press: Option<egui::Pos2>,
     /// Herramienta activa del gizmo del Viewport (5c): Mover, Rotar, Escalar.
     tool: crate::gizmo::GizmoTool,
-    /// Eje del gizmo bajo el cursor en este frame (resaltado), si lo hay.
-    gizmo_hover: Option<usize>,
+    /// Elemento del gizmo bajo el cursor en este frame (resaltado), si lo hay.
+    gizmo_hover: Option<crate::gizmo::GizmoHover>,
     /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
     /// intervalo es una sola operación lógica (futura unidad de undo, D97).
     gizmo_drag: Option<crate::gizmo::GizmoDrag>,
@@ -599,6 +649,43 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed =
             crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?;
+        if changed {
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
+    }
+
+    /// Segmentos de las manijas de Escalar (5c etapa 3): a lo largo de
+    /// los ejes **locales** de la entidad embebidos en su global (la
+    /// escala es una propiedad local; escalar un eje global de un objeto
+    /// rotado sería cizalladura, no representable en su Transform, D99).
+    fn gizmo_scale_segments(
+        &self,
+        view: &crate::gizmo::GizmoView,
+    ) -> Vec<crate::gizmo::AxisSegment> {
+        if self.tool != crate::gizmo::GizmoTool::Scale {
+            return Vec::new();
+        }
+        let Some(entity) = self.gizmo_origin() else {
+            return Vec::new();
+        };
+        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+            return Vec::new();
+        };
+        let Some(axes) = crate::gizmo::local_axes_global(&self.world, entity) else {
+            return Vec::new();
+        };
+        view.segments_along(origin, axes)
+    }
+
+    /// Aplica una escala completa del gizmo de Escalar (5c etapa 3): la
+    /// operación pura atómica con el mismo refresco que el Inspector.
+    fn apply_scale_components_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        scales: [f32; 3],
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_scale_components(&mut self.world, entity, scales)?;
         if changed {
             self.refresh_after_transform_edit();
         }
@@ -920,6 +1007,7 @@ impl EditorApp {
         let view = self.gizmo_view(rect);
         let segments = self.gizmo_segments(&view);
         let rings = self.gizmo_rings(&view);
+        let scale_segments = self.gizmo_scale_segments(&view);
         if self.gizmo_drag.is_none() {
             let hover = if pointer_over_viewport {
                 pointer_pos.and_then(|pos| {
@@ -927,11 +1015,34 @@ impl EditorApp {
                     match self.tool {
                         crate::gizmo::GizmoTool::Move => {
                             crate::gizmo::hit_test(&segments, point, crate::gizmo::HIT_TOLERANCE_PX)
+                                .map(crate::gizmo::GizmoHover::Axis)
                         }
                         crate::gizmo::GizmoTool::Rotate => {
                             crate::gizmo::hit_ring(&rings, point, crate::gizmo::HIT_TOLERANCE_PX)
+                                .map(crate::gizmo::GizmoHover::Axis)
                         }
-                        crate::gizmo::GizmoTool::Scale => None,
+                        crate::gizmo::GizmoTool::Scale => {
+                            // La manija central manda sobre las de eje:
+                            // todas nacen en el origen y sin prioridad
+                            // cualquier agarre cerca del centro las
+                            // confundiría (D99).
+                            let center_hit = scale_segments.first().is_some_and(|first| {
+                                (point.x - first.from.x).abs()
+                                    <= crate::gizmo::CENTER_HANDLE_HALF_PX
+                                    && (point.y - first.from.y).abs()
+                                        <= crate::gizmo::CENTER_HANDLE_HALF_PX
+                            });
+                            if center_hit {
+                                Some(crate::gizmo::GizmoHover::Uniform)
+                            } else {
+                                crate::gizmo::hit_test(
+                                    &scale_segments,
+                                    point,
+                                    crate::gizmo::HIT_TOLERANCE_PX,
+                                )
+                                .map(crate::gizmo::GizmoHover::Axis)
+                            }
+                        }
                     }
                 })
             } else {
@@ -947,39 +1058,75 @@ impl EditorApp {
             && self.gizmo_drag.is_none()
             && !self.nav.is_captured()
             && pointer_over_viewport
-            && let (Some(axis), Some(pos), Some(entity)) =
+            && let (Some(hover), Some(pos), Some(entity)) =
                 (self.gizmo_hover, pointer_pos, self.selection.selected())
             && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
             && let Some(drag) = (match self.tool {
-                crate::gizmo::GizmoTool::Move => crate::gizmo::MoveDrag::begin(
-                    entity,
-                    axis,
-                    origin,
-                    &view,
-                    gn_math::Vec2::new(pos.x, pos.y),
-                )
-                .map(crate::gizmo::GizmoDrag::Move),
-                crate::gizmo::GizmoTool::Rotate => {
-                    crate::inspector::global_rotation_of(&self.world, entity)
-                        .and_then(|start_rotation| {
-                            crate::gizmo::RotateDrag::begin(
-                                entity,
-                                axis,
-                                origin,
-                                start_rotation,
-                                &view,
-                                gn_math::Vec2::new(pos.x, pos.y),
+                crate::gizmo::GizmoTool::Move => match hover {
+                    crate::gizmo::GizmoHover::Axis(axis) => crate::gizmo::MoveDrag::begin(
+                        entity,
+                        axis,
+                        origin,
+                        &view,
+                        gn_math::Vec2::new(pos.x, pos.y),
+                    )
+                    .map(crate::gizmo::GizmoDrag::Move),
+                    crate::gizmo::GizmoHover::Uniform => None,
+                },
+                crate::gizmo::GizmoTool::Rotate => match hover {
+                    crate::gizmo::GizmoHover::Axis(axis) => {
+                        crate::inspector::global_rotation_of(&self.world, entity)
+                            .and_then(|start_rotation| {
+                                crate::gizmo::RotateDrag::begin(
+                                    entity,
+                                    axis,
+                                    origin,
+                                    start_rotation,
+                                    &view,
+                                    gn_math::Vec2::new(pos.x, pos.y),
+                                )
+                            })
+                            .map(crate::gizmo::GizmoDrag::Rotate)
+                    }
+                    crate::gizmo::GizmoHover::Uniform => None,
+                },
+                crate::gizmo::GizmoTool::Scale => {
+                    let handle = match hover {
+                        crate::gizmo::GizmoHover::Axis(axis) => {
+                            Some(crate::gizmo::ScaleHandle::Axis(axis))
+                        }
+                        crate::gizmo::GizmoHover::Uniform => {
+                            Some(crate::gizmo::ScaleHandle::Uniform)
+                        }
+                    };
+                    handle
+                        .and_then(|handle| {
+                            crate::inspector::scale_of(&self.world, entity).and_then(
+                                |start_scale| {
+                                    crate::gizmo::local_axes_global(&self.world, entity).and_then(
+                                        |axes| {
+                                            crate::gizmo::ScaleDrag::begin(
+                                                entity,
+                                                handle,
+                                                origin,
+                                                axes,
+                                                start_scale,
+                                                &view,
+                                                gn_math::Vec2::new(pos.x, pos.y),
+                                            )
+                                        },
+                                    )
+                                },
                             )
                         })
-                        .map(crate::gizmo::GizmoDrag::Rotate)
+                        .map(crate::gizmo::GizmoDrag::Scale)
                 }
-                crate::gizmo::GizmoTool::Scale => None,
             })
         {
             info!(
-                "gizmo: inicio arrastre {} eje {}",
+                "gizmo: inicio arrastre {} eje {:?}",
                 self.world.name_of(entity).unwrap_or_default(),
-                axis
+                drag.active_axis()
             );
             self.gizmo_drag = Some(drag);
             started_drag = true;
@@ -995,6 +1142,9 @@ impl EditorApp {
                     crate::gizmo::GizmoDrag::Rotate(rotate_drag) => rotate_drag
                         .target_quat(&view, point, ctrl_down)
                         .map(|quat| self.apply_global_rotation_edit(rotate_drag.entity, quat)),
+                    crate::gizmo::GizmoDrag::Scale(scale_drag) => scale_drag
+                        .target_scales(&view, point, ctrl_down)
+                        .map(|scales| self.apply_scale_components_edit(scale_drag.entity, scales)),
                 };
                 match result {
                     Some(Ok(changed)) if changed => ctx.request_repaint(),
@@ -1024,6 +1174,16 @@ impl EditorApp {
                             self.world.name_of(rotate_drag.entity).unwrap_or_default(),
                             rotate_drag.axis,
                             rotate_drag.start_global_rotation,
+                            end
+                        );
+                    }
+                    crate::gizmo::GizmoDrag::Scale(scale_drag) => {
+                        let end = crate::inspector::scale_of(&self.world, scale_drag.entity);
+                        info!(
+                            "gizmo: fin escala {} manija {:?} de {:?} a {:?}",
+                            self.world.name_of(scale_drag.entity).unwrap_or_default(),
+                            scale_drag.handle,
+                            scale_drag.start_scale,
                             end
                         );
                     }
@@ -1076,12 +1236,29 @@ impl EditorApp {
         // del mundo, para que coincida siempre con el Inspector.
         let draw_segments = self.gizmo_segments(&view);
         let rings_to_draw = self.gizmo_rings(&view);
-        if !draw_segments.is_empty() || !rings_to_draw.is_empty() {
-            let active_axis = self.gizmo_drag.map(|drag| drag.axis()).or(self.gizmo_hover);
+        let scale_to_draw = self.gizmo_scale_segments(&view);
+        if !draw_segments.is_empty() || !rings_to_draw.is_empty() || !scale_to_draw.is_empty() {
+            let active_axis =
+                self.gizmo_drag
+                    .and_then(|drag| drag.active_axis())
+                    .or(match self.gizmo_hover {
+                        Some(crate::gizmo::GizmoHover::Axis(axis)) => Some(axis),
+                        _ => None,
+                    });
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(rect);
             draw_gizmo(&painter, &draw_segments, active_axis);
             draw_rings(&painter, &rings_to_draw, active_axis);
+            let center = scale_to_draw
+                .first()
+                .map(|first| egui::pos2(first.from.x, first.from.y));
+            draw_scale_handles(
+                &painter,
+                &scale_to_draw,
+                center,
+                self.gizmo_hover,
+                active_axis,
+            );
         }
     }
 }
@@ -2312,7 +2489,11 @@ mod tests {
 
         // Hover: el eje X queda resaltado (registrado en el estado).
         frame(vec![egui::Event::PointerMoved(grab)], &mut app);
-        assert_eq!(app.gizmo_hover, Some(0), "el hover debe marcar el eje X");
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Axis(0)),
+            "el hover debe marcar el eje X"
+        );
 
         // Pulsar sobre el eje, arrastrar a la derecha y soltar.
         frame(
@@ -2544,7 +2725,11 @@ mod tests {
         let modifiers = egui::Modifiers::default();
 
         frame(vec![egui::Event::PointerMoved(grab)], &mut app);
-        assert_eq!(app.gizmo_hover, Some(0), "el hover debe marcar el anillo X");
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Axis(0)),
+            "el hover debe marcar el anillo X"
+        );
 
         frame(
             vec![egui::Event::PointerButton {
@@ -2635,5 +2820,199 @@ mod tests {
             "el click derecho no agarra el anillo"
         );
         gn_log::assert_clean("test dragging_the_rotate_ring_x_rotates_only_and_keeps_selection");
+    }
+
+    /// 5c etapa 3 (ruta real de UI): arrastrar la manija X cambia solo la
+    /// escala X; la central cambia los tres componentes por igual; la
+    /// posición y la rotación no se tocan, la selección se conserva y el
+    /// click derecho no escala nada.
+    #[test]
+    fn dragging_the_scale_handles_changes_only_scale_and_keeps_selection() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        app.tool = crate::gizmo::GizmoTool::Scale;
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let axes =
+            crate::gizmo::local_axes_global(&app.world, cube).expect("ejes locales globales");
+        let segments = view.segments_along(origin, axes);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("manija X");
+        let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
+        let tip = to_pos(gn_math::Vec2::new(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.85,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.85,
+        ));
+        let center = to_pos(x_segment.from);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        // Manija de eje X: hover, agarre y arrastre alejando del objeto.
+        frame(vec![egui::Event::PointerMoved(tip)], &mut app);
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Axis(0)),
+            "el hover debe marcar la manija X"
+        );
+        frame(vec![press(tip, true)], &mut app);
+        assert!(
+            matches!(app.gizmo_drag, Some(crate::gizmo::GizmoDrag::Scale(_))),
+            "la pulsación agarra una manija de escala: {:?}",
+            app.gizmo_drag
+        );
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    tip + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(tip + egui::vec2(40.0, 0.0), false)], &mut app);
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after_axis = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras escalar X");
+        assert!(
+            after_axis.scale.x > 1.25,
+            "arrastrar la manija X alejando debe agrandar X: {:?}",
+            after_axis.scale
+        );
+        assert_eq!(after_axis.scale.y, before.scale.y, "Y no cambia");
+        assert_eq!(after_axis.scale.z, before.scale.z, "Z no cambia");
+        assert_eq!(
+            after_axis.translation, before.translation,
+            "la posición no cambia"
+        );
+        assert_eq!(
+            after_axis.rotation, before.rotation,
+            "la rotación no cambia"
+        );
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección se conserva"
+        );
+
+        // Manija central: el hover en el centro manda sobre los ejes y
+        // alejando del centro escala los tres por igual.
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        assert_eq!(
+            app.gizmo_hover,
+            Some(crate::gizmo::GizmoHover::Uniform),
+            "el centro debe marcar la manija uniforme, no un eje"
+        );
+        let before_center = app
+            .world
+            .transform_of(cube)
+            .expect("transform antes del centro");
+        frame(vec![press(center, true)], &mut app);
+        assert!(
+            matches!(
+                app.gizmo_drag,
+                Some(crate::gizmo::GizmoDrag::Scale(drag))
+                    if matches!(drag.handle, crate::gizmo::ScaleHandle::Uniform)
+            ),
+            "la pulsación en el centro agarra la manija uniforme: {:?}",
+            app.gizmo_drag
+        );
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    center + egui::vec2(15.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(center + egui::vec2(60.0, 0.0), false)], &mut app);
+
+        let after_center = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras escalar uniforme");
+        let factors = [
+            after_center.scale.x / before_center.scale.x,
+            after_center.scale.y / before_center.scale.y,
+            after_center.scale.z / before_center.scale.z,
+        ];
+        assert!(
+            factors.iter().all(|factor| *factor > 1.4),
+            "la manija central debe agrandar los tres ejes: {factors:?}"
+        );
+        assert!(
+            (factors[0] - factors[1]).abs() < 1e-4 && (factors[1] - factors[2]).abs() < 1e-4,
+            "factor uniforme en los tres ejes: {factors:?}"
+        );
+        assert_eq!(after_center.translation, before.translation);
+        assert_eq!(after_center.rotation, before.rotation);
+        assert_eq!(app.selection.selected(), Some(cube));
+
+        // Click derecho + arrastre: solo cámara, la escala no se toca.
+        frame(
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 0.0))],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(30.0, 0.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        let after_right = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras click derecho");
+        assert_eq!(
+            after_right.scale, after_center.scale,
+            "el click derecho no escala"
+        );
+        assert!(
+            app.gizmo_drag.is_none(),
+            "el click derecho no agarra manijas"
+        );
+        gn_log::assert_clean(
+            "test dragging_the_scale_handles_changes_only_scale_and_keeps_selection",
+        );
     }
 }
