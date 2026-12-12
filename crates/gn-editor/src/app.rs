@@ -708,6 +708,18 @@ impl EditorApp {
             let mut rotation =
                 crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default();
             let mut scale = transform.scale.to_array();
+            // 5e: solo se pintan las filas con sentido para esta
+            // entidad (la luz no tiene fila de Escala). Sin
+            // propiedades (no debería pasar con Transform presente)
+            // se muestra todo, como hasta hoy.
+            let props =
+                self.world
+                    .transform_properties(entity)
+                    .unwrap_or(gn_scene::TransformProperties {
+                        position: true,
+                        rotation: true,
+                        scale: true,
+                    });
             let i18n = self.i18n;
             let (transform_edit, reset_clicked) = collapsible_section(
                 ui,
@@ -717,17 +729,21 @@ impl EditorApp {
                 Some(i18n.t(TextKey::Reset)),
                 |ui| {
                     let mut edit = None;
-                    if let Some((axis, value)) =
-                        vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
+                    if props.position
+                        && let Some((axis, value)) =
+                            vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
                     {
                         edit = Some(InspectorEdit::Position(axis, value));
                     }
-                    if let Some((axis, value)) =
-                        vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
+                    if props.rotation
+                        && let Some((axis, value)) =
+                            vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
                     {
                         edit = Some(InspectorEdit::Rotation(axis, value));
                     }
-                    if let Some((axis, value)) = vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
+                    if props.scale
+                        && let Some((axis, value)) =
+                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
                     {
                         edit = Some(InspectorEdit::Scale(axis, value));
                     }
@@ -958,6 +974,21 @@ impl EditorApp {
         Some(entity)
     }
 
+    /// ¿Puede usarse la herramienta Escalar con la selección actual
+    /// (5e)? Sin selección, sí (queda preseleccionada para la próxima
+    /// malla); con una entidad cuyas propiedades no incluyen escala
+    /// (la luz), no: el botón se deshabilita y R no cambia nada. Al
+    /// volver a seleccionar una malla, Escalar funciona como siempre.
+    fn scale_tool_allowed(&self) -> bool {
+        match self.selection.selected() {
+            None => true,
+            Some(entity) => self
+                .world
+                .transform_properties(entity)
+                .map_or(true, |props| props.scale),
+        }
+    }
+
     /// Marcadores en pantalla de las luces del mundo para esta vista
     /// (5e): uno por entidad con `DirectionalLight`, siguiendo su
     /// posición y dirección globales.
@@ -1090,12 +1121,13 @@ impl EditorApp {
         Ok(changed)
     }
 
-    /// Restablece el Transform del Inspector (5b).
+    /// Restablece el Transform del Inspector (5b): solo lo mostrado
+    /// (5e: en una luz no toca la escala, que ni se pinta).
     fn apply_reset_transform(
         &mut self,
         entity: gn_scene::Entity,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = crate::inspector::reset_transform(&mut self.world, entity)?;
+        let changed = crate::inspector::reset_transform_shown(&mut self.world, entity)?;
         if changed {
             let affected = self.rotation_affects_texture(entity);
             self.refresh_after_transform_edit(affected);
@@ -1226,17 +1258,30 @@ impl EditorApp {
         let ctx = ui.ctx().clone();
         ui.heading(self.i18n.t(TextKey::Viewport));
         // 5c: selector de herramienta del gizmo (también W/E/R si el
-        // Viewport tiene el foco). Sus textos salen de gn-i18n.
+        // Viewport tiene el foco). Sus textos salen de gn-i18n. 5e:
+        // con una luz seleccionada, Escalar se deshabilita (una luz no
+        // tiene tamaño) con su aviso por gn-i18n; R hace lo mismo abajo.
+        let scale_allowed = self.scale_tool_allowed();
         ui.horizontal(|ui| {
             for (tool, key) in [
                 (crate::gizmo::GizmoTool::Move, TextKey::ToolMove),
                 (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate),
                 (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale),
             ] {
-                if ui
-                    .selectable_label(self.tool == tool, self.i18n.t(key))
-                    .clicked()
-                {
+                let enabled = tool != crate::gizmo::GizmoTool::Scale || scale_allowed;
+                let response = ui.add_enabled(
+                    enabled,
+                    egui::Button::selectable(self.tool == tool, self.i18n.t(key)),
+                );
+                if !enabled {
+                    response
+                        .clone()
+                        .on_hover_text(self.i18n.t(TextKey::ToolScaleUnavailable));
+                }
+                if response.clicked() {
+                    // Sin quedarse el foco: si no, egui bloquearía
+                    // W/E/R en el Viewport (misma guarda que en 5d).
+                    response.surrender_focus();
                     self.tool = tool;
                 }
             }
@@ -1306,7 +1351,9 @@ impl EditorApp {
         // Viewport, sin captura de cámara ni arrastre del gizmo en curso,
         // y nunca mientras un campo de texto tiene el foco (p. ej. el
         // Inspector): teclear «e» en un número no debe cambiar de
-        // herramienta.
+        // herramienta. 5e: R con una luz seleccionada no cambia nada
+        // (Escalar no aplica); la herramienta anterior se conserva y
+        // Escalar vuelve a estar disponible al seleccionar una malla.
         if pointer_over_viewport
             && self.gizmo_drag.is_none()
             && !self.nav.is_captured()
@@ -1314,6 +1361,9 @@ impl EditorApp {
         {
             for key in &pressed_keys {
                 if let Some(tool) = crate::gizmo::tool_for_key(*key) {
+                    if tool == crate::gizmo::GizmoTool::Scale && !scale_allowed {
+                        continue;
+                    }
                     self.tool = tool;
                 }
             }
@@ -3752,12 +3802,13 @@ mod tests {
     /// puntero en el Viewport, y las teclas sobre la Jerarquía no hacen
     /// nada (sin campos de texto ahí: nada que disparar).
     #[test]
-    fn clicking_the_light_hierarchy_row_selects_it_for_the_inspector_without_gizmo() {
+    fn clicking_the_light_hierarchy_row_selects_it_with_move_and_rotate_but_no_scale() {
         gn_log::init();
         gn_log::reset_validation_errors();
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let light = find_demo(&app, "Luz direccional");
+        let cube = find_demo(&app, "Cubo");
         let light_before = app.world.transform_of(light).expect("transform de la luz");
 
         let ctx = egui::Context::default();
@@ -3853,6 +3904,14 @@ mod tests {
             "el Inspector debe mostrar el Transform de la luz: {texts:?}"
         );
         assert!(
+            texts.iter().any(|(text, _)| text.trim() == "Rotación"),
+            "el Inspector debe mostrar la Rotación de la luz: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text.trim() == "Escala"),
+            "el Inspector de la luz no debe pintar la fila de Escala (5e): {texts:?}"
+        );
+        assert!(
             texts.iter().any(|(text, _)| text.starts_with("Color:")),
             "el Inspector debe mostrar el color de la luz: {texts:?}"
         );
@@ -3872,7 +3931,8 @@ mod tests {
         let rect = app.viewport_rect.expect("rect del Viewport");
         for (step, (key_code, expected)) in [
             (egui::Key::E, crate::gizmo::GizmoTool::Rotate),
-            (egui::Key::R, crate::gizmo::GizmoTool::Scale),
+            // 5e: R con la luz seleccionada no cambia la herramienta.
+            (egui::Key::R, crate::gizmo::GizmoTool::Rotate),
             (egui::Key::W, crate::gizmo::GizmoTool::Move),
         ]
         .into_iter()
@@ -3924,13 +3984,114 @@ mod tests {
             }
             assert!(app.gizmo_drag.is_none(), "sin pulsación no hay arrastre");
         }
+
+        // Con la luz seleccionada (herramienta en Mover tras la W), el
+        // botón Escalar está deshabilitado: clickarlo no cambia nada.
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 21.0);
+        let scale_button = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) => Some((
+                    text.galley.text().to_string(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                _ => None,
+            })
+            .find(|(text, _)| text.trim() == "Escalar")
+            .map(|(_, center)| center)
+            .expect("el botón Escalar debe pintarse");
+        let press_at = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        viewport_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(scale_button)],
+            21.016,
+        );
+        viewport_frame(&ctx, &mut app, vec![press_at(scale_button, true)], 21.032);
+        viewport_frame(&ctx, &mut app, vec![press_at(scale_button, false)], 21.048);
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Move,
+            "el botón Escalar deshabilitado no cambia la herramienta"
+        );
+
+        // Soltar E/R/W: si quedaran pulsadas, egui marcaría repetida
+        // la siguiente pulsación de R y no cambiaría de herramienta.
+        for (step, key_code) in [egui::Key::E, egui::Key::R, egui::Key::W]
+            .into_iter()
+            .enumerate()
+        {
+            viewport_frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::Key {
+                        key: key_code,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                22.0 + step as f64 * 0.016,
+            );
+        }
+
+        // Ni forzando la herramienta por código hay gizmo de escala.
+        app.tool = crate::gizmo::GizmoTool::Scale;
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 23.0);
+        assert!(
+            axis_line_colors(&output).is_empty() && axis_closed_line_colors(&output).is_empty(),
+            "con la luz tampoco hay gizmo de escala forzando la herramienta"
+        );
+
+        // Al volver a seleccionar una malla, R funciona como siempre.
+        app.selection.select(Some(cube));
+        viewport_frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::Key {
+                    key: egui::Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            23.016,
+        );
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Scale,
+            "con una malla seleccionada, R vuelve a activar Escalar"
+        );
+
+        // Y el Inspector de una malla sí pinta la fila de Escala.
+        for step in 0..3 {
+            let _ = inspector_frame(&ctx, &mut app, Vec::new(), 30.0 + step as f64 * 0.016);
+        }
+        let (_, cube_texts) = inspector_frame(&ctx, &mut app, Vec::new(), 30.064);
+        assert!(
+            cube_texts.iter().any(|(text, _)| text.trim() == "Escala"),
+            "el Inspector de una malla debe pintar la fila de Escala: {cube_texts:?}"
+        );
+
         assert_eq!(
             app.world.transform_of(light),
             Some(light_before),
             "los atajos no tocan la luz"
         );
         gn_log::assert_clean(
-            "test clicking_the_light_hierarchy_row_selects_it_for_the_inspector_without_gizmo",
+            "test clicking_the_light_hierarchy_row_selects_it_with_move_and_rotate_but_no_scale",
         );
     }
 
