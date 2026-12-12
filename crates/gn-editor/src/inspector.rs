@@ -269,6 +269,27 @@ pub fn set_scale_components(
     })
 }
 
+/// Restablece solo las propiedades del `Transform` que la entidad
+/// muestra (5e): posición y rotación siempre; la escala solo si tiene
+/// sentido para sus componentes (una luz conserva la suya, que el
+/// Inspector ni siquiera pinta).
+pub fn reset_transform_shown(world: &mut World, entity: Entity) -> Result<bool, EditError> {
+    let props = world
+        .transform_properties(entity)
+        .ok_or(EditError::StaleEntity)?;
+    modify_transform(world, entity, |transform| {
+        if props.position {
+            transform.translation = Vec3::ZERO;
+        }
+        if props.rotation {
+            transform.rotation = Quat::IDENTITY;
+        }
+        if props.scale {
+            transform.scale = Vec3::ONE;
+        }
+    })
+}
+
 /// Restablece el `Transform` local: posición (0,0,0), rotación identidad
 /// y escala (1,1,1). Devuelve `true` si algo cambió.
 pub fn reset_transform(world: &mut World, entity: Entity) -> Result<bool, EditError> {
@@ -513,6 +534,53 @@ mod tests {
         assert_eq!(transform.rotation, Quat::IDENTITY);
         assert_eq!(transform.scale, Vec3::ONE);
         assert!(!reset_transform(&mut world, entity).unwrap());
+    }
+
+    #[test]
+    fn reset_shown_transform_resets_only_the_shown_properties() {
+        use gn_core::store::{Handle, MaterialTag, MeshTag};
+        use gn_scene::{DirectionalLight, MeshRenderer, Name};
+
+        let mut world = World::new();
+        let custom = Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_y(0.5),
+            scale: Vec3::new(2.0, 3.0, 4.0),
+        };
+
+        // Luz: se restablecen posición y rotación; la escala (que el
+        // Inspector no muestra) queda intacta.
+        let light = world.spawn();
+        world.insert(light, custom).unwrap();
+        world.insert(light, DirectionalLight::default()).unwrap();
+        world.propagate();
+        assert!(reset_transform_shown(&mut world, light).unwrap());
+        let light_after = world.transform_of(light).unwrap();
+        assert_eq!(light_after.translation, Vec3::ZERO);
+        assert_eq!(light_after.rotation, Quat::IDENTITY);
+        assert_eq!(
+            light_after.scale,
+            Vec3::new(2.0, 3.0, 4.0),
+            "la escala no mostrada no se toca"
+        );
+        assert!(!reset_transform_shown(&mut world, light).unwrap());
+
+        // Malla: todo lo mostrado se restablece, incluida la escala.
+        let mesh = world.spawn();
+        world.insert(mesh, custom).unwrap();
+        world.insert(mesh, Name("malla".into())).unwrap();
+        world
+            .insert(
+                mesh,
+                MeshRenderer {
+                    mesh: Handle::<MeshTag>::stale(0, 0),
+                    material: Handle::<MaterialTag>::stale(0, 0),
+                },
+            )
+            .unwrap();
+        world.propagate();
+        assert!(reset_transform_shown(&mut world, mesh).unwrap());
+        assert_eq!(world.transform_of(mesh).unwrap(), Transform::default());
     }
 
     #[test]

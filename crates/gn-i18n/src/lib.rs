@@ -80,11 +80,13 @@ pub enum TextKey {
     UnnamedEntity,
     /// Aviso de que la selección está dentro de una fila plegada (5d).
     HierarchySelectedHidden,
+    /// Aviso de que Escalar no aplica a la entidad seleccionada (5e).
+    ToolScaleUnavailable,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 28] = [
+    pub const ALL: [TextKey; 29] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -113,6 +115,7 @@ impl TextKey {
         TextKey::ToolScale,
         TextKey::UnnamedEntity,
         TextKey::HierarchySelectedHidden,
+        TextKey::ToolScaleUnavailable,
     ];
 }
 
@@ -174,6 +177,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ToolScale => "Escalar",
         TextKey::UnnamedEntity => "Sin nombre",
         TextKey::HierarchySelectedHidden => "Contiene la selección",
+        TextKey::ToolScaleUnavailable => "Escalar no aplica a este tipo de entidad",
     }
 }
 
@@ -205,6 +209,10 @@ mod tests {
         assert_eq!(
             i18n.t(TextKey::HierarchySelectedHidden),
             "Contiene la selección"
+        );
+        assert_eq!(
+            i18n.t(TextKey::ToolScaleUnavailable),
+            "Escalar no aplica a este tipo de entidad"
         );
     }
 
