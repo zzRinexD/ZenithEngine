@@ -249,6 +249,26 @@ pub fn set_scale(
     })
 }
 
+/// Pone los tres componentes de la escala local de golpe (arrastre del
+/// gizmo de Escalar, 5c etapa 3, D99). Misma regla que `set_scale` para
+/// cada componente (finita y > 0), pero atómica: si uno falla no se toca
+/// ninguno. El gizmo ya clampea sus objetivos a `>= MIN_SCALE`; esta
+/// operación es la última línea de defensa de la regla.
+pub fn set_scale_components(
+    world: &mut World,
+    entity: Entity,
+    scales: [f32; 3],
+) -> Result<bool, EditError> {
+    for value in scales {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(EditError::InvalidValue(value));
+        }
+    }
+    modify_transform(world, entity, |transform| {
+        transform.scale = Vec3::from_array(scales);
+    })
+}
+
 /// Restablece el `Transform` local: posición (0,0,0), rotación identidad
 /// y escala (1,1,1). Devuelve `true` si algo cambió.
 pub fn reset_transform(world: &mut World, entity: Entity) -> Result<bool, EditError> {
@@ -646,6 +666,29 @@ mod tests {
             quat_angle_degrees(local, expected) < 1e-3,
             "local {local:?} vs inversa(padre)·objetivo {expected:?}"
         );
+    }
+
+    #[test]
+    fn set_scale_components_sets_all_and_preserves_the_rest() {
+        let (mut world, entity) = world_with_entity();
+        let before = world.transform_of(entity).unwrap();
+        assert!(set_scale_components(&mut world, entity, [0.5, 2.0, 3.0]).unwrap());
+        let after = world.transform_of(entity).unwrap();
+        assert_eq!(after.scale, Vec3::new(0.5, 2.0, 3.0));
+        assert_eq!(
+            after.translation, before.translation,
+            "la posición no se toca"
+        );
+        assert_eq!(after.rotation, before.rotation, "la rotación no se toca");
+
+        // Atómico: un componente inválido rechaza los tres.
+        for bad in [[0.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, f32::INFINITY]] {
+            assert!(matches!(
+                set_scale_components(&mut world, entity, bad).unwrap_err(),
+                EditError::InvalidValue(_)
+            ));
+            assert_eq!(scale_of(&world, entity), Some([0.5, 2.0, 3.0]));
+        }
     }
 
     #[test]
