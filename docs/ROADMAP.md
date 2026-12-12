@@ -111,8 +111,7 @@ decidir:
    arranca con las sombras activadas, como gn-app y con la misma
    calidad de 4c.5, D100, tag `5c.1`).
    Pendientes anotados tras el cierre, sin fase nueva inventada todavía:
-   Jerarquía clicable (necesaria para
-   seleccionar la luz, hoy sin selección posible); pulido del Inspector
+   pulido del Inspector
    para casos de tecleo intermedio (vacío, `-`, `.`, basura, Escape);
    extras de gizmo no hechos (manijas de plano en Mover, conmutador
    Global/Local, gizmo de luz); posible desbordamiento del panel
@@ -125,6 +124,17 @@ decidir:
    añadir/quitar componentes, caché del mapa de sombras (4c.6), coste de
    las sombras de 4c.5 y `cargo fmt` de los 3 ficheros ajenos (`cli.rs`,
    `capture.rs`, `gn-rhi/src/shadow.rs`) en commit aparte.
+11. Fase 5d (Jerarquía clicable y con buen aspecto): **HECHA** (árbol
+    clicable con la selección compartida con el Viewport, también para
+    la luz sin malla; plegado con aviso de selección oculta; iconos
+    dibujados por tipo y nombre por defecto por gn-i18n, D101, tag
+    `5d`). Pendientes reales anotados tras el cierre, sin inventar fases:
+    representar la luz direccional en el mundo 3D (icono con indicador
+    de dirección, seleccionable con click en el Viewport, con gizmos de
+    Mover y Rotar; Escalar no aplica) y los extras de Jerarquía no
+    hechos (renombrar, crear, borrar, duplicar, reparentar arrastrando,
+    multiselección, buscador, menú contextual). El resto de pendientes
+    anteriores sigue vigente.
 
 ### Observaciones del 3e.7 (2026-12-08)
 

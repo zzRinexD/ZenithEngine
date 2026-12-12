@@ -92,6 +92,31 @@ en las notas anteriores:
   (la luz se selecciona desde la Jerarquía desde 5d, pero sin malla
   sigue sin gizmo ni contorno).
 
+## Jerarquía (5d, hecho)
+
+Estado real tras D101:
+
+- **Árbol clicable**: una fila por entidad visible del `World`, en
+  profundidad, con indentación por nivel y flecha dibujada para
+  plegar/desplegar donde hay hijos. Scroll vertical si no caben.
+- **Selección compartida**: click en una fila selecciona esa entidad
+  en la misma selección que usa el Viewport (contorno, gizmo e
+  Inspector); click en el Viewport marca su fila y click en vacío la
+  desmarca. Así se selecciona también la luz direccional, sin malla,
+  que sigue sin contorno ni gizmo. Seleccionar repinta el Viewport una
+  vez (bajo demanda); pasar el cursor no lo re-renderiza.
+- **Lógica pura** en `gn-editor/src/hierarchy.rs`: `visible_rows`
+  (filas visibles según el estado de plegado `HierarchyState`),
+  `icon_kind` (malla, luz o vacía) y `display_label` («Sin nombre»
+  por gn-i18n cuando la entidad no tiene nombre).
+- **Iconos dibujados** con el painter de egui, sin depender de glifos
+  de la fuente de egui: cubo isométrico de tres caras (con malla),
+  sol con rayos (luz) y círculo hueco (resto).
+- **Plegado**: no cambia la selección. Si la selección queda oculta
+  tras un ancestro plegado, se conserva y la fila visible de ese
+  ancestro lo indica (flecha y punto naranjas, tooltip «Contiene la
+  selección»); al desplegar, la fila aparece marcada.
+
 ## Regla futura (NO vigente todavía)
 
 Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en
