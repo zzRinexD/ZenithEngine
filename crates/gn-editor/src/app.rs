@@ -146,6 +146,25 @@ fn draw_gizmo(
     }
 }
 
+/// Pinta los anillos de Rotar (5c etapa 2) como elipses cerradas sobre
+/// el Viewport, con el anillo activo en trazo más grueso. Mismo overlay
+/// que en Mover: antialiased, tamaño constante y siempre encima (D98).
+fn draw_rings(painter: &egui::Painter, rings: &[crate::gizmo::RingSegment], active: Option<usize>) {
+    for ring in rings {
+        let color = axis_color(ring.axis);
+        let width = if active == Some(ring.axis) { 5.0 } else { 3.0 };
+        let points: Vec<egui::Pos2> = ring
+            .points
+            .iter()
+            .map(|point| egui::pos2(point.x, point.y))
+            .collect();
+        painter.add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(width, color),
+        ));
+    }
+}
+
 /// Sección plegable del Inspector (5b): cabecera con flecha animada,
 /// icono de componente, nombre y botón opcional a la derecha; click en la
 /// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
@@ -300,7 +319,7 @@ pub struct EditorApp {
     gizmo_hover: Option<usize>,
     /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
     /// intervalo es una sola operación lógica (futura unidad de undo, D97).
-    gizmo_drag: Option<crate::gizmo::MoveDrag>,
+    gizmo_drag: Option<crate::gizmo::GizmoDrag>,
     /// Último rect del Viewport en puntos de egui: ancla la proyección del
     /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
     viewport_rect: Option<egui::Rect>,
@@ -534,24 +553,56 @@ impl EditorApp {
         )
     }
 
-    /// Segmentos del gizmo en pantalla para la selección actual (5c):
-    /// solo con entidad seleccionada CON malla (la luz no tiene gizmo) y,
-    /// en la etapa 1, solo para la herramienta Mover; Rotar y Escalar
-    /// dibujan los suyos en las etapas siguientes.
+    /// Origen global del gizmo para la selección actual, si tiene malla
+    /// (la luz no tiene gizmo): ancla de flechas y de anillos (5c).
+    fn gizmo_origin(&self) -> Option<gn_scene::Entity> {
+        let entity = self.selection.selected()?;
+        self.world.mesh_renderer_of(entity)?;
+        crate::inspector::global_position_of(&self.world, entity)?;
+        Some(entity)
+    }
+
+    /// Segmentos del gizmo de Mover en pantalla para la selección actual.
     fn gizmo_segments(&self, view: &crate::gizmo::GizmoView) -> Vec<crate::gizmo::AxisSegment> {
         if self.tool != crate::gizmo::GizmoTool::Move {
             return Vec::new();
         }
-        let Some(entity) = self.selection.selected() else {
+        let Some(entity) = self.gizmo_origin() else {
             return Vec::new();
         };
-        if self.world.mesh_renderer_of(entity).is_none() {
-            return Vec::new();
-        }
         let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
             return Vec::new();
         };
         view.segments(origin)
+    }
+
+    /// Anillos del gizmo de Rotar en pantalla para la selección actual (5c etapa 2).
+    fn gizmo_rings(&self, view: &crate::gizmo::GizmoView) -> Vec<crate::gizmo::RingSegment> {
+        if self.tool != crate::gizmo::GizmoTool::Rotate {
+            return Vec::new();
+        }
+        let Some(entity) = self.gizmo_origin() else {
+            return Vec::new();
+        };
+        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+            return Vec::new();
+        };
+        view.ring_segments(origin)
+    }
+
+    /// Aplica una orientación global del gizmo de Rotar (5c etapa 2): la
+    /// misma operación pura con refresco que las ediciones del Inspector.
+    fn apply_global_rotation_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        global_rotation: gn_math::Quat,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed =
+            crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?;
+        if changed {
+            self.refresh_after_transform_edit();
+        }
+        Ok(changed)
     }
 
     /// Aplica una edición de rotación (grados) del Inspector (5b).
@@ -855,27 +906,33 @@ impl EditorApp {
             );
         }
 
-        // 5c: gizmo de Mover sobre la selección. El hover resalta el eje
+        // 5c: gizmo sobre la selección (Mover y Rotar). El hover resalta el eje
         // más cercano al cursor (repinta una vez al cambiar); pulsar
         // sobre un eje agarra el arrastre y consume el click (la
         // selección no cambia); arrastrar aplica el objetivo global de
         // cada frame como una sola operación por arrastre, con inicio y
         // fin registrados para el futuro undo agrupado (D97).
         if let Some(drag) = self.gizmo_drag
-            && self.selection.selected() != Some(drag.entity)
+            && self.selection.selected() != Some(drag.entity())
         {
             self.gizmo_drag = None;
         }
         let view = self.gizmo_view(rect);
         let segments = self.gizmo_segments(&view);
+        let rings = self.gizmo_rings(&view);
         if self.gizmo_drag.is_none() {
             let hover = if pointer_over_viewport {
                 pointer_pos.and_then(|pos| {
-                    crate::gizmo::hit_test(
-                        &segments,
-                        gn_math::Vec2::new(pos.x, pos.y),
-                        crate::gizmo::HIT_TOLERANCE_PX,
-                    )
+                    let point = gn_math::Vec2::new(pos.x, pos.y);
+                    match self.tool {
+                        crate::gizmo::GizmoTool::Move => {
+                            crate::gizmo::hit_test(&segments, point, crate::gizmo::HIT_TOLERANCE_PX)
+                        }
+                        crate::gizmo::GizmoTool::Rotate => {
+                            crate::gizmo::hit_ring(&rings, point, crate::gizmo::HIT_TOLERANCE_PX)
+                        }
+                        crate::gizmo::GizmoTool::Scale => None,
+                    }
                 })
             } else {
                 None
@@ -893,13 +950,31 @@ impl EditorApp {
             && let (Some(axis), Some(pos), Some(entity)) =
                 (self.gizmo_hover, pointer_pos, self.selection.selected())
             && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
-            && let Some(drag) = crate::gizmo::MoveDrag::begin(
-                entity,
-                axis,
-                origin,
-                &view,
-                gn_math::Vec2::new(pos.x, pos.y),
-            )
+            && let Some(drag) = (match self.tool {
+                crate::gizmo::GizmoTool::Move => crate::gizmo::MoveDrag::begin(
+                    entity,
+                    axis,
+                    origin,
+                    &view,
+                    gn_math::Vec2::new(pos.x, pos.y),
+                )
+                .map(crate::gizmo::GizmoDrag::Move),
+                crate::gizmo::GizmoTool::Rotate => {
+                    crate::inspector::global_rotation_of(&self.world, entity)
+                        .and_then(|start_rotation| {
+                            crate::gizmo::RotateDrag::begin(
+                                entity,
+                                axis,
+                                origin,
+                                start_rotation,
+                                &view,
+                                gn_math::Vec2::new(pos.x, pos.y),
+                            )
+                        })
+                        .map(crate::gizmo::GizmoDrag::Rotate)
+                }
+                crate::gizmo::GizmoTool::Scale => None,
+            })
         {
             info!(
                 "gizmo: inicio arrastre {} eje {}",
@@ -911,26 +986,48 @@ impl EditorApp {
             ctx.request_repaint();
         }
         if let Some(drag) = self.gizmo_drag {
-            if let Some(pos) = pointer_pos
-                && let Some(target) =
-                    drag.target(&view, gn_math::Vec2::new(pos.x, pos.y), ctrl_down)
-            {
-                match self.apply_global_position_edit(drag.entity, target) {
-                    Ok(changed) if changed => ctx.request_repaint(),
-                    Ok(_) => {}
-                    Err(err) => error!("gizmo: no se pudo mover la entidad: {err}"),
+            if let Some(pos) = pointer_pos {
+                let point = gn_math::Vec2::new(pos.x, pos.y);
+                let result = match drag {
+                    crate::gizmo::GizmoDrag::Move(move_drag) => move_drag
+                        .target(&view, point, ctrl_down)
+                        .map(|target| self.apply_global_position_edit(move_drag.entity, target)),
+                    crate::gizmo::GizmoDrag::Rotate(rotate_drag) => rotate_drag
+                        .target_quat(&view, point, ctrl_down)
+                        .map(|quat| self.apply_global_rotation_edit(rotate_drag.entity, quat)),
+                };
+                match result {
+                    Some(Ok(changed)) if changed => ctx.request_repaint(),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(err)) => error!("gizmo: no se pudo aplicar el arrastre: {err}"),
                 }
             }
             if primary_released {
                 self.gizmo_drag = None;
-                let end = crate::inspector::global_position_of(&self.world, drag.entity);
-                info!(
-                    "gizmo: fin arrastre {} eje {} de {:?} a {:?}",
-                    self.world.name_of(drag.entity).unwrap_or_default(),
-                    drag.axis,
-                    drag.start_global,
-                    end
-                );
+                match drag {
+                    crate::gizmo::GizmoDrag::Move(move_drag) => {
+                        let end =
+                            crate::inspector::global_position_of(&self.world, move_drag.entity);
+                        info!(
+                            "gizmo: fin arrastre {} eje {} de {:?} a {:?}",
+                            self.world.name_of(move_drag.entity).unwrap_or_default(),
+                            move_drag.axis,
+                            move_drag.start_global,
+                            end
+                        );
+                    }
+                    crate::gizmo::GizmoDrag::Rotate(rotate_drag) => {
+                        let end =
+                            crate::inspector::global_rotation_of(&self.world, rotate_drag.entity);
+                        info!(
+                            "gizmo: fin rotacion {} eje {} de {:?} a {:?}",
+                            self.world.name_of(rotate_drag.entity).unwrap_or_default(),
+                            rotate_drag.axis,
+                            rotate_drag.start_global_rotation,
+                            end
+                        );
+                    }
+                }
             }
         }
 
@@ -978,11 +1075,13 @@ impl EditorApp {
         // posible en este overlay) y con los segmentos del estado actual
         // del mundo, para que coincida siempre con el Inspector.
         let draw_segments = self.gizmo_segments(&view);
-        if !draw_segments.is_empty() {
-            let active_axis = self.gizmo_drag.map(|drag| drag.axis).or(self.gizmo_hover);
+        let rings_to_draw = self.gizmo_rings(&view);
+        if !draw_segments.is_empty() || !rings_to_draw.is_empty() {
+            let active_axis = self.gizmo_drag.map(|drag| drag.axis()).or(self.gizmo_hover);
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(rect);
             draw_gizmo(&painter, &draw_segments, active_axis);
+            draw_rings(&painter, &rings_to_draw, active_axis);
         }
     }
 }
@@ -2354,5 +2453,187 @@ mod tests {
         );
         assert_eq!(app.tool, crate::gizmo::GizmoTool::Move);
         gn_log::assert_clean("test gizmo_tool_keys_switch_only_with_the_pointer_over_the_viewport");
+    }
+
+    fn axis_closed_line_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Path(path) if path.closed => match &path.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) => Some(*color),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
+                _ => None,
+            })
+            .filter(|color| (0..3).any(|axis| *color == axis_color(axis)))
+            .collect()
+    }
+
+    /// 5c etapa 2 (salida de UI): con Rotar aparecen los tres anillos en
+    /// sus colores; con Mover no hay ninguno (las flechas son segmentos,
+    /// no líneas cerradas).
+    #[test]
+    fn rotate_rings_appear_only_with_the_rotate_tool() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        app.selection.select(Some(find_cube(&app)));
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = viewport_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+        }
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 0.048);
+        assert!(
+            axis_closed_line_colors(&output).is_empty(),
+            "con Mover no debe haber anillos: {:?}",
+            axis_closed_line_colors(&output)
+        );
+
+        app.tool = crate::gizmo::GizmoTool::Rotate;
+        let output = viewport_frame(&ctx, &mut app, Vec::new(), 0.064);
+        let colors = axis_closed_line_colors(&output);
+        for axis in 0..3 {
+            assert!(
+                colors.contains(&axis_color(axis)),
+                "con Rotar debe aparecer el anillo del eje {axis}: {colors:?}"
+            );
+        }
+        gn_log::assert_clean("test rotate_rings_appear_only_with_the_rotate_tool");
+    }
+
+    /// 5c etapa 2 (ruta real de UI): hover sobre el anillo X, pulsar,
+    /// arrastrar siguiendo el anillo y soltar gira la entidad
+    /// (cuaternión distinto), sin tocar posición ni escala y conservando
+    /// la selección; el click derecho posterior no gira nada.
+    #[test]
+    fn dragging_the_rotate_ring_x_rotates_only_and_keeps_selection() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        app.tool = crate::gizmo::GizmoTool::Rotate;
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let rings = view.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        let (grab_index, _) = x_ring
+            .points
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).expect("y finita"))
+            .expect("punto inferior del anillo X");
+        let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
+        let grab = to_pos(x_ring.points[grab_index]);
+        let modifiers = egui::Modifiers::default();
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        assert_eq!(app.gizmo_hover, Some(0), "el hover debe marcar el anillo X");
+
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: grab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert!(
+            matches!(app.gizmo_drag, Some(crate::gizmo::GizmoDrag::Rotate(_))),
+            "la pulsación agarra el anillo: {:?}",
+            app.gizmo_drag
+        );
+        let mut last = grab;
+        for step in 1..=6 {
+            let index = (grab_index + step * 2) % x_ring.points.len();
+            last = to_pos(x_ring.points[index]);
+            frame(vec![egui::Event::PointerMoved(last)], &mut app);
+        }
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: last,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after = app.world.transform_of(cube).expect("transform tras rotar");
+        let dot = (before.rotation.dot(after.rotation).abs()).clamp(0.0, 1.0);
+        let angle_degrees = 2.0 * dot.acos().to_degrees();
+        assert!(
+            angle_degrees > 20.0 && angle_degrees < 170.0,
+            "arrastrar el anillo debe girar el cubo: {angle_degrees}°"
+        );
+        assert_eq!(
+            after.translation, before.translation,
+            "la posición no cambia"
+        );
+        assert_eq!(after.scale, before.scale, "la escala no cambia");
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección se conserva"
+        );
+
+        // Click derecho + arrastre: solo cámara, la rotación no se toca.
+        let center = rect.center();
+        frame(
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(center + egui::vec2(30.0, 0.0))],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(30.0, 0.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        let after_right = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras click derecho");
+        assert_eq!(
+            after_right.rotation, after.rotation,
+            "el click derecho no gira"
+        );
+        assert!(
+            app.gizmo_drag.is_none(),
+            "el click derecho no agarra el anillo"
+        );
+        gn_log::assert_clean("test dragging_the_rotate_ring_x_rotates_only_and_keeps_selection");
     }
 }

@@ -13,7 +13,7 @@
 //! global del padre).
 
 use gn_core::Camera;
-use gn_math::{Vec2, Vec3};
+use gn_math::{Quat, Vec2, Vec3};
 use gn_scene::Entity;
 
 /// Longitud en pantalla de cada eje del gizmo, en puntos de egui: es la
@@ -25,6 +25,14 @@ pub const AXIS_LEN_PX: f32 = 80.0;
 pub const HIT_TOLERANCE_PX: f32 = 10.0;
 /// Paso de ajuste con Ctrl en la herramienta Mover (unidades del mundo).
 pub const SNAP_MOVE_STEP: f32 = 0.25;
+/// Radio en pantalla de los anillos de Rotar (puntos de egui, constante a
+/// cualquier distancia, igual que `AXIS_LEN_PX` en Mover).
+pub const RING_RADIUS_PX: f32 = 72.0;
+/// Muestras por anillo para dibujarlo y para el hit-test: con 48 el
+/// polígono es indistinguible del círculo a este radio.
+pub const RING_SAMPLES: usize = 48;
+/// Paso de ajuste con Ctrl en la herramienta Rotar (grados).
+pub const SNAP_ROTATE_STEP_DEGREES: f32 = 15.0;
 
 /// Herramienta activa del gizmo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,6 +80,33 @@ pub struct AxisSegment {
     pub from: Vec2,
     /// Extremo del eje en pantalla.
     pub to: Vec2,
+}
+
+/// Anillo de Rotar en pantalla: la elipse (posible degenerada a línea si
+/// el anillo se ve de canto) muestreada en `RING_SAMPLES` puntos. Se
+/// dibuja tal cual y el hit-test mide contra estos mismos segmentos:
+/// lo que se ve es lo que se agarra, también de canto (D98).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingSegment {
+    /// Eje del mundo alrededor del que gira el anillo (0, 1 o 2).
+    pub axis: usize,
+    /// Puntos de la elipse en pantalla, en orden (sin repetir el cierre).
+    pub points: Vec<Vec2>,
+}
+
+/// Base ortonormal `(u, v)` del plano del anillo del eje `axis_dir`, con
+/// `(u, v, axis)` diestro: girar con `Quat::from_axis_angle(axis, θ)`
+/// lleva `u·cos θ + v·sin θ` al punto exacto sobre el que se mide el
+/// ángulo del cursor, así que el sentido del arrastre es el del giro.
+pub fn ring_basis(axis_dir: Vec3) -> (Vec3, Vec3) {
+    let arb = if axis_dir.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let u = axis_dir.cross(arb).normalize();
+    let v = axis_dir.cross(u);
+    (u, v)
 }
 
 /// Cámara del Viewport lista para proyectar y para construir rayos: la
@@ -171,6 +206,91 @@ impl GizmoView {
         }
         segments
     }
+
+    /// Los tres anillos de Rotar anclados en `origin_world` (vacío si el
+    /// origen queda tras la cámara). Cada anillo es la elipse en pantalla
+    /// del círculo 3D perpendicular a su eje: radio mayor constante
+    /// (`RING_RADIUS_PX`, perpendicular en pantalla a la dirección del
+    /// eje) y radio menor escalado por `|eje · adelante|` — círculo visto
+    /// de frente si el eje apunta a la cámara, línea si se ve de canto
+    /// (D98). El hit-test acepta la elipse tal cual se dibuja, así que el
+    /// anillo de canto se agarra por su línea y el de frente por su
+    /// circunferencia.
+    /// Base en pantalla de un anillo: centro, dirección en pantalla del
+    /// eje (`screen_dir`), perpendicular (`major`, el radio mayor) y
+    /// factor de escorzo del radio menor. La comparten el dibujo del
+    /// anillo y la medición de respaldo cuando el anillo se ve de canto.
+    pub fn ring_screen_basis(
+        &self,
+        origin_world: Vec3,
+        axis: usize,
+    ) -> Option<(Vec2, Vec2, Vec2, f32)> {
+        let center = self.project(origin_world)?;
+        let dir = axis_direction(axis)?;
+        let screen_dir = match self.project(origin_world + dir) {
+            Some(head) => {
+                let delta = head - center;
+                let len = delta.length();
+                if len < 1e-4 {
+                    Vec2::new(0.0, -1.0)
+                } else {
+                    delta / len
+                }
+            }
+            None => Vec2::new(0.0, -1.0),
+        };
+        let major = Vec2::new(-screen_dir.y, screen_dir.x);
+        let minor_factor = dir.dot(self.forward).abs().clamp(0.0, 1.0);
+        Some((center, screen_dir, major, minor_factor))
+    }
+
+    pub fn ring_segments(&self, origin_world: Vec3) -> Vec<RingSegment> {
+        let mut rings = Vec::with_capacity(3);
+        for axis in 0..3 {
+            let Some((center, screen_dir, major, minor_factor)) =
+                self.ring_screen_basis(origin_world, axis)
+            else {
+                continue;
+            };
+            let mut points = Vec::with_capacity(RING_SAMPLES);
+            for i in 0..RING_SAMPLES {
+                let angle = (i as f32 / RING_SAMPLES as f32) * std::f32::consts::TAU;
+                let (sin, cos) = angle.sin_cos();
+                points.push(
+                    center
+                        + major * (RING_RADIUS_PX * cos)
+                        + screen_dir * (RING_RADIUS_PX * minor_factor * sin),
+                );
+            }
+            rings.push(RingSegment { axis, points });
+        }
+        rings
+    }
+
+    /// Ángulo del cursor sobre el anillo de `axis`: intersección del rayo
+    /// del cursor con el plano del anillo (normal `axis` por el origen) y
+    /// ángulo de ese punto en la base del anillo. `None` si el rayo no
+    /// corta el plano hacia adelante o el punto cae en el centro (sin
+    /// ángulo definido). Girar el cursor sobre el anillo dibujado mueve
+    /// este ángulo en el mismo sentido.
+    pub fn ring_angle(&self, origin_world: Vec3, axis: usize, cursor_px: Vec2) -> Option<f32> {
+        let dir = axis_direction(axis)?;
+        let (ray_origin, ray_dir) = self.ray(cursor_px);
+        let denom = ray_dir.dot(dir);
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let t = (origin_world - ray_origin).dot(dir) / denom;
+        if t <= 0.0 {
+            return None;
+        }
+        let point = ray_origin + ray_dir * t - origin_world;
+        if point.length_squared() < 1e-12 {
+            return None;
+        }
+        let (u, v) = ring_basis(dir);
+        Some(point.dot(v).atan2(point.dot(u)))
+    }
 }
 
 /// Distancia de un punto a un segmento (en píxeles cuando los puntos lo
@@ -196,6 +316,30 @@ pub fn hit_test(segments: &[AxisSegment], point: Vec2, tolerance_px: f32) -> Opt
             && best.is_none_or(|(_, best_distance)| distance < best_distance)
         {
             best = Some((segment.axis, distance));
+        }
+    }
+    best.map(|(axis, _)| axis)
+}
+
+/// Anillo bajo el cursor: el de menor distancia a su elipse muestreada
+/// (incluido el cierre del polígono) dentro de la tolerancia. Un anillo
+/// de canto es una línea: se agarra por esa línea, como se ve.
+pub fn hit_ring(rings: &[RingSegment], point: Vec2, tolerance_px: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for ring in rings {
+        if ring.points.is_empty() {
+            continue;
+        }
+        let mut distance = f32::INFINITY;
+        for pair in ring.points.windows(2) {
+            distance = distance.min(point_segment_distance(pair[0], pair[1], point));
+        }
+        let last = *ring.points.last().expect("hay puntos");
+        distance = distance.min(point_segment_distance(last, ring.points[0], point));
+        if distance <= tolerance_px
+            && best.is_none_or(|(_, best_distance)| distance < best_distance)
+        {
+            best = Some((ring.axis, distance));
         }
     }
     best.map(|(axis, _)| axis)
@@ -287,6 +431,158 @@ impl MoveDrag {
             delta = snap_value(delta, SNAP_MOVE_STEP);
         }
         Some(self.start_global + dir * delta)
+    }
+}
+
+/// Un arrastre completo de la herramienta Rotar (etapa 2, D98): la misma
+/// foto inicial que en Mover, pero de orientación. El objetivo de cada
+/// frame es `delta(cursor) · orientación_inicial` con el delta como
+/// cuaternión eje-ángulo sobre el eje **global** agarrado y el ángulo
+/// medido por `ring_angle` desde el agarrado (cero al empezar: sin
+/// salto). Nada de ángulos de Euler aquí: girar en cuaterniones cruza el
+/// polo (pitch ±90) sin saltos de representación; el Inspector re-deriva
+/// sus grados YXZ del resultado (D96/D97).
+/// Cómo se mide el ángulo durante un arrastre de Rotar. Se decide al
+/// agarrar y no cambia en mitad del arrastre (cambiar a mitad daría un
+/// salto de medida): `Plane` es la exacta (intersección con el plano);
+/// `ScreenEdge` es el respaldo de canto (D98), con el centro y la
+/// dirección mayor del anillo en pantalla y el signo del punto frontal.
+#[derive(Debug, Clone, Copy)]
+enum RotateAngleMethod {
+    Plane,
+    ScreenEdge {
+        center: Vec2,
+        major: Vec2,
+        sign_front: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RotateDrag {
+    /// Entidad arrastrada.
+    pub entity: Entity,
+    /// Eje agarrado (0, 1 o 2, global).
+    pub axis: usize,
+    /// Posición global al agarrar (ancla del anillo).
+    pub start_global: Vec3,
+    /// Orientación global al agarrar.
+    pub start_global_rotation: Quat,
+    grab_angle: f32,
+    method: RotateAngleMethod,
+}
+
+impl RotateDrag {
+    /// Empieza el arrastre sobre el anillo de `axis` con el cursor en
+    /// `cursor_px`. `None` si el cursor no tiene ángulo sobre el anillo
+    /// (rayo paralelo al plano o punto central).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        entity: Entity,
+        axis: usize,
+        origin_world: Vec3,
+        start_global_rotation: Quat,
+        view: &GizmoView,
+        cursor_px: Vec2,
+    ) -> Option<Self> {
+        let dir = axis_direction(axis)?;
+        let (_, ray_dir) = view.ray(cursor_px);
+        let (grab_angle, method) = if ray_dir.dot(dir).abs() >= 0.12 {
+            (
+                view.ring_angle(origin_world, axis, cursor_px)?,
+                RotateAngleMethod::Plane,
+            )
+        } else {
+            // De canto (el rayo casi paralelo al plano del anillo, p. ej.
+            // la cámara demo centrada mirando el anillo X): la
+            // intersección con el plano no está definida. Respaldo en
+            // pantalla alrededor del punto frontal del anillo (D98).
+            let (center, _, major, _) = view.ring_screen_basis(origin_world, axis)?;
+            let to_camera = -view.forward;
+            let front = (to_camera - dir * to_camera.dot(dir)).normalize();
+            let sign_front = match view.project(origin_world + front) {
+                Some(head) if (head - center).dot(major) < 0.0 => -1.0,
+                _ => 1.0,
+            };
+            let method = RotateAngleMethod::ScreenEdge {
+                center,
+                major,
+                sign_front,
+            };
+            (Self::edge_angle(method, cursor_px), method)
+        };
+        Some(Self {
+            entity,
+            axis,
+            start_global: origin_world,
+            start_global_rotation,
+            grab_angle,
+            method,
+        })
+    }
+
+    /// Ángulo del respaldo de canto: `asin` de la coordenada del cursor
+    /// a lo largo del radio mayor, con el signo del punto frontal.
+    /// Aproximado a propósito (ver D98): solo entra cuando el anillo se
+    /// ve de canto, donde el ángulo en el plano no existe.
+    fn edge_angle(method: RotateAngleMethod, cursor_px: Vec2) -> f32 {
+        match method {
+            RotateAngleMethod::Plane => 0.0,
+            RotateAngleMethod::ScreenEdge {
+                center,
+                major,
+                sign_front,
+            } => (sign_front * (cursor_px - center).dot(major) / RING_RADIUS_PX)
+                .clamp(-1.0, 1.0)
+                .asin(),
+        }
+    }
+
+    /// Orientación global objetivo para el cursor actual: delta de
+    /// ángulo normalizado a [-π, π] desde el agarrado (opcionalmente
+    /// ajustado a pasos de 15° con Ctrl), como cuaternión sobre el eje
+    /// global premultiplicado a la orientación inicial.
+    pub fn target_quat(&self, view: &GizmoView, cursor_px: Vec2, snap: bool) -> Option<Quat> {
+        let dir = axis_direction(self.axis)?;
+        let angle = match self.method {
+            RotateAngleMethod::Plane => view.ring_angle(self.start_global, self.axis, cursor_px)?,
+            RotateAngleMethod::ScreenEdge { .. } => Self::edge_angle(self.method, cursor_px),
+        };
+        let mut delta = (angle - self.grab_angle)
+            .sin()
+            .atan2((angle - self.grab_angle).cos());
+        if snap {
+            delta = snap_value(delta, SNAP_ROTATE_STEP_DEGREES.to_radians());
+        }
+        Some(Quat::from_axis_angle(dir, delta) * self.start_global_rotation)
+    }
+}
+
+/// Arrastre del gizmo en curso, de cualquier herramienta que arrastra
+/// (Mover en la etapa 1, Rotar en esta). Una sola operación lógica por
+/// intervalo agarrar-soltar (D97/D98).
+#[derive(Debug, Clone, Copy)]
+pub enum GizmoDrag {
+    /// Arrastre de Mover.
+    Move(MoveDrag),
+    /// Arrastre de Rotar.
+    Rotate(RotateDrag),
+}
+
+impl GizmoDrag {
+    /// Entidad del arrastre.
+    pub fn entity(&self) -> Entity {
+        match self {
+            GizmoDrag::Move(drag) => drag.entity,
+            GizmoDrag::Rotate(drag) => drag.entity,
+        }
+    }
+
+    /// Eje agarrado (0, 1 o 2).
+    pub fn axis(&self) -> usize {
+        match self {
+            GizmoDrag::Move(drag) => drag.axis,
+            GizmoDrag::Rotate(drag) => drag.axis,
+        }
     }
 }
 
@@ -473,5 +769,196 @@ mod tests {
         assert_eq!(tool_for_key(eframe::egui::Key::R), Some(GizmoTool::Scale));
         assert_eq!(tool_for_key(eframe::egui::Key::F1), None);
         assert_eq!(axis_direction(3), None);
+    }
+
+    fn quat_angle_degrees(a: Quat, b: Quat) -> f32 {
+        let dot = (a.dot(b).abs()).clamp(0.0, 1.0);
+        2.0 * dot.acos().to_degrees()
+    }
+
+    fn ring_cursor(view: &GizmoView, origin: Vec3, axis: usize, theta: f32) -> Vec2 {
+        let (u, v) = ring_basis(axis_direction(axis).expect("eje válido"));
+        view.project(origin + (u * theta.cos() + v * theta.sin()))
+            .expect("punto del anillo delante de la cámara")
+    }
+
+    #[test]
+    fn ring_segments_keep_constant_radius_and_collapse_edge_on() {
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        for camera in [
+            Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3),
+            Camera::new(Vec3::new(0.0, 2.0, 60.0), 0.0, -0.3),
+        ] {
+            let view = test_view(&camera);
+            let center = view.project(origin).expect("origen delante");
+            let rings = view.ring_segments(origin);
+            assert_eq!(rings.len(), 3);
+            for ring in &rings {
+                assert_eq!(ring.points.len(), RING_SAMPLES);
+                let max_distance = ring
+                    .points
+                    .iter()
+                    .map(|point| point.distance(center))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    (max_distance - RING_RADIUS_PX).abs() < 1.0,
+                    "eje {}: radio mayor {max_distance} px, no {RING_RADIUS_PX}",
+                    ring.axis
+                );
+            }
+        }
+
+        // De canto (eje X perpendicular a la mirada): la elipse colapsa a
+        // una línea horizontal por el centro, de 2·radio de punta a punta.
+        let edge_on = test_view(&Camera::new(Vec3::new(0.0, 0.0, 6.0), 0.0, 0.0));
+        let center = edge_on.project(origin).expect("origen delante");
+        let rings = edge_on.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        assert!(
+            x_ring.points.iter().all(|p| (p.x - center.x).abs() < 1e-3),
+            "de canto el anillo X es una línea vertical"
+        );
+        let span = x_ring
+            .points
+            .iter()
+            .map(|p| (p.y - center.y).abs())
+            .fold(0.0f32, f32::max);
+        assert!((span - RING_RADIUS_PX).abs() < 1.0, "semiextremo {span}");
+
+        // De frente (eje X hacia la cámara): circunferencia completa.
+        let face_on = test_view(&Camera::new(
+            Vec3::new(6.0, 0.5, 0.0),
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        ));
+        let center = face_on.project(origin).expect("origen delante");
+        let rings = face_on.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        assert!(
+            x_ring
+                .points
+                .iter()
+                .all(|p| (p.distance(center) - RING_RADIUS_PX).abs() < 1.0),
+            "de frente el anillo X es un círculo de radio {RING_RADIUS_PX}"
+        );
+    }
+
+    #[test]
+    fn hit_ring_finds_the_stroke_and_the_edge_on_line() {
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let rings = view.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        let on_ring = x_ring.points[10];
+        assert_eq!(hit_ring(&rings, on_ring, HIT_TOLERANCE_PX), Some(0));
+        assert_eq!(
+            hit_ring(&rings, Vec2::new(5.0, 5.0), HIT_TOLERANCE_PX),
+            None
+        );
+
+        // De canto: el trazo es la línea central y también se agarra.
+        let edge_on = test_view(&Camera::new(Vec3::new(0.0, 0.0, 6.0), 0.0, 0.0));
+        let center = edge_on.project(origin).expect("origen delante");
+        let rings = edge_on.ring_segments(origin);
+        let on_line = center + Vec2::new(0.0, RING_RADIUS_PX * 0.5);
+        assert_eq!(hit_ring(&rings, on_line, HIT_TOLERANCE_PX), Some(0));
+    }
+
+    #[test]
+    fn rotate_drag_has_no_jump_and_crosses_the_pole_continuously() {
+        // Cámara descentrada en X: el anillo X no se ve de canto y manda
+        // el método exacto del plano (el de canto va en su propio test).
+        let view = test_view(&Camera::new(Vec3::new(1.5, 2.0, 6.0), 0.0, -0.3));
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        // Partir de pitch 80° (casi en el polo) y girar +30° sobre X:
+        // la orientación pasa por 90° sin saltos (cuaterniones, D98).
+        let start = Quat::from_axis_angle(Vec3::X, 80f32.to_radians());
+        let grab = ring_cursor(&view, origin, 0, 0.7);
+        let drag = RotateDrag::begin(entity, 0, origin, start, &view, grab).expect("agarra");
+        let at_grab = drag
+            .target_quat(&view, grab, false)
+            .expect("objetivo al agarrar");
+        assert!(
+            quat_angle_degrees(at_grab, start) < 0.1,
+            "sin salto al agarrar: {at_grab:?} vs {start:?}"
+        );
+        for (extra_degrees, total_degrees) in [(10.0f32, 90.0f32), (20.0, 100.0), (30.0, 110.0)] {
+            let cursor = ring_cursor(&view, origin, 0, 0.7 + extra_degrees.to_radians());
+            let target = drag.target_quat(&view, cursor, false).expect("objetivo");
+            let expected = Quat::from_axis_angle(Vec3::X, total_degrees.to_radians());
+            assert!(
+                quat_angle_degrees(target, expected) < 0.1,
+                "+{extra_degrees}° debe dar {total_degrees}° continuos: {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_drag_wraps_angle_and_snaps_to_fifteen_degrees() {
+        let view = test_view(&Camera::new(Vec3::new(1.5, 2.0, 6.0), 0.0, -0.3));
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let start = Quat::IDENTITY;
+
+        // De 170° a -170° son +20° cruzando el ±180, no -340°.
+        let grab = ring_cursor(&view, origin, 0, 170f32.to_radians());
+        let drag = RotateDrag::begin(entity, 0, origin, start, &view, grab).expect("agarra");
+        let cursor = ring_cursor(&view, origin, 0, -170f32.to_radians());
+        let target = drag.target_quat(&view, cursor, false).expect("objetivo");
+        let expected = Quat::from_axis_angle(Vec3::X, 20f32.to_radians());
+        assert!(
+            quat_angle_degrees(target, expected) < 0.1,
+            "wrap: {target:?}"
+        );
+
+        // Snap: 37° se ajusta a 30° con Ctrl, y es exacto sin Ctrl.
+        let grab = ring_cursor(&view, origin, 0, 0.0);
+        let drag = RotateDrag::begin(entity, 0, origin, start, &view, grab).expect("agarra");
+        let cursor = ring_cursor(&view, origin, 0, 37f32.to_radians());
+        let snapped = drag.target_quat(&view, cursor, true).expect("objetivo");
+        let angle = quat_angle_degrees(snapped, start);
+        assert!((angle - 30.0).abs() < 0.5, "snap a 30°: {angle}");
+        let unsnapped = drag.target_quat(&view, cursor, false).expect("objetivo");
+        let angle = quat_angle_degrees(unsnapped, start);
+        assert!((angle - 37.0).abs() < 0.5, "sin snap 37°: {angle}");
+    }
+
+    #[test]
+    fn rotate_drag_edge_on_fallback_still_rotates() {
+        // Cámara demo centrada (x=0): el anillo X se ve de canto y el
+        // rayo va paralelo a su plano. El respaldo de pantalla debe
+        // agarrar y girar al arrastrar a lo largo de la línea.
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let rings = view.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        let bottom = x_ring
+            .points
+            .iter()
+            .copied()
+            .max_by(|a, b| a.y.partial_cmp(&b.y).expect("y finita"))
+            .expect("punto inferior");
+        let drag = RotateDrag::begin(entity, 0, origin, Quat::IDENTITY, &view, bottom)
+            .expect("agarra de canto por el respaldo");
+        let at_grab = drag
+            .target_quat(&view, bottom, false)
+            .expect("objetivo al agarrar");
+        assert!(
+            quat_angle_degrees(at_grab, Quat::IDENTITY) < 0.1,
+            "sin salto al agarrar de canto: {at_grab:?}"
+        );
+        let moved = drag
+            .target_quat(&view, bottom + Vec2::new(0.0, -30.0), false)
+            .expect("objetivo tras arrastrar");
+        let angle = quat_angle_degrees(moved, Quat::IDENTITY);
+        assert!(
+            angle > 3.0 && angle.is_finite(),
+            "arrastrar a lo largo de la línea debe girar: {angle}°"
+        );
     }
 }
