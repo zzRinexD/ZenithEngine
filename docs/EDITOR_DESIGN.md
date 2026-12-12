@@ -81,13 +81,16 @@ en las notas anteriores:
   locales de la entidad (la escala es local; un eje global en un
   objeto rotado sería cizalladura). Selector: botones sobre el
   Viewport y atajos W/E/R solo con el puntero sobre el Viewport.
+  La Jerarquía es clicable desde 5d (D101): selecciona también a las
+  entidades sin malla, que siguen sin gizmo por no tener origen.
 - **Operaciones puras**: `inspector::set_global_position`,
   `inspector::set_global_rotation` y
   `inspector::set_scale_components`, con foto inicial al agarrar y
   objetivo absoluto por frame (una operación lógica por arrastre,
   lista para agrupar en undo). No hechos: manijas de plano y central
   en Mover, conmutador Global/Local, gizmo para entidades sin malla
-  (la luz, hoy inseleccionable: hace falta la Jerarquía clicable).
+  (la luz se selecciona desde la Jerarquía desde 5d, pero sin malla
+  sigue sin gizmo ni contorno).
 
 ## Regla futura (NO vigente todavía)
 
