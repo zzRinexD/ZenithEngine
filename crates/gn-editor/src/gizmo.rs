@@ -13,8 +13,8 @@
 //! global del padre).
 
 use gn_core::Camera;
-use gn_math::{Quat, Vec2, Vec3};
-use gn_scene::Entity;
+use gn_math::{Quat, Vec2, Vec3, Vec4};
+use gn_scene::{Entity, World};
 
 /// Longitud en pantalla de cada eje del gizmo, en puntos de egui: es la
 /// `constante en pantalla` pedida (no depende de la distancia).
@@ -45,6 +45,14 @@ pub const SNAP_SCALE_STEP: f32 = 0.1;
 /// origen): manda en el hit-test sobre las manijas de eje, que nacen en
 /// el mismo punto.
 pub const CENTER_HANDLE_HALF_PX: f32 = 9.0;
+/// Radio en pantalla del disco solar del marcador de una luz (5e).
+pub const LIGHT_MARKER_RADIUS_PX: f32 = 9.0;
+/// Longitud en pantalla de la flecha del marcador de una luz (5e),
+/// constante a cualquier distancia como los ejes del gizmo.
+pub const LIGHT_MARKER_ARROW_LEN_PX: f32 = 48.0;
+/// Radio de agarre del disco del marcador de una luz (5e): un poco más
+/// que el disco pintado, para acertar sin puntería fina.
+pub const LIGHT_MARKER_HIT_RADIUS_PX: f32 = 11.0;
 
 /// Herramienta activa del gizmo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,6 +112,22 @@ pub struct RingSegment {
     pub axis: usize,
     /// Puntos de la elipse en pantalla, en orden (sin repetir el cierre).
     pub points: Vec<Vec2>,
+}
+
+/// Marcador en pantalla de una luz direccional (5e): disco solar en la
+/// posición global de la entidad y extremo de su flecha en la dirección
+/// global de la luz (-Z global, la misma que usa el mundo para
+/// iluminar). Tamaño constante en pantalla, como el gizmo (D97): es un
+/// overlay 2D de egui, siempre encima de la escena.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightMarker {
+    /// Centro del disco (posición global proyectada).
+    pub center: Vec2,
+    /// Punta de la flecha de dirección (a `LIGHT_MARKER_ARROW_LEN_PX`
+    /// del centro en la dirección en pantalla de la luz; igual al
+    /// centro si la luz apunta casi a la cámara y no hay dirección
+    /// útil en pantalla).
+    pub arrow_end: Vec2,
 }
 
 /// Base ortonormal `(u, v)` del plano del anillo del eje `axis_dir`, con
@@ -236,6 +260,28 @@ impl GizmoView {
     /// eje (`screen_dir`), perpendicular (`major`, el radio mayor) y
     /// factor de escorzo del radio menor. La comparten el dibujo del
     /// anillo y la medición de respaldo cuando el anillo se ve de canto.
+    /// Marcador de una luz en `origin_world` apuntando hacia
+    /// `direction_world` (5e): el extremo de la flecha va a
+    /// `LIGHT_MARKER_ARROW_LEN_PX` del centro en la dirección en
+    /// pantalla de la luz, como los segmentos de eje. `None` si el
+    /// origen queda tras la cámara.
+    pub fn light_marker(&self, origin_world: Vec3, direction_world: Vec3) -> Option<LightMarker> {
+        let center = self.project(origin_world)?;
+        let arrow_end = match self.project(origin_world + direction_world) {
+            Some(head) => {
+                let delta = head - center;
+                let len = delta.length();
+                if len < 1e-4 {
+                    center
+                } else {
+                    center + delta / len * LIGHT_MARKER_ARROW_LEN_PX
+                }
+            }
+            None => center,
+        };
+        Some(LightMarker { center, arrow_end })
+    }
+
     pub fn ring_screen_basis(
         &self,
         origin_world: Vec3,
@@ -359,6 +405,36 @@ pub fn hit_ring(rings: &[RingSegment], point: Vec2, tolerance_px: f32) -> Option
         }
     }
     best.map(|(axis, _)| axis)
+}
+
+/// ¿Está `point` sobre el marcador de una luz (5e)? Vale el disco
+/// (con un poco de margen) y el vástago de la flecha con la tolerancia
+/// habitual de agarre del gizmo: lo que se ve es lo que se agarra.
+pub fn hit_light_marker(marker: &LightMarker, point: Vec2) -> bool {
+    point.distance(marker.center) <= LIGHT_MARKER_HIT_RADIUS_PX
+        || point_segment_distance(marker.center, marker.arrow_end, point) <= HIT_TOLERANCE_PX
+}
+
+/// Marcadores en pantalla de todas las luces direccionales del mundo
+/// (5e), en el orden de `World::entities()`. La posición y la dirección
+/// salen de la `GlobalTransform` de cada luz (con padre, la global
+/// completa manda, igual que al iluminar). Las que queden tras la
+/// cámara no tienen marcador.
+pub fn light_markers(world: &World, view: &GizmoView) -> Vec<(Entity, LightMarker)> {
+    world
+        .entities()
+        .into_iter()
+        .filter_map(|entity| {
+            world.directional_light_of(entity)?;
+            let global = world.global_transform_of(entity)?;
+            let origin = global.transform_point3(Vec3::ZERO);
+            let direction = (global * Vec4::new(0.0, 0.0, -1.0, 0.0))
+                .truncate()
+                .normalize_or_zero();
+            view.light_marker(origin, direction)
+                .map(|marker| (entity, marker))
+        })
+        .collect()
 }
 
 /// Parámetro `t` del punto de la recta del eje (`axis_origin +
@@ -1363,6 +1439,147 @@ mod tests {
         assert_eq!(
             uniform.target_scales(&view, Vec2::new(f32::NAN, f32::NAN), false),
             None
+        );
+    }
+
+    #[test]
+    fn light_marker_projects_position_and_arrow_with_constant_length() {
+        let origin = Vec3::new(0.0, 0.5, 0.0);
+        let direction = Vec3::new(0.4, -1.0, 0.3).normalize();
+        for camera in [
+            Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3),
+            Camera::new(Vec3::new(0.0, 2.0, 60.0), 0.0, -0.3),
+        ] {
+            let view = test_view(&camera);
+            let marker = view.light_marker(origin, direction).expect("marcador");
+            let center = view.project(origin).expect("origen delante");
+            assert!(
+                (marker.center - center).length() < 1e-3,
+                "el centro es la posición proyectada: {:?} vs {center:?}",
+                marker.center
+            );
+            let len = marker.center.distance(marker.arrow_end);
+            assert!(
+                (len - LIGHT_MARKER_ARROW_LEN_PX).abs() < 1e-3,
+                "la flecha mide {len} px, no {LIGHT_MARKER_ARROW_LEN_PX}"
+            );
+            let head = view.project(origin + direction).expect("punta delante");
+            let toward_head = (head - center).normalize();
+            let toward_end = (marker.arrow_end - center).normalize();
+            assert!(
+                toward_head.dot(toward_end) > 0.999,
+                "la flecha apunta hacia donde apunta la luz: {toward_end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_marker_arrow_follows_the_global_direction() {
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        let forward = view
+            .light_marker(origin, Vec3::NEG_Z)
+            .expect("hacia -Z (a la cámara, en profundidad)");
+        let left = view.light_marker(origin, Vec3::NEG_X).expect("hacia -X");
+        assert!(
+            left.arrow_end.x < left.center.x - 10.0,
+            "-X en pantalla va a la izquierda: {:?} -> {:?}",
+            left.center,
+            left.arrow_end
+        );
+        assert_ne!(
+            forward.arrow_end, left.arrow_end,
+            "rotar la luz mueve la flecha"
+        );
+        // Tras la cámara no hay marcador.
+        assert!(
+            view.light_marker(Vec3::new(0.0, 1.0, 20.0), Vec3::NEG_Z)
+                .is_none(),
+            "la luz detrás de la cámara no se pinta"
+        );
+    }
+
+    #[test]
+    fn hit_light_marker_covers_disc_and_arrow_shaft() {
+        let marker = LightMarker {
+            center: Vec2::new(100.0, 100.0),
+            arrow_end: Vec2::new(148.0, 100.0),
+        };
+        assert!(
+            hit_light_marker(&marker, Vec2::new(100.0, 100.0)),
+            "el centro"
+        );
+        assert!(
+            hit_light_marker(
+                &marker,
+                Vec2::new(100.0, 100.0 + LIGHT_MARKER_HIT_RADIUS_PX - 1.0)
+            ),
+            "el disco con margen"
+        );
+        assert!(
+            hit_light_marker(&marker, Vec2::new(140.0, 103.0)),
+            "el vástago"
+        );
+        assert!(
+            hit_light_marker(&marker, Vec2::new(148.0, 100.0)),
+            "la punta"
+        );
+        assert!(
+            !hit_light_marker(&marker, Vec2::new(100.0, 130.0)),
+            "fuera del disco"
+        );
+        assert!(
+            !hit_light_marker(&marker, Vec2::new(180.0, 100.0)),
+            "más allá de la punta"
+        );
+    }
+
+    #[test]
+    fn light_markers_follow_the_global_transform_of_a_child_light() {
+        let mut world = gn_scene::World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                gn_scene::Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let light = world.spawn();
+        world
+            .insert(
+                light,
+                gn_scene::Transform {
+                    translation: Vec3::new(0.0, 0.0, 2.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(light, gn_scene::DirectionalLight::default())
+            .unwrap();
+        world.set_parent(light, parent).unwrap();
+        world.propagate();
+
+        // Global: Ry(90°) sobre (0,0,2) es (2,0,0); con la traslación
+        // del padre, la luz queda en (3,0,0) y su -Z global es -X.
+        let view = test_view(&Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3));
+        let markers = light_markers(&world, &view);
+        assert_eq!(markers.len(), 1, "solo la luz tiene marcador");
+        assert_eq!(markers[0].0, light);
+        let expected_center = view.project(Vec3::new(3.0, 0.0, 0.0)).expect("delante");
+        assert!(
+            (markers[0].1.center - expected_center).length() < 1e-3,
+            "el centro sigue a la posición global: {:?} vs {expected_center:?}",
+            markers[0].1.center
+        );
+        assert!(
+            markers[0].1.arrow_end.x < markers[0].1.center.x - 10.0,
+            "la flecha sigue a la dirección global (-X): {:?}",
+            markers[0].1
         );
     }
 }

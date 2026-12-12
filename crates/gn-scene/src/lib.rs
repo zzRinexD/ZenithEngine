@@ -88,6 +88,20 @@ impl Default for DirectionalLight {
     }
 }
 
+/// Qué propiedades del `Transform` tienen sentido para una entidad
+/// según sus componentes (5e): la posición y la rotación casi siempre;
+/// la escala no para una luz direccional (una luz no tiene tamaño, el
+/// brillo va en la intensidad). Es la única fuente de esa regla: el
+/// Inspector no pinta la fila de Escala de una luz y el gizmo no dibuja
+/// manijas de escala para ella, consultando ambos esta estructura. Un
+/// componente nuevo sin tamaño (mañana, la cámara) añadirá aquí su caso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransformProperties {
+    pub position: bool,
+    pub rotation: bool,
+    pub scale: bool,
+}
+
 /// Luz resuelta del mundo: dirección de propagación en espacio mundo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightData {
@@ -481,6 +495,19 @@ impl World {
     /// renderer; para el picking por entidad del editor (D84).
     pub fn global_transform_of(&self, entity: Entity) -> Option<Mat4> {
         self.global_of(entity)
+    }
+
+    /// Propiedades del `Transform` con sentido para la entidad según
+    /// sus componentes (5e), o `None` si la entidad no existe o no
+    /// tiene `Transform`. Una entidad con luz direccional no se escala
+    /// (aunque también tenga malla: manda la luz).
+    pub fn transform_properties(&self, entity: Entity) -> Option<TransformProperties> {
+        self.transform_of(entity)?;
+        Some(TransformProperties {
+            position: true,
+            rotation: true,
+            scale: self.directional_light_of(entity).is_none(),
+        })
     }
 
     /// Transform local de la entidad, si existe.
@@ -946,5 +973,65 @@ mod editor_api_tests {
         assert!(world.name_of(child).is_none());
         assert!(world.transform_of(child).is_none());
         assert_eq!(world.entities(), vec![lone]);
+    }
+
+    #[test]
+    fn transform_properties_follow_the_components() {
+        use super::TransformProperties;
+
+        let mut world = World::new();
+        let plain = world.spawn();
+        let mesh = world.spawn();
+        world
+            .insert(
+                mesh,
+                MeshRenderer {
+                    mesh: Handle::<MeshTag>::stale(0, 0),
+                    material: Handle::<MaterialTag>::stale(0, 0),
+                },
+            )
+            .unwrap();
+        let light = world.spawn();
+        world.insert(light, DirectionalLight::default()).unwrap();
+        let both = world.spawn();
+        world
+            .insert(
+                both,
+                MeshRenderer {
+                    mesh: Handle::<MeshTag>::stale(0, 0),
+                    material: Handle::<MaterialTag>::stale(0, 0),
+                },
+            )
+            .unwrap();
+        world.insert(both, DirectionalLight::default()).unwrap();
+
+        let all = TransformProperties {
+            position: true,
+            rotation: true,
+            scale: true,
+        };
+        assert_eq!(world.transform_properties(plain), Some(all), "vacía: todo");
+        assert_eq!(world.transform_properties(mesh), Some(all), "malla: todo");
+        assert_eq!(
+            world.transform_properties(light),
+            Some(TransformProperties {
+                position: true,
+                rotation: true,
+                scale: false,
+            }),
+            "luz: sin escala (una luz no tiene tamaño)"
+        );
+        assert_eq!(
+            world.transform_properties(both).map(|props| props.scale),
+            Some(false),
+            "malla y luz a la vez: manda la luz, sin escala"
+        );
+
+        world.despawn(light);
+        assert_eq!(
+            world.transform_properties(light),
+            None,
+            "entidad muerta: sin propiedades"
+        );
     }
 }
