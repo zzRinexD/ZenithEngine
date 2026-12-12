@@ -2,8 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 5a** (primer editor: ventana con paneles, selección por click con outline perpetuo e Inspector de posición; D80-D95).
-> 53 tags locales y 301 tests en verde.
+> Estado: **último hito cerrado: 5b** (Inspector por secciones plegables estilo Unity con Posición, Rotación en grados y Escala editables; D96).
+> 54 tags locales y 308 tests en verde.
 
 ## Nombres (D65)
 

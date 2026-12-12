@@ -100,15 +100,18 @@ decidir:
 6. Antes de la Fase 5: `docs/EDITOR_DESIGN.md` revisado y el hito `gn-i18n`. **HECHO**
    con la 5a etapa 1 (`gn-i18n` creado junto al primer editor, D80/D86).
 7. Fase 5a (primer editor): **HECHA** (etapas 1-3, D80-D95, tag `5a`).
+8. Fase 5b (Inspector por secciones): **HECHA** (secciones plegables
+   estilo Unity, Rotación en grados YXZ y Escala > 0 editables, D96 con
+   la corrección 5b-bis, tag `5b`).
    Pendientes anotados tras el cierre, sin fase nueva inventada todavía:
    Jerarquía clicable (y con ella seleccionar la luz, hoy sin selección
-   posible), rehacer la interfaz (hoy primitiva a propósito), contraste
-   dinámico del outline (hoy blanco fijo en `OUTLINE_RGBA`), Rotación y
-   Escala editables (hoy solo lectura en el Inspector), gizmos, undo/redo,
-   guardar/cargar escenas, Explorador con archivos, caché del mapa de
-   sombras (4c.6), coste de las sombras de 4c.5 y `cargo fmt` de los 3
-   ficheros ajenos (`cli.rs`, `capture.rs`, `gn-rhi/src/shadow.rs`) en
-   commit aparte.
+   posible), poder redimensionar el ancho del panel Componentes (hoy
+   300 pt por defecto y por mínimo), contraste dinámico del outline
+   (hoy blanco fijo en `OUTLINE_RGBA`), gizmos, undo/redo,
+   guardar/cargar escenas, Explorador con archivos, añadir/quitar
+   componentes, caché del mapa de sombras (4c.6), coste de las sombras
+   de 4c.5 y `cargo fmt` de los 3 ficheros ajenos (`cli.rs`,
+   `capture.rs`, `gn-rhi/src/shadow.rs`) en commit aparte.
 
 ### Observaciones del 3e.7 (2026-12-08)
 
