@@ -215,6 +215,13 @@ fn vec3_edit_row(
                         egui::DragValue::new(value)
                             .speed(0.1)
                             .max_decimals(3)
+                            // Sin esto, lo tecleado se aplica tecla a
+                            // tecla: un intermedio parseado que las
+                            // operaciones puras rechacen (la escala 0)
+                            // deja el mundo con el valor anterior y
+                            // egui descarta el texto por obsoleto,
+                            // cancelando la edición al primer carácter.
+                            .update_while_editing(false)
                             .min_size(egui::vec2(0.0, 0.0)),
                     )
                 })
@@ -1692,5 +1699,134 @@ mod tests {
             "arrastrar el campo X debe mover el cubo en el mundo: antes {before:?}, después {after:?}"
         );
         gn_log::assert_clean("test dragging_the_position_x_field_changes_the_world");
+    }
+
+    /// Como `ui()` ante una edición: un error de las operaciones puras
+    /// se registra y se sigue (no entra en pánico). Para el test de
+    /// tecleo, donde un valor intermedio puede ser rechazado.
+    fn apply_inspector_edit_lenient(
+        app: &mut EditorApp,
+        edit: Option<(gn_scene::Entity, InspectorEdit)>,
+    ) {
+        if let Some((entity, edit)) = edit {
+            let result = match edit {
+                InspectorEdit::Position(axis, value) => {
+                    app.apply_position_edit(entity, axis, value)
+                }
+                InspectorEdit::Rotation(axis, value) => {
+                    app.apply_rotation_edit(entity, axis, value)
+                }
+                InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
+                InspectorEdit::Reset => app.apply_reset_transform(entity),
+            };
+            let _ = result;
+        }
+    }
+
+    /// 5b-bis (regresión de tecleo): click en el campo X de Escala
+    /// (entra en modo edición con todo el texto seleccionado) y
+    /// teclear `0.5` debe acabar en escala X = 0.5 en el mundo. Con
+    /// `update_while_editing(true)` (el defecto) el `0` intermedio se
+    /// aplicaba en vivo, `set_scale` lo rechazaba conservando el 1.0,
+    /// y egui descartaba el texto en curso por obsoleto: el campo
+    /// recuperaba el valor anterior y no dejaba escribir el `.5`.
+    #[test]
+    fn typing_zero_point_five_into_the_scale_x_field_changes_the_world() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .expect("la escena demo tiene un Cubo");
+        app.selection.select(Some(cube));
+
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+        }
+        // Localizar el campo X de Escala: el primer texto numérico con
+        // valor 1.0 por posición (las filas de arriba son 0.0/0.5).
+        let (_, texts) = inspector_frame(&ctx, &mut app, Vec::new(), 0.048);
+        let seen: Vec<String> = texts.iter().map(|(label, _)| label.clone()).collect();
+        let mut candidates: Vec<egui::Pos2> = texts
+            .iter()
+            .filter(|(label, _)| label.trim().parse::<f32>().ok() == Some(1.0))
+            .map(|(_, center)| *center)
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let no_field_message =
+            format!("el campo X de Escala debe pintarse con un 1; textos vistos: {seen:?}");
+        let center = candidates.first().copied().expect(&no_field_message);
+        let modifiers = egui::Modifiers::default();
+
+        // Hover, click (sin arrastrar) para entrar en edición y un
+        // frame para que la edición gane el foco y seleccione todo.
+        let frame = |events: Vec<egui::Event>, time: f64, app: &mut EditorApp| {
+            let (edit, _) = inspector_frame(&ctx, app, events, time);
+            apply_inspector_edit_lenient(app, edit);
+        };
+        frame(vec![egui::Event::PointerMoved(center)], 0.064, &mut app);
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.08,
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.096,
+            &mut app,
+        );
+        frame(Vec::new(), 0.112, &mut app);
+
+        // Teclear 0.5 carácter a carácter y confirmar con Enter; el
+        // commit de la edición llega en el frame siguiente a Enter.
+        for (index, ch) in ["0", ".", "5"].iter().enumerate() {
+            frame(
+                vec![egui::Event::Text((*ch).to_string())],
+                0.128 + index as f64 * 0.016,
+                &mut app,
+            );
+        }
+        frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            0.176,
+            &mut app,
+        );
+        frame(Vec::new(), 0.192, &mut app);
+        frame(Vec::new(), 0.208, &mut app);
+
+        let after = crate::inspector::scale_of(&app.world, cube).expect("escala tras teclear");
+        assert_eq!(
+            after,
+            [0.5, 1.0, 1.0],
+            "teclear 0.5 en la Escala X debe llegar al mundo: {after:?}"
+        );
+        gn_log::assert_clean(
+            "test typing_zero_point_five_into_the_scale_x_field_changes_the_world",
+        );
     }
 }
