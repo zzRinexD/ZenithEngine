@@ -2636,6 +2636,72 @@ mod tests {
         gn_log::assert_clean("test gizmo_tool_keys_switch_only_with_the_pointer_over_the_viewport");
     }
 
+    /// 5c (ruta real de UI): hacer click en cada botón de la fila de
+    /// herramientas del Viewport (Mover, Rotar, Escalar) cambia la
+    /// herramienta activa. Los centros se toman de los textos pintados,
+    /// como en el arnés del Inspector.
+    #[test]
+    fn gizmo_tool_buttons_switch_the_active_tool_on_click() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..3 {
+            frame(Vec::new(), &mut app);
+        }
+        let output = frame(Vec::new(), &mut app);
+        let texts: Vec<(String, egui::Pos2)> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((
+                    text.galley.text().to_string(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                _ => None,
+            })
+            .collect();
+        let i18n = I18n::spanish();
+        let center_of = |label: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.trim() == label)
+                .map(|(_, center)| *center)
+                .unwrap_or_else(|| {
+                    panic!("el botón {label} debe pintarse; textos vistos: {texts:?}")
+                })
+        };
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        assert_eq!(app.tool, crate::gizmo::GizmoTool::Move);
+        for (key, expected) in [
+            (TextKey::ToolRotate, crate::gizmo::GizmoTool::Rotate),
+            (TextKey::ToolScale, crate::gizmo::GizmoTool::Scale),
+            (TextKey::ToolMove, crate::gizmo::GizmoTool::Move),
+        ] {
+            let label = i18n.t(key);
+            let center = center_of(label);
+            frame(vec![egui::Event::PointerMoved(center)], &mut app);
+            frame(vec![click(center, true)], &mut app);
+            frame(vec![click(center, false)], &mut app);
+            assert_eq!(
+                app.tool, expected,
+                "el click en {label} debe activar {expected:?}"
+            );
+        }
+        gn_log::assert_clean("test gizmo_tool_buttons_switch_the_active_tool_on_click");
+    }
+
     fn axis_closed_line_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
         output
             .shapes
