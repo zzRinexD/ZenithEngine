@@ -154,33 +154,61 @@ fn draw_hierarchy_arrow(
 
 /// Icono pequeño por tipo de entidad (5d), dibujado con el painter:
 /// nada de glifos que la fuente de egui pudiera no tener (saldrían
-/// cuadrados). Cada tipo se distingue a simple vista por forma y color.
+/// cuadrados). Cada tipo se distingue a simple vista por forma y color:
+/// cubo isométrico con tres caras para la malla, sol con rayos para la
+/// luz y círculo hueco para las demás.
 fn draw_hierarchy_icon(
     painter: &egui::Painter,
     rect: egui::Rect,
     kind: crate::hierarchy::HierarchyIconKind,
 ) {
     use crate::hierarchy::HierarchyIconKind;
+    let center = rect.center();
     match kind {
         HierarchyIconKind::Mesh => {
-            painter.rect_filled(
-                rect.shrink(2.0),
-                egui::CornerRadius::same(3),
+            let at = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
+            let edge = egui::Stroke::new(0.75, egui::Color32::from_gray(30));
+            // Cara superior clara, izquierda media, derecha oscura.
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.0, -6.0), at(6.0, -3.0), at(0.0, 0.0), at(-6.0, -3.0)],
+                egui::Color32::from_rgb(170, 200, 240),
+                edge,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(-6.0, -3.0), at(0.0, 0.0), at(0.0, 6.0), at(-6.0, 3.0)],
                 egui::Color32::from_rgb(110, 160, 220),
-            );
+                edge,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.0, 0.0), at(6.0, -3.0), at(6.0, 3.0), at(0.0, 6.0)],
+                egui::Color32::from_rgb(70, 110, 170),
+                edge,
+            ));
         }
         HierarchyIconKind::Light => {
-            painter.circle_filled(rect.center(), 6.0, egui::Color32::from_rgb(250, 210, 90));
+            let yellow = egui::Color32::from_rgb(250, 210, 90);
+            painter.circle_filled(center, 3.5, yellow);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                let dir = egui::vec2(cos, sin);
+                painter.line_segment(
+                    [center + dir * 5.0, center + dir * 7.5],
+                    egui::Stroke::new(1.5, yellow),
+                );
+            }
         }
         HierarchyIconKind::Empty => {
-            painter.circle_stroke(
-                rect.center(),
-                5.0,
-                egui::Stroke::new(1.5, egui::Color32::from_gray(160)),
-            );
+            let gray = egui::Color32::from_gray(170);
+            painter.circle_stroke(center, 5.0, egui::Stroke::new(1.5, gray));
+            painter.circle_filled(center, 1.25, gray);
         }
     }
 }
+
+/// Color del aviso «la selección está dentro de esta fila plegada» (5d):
+/// naranja, bien distinto del resaltado de selección y del hover.
+const HIERARCHY_HIDDEN_SELECTION_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 180, 90);
 
 /// Color por eje en el Inspector: X rojo, Y verde, Z azul.
 fn axis_color(axis: usize) -> egui::Color32 {
@@ -529,7 +557,11 @@ impl EditorApp {
                             ui.painter(),
                             arrow,
                             self.hierarchy_state.is_collapsed(row.entity),
-                            ui.visuals().strong_text_color(),
+                            if selected_hidden {
+                                HIERARCHY_HIDDEN_SELECTION_COLOR
+                            } else {
+                                ui.visuals().strong_text_color()
+                            },
                         );
                     }
                     let icon_rect = egui::Rect::from_min_size(
@@ -550,6 +582,22 @@ impl EditorApp {
                         egui::FontId::proportional(14.0),
                         text_color,
                     );
+                    // La selección vive dentro de esta fila plegada: un
+                    // punto naranja la avisa sin invadir el resaltado de
+                    // la fila (que no es la seleccionada).
+                    if selected_hidden {
+                        ui.painter().circle_filled(
+                            egui::pos2(rect.max.x - 12.0, rect.center().y),
+                            3.5,
+                            HIERARCHY_HIDDEN_SELECTION_COLOR,
+                        );
+                        response
+                            .clone()
+                            .on_hover_text(self.i18n.t(TextKey::HierarchySelectedHidden));
+                    }
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     self.hierarchy_layout.push(HierarchyLayoutRow {
                         entity: row.entity,
                         rect,
