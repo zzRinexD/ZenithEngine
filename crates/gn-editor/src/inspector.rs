@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use gn_math::{EulerRot, Quat};
+use gn_math::{EulerRot, Mat4, Quat, Vec3};
 use gn_scene::{Entity, SceneError, Transform, World};
 
 /// Error al intentar editar la posición de una entidad.
@@ -77,6 +77,45 @@ pub fn set_position(
         0 => transform.translation.x = value,
         1 => transform.translation.y = value,
         _ => transform.translation.z = value,
+    })
+}
+
+/// Posición global (en el mundo) de la entidad, si existe: la traslación
+/// de su matriz global derivada. Es donde se ancla el gizmo (5c, D97).
+pub fn global_position_of(world: &World, entity: Entity) -> Option<Vec3> {
+    let global = world.global_transform_of(entity)?;
+    Some(global.transform_point3(Vec3::ZERO))
+}
+
+/// Pone la posición **global** de `entity` a `target` reescribiendo su
+/// traslación local: `local = inversa(global del padre) · target` (con
+/// padre identidad si es una raíz). Es la operación del arrastre del
+/// gizmo de mover (5c, D97): el arrastre pide un objetivo global absoluto
+/// calculado desde la foto inicial del arrastre, así que cada frame de
+/// arrastre reaplica el mismo objetivo sin acumular errores. Propaga.
+/// Componentes no finitas devuelven error y no tocan el mundo.
+pub fn set_global_position(
+    world: &mut World,
+    entity: Entity,
+    target: Vec3,
+) -> Result<bool, EditError> {
+    for component in [target.x, target.y, target.z] {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    let parent_global = match world.parent_of(entity) {
+        Some(parent) => world
+            .global_transform_of(parent)
+            .ok_or(EditError::StaleEntity)?,
+        None => Mat4::IDENTITY,
+    };
+    let local = parent_global.inverse().transform_point3(target);
+    if !local.is_finite() {
+        return Err(EditError::InvalidValue(target.x));
+    }
+    modify_transform(world, entity, |transform| {
+        transform.translation = local;
     })
 }
 
@@ -394,6 +433,63 @@ mod tests {
         assert_eq!(transform.rotation, Quat::IDENTITY);
         assert_eq!(transform.scale, Vec3::ONE);
         assert!(!reset_transform(&mut world, entity).unwrap());
+    }
+
+    #[test]
+    fn set_global_position_on_root_matches_local_position() {
+        let (mut world, entity) = world_with_entity();
+        assert!(set_global_position(&mut world, entity, Vec3::new(5.0, 6.0, 7.0)).unwrap());
+        assert_eq!(position_of(&world, entity), Some([5.0, 6.0, 7.0]));
+        assert_eq!(
+            global_position_of(&world, entity),
+            Some(Vec3::new(5.0, 6.0, 7.0))
+        );
+    }
+
+    #[test]
+    fn set_global_position_on_child_of_rotated_parent_converts_to_local() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        // La inversa convierte el objetivo global a la local correcta:
+        // la global pedida se cumple y la local es Ry(-90°) · objetivo.
+        assert!(set_global_position(&mut world, child, Vec3::new(2.0, 0.0, -1.0)).unwrap());
+        let global = global_position_of(&world, child).expect("global del hijo");
+        assert!(
+            close(global.to_array(), [2.0, 0.0, -1.0]),
+            "global tras fijar: {global:?}"
+        );
+        let local = position_of(&world, child).expect("local del hijo");
+        assert!(close(local, [1.0, 0.0, 2.0]), "local convertida: {local:?}");
+
+        // Un objetivo no finito se rechaza sin tocar el mundo.
+        assert!(matches!(
+            set_global_position(&mut world, child, Vec3::new(f32::NAN, 0.0, 0.0)).unwrap_err(),
+            EditError::InvalidValue(_)
+        ));
+        let after = global_position_of(&world, child).expect("global tras rechazo");
+        assert!(close(after.to_array(), [2.0, 0.0, -1.0]));
     }
 
     #[test]

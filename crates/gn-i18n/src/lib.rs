@@ -70,11 +70,17 @@ pub enum TextKey {
     LightIntensity,
     /// Botón de restablecer el Transform.
     Reset,
+    /// Herramienta de mover del gizmo del Viewport (5c).
+    ToolMove,
+    /// Herramienta de rotar del gizmo del Viewport (5c).
+    ToolRotate,
+    /// Herramienta de escalar del gizmo del Viewport (5c).
+    ToolScale,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 23] = [
+    pub const ALL: [TextKey; 26] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -98,6 +104,9 @@ impl TextKey {
         TextKey::LightColor,
         TextKey::LightIntensity,
         TextKey::Reset,
+        TextKey::ToolMove,
+        TextKey::ToolRotate,
+        TextKey::ToolScale,
     ];
 }
 
@@ -154,6 +163,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::LightColor => "Color",
         TextKey::LightIntensity => "Intensidad",
         TextKey::Reset => "Restablecer",
+        TextKey::ToolMove => "Mover",
+        TextKey::ToolRotate => "Rotar",
+        TextKey::ToolScale => "Escalar",
     }
 }
 

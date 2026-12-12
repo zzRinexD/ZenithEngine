@@ -23,7 +23,9 @@ use crate::{
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
-const FOV_Y: f32 = 1.2; // radianes (~69°)
+/// Campo de visión vertical del renderer (radianes, ~69°). Público para que
+/// el editor proyecte el gizmo del Viewport con la misma cámara (5c, D97).
+pub const FOV_Y: f32 = 1.2;
 const NEAR: f32 = 0.1;
 
 /// ¿Hay que recrear la swapchain? No si el extent pedido es igual al actual y
