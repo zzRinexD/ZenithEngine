@@ -4871,4 +4871,86 @@ mod tests {
             "test dragging_the_rotate_ring_on_the_light_rotates_it_and_moves_the_shadow",
         );
     }
+
+    /// 5e cierre (ruta real de UI, casos límite): con la luz detrás
+    /// de la cámara no hay marcador que pintar ni que clickar (la
+    /// lista de marcadores sale vacía y un click en el Viewport no la
+    /// selecciona); al volver delante, el marcador reaparece. Sin
+    /// NaN ni pánico en ningún paso.
+    #[test]
+    fn light_behind_the_camera_has_no_marker_and_cannot_be_clicked() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        assert_eq!(app.selection.selected(), None);
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let view = app.gizmo_view(rect);
+        assert_eq!(
+            app.light_markers(&view).len(),
+            1,
+            "con la luz delante hay exactamente su marcador"
+        );
+
+        // Luz detrás de la cámara (la cámara demo mira hacia -Z desde
+        // z=6; z=20 queda a su espalda).
+        assert!(
+            app.apply_global_position_edit(light, gn_math::Vec3::new(0.0, 2.0, 20.0))
+                .unwrap()
+        );
+        let output = frame(Vec::new(), &mut app);
+        let view = app.gizmo_view(rect);
+        assert!(
+            app.light_markers(&view).is_empty(),
+            "detrás de la cámara la lista de marcadores sale vacía (nada que pintar)"
+        );
+
+        // Click en una esquina de cielo: no selecciona la luz (el
+        // picking de mallas tampoco recoge nada ahí).
+        let corner = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![egui::Event::PointerMoved(corner)], &mut app);
+        frame(vec![press(corner, true)], &mut app);
+        frame(vec![press(corner, false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "sin marcador visible, el click no selecciona la luz escondida"
+        );
+        let _ = output;
+
+        // Al volver delante de la cámara el marcador reaparece.
+        assert!(
+            app.apply_global_position_edit(light, gn_math::Vec3::new(2.2, 1.6, 0.0))
+                .unwrap()
+        );
+        frame(Vec::new(), &mut app);
+        let view = app.gizmo_view(rect);
+        let markers = app.light_markers(&view);
+        assert_eq!(markers.len(), 1, "la luz vuelve a tener marcador");
+        assert_eq!(markers[0].0, light);
+        assert!(
+            markers[0].1.center.x.is_finite() && markers[0].1.center.y.is_finite(),
+            "centro finito al volver: {:?}",
+            markers[0].1
+        );
+        gn_log::assert_clean("test light_behind_the_camera_has_no_marker_and_cannot_be_clicked");
+    }
 }

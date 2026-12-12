@@ -1499,6 +1499,63 @@ mod tests {
         );
     }
 
+    /// 5e cierre (casos límite): en el plano de la cámara o detrás no
+    /// hay marcador (la proyección devuelve None con profundidad
+    /// <= 0); muy lejos el marcador sigue siendo finito y de longitud
+    /// constante; una dirección degenerada (cero) deja el disco sin
+    /// flecha, sin NaN. Sin marcador no hay nada que dibujar ni agarrar.
+    #[test]
+    fn light_marker_absent_on_or_behind_the_camera_plane_and_finite_far_away() {
+        let camera_pos = Vec3::new(0.0, 2.0, 6.0);
+        let view = test_view(&Camera::new(camera_pos, 0.0, -0.3));
+
+        assert!(
+            view.light_marker(Vec3::new(0.0, 1.0, 20.0), Vec3::NEG_Z)
+                .is_none(),
+            "detrás de la cámara: sin marcador"
+        );
+        assert!(
+            view.light_marker(Vec3::new(2.0, 2.0, 6.0), Vec3::NEG_Z)
+                .is_none(),
+            "justo en el plano de la cámara (profundidad 0 a la derecha): sin marcador"
+        );
+        assert!(
+            view.light_marker(camera_pos, Vec3::NEG_Z).is_none(),
+            "exactamente en la posición de la cámara: sin marcador"
+        );
+
+        let far = view
+            .light_marker(
+                Vec3::new(0.0, 0.0, -1000.0),
+                Vec3::new(0.4, -1.0, 0.3).normalize(),
+            )
+            .expect("muy lejos delante sí hay marcador");
+        assert!(
+            far.center.x.is_finite()
+                && far.center.y.is_finite()
+                && far.arrow_end.x.is_finite()
+                && far.arrow_end.y.is_finite(),
+            "lejos: coordenadas finitas, sin NaN: {far:?}"
+        );
+        let len = far.center.distance(far.arrow_end);
+        assert!(
+            (len - LIGHT_MARKER_ARROW_LEN_PX).abs() < 1e-3,
+            "lejos la flecha sigue midiendo {LIGHT_MARKER_ARROW_LEN_PX} px: {len}"
+        );
+
+        let degenerate = view
+            .light_marker(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO)
+            .expect("dirección cero: solo el disco");
+        assert_eq!(
+            degenerate.arrow_end, degenerate.center,
+            "sin dirección útil la flecha colapsa al centro"
+        );
+        assert!(
+            degenerate.center.x.is_finite() && degenerate.center.y.is_finite(),
+            "sin NaN con dirección cero: {degenerate:?}"
+        );
+    }
+
     #[test]
     fn hit_light_marker_covers_disc_and_arrow_shaft() {
         let marker = LightMarker {
