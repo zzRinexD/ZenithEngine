@@ -531,6 +531,10 @@ pub struct EditorApp {
     /// Geometría de la última pasada de la Jerarquía (tests de UI).
     #[allow(dead_code)]
     hierarchy_layout: Vec<HierarchyLayoutRow>,
+    /// Rectángulos que egui asignó a cada panel en la última pasada
+    /// (5f etapa 2, tests de UI de la distribución).
+    #[allow(dead_code)]
+    shown_panels: Option<crate::layout::PanelLayout>,
     /// Posición de la última pulsación izquierda (para distinguir click de
     /// arrastre): sin desplazamiento al soltar = selección.
     click_press: Option<egui::Pos2>,
@@ -860,6 +864,7 @@ impl EditorApp {
             selection: Selection::new(),
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
             hierarchy_layout: Vec::new(),
+            shown_panels: None,
             click_press: None,
             tool: crate::gizmo::GizmoTool::Move,
             gizmo_hover: None,
@@ -1719,30 +1724,48 @@ impl EditorApp {
     }
 }
 
-impl eframe::App for EditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.frames += 1;
-        let ctx = ui.ctx().clone();
+impl EditorApp {
+    /// Paneles de la ventana con la distribución fija de 5f etapa 2
+    /// (`layout::panel_layout`): barra de menú arriba, Jerarquía y
+    /// Componentes a 1/4 del ancho a los lados, Explorador a 1/3 del
+    /// alto solo bajo el Viewport y este en el resto. Ningún borde se
+    /// arrastra. Los rectángulos reales que asigna egui quedan en
+    /// `shown_panels` para el test de UI de la distribución. Extraído
+    /// de `ui()` para poder ejecutar la disposición real sin ventana.
+    fn editor_panels(&mut self, ui: &mut egui::Ui) {
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
         }
         self.hierarchy_state.prune(&self.world);
 
-        egui::Panel::left("jerarquia")
-            .resizable(true)
-            .default_size(220.0)
+        let window_size = ui.available_rect_before_wrap().size();
+        let layout = crate::layout::panel_layout(window_size);
+        let mut shown = layout;
+
+        let menu = egui::Panel::top("menu")
+            .resizable(false)
+            .exact_size(layout.menu.height())
+            .frame(egui::Frame::NONE.fill(crate::theme::MENU_BG))
+            .show(ui, |_ui| {});
+        shown.menu = menu.response.rect;
+
+        let hierarchy = egui::Panel::left("jerarquia")
+            .resizable(false)
+            .exact_size(layout.hierarchy.width())
+            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
             .show(ui, |ui| self.hierarchy_panel(ui));
+        shown.hierarchy = hierarchy.response.rect;
 
         // 5b: Inspector por secciones plegables estilo Unity (ver
         // inspector_panel): la edicion vuelve como peticion y se
         // aplica tras el panel con las operaciones puras de inspector.
-        let edit_request = egui::Panel::right("componentes")
-            .resizable(true)
-            .default_size(300.0)
-            .min_size(300.0)
-            .show(ui, |ui| self.inspector_panel(ui))
-            .inner;
-        if let Some((entity, edit)) = edit_request {
+        let components = egui::Panel::right("componentes")
+            .resizable(false)
+            .exact_size(layout.components.width())
+            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
+            .show(ui, |ui| self.inspector_panel(ui));
+        shown.components = components.response.rect;
+        if let Some((entity, edit)) = components.inner {
             let result = match edit {
                 InspectorEdit::Position(axis, value) => {
                     self.apply_position_edit(entity, axis, value)
@@ -1758,9 +1781,10 @@ impl eframe::App for EditorApp {
             }
         }
 
-        egui::Panel::bottom("explorador")
-            .resizable(true)
-            .default_size(140.0)
+        let explorer = egui::Panel::bottom("explorador")
+            .resizable(false)
+            .exact_size(layout.explorer.height())
+            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
             .show(ui, |ui| {
                 ui.heading(self.i18n.t(TextKey::Explorer));
                 ui.separator();
@@ -1771,8 +1795,22 @@ impl eframe::App for EditorApp {
                 // borde inferior de la ventana (D86).
                 ui.add_space(12.0);
             });
+        shown.explorer = explorer.response.rect;
 
-        egui::CentralPanel::default().show(ui, |ui| self.viewport_panel(ui));
+        let viewport = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(crate::theme::VIEWPORT_FRAME_BG))
+            .show(ui, |ui| self.viewport_panel(ui));
+        shown.viewport = viewport.response.rect;
+
+        self.shown_panels = Some(shown);
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frames += 1;
+        let ctx = ui.ctx().clone();
+        self.editor_panels(ui);
 
         if self
             .exit_after_frames
@@ -1793,10 +1831,12 @@ pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
     let i18n = I18n::spanish();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            // 1024x560 pt (D96): a 1280x720 pt con escalado 1.25 el sistema
-            // recortaba la ventana física a la pantalla y egui layoutaba
-            // para 1597 px que no cabían, dejando el panel derecho fuera.
-            .with_inner_size([1024.0, 560.0])
+            // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho
+            // y 1/3 del alto para el Explorador; el mínimo 1200x720
+            // garantiza laterales de 300 pt o mas cuando se recalcula.
+            // Inicial 1280x800 pt.
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1200.0, 720.0])
             .with_title(i18n.t(TextKey::AppTitle)),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -4959,5 +4999,59 @@ mod tests {
             markers[0].1
         );
         gn_log::assert_clean("test light_behind_the_camera_has_no_marker_and_cannot_be_clicked");
+    }
+
+    /// 5f etapa 2 (ruta real de UI): los paneles reales que asigna
+    /// egui a 1200x720 y a 1600x900 coinciden con los rectángulos de
+    /// la función pura de distribución (tolerancia de 1 pt por el
+    /// redondeo de egui al asignar paneles exactos).
+    #[test]
+    fn panels_fill_the_window_at_fixed_proportions() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for (w, h) in [(1200.0, 720.0), (1600.0, 900.0)] {
+            for _ in 0..2 {
+                time += 0.016;
+                let input = egui::RawInput {
+                    events: Vec::new(),
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+                output.textures_delta.clear();
+            }
+            let expected = crate::layout::panel_layout(egui::vec2(w, h));
+            let actual = app
+                .shown_panels
+                .expect("la pasada de paneles guarda sus rects");
+            let close = |name: &str, a: egui::Rect, e: egui::Rect| {
+                for (label, av, ev) in [
+                    ("left", a.left(), e.left()),
+                    ("top", a.top(), e.top()),
+                    ("right", a.right(), e.right()),
+                    ("bottom", a.bottom(), e.bottom()),
+                ] {
+                    assert!(
+                        (av - ev).abs() <= 1.0,
+                        "{w}x{h} panel {name} borde {label}: real {av} vs esperado {ev} (real {a:?}, esperado {e:?})"
+                    );
+                }
+            };
+            close("menu", actual.menu, expected.menu);
+            close("jerarquia", actual.hierarchy, expected.hierarchy);
+            close("componentes", actual.components, expected.components);
+            close("explorador", actual.explorer, expected.explorer);
+            close("viewport", actual.viewport, expected.viewport);
+        }
+        gn_log::assert_clean("test panels_fill_the_window_at_fixed_proportions");
     }
 }

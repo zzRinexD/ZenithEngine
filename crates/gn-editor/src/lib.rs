@@ -9,6 +9,7 @@ pub mod app;
 pub mod gizmo;
 pub mod hierarchy;
 pub mod inspector;
+pub mod layout;
 pub mod nav;
 pub mod outline;
 pub mod scene;
