@@ -9,7 +9,7 @@
 //! `EXPLORER_HEIGHT_FRACTION` del alto; el Viewport, el resto. Sin
 //! huecos ni solapes y sin bordes arrastrables: al cambiar el tamaño
 //! de la ventana, todo se recalcula solo. Con el mínimo de ventana
-//! 1200x720 los laterales miden 150 pt. Función pura: la ventana real
+//! 1200x720 los laterales miden 225 pt. Función pura: la ventana real
 //! la consume en `app::editor_panels` y los tests la verifican contra
 //! los rectángulos reales que egui asigna.
 
@@ -27,15 +27,15 @@ pub struct PanelLayout {
 }
 
 /// Fracción del ancho de la ventana para cada panel lateral
-/// (Jerarquía y Componentes): 1/8 (pedido en la validación de 5f
-/// porque a 1/4 todo se veía demasiado grande).
-pub const SIDE_WIDTH_FRACTION: f32 = 1.0 / 8.0;
-/// Fracción del alto de la ventana para el Explorador: 1/6.
-pub const EXPLORER_HEIGHT_FRACTION: f32 = 1.0 / 6.0;
-/// Fracción del alto de la ventana para la barra de menú: 1/36.
-pub const MENU_HEIGHT_FRACTION: f32 = 1.0 / 36.0;
+/// (Jerarquía y Componentes): 3/16 (tras dos ajustes en ventana:
+/// 1/4 era demasiado grande, 1/8 se quedó pequeño).
+pub const SIDE_WIDTH_FRACTION: f32 = 3.0 / 16.0;
+/// Fracción del alto de la ventana para el Explorador: 1/4.
+pub const EXPLORER_HEIGHT_FRACTION: f32 = 1.0 / 4.0;
+/// Fracción del alto de la ventana para la barra de menú: 1/24.
+pub const MENU_HEIGHT_FRACTION: f32 = 1.0 / 24.0;
 /// Alto mínimo de la barra de menú, en puntos de egui.
-pub const MENU_MIN_HEIGHT: f32 = 24.0;
+pub const MENU_MIN_HEIGHT: f32 = 30.0;
 
 /// Alto de la barra de menú: `MENU_HEIGHT_FRACTION` del alto de la
 /// ventana, con un mínimo de `MENU_MIN_HEIGHT` (y sin pasar nunca del
@@ -98,32 +98,35 @@ mod tests {
             (1600.0, 900.0),
             (1920.0, 1080.0),
             (1234.0, 789.0),
+            // Bajo el mínimo real de ventana: manda el mínimo de 30 pt
+            // de la barra (600/24 = 25 < 30) y la función sigue bien.
+            (1100.0, 600.0),
         ] {
             let layout = panel_layout(egui::vec2(w, h));
-            close(layout.menu.height(), (h / 36.0).max(24.0), "alto de menú");
+            close(layout.menu.height(), (h / 24.0).max(30.0), "alto de menú");
             assert!(
-                layout.menu.height() >= 24.0 - TOL,
-                "el menú nunca baja de 24 pt en {w}x{h}"
+                layout.menu.height() >= 30.0 - TOL,
+                "el menú nunca baja de 30 pt en {w}x{h}"
             );
             close(
                 layout.hierarchy.width(),
-                w / 8.0,
-                "ancho de Jerarquía (1/8)",
+                w * 3.0 / 16.0,
+                "ancho de Jerarquía (3/16)",
             );
             close(
                 layout.components.width(),
-                w / 8.0,
-                "ancho de Componentes (1/8)",
+                w * 3.0 / 16.0,
+                "ancho de Componentes (3/16)",
             );
             close(
                 layout.explorer.height(),
-                h / 6.0,
-                "alto del Explorador (1/6)",
+                h / 4.0,
+                "alto del Explorador (1/4)",
             );
             close(
                 layout.viewport.width(),
-                w * 3.0 / 4.0,
-                "ancho del Viewport (el resto: 3/4)",
+                w * 5.0 / 8.0,
+                "ancho del Viewport (el resto: 5/8)",
             );
             close(
                 layout.viewport.height(),
@@ -137,7 +140,7 @@ mod tests {
             );
             close(
                 layout.explorer.width(),
-                w * 3.0 / 4.0,
+                w * 5.0 / 8.0,
                 "el Explorador va solo bajo el Viewport",
             );
         }
