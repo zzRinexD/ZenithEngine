@@ -16,27 +16,36 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+/// Fondo base de la interfaz (#121212): paneles y, como texto, el
+/// contraste sobre el acento (abajo).
+pub const BASE_BG: egui::Color32 = egui::Color32::from_rgb(18, 18, 18);
 /// Fondo de los paneles (Jerarquía, Componentes, Explorador).
-pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(35, 36, 40);
+pub const PANEL_BG: egui::Color32 = BASE_BG;
 /// Fondo del marco alrededor del Viewport (una capa más oscura).
-pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(25, 26, 30);
+pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(10, 10, 10);
+/// Fondo de la barra de menú superior (un tono por encima del panel).
+pub const MENU_BG: egui::Color32 = egui::Color32::from_rgb(28, 28, 28);
 /// Fondo de los campos de edición y widgets inactivos.
-pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(46, 47, 54);
+pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(31, 31, 31);
 /// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
-pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(56, 57, 66);
-/// Único color de acento: selección, activo y hover marcado.
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(61, 107, 168);
+pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(42, 42, 42);
+/// Único color de acento (#3B82F6): selección, activo y hover marcado.
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
 /// Acento cuando se usa como texto sobre fondo oscuro.
-pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(122, 172, 255);
-/// Texto normal sobre los fondos del tema.
-pub const TEXT_NORMAL: egui::Color32 = egui::Color32::from_rgb(230, 231, 234);
-/// Texto secundario (títulos de panel, marcadores): mas suave que el
-/// normal pero todavía legible sobre el fondo de panel.
-pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(155, 160, 170);
-/// Texto sobre el acento (fila seleccionada, botón activo).
-pub const SELECTION_TEXT: egui::Color32 = egui::Color32::WHITE;
+pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(127, 176, 255);
+/// Texto normal sobre los fondos del tema (#EDEDED).
+pub const TEXT_NORMAL: egui::Color32 = egui::Color32::from_rgb(237, 237, 237);
+/// Texto secundario (títulos de panel, marcadores): una versión
+/// atenuada del texto normal, todavía legible sobre el fondo de panel.
+pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(154, 154, 154);
+/// Texto sobre el acento (fila seleccionada, botón activo): oscuro,
+/// porque el blanco sobre #3B82F6 solo da ≈3.1:1 y el oscuro ≈4.9:1
+/// (el umbral del test no baja; ver el test de contraste).
+pub const SELECTION_TEXT: egui::Color32 = BASE_BG;
+/// Tinte identidad al pintar la textura del Viewport (sin oscurecerla).
+pub const TEXTURE_TINT: egui::Color32 = egui::Color32::WHITE;
 /// Separadores y bordes sutiles.
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(58, 59, 68);
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(46, 46, 46);
 /// Amarillo del sol: marcador de la luz (5e) e icono de luz de la
 /// Jerarquía (5d), un solo tono en los dos sitios.
 pub const SUN_YELLOW: egui::Color32 = egui::Color32::from_rgb(250, 210, 90);
