@@ -1,0 +1,358 @@
+//! Tema visual del editor (5f etapa 1): paleta sobria con un solo
+//! color de acento, tipografía con jerarquía y estilo global de
+//! widgets. Es el único sitio del editor con colores de interfaz: los
+//! paneles no escriben literales de color sueltos, consultan estas
+//! constantes o los visuales que `style()` instala en el contexto.
+//! Los colores de eje X/Y/Z se conservan (son los de los gizmos) pero
+//! también viven aquí. La fuente Inter (OFL, ver `assets/fonts/OFL.txt`)
+//! se incrusta como recurso del editor: excepción deliberada a no
+//! versionar binarios, porque sin ella la ventana se vería distinta en
+//! cada máquina. Las etiquetas no son seleccionables con el ratón
+//! (`interaction.selectable_labels = false`): en un editor no se
+//! seleccionan textos como en una página web; los campos de edición
+//! (`DragValue`/`TextEdit`) no se ven afectados.
+
+use std::sync::Arc;
+
+use eframe::egui;
+
+/// Fondo de los paneles (Jerarquía, Componentes, Explorador).
+pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(35, 36, 40);
+/// Fondo del marco alrededor del Viewport (una capa más oscura).
+pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(25, 26, 30);
+/// Fondo de los campos de edición y widgets inactivos.
+pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(46, 47, 54);
+/// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
+pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(56, 57, 66);
+/// Único color de acento: selección, activo y hover marcado.
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(61, 107, 168);
+/// Acento cuando se usa como texto sobre fondo oscuro.
+pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(122, 172, 255);
+/// Texto normal sobre los fondos del tema.
+pub const TEXT_NORMAL: egui::Color32 = egui::Color32::from_rgb(230, 231, 234);
+/// Texto secundario (títulos de panel, marcadores): mas suave que el
+/// normal pero todavía legible sobre el fondo de panel.
+pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(155, 160, 170);
+/// Texto sobre el acento (fila seleccionada, botón activo).
+pub const SELECTION_TEXT: egui::Color32 = egui::Color32::WHITE;
+/// Separadores y bordes sutiles.
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(58, 59, 68);
+/// Amarillo del sol: marcador de la luz (5e) e icono de luz de la
+/// Jerarquía (5d), un solo tono en los dos sitios.
+pub const SUN_YELLOW: egui::Color32 = egui::Color32::from_rgb(250, 210, 90);
+/// Aviso de «la selección está dentro de esta fila plegada» (5d).
+pub const SELECTION_HIDDEN: egui::Color32 = egui::Color32::from_rgb(240, 180, 90);
+/// Eje X (rojo), Y (verde), Z (azul): los colores de siempre del
+/// gizmo y del Inspector (5b/5c), centralizados aquí.
+pub const AXIS_X: egui::Color32 = egui::Color32::from_rgb(255, 90, 90);
+pub const AXIS_Y: egui::Color32 = egui::Color32::from_rgb(110, 230, 110);
+pub const AXIS_Z: egui::Color32 = egui::Color32::from_rgb(110, 160, 255);
+/// Caras del cubo isométrico del icono de malla en la Jerarquía (5d).
+pub const MESH_ICON_TOP: egui::Color32 = egui::Color32::from_rgb(170, 200, 240);
+pub const MESH_ICON_LEFT: egui::Color32 = egui::Color32::from_rgb(110, 160, 220);
+pub const MESH_ICON_RIGHT: egui::Color32 = egui::Color32::from_rgb(70, 110, 170);
+
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+
+/// Nombre de familia de la Inter normal (el texto corriente).
+pub const FONT_REGULAR: &str = "Inter";
+/// Nombre de familia de la Inter seminegrita (títulos discretos).
+pub const FONT_SEMIBOLD: &str = "InterSemiBold";
+
+/// Luminancia relativa WCAG de un color (para el contraste).
+fn relative_luminance(color: egui::Color32) -> f32 {
+    let linear = |channel: u8| -> f32 {
+        let c = channel as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+/// Contraste WCAG entre dos colores: 1.0 (iguales) a 21.0 (blanco
+/// sobre negro). Función pura, testeada con la paleta del tema.
+pub fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
+    let (lighter, darker) = {
+        let a = relative_luminance(foreground);
+        let b = relative_luminance(background);
+        if a >= b { (a, b) } else { (b, a) }
+    };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Definiciones de fuentes del editor: Inter (regular y seminegrita)
+/// al frente de la familia proporcional, con las fuentes de egui
+/// detrás como reserva para cualquier glifo que faltara.
+pub fn font_definitions() -> egui::FontDefinitions {
+    let mut definitions = egui::FontDefinitions::default();
+    definitions.font_data.insert(
+        FONT_REGULAR.to_owned(),
+        Arc::new(egui::FontData::from_static(INTER_REGULAR)),
+    );
+    definitions.font_data.insert(
+        FONT_SEMIBOLD.to_owned(),
+        Arc::new(egui::FontData::from_static(INTER_SEMIBOLD)),
+    );
+    if let Some(proportional) = definitions
+        .families
+        .get_mut(&egui::FontFamily::Proportional)
+    {
+        proportional.insert(0, FONT_REGULAR.to_owned());
+    }
+    // La familia con nombre propio necesita su entrada en el mapa de
+    // familias (si no, egui no encuentra ninguna fuente para ella y
+    // los títulos salen como cuadrados): seminegrita delante y la
+    // regular detrás como reserva de glifos.
+    definitions.families.insert(
+        egui::FontFamily::Name(FONT_SEMIBOLD.into()),
+        vec![FONT_SEMIBOLD.to_owned(), FONT_REGULAR.to_owned()],
+    );
+    definitions
+}
+
+/// Estilo global del editor (5f etapa 1): visuales oscuros propios,
+/// jerarquía tipográfica, espaciados sobrios y etiquetas no
+/// seleccionables. Es el estilo que la app pone al arrancar (ver
+/// [`apply`]); los tests de UI lo usan tal cual.
+pub fn style() -> egui::Style {
+    let mut style = egui::Style {
+        visuals: egui::Visuals::dark(),
+        ..Default::default()
+    };
+    let visuals = &mut style.visuals;
+    visuals.panel_fill = PANEL_BG;
+    visuals.window_fill = PANEL_BG;
+    visuals.extreme_bg_color = VIEWPORT_FRAME_BG;
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, SELECTION_TEXT);
+    visuals.hyperlink_color = ACCENT_TEXT;
+
+    let stroke = egui::Stroke::new(1.0, BORDER);
+    let radius = egui::CornerRadius::same(4);
+    let widget = |bg_fill: egui::Color32, weak: egui::Color32, fg: egui::Color32| {
+        egui::style::WidgetVisuals {
+            bg_fill,
+            weak_bg_fill: weak,
+            bg_stroke: stroke,
+            corner_radius: radius,
+            fg_stroke: egui::Stroke::new(1.0, fg),
+            expansion: 0.0,
+        }
+    };
+    visuals.widgets.noninteractive = widget(FIELD_BG, egui::Color32::TRANSPARENT, TEXT_NORMAL);
+    visuals.widgets.inactive = widget(FIELD_BG, FIELD_BG, TEXT_NORMAL);
+    visuals.widgets.hovered = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);
+    visuals.widgets.active = widget(ACCENT, ACCENT, SELECTION_TEXT);
+    visuals.widgets.open = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);
+
+    // Jerarquía tipográfica: título de panel discreto, cuerpo cómodo.
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(17.0, egui::FontFamily::Name(FONT_SEMIBOLD.into())),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+    style.text_styles.insert(
+        egui::TextStyle::Name("PanelTitle".into()),
+        egui::FontId::new(11.0, egui::FontFamily::Name(FONT_SEMIBOLD.into())),
+    );
+
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.scroll.bar_width = 8.0;
+
+    // En un editor las etiquetas y títulos no se seleccionan con el
+    // ratón (los campos de edición no se ven afectados por esto).
+    style.interaction.selectable_labels = false;
+    style
+}
+
+/// Aplica el tema al arrancar: fuentes Inter más estilo global. La
+/// única vía de la app real (y la que usan los tests de UI sobre el
+/// estilo real).
+pub fn apply(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+    ctx.set_style_of(egui::Theme::Dark, style());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_ratio_known_extremes() {
+        let ratio = contrast_ratio(egui::Color32::WHITE, egui::Color32::BLACK);
+        assert!((ratio - 21.0).abs() < 0.1, "blanco sobre negro: {ratio}");
+        let same = contrast_ratio(PANEL_BG, PANEL_BG);
+        assert!((same - 1.0).abs() < 1e-6, "el mismo color da 1: {same}");
+    }
+
+    #[test]
+    fn normal_text_passes_contrast_on_every_background_it_uses() {
+        // Mínimo razonable para texto normal (WCAG AA): 4.5.
+        for bg in [PANEL_BG, FIELD_BG, VIEWPORT_FRAME_BG, HOVER_BG] {
+            let ratio = contrast_ratio(TEXT_NORMAL, bg);
+            assert!(
+                ratio >= 4.5,
+                "texto normal sobre {bg:?}: contraste {ratio} < 4.5"
+            );
+        }
+        let muted = contrast_ratio(TEXT_MUTED, PANEL_BG);
+        assert!(
+            muted >= 4.5,
+            "texto secundario (títulos) sobre panel: contraste {muted} < 4.5"
+        );
+        let on_accent = contrast_ratio(SELECTION_TEXT, ACCENT);
+        assert!(
+            on_accent >= 4.5,
+            "texto de selección sobre el acento: contraste {on_accent} < 4.5"
+        );
+        let accent_text = contrast_ratio(ACCENT_TEXT, PANEL_BG);
+        assert!(
+            accent_text >= 4.5,
+            "acento como texto sobre panel: contraste {accent_text} < 4.5"
+        );
+    }
+
+    /// Las etiquetas no se seleccionan con el tema de la app (5f):
+    /// arrastrar sobre un título no produce ninguna selección
+    /// asentada, mientras que con el estilo por defecto de egui sí
+    /// selecciona el título (control del propio test). Los campos de
+    /// edición no se ven afectados (su selección la gestiona TextEdit).
+    #[test]
+    fn labels_are_not_selectable_with_the_app_theme() {
+        fn copied_after_dragging_over_the_title(apply_theme: bool) -> String {
+            let ctx = egui::Context::default();
+            if apply_theme {
+                apply(&ctx);
+            }
+            let mut time = 0.0;
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.016;
+                let input = egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading("Jerarquía");
+                    });
+                });
+                output.textures_delta.clear();
+                output
+            };
+            // Asentar el layout y localizar el texto del título.
+            let mut output = frame(Vec::new());
+            for _ in 0..2 {
+                output = frame(Vec::new());
+            }
+            let (pos, size) = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == "Jerarquía" => {
+                        Some((text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .next()
+                .expect("el titulo debe pintarse");
+            let start = egui::pos2(pos.x + 2.0, pos.y + size.y / 2.0);
+            let end = egui::pos2(pos.x + size.x - 2.0, pos.y + size.y / 2.0);
+            let modifiers = egui::Modifiers::default();
+            // Al soltar tras arrastrar, egui emite
+            // OutputCommand::TextSelectionSettled con el texto
+            // seleccionado: eso es lo que se mide en los dos casos.
+            let mut settled: Vec<String> = Vec::new();
+            let collect = |output: &egui::FullOutput, settled: &mut Vec<String>| {
+                for command in &output.platform_output.commands {
+                    if let egui::OutputCommand::TextSelectionSettled(text) = command {
+                        settled.push(text.clone());
+                    }
+                }
+            };
+            let output = frame(vec![egui::Event::PointerMoved(start)]);
+            collect(&output, &mut settled);
+            let output = frame(vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }]);
+            collect(&output, &mut settled);
+            let output = frame(vec![egui::Event::PointerMoved(end)]);
+            collect(&output, &mut settled);
+            let output = frame(vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }]);
+            collect(&output, &mut settled);
+            let output = frame(Vec::new());
+            collect(&output, &mut settled);
+            settled.join("")
+        }
+
+        assert_eq!(
+            copied_after_dragging_over_the_title(false),
+            "Jerarquía",
+            "control: con el estilo por defecto de egui el titulo si se selecciona al arrastrar"
+        );
+        assert_eq!(
+            copied_after_dragging_over_the_title(true),
+            "",
+            "con el tema de la app el titulo no se selecciona al arrastrar"
+        );
+    }
+
+    #[test]
+    fn inter_covers_every_character_the_ui_can_show() {
+        let mut fonts = egui::epaint::Fonts::new(
+            egui::epaint::text::TextOptions::default(),
+            font_definitions(),
+        );
+        let i18n = gn_i18n::I18n::spanish();
+        let mut missing: Vec<char> = Vec::new();
+        for key in gn_i18n::TextKey::ALL {
+            for c in i18n.t(key).chars() {
+                if !fonts.has_glyph(&egui::FontId::proportional(14.0), c) && !missing.contains(&c) {
+                    missing.push(c);
+                }
+            }
+        }
+        // Y lo que pintan los campos numéricos y formatos habituales.
+        for c in "0123456789.,:()+-".chars() {
+            if !fonts.has_glyph(&egui::FontId::proportional(14.0), c) && !missing.contains(&c) {
+                missing.push(c);
+            }
+        }
+        // Y la seminegrita de los títulos, con la misma cobertura.
+        let semibold = egui::FontId::new(17.0, egui::FontFamily::Name(FONT_SEMIBOLD.into()));
+        for key in gn_i18n::TextKey::ALL {
+            for c in i18n.t(key).chars() {
+                let tag = ('S', c);
+                if !fonts.has_glyph(&semibold, c) && !missing.contains(&tag.1) {
+                    missing.push(c);
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "la Inter incrustada no cubre estos caracteres: {missing:?}"
+        );
+    }
+}

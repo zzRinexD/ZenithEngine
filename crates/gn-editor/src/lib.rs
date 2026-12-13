@@ -13,3 +13,4 @@ pub mod nav;
 pub mod outline;
 pub mod scene;
 pub mod selection;
+pub mod theme;
