@@ -104,6 +104,9 @@ enum InspectorEdit {
 /// leer y para acertar con el cursor, sin ser una lista de líneas.
 const HIERARCHY_ROW_HEIGHT: f32 = 24.0;
 
+/// Tamaño inicial pedido al crear la ventana (puntos de egui).
+const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
+
 /// Indentación por nivel de profundidad en la Jerarquía (5d).
 const HIERARCHY_INDENT: f32 = 16.0;
 
@@ -892,150 +895,138 @@ impl EditorApp {
             ui.label(self.i18n.t(TextKey::NoSelection));
             return None;
         };
-        // 5f ajuste: con paneles estrechos el contenido apilado puede
-        // ser más alto que el panel; que haga scroll dentro (el
-        // titulo del panel queda fijo fuera).
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(hierarchy::display_label(
-                        &self.world,
-                        entity,
-                        self.i18n.t(TextKey::UnnamedEntity),
-                    ))
-                    .font(egui::FontId::new(
-                        15.0,
-                        egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
-                    ))
-                    .color(crate::theme::TEXT_NORMAL),
-                );
-                ui.add_space(2.0);
-                ui.separator();
-                ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(hierarchy::display_label(
+                &self.world,
+                entity,
+                self.i18n.t(TextKey::UnnamedEntity),
+            ))
+            .font(egui::FontId::new(
+                15.0,
+                egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
+            ))
+            .color(crate::theme::TEXT_NORMAL),
+        );
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(4.0);
 
-                if let Some(transform) = self.world.transform_of(entity) {
-                    let mut position = transform.translation.to_array();
-                    let mut rotation = crate::inspector::rotation_degrees_of(&self.world, entity)
-                        .unwrap_or_default();
-                    let mut scale = transform.scale.to_array();
-                    // 5e: solo se pintan las filas con sentido para esta
-                    // entidad (la luz no tiene fila de Escala). Sin
-                    // propiedades (no debería pasar con Transform presente)
-                    // se muestra todo, como hasta hoy.
-                    let props = self.world.transform_properties(entity).unwrap_or(
-                        gn_scene::TransformProperties {
-                            position: true,
-                            rotation: true,
-                            scale: true,
-                        },
-                    );
-                    let i18n = self.i18n;
-                    let mut field_rects: Vec<egui::Rect> = Vec::new();
-                    let (transform_edit, reset_clicked) = collapsible_section(
-                        ui,
-                        "inspector_transform",
-                        crate::theme::ACCENT_TEXT,
-                        i18n.t(TextKey::ComponentTransform),
-                        Some(i18n.t(TextKey::Reset)),
-                        |ui| {
-                            let mut edit = None;
-                            if props.position
-                                && let Some((axis, value)) = vec3_edit_row(
-                                    ui,
-                                    i18n,
-                                    TextKey::Position,
-                                    &mut position,
-                                    &mut field_rects,
-                                )
-                            {
-                                edit = Some(InspectorEdit::Position(axis, value));
-                            }
-                            if props.rotation
-                                && let Some((axis, value)) = vec3_edit_row(
-                                    ui,
-                                    i18n,
-                                    TextKey::Rotation,
-                                    &mut rotation,
-                                    &mut field_rects,
-                                )
-                            {
-                                edit = Some(InspectorEdit::Rotation(axis, value));
-                            }
-                            if props.scale
-                                && let Some((axis, value)) = vec3_edit_row(
-                                    ui,
-                                    i18n,
-                                    TextKey::Scale,
-                                    &mut scale,
-                                    &mut field_rects,
-                                )
-                            {
-                                edit = Some(InspectorEdit::Scale(axis, value));
-                            }
-                            edit
-                        },
-                    );
-                    self.inspector_field_rects = field_rects;
-                    if reset_clicked {
-                        return Some((entity, InspectorEdit::Reset));
+        if let Some(transform) = self.world.transform_of(entity) {
+            let mut position = transform.translation.to_array();
+            let mut rotation =
+                crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default();
+            let mut scale = transform.scale.to_array();
+            // 5e: solo se pintan las filas con sentido para esta
+            // entidad (la luz no tiene fila de Escala). Sin
+            // propiedades (no debería pasar con Transform presente)
+            // se muestra todo, como hasta hoy.
+            let props =
+                self.world
+                    .transform_properties(entity)
+                    .unwrap_or(gn_scene::TransformProperties {
+                        position: true,
+                        rotation: true,
+                        scale: true,
+                    });
+            let i18n = self.i18n;
+            let mut field_rects: Vec<egui::Rect> = Vec::new();
+            let (transform_edit, reset_clicked) = collapsible_section(
+                ui,
+                "inspector_transform",
+                crate::theme::ACCENT_TEXT,
+                i18n.t(TextKey::ComponentTransform),
+                Some(i18n.t(TextKey::Reset)),
+                |ui| {
+                    let mut edit = None;
+                    if props.position
+                        && let Some((axis, value)) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Position,
+                            &mut position,
+                            &mut field_rects,
+                        )
+                    {
+                        edit = Some(InspectorEdit::Position(axis, value));
                     }
-                    if let Some(edit) = transform_edit.flatten() {
-                        return Some((entity, edit));
+                    if props.rotation
+                        && let Some((axis, value)) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Rotation,
+                            &mut rotation,
+                            &mut field_rects,
+                        )
+                    {
+                        edit = Some(InspectorEdit::Rotation(axis, value));
                     }
-                }
+                    if props.scale
+                        && let Some((axis, value)) =
+                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects)
+                    {
+                        edit = Some(InspectorEdit::Scale(axis, value));
+                    }
+                    edit
+                },
+            );
+            self.inspector_field_rects = field_rects;
+            if reset_clicked {
+                return Some((entity, InspectorEdit::Reset));
+            }
+            if let Some(edit) = transform_edit.flatten() {
+                return Some((entity, edit));
+            }
+        }
 
-                if let Some(renderer) = self.world.mesh_renderer_of(entity) {
-                    let i18n = self.i18n;
-                    collapsible_section(
-                        ui,
-                        "inspector_mesh",
-                        crate::theme::TEXT_MUTED,
+        if let Some(renderer) = self.world.mesh_renderer_of(entity) {
+            let i18n = self.i18n;
+            collapsible_section(
+                ui,
+                "inspector_mesh",
+                crate::theme::TEXT_MUTED,
+                i18n.t(TextKey::ComponentMesh),
+                None,
+                |ui| {
+                    ui.label(format!(
+                        "{}: {}",
                         i18n.t(TextKey::ComponentMesh),
-                        None,
-                        |ui| {
-                            ui.label(format!(
-                                "{}: {}",
-                                i18n.t(TextKey::ComponentMesh),
-                                renderer.mesh.key().0
-                            ));
-                            ui.label(format!(
-                                "{}: {}",
-                                i18n.t(TextKey::ComponentMaterial),
-                                renderer.material.key().0
-                            ));
-                        },
-                    );
-                }
+                        renderer.mesh.key().0
+                    ));
+                    ui.label(format!(
+                        "{}: {}",
+                        i18n.t(TextKey::ComponentMaterial),
+                        renderer.material.key().0
+                    ));
+                },
+            );
+        }
 
-                if let Some(light) = self.world.directional_light_of(entity) {
-                    let i18n = self.i18n;
-                    collapsible_section(
-                        ui,
-                        "inspector_light",
-                        crate::theme::SUN_YELLOW,
-                        i18n.t(TextKey::ComponentLight),
-                        None,
-                        |ui| {
-                            ui.label(format!(
-                                "{}: ({:.2}, {:.2}, {:.2})",
-                                i18n.t(TextKey::LightColor),
-                                light.color[0],
-                                light.color[1],
-                                light.color[2]
-                            ));
-                            ui.label(format!(
-                                "{}: {:.2}",
-                                i18n.t(TextKey::LightIntensity),
-                                light.intensity
-                            ));
-                        },
-                    );
-                }
+        if let Some(light) = self.world.directional_light_of(entity) {
+            let i18n = self.i18n;
+            collapsible_section(
+                ui,
+                "inspector_light",
+                crate::theme::SUN_YELLOW,
+                i18n.t(TextKey::ComponentLight),
+                None,
+                |ui| {
+                    ui.label(format!(
+                        "{}: ({:.2}, {:.2}, {:.2})",
+                        i18n.t(TextKey::LightColor),
+                        light.color[0],
+                        light.color[1],
+                        light.color[2]
+                    ));
+                    ui.label(format!(
+                        "{}: {:.2}",
+                        i18n.t(TextKey::LightIntensity),
+                        light.intensity
+                    ));
+                },
+            );
+        }
 
-                None
-            })
-            .inner
+        None
     }
 
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
@@ -1996,11 +1987,17 @@ impl EditorApp {
 impl EditorApp {
     /// Paneles de la ventana con la distribución fija de 5f etapa 2
     /// (`layout::panel_layout`): barra de menú arriba, Jerarquía y
-    /// Componentes a 1/4 del ancho a los lados, Explorador a 1/3 del
+    /// Componentes a 3/16 del ancho a los lados, Explorador a 1/4 del
     /// alto solo bajo el Viewport y este en el resto. Ningún borde se
     /// arrastra. Los rectángulos reales que asigna egui quedan en
     /// `shown_panels` para el test de UI de la distribución. Extraído
     /// de `ui()` para poder ejecutar la disposición real sin ventana.
+    /// Sin línea separadora de egui (`show_separator_line(false)`):
+    /// con ella, el borde derecho del Viewport oscilaba unos píxeles
+    /// durante los arrastres del gizmo (medido en el log de renders:
+    /// ancho oscilando 1180-1195 px con la pantalla estable); sin
+    /// ella el tamaño queda constante. La separación visual la dan
+    /// los fondos distintos de cada panel.
     fn editor_panels(&mut self, ui: &mut egui::Ui) {
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
@@ -2022,6 +2019,7 @@ impl EditorApp {
 
         let menu = egui::Panel::top("menu")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(layout.menu.height())
             .frame(
                 egui::Frame::NONE
@@ -2045,6 +2043,7 @@ impl EditorApp {
 
         let hierarchy = egui::Panel::left("jerarquia")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(layout.hierarchy.width())
             .frame(
                 egui::Frame::NONE
@@ -2059,6 +2058,7 @@ impl EditorApp {
         // aplica tras el panel con las operaciones puras de inspector.
         let components = egui::Panel::right("componentes")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(layout.components.width())
             .frame(
                 egui::Frame::NONE
@@ -2085,6 +2085,7 @@ impl EditorApp {
 
         let explorer = egui::Panel::bottom("explorador")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(layout.explorer.height())
             .frame(
                 egui::Frame::NONE
@@ -2143,7 +2144,7 @@ pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
             // y 1/3 del alto para el Explorador; el mínimo 1200x720
             // garantiza laterales de 300 pt o mas cuando se recalcula.
             // Inicial 1280x800 pt.
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(INITIAL_WINDOW_SIZE)
             .with_min_inner_size([1200.0, 720.0])
             .with_title(i18n.t(TextKey::AppTitle)),
         renderer: eframe::Renderer::Wgpu,
@@ -5705,4 +5706,5 @@ mod tests {
         );
         gn_log::assert_clean("test file_menu_button_exists_and_does_nothing");
     }
+
 }
