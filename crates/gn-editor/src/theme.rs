@@ -344,7 +344,7 @@ mod tests {
             }
         }
         // Y lo que pintan los campos numéricos y formatos habituales.
-        for c in "0123456789.,:()+-".chars() {
+        for c in "0123456789.,:()+-…".chars() {
             if !fonts.has_glyph(&egui::FontId::proportional(14.0), c) && !missing.contains(&c) {
                 missing.push(c);
             }

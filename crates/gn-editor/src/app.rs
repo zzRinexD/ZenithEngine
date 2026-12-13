@@ -224,6 +224,46 @@ fn panel_title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
 }
 
+/// Etiqueta de una fila de la Jerarquía recortada con elipsis para
+/// no salirse del panel (5f ajuste: a 150 pt de panel los nombres
+/// largos y las sangrías profundas no caben enteros). Mide con las
+/// fuentes reales de la Ui; si ni la elipsis cabe, no se pinta texto.
+fn fit_row_label(ui: &egui::Ui, label: &str, font: &egui::FontId, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let width_of = |text: &str| {
+        ui.ctx().fonts_mut(|fonts| {
+            fonts
+                .layout_job(egui::text::LayoutJob::simple(
+                    text.to_string(),
+                    font.clone(),
+                    crate::theme::TEXT_NORMAL,
+                    f32::INFINITY,
+                ))
+                .size()
+                .x
+        })
+    };
+    if width_of(label) <= max_width {
+        return label.to_string();
+    }
+    let ellipsis = "…";
+    if width_of(ellipsis) > max_width {
+        return String::new();
+    }
+    let mut prefix = String::new();
+    for c in label.chars() {
+        let candidate = format!("{prefix}{c}{ellipsis}");
+        if width_of(&candidate) <= max_width {
+            prefix.push(c);
+        } else {
+            break;
+        }
+    }
+    format!("{prefix}{ellipsis}")
+}
+
 /// Color por eje en el Inspector y el gizmo: X rojo, Y verde, Z azul
 /// (los de siempre, centralizados en el tema por 5f).
 fn axis_color(axis: usize) -> egui::Color32 {
@@ -494,7 +534,9 @@ fn collapsible_section<R>(
         true,
     );
     let mut reset_clicked = false;
-    let header = ui.horizontal(|ui| {
+    // Con wrap: en paneles estrechos (150 pt) el botón de la derecha
+    // baja a su propia línea en vez de desbordar (5f ajuste).
+    let header = ui.horizontal_wrapped(|ui| {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
         if response.clicked() {
             state.toggle(ui);
@@ -539,11 +581,63 @@ fn collapsible_section<R>(
     (body_response.map(|response| response.inner), reset_clicked)
 }
 
-/// Fila X/Y/Z del Inspector (5b): etiqueta a la izquierda y tres campos en
-/// horizontal con la letra de eje en color delante de cada campo. Los
-/// campos reparten el ancho disponible (se encogen con el panel) y las
-/// columnas quedan alineadas entre filas. Devuelve el primer eje cuyo
-/// valor cambió en este frame.
+/// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
+/// y su `DragValue` con el ancho dado como mínimo (sin el mínimo, el
+/// rect sale del ancho del texto y las columnas no quedan iguales:
+/// medido 32.9 frente a 35.5 pt segun el valor). Devuelve
+/// `(eje, valor)` si cambió en este frame. El `changed` del DragValue
+/// va en la respuesta interna del scope (`.inner`), no en la del
+/// contenedor (`.response`): leer la segunda perdía toda edición
+/// (arreglo 5b, verificado headless).
+fn vec3_field(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    axis: usize,
+    value: &mut f32,
+    field_width: f32,
+    rects: &mut Vec<egui::Rect>,
+) -> Option<(usize, f32)> {
+    let key = match axis {
+        0 => TextKey::AxisX,
+        1 => TextKey::AxisY,
+        _ => TextKey::AxisZ,
+    };
+    ui.add_sized(
+        [10.0, 0.0],
+        egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
+    );
+    let response = ui
+        .scope(|ui| {
+            ui.set_width(field_width);
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.1)
+                    .max_decimals(3)
+                    // Nunca «-0.0»: el formateador redondea a
+                    // cero y lo pinta como «0.0» (5f etapa 2).
+                    .custom_formatter(|value, _range| crate::inspector::format_editor_value(value))
+                    // Sin esto, lo tecleado se aplica tecla a
+                    // tecla: un intermedio parseado que las
+                    // operaciones puras rechacen (la escala 0)
+                    // deja el mundo con el valor anterior y
+                    // egui descarta el texto por obsoleto,
+                    // cancelando la edición al primer carácter.
+                    .update_while_editing(false)
+                    .min_size(egui::vec2(field_width, 0.0)),
+            )
+        })
+        .inner;
+    rects.push(response.rect);
+    response.changed().then_some((axis, *value))
+}
+
+/// Fila X/Y/Z del Inspector (5b, adaptada a paneles estrechos en
+/// 5f): con ancho de sobra, etiqueta a la izquierda y los tres campos
+/// en la misma línea repartiendo el ancho (como siempre); si no
+/// caben con un mínimo holgado por campo, la fila se apila (etiqueta
+/// en su línea y cada eje en la suya con el campo a todo el ancho
+/// útil), para que a 150 pt de panel nada desborde ni se solape.
+/// Devuelve el primer eje cuyo valor cambió en este frame.
 fn vec3_edit_row(
     ui: &mut egui::Ui,
     i18n: I18n,
@@ -551,68 +645,41 @@ fn vec3_edit_row(
     values: &mut [f32; 3],
     rects: &mut Vec<egui::Rect>,
 ) -> Option<(usize, f32)> {
-    let mut changed = None;
-    ui.horizontal(|ui| {
-        // Fila compacta (5f etapa 2): huecos cortos entre etiqueta,
-        // letras y campos para que a 300 pt quepa un valor como
-        // -63.435 sin desbordar el panel.
-        ui.spacing_mut().item_spacing.x = 4.0;
-        // Ancho por campo calculado sobre la fila entera (etiqueta +
-        // 3 letras + 6 huecos) para que nada desborde al estrechar.
-        // El DragValue lleva ese ancho como mínimo: sin el, su rect
-        // sale del ancho del texto y las columnas no quedan iguales
-        // (medido: 32.9 frente a 35.5 pt segun el valor).
-        let spacing = ui.spacing().item_spacing.x;
-        let field_width =
-            ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * spacing) / 3.0).max(20.0);
-        ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
-        for (axis, value) in values.iter_mut().enumerate() {
-            let key = match axis {
-                0 => TextKey::AxisX,
-                1 => TextKey::AxisY,
-                _ => TextKey::AxisZ,
-            };
-            ui.add_sized(
-                [10.0, 0.0],
-                egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
-            );
-            // El DragValue crece para llenar el ancho disponible (su
-            // átomo de valor es grow): sin scope con ancho fijo se come
-            // el resto de la fila y desborda el panel.
-            // El `changed` del DragValue va en la respuesta interna del
-            // scope (`.inner`), no en la del contenedor (`.response`):
-            // leer la segunda perdía toda edición y el valor saltaba
-            // atrás al soltar (arreglo 5b, verificado headless).
-            let response = ui
-                .scope(|ui| {
-                    ui.set_width(field_width);
-                    ui.add(
-                        egui::DragValue::new(value)
-                            .speed(0.1)
-                            .max_decimals(3)
-                            // Nunca «-0.0»: el formateador redondea a
-                            // cero y lo pinta como «0.0» (5f etapa 2).
-                            .custom_formatter(|value, _range| {
-                                crate::inspector::format_editor_value(value)
-                            })
-                            // Sin esto, lo tecleado se aplica tecla a
-                            // tecla: un intermedio parseado que las
-                            // operaciones puras rechacen (la escala 0)
-                            // deja el mundo con el valor anterior y
-                            // egui descarta el texto por obsoleto,
-                            // cancelando la edición al primer carácter.
-                            .update_while_editing(false)
-                            .min_size(egui::vec2(field_width, 0.0)),
-                    )
-                })
-                .inner;
-            rects.push(response.rect);
-            if response.changed() && changed.is_none() {
-                changed = Some((axis, *value));
+    // Huecos cortos entre etiqueta, letras y campos en ambas
+    // disposiciones: a 300 pt quepa un valor como -63.435 en línea.
+    let horizontal_field = ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
+    if horizontal_field >= 48.0 {
+        let mut changed = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
+            for (axis, value) in values.iter_mut().enumerate() {
+                if changed.is_none() {
+                    changed = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
+                } else {
+                    let _ = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
+                }
             }
-        }
-    });
-    changed
+        });
+        changed
+    } else {
+        let mut changed = None;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(i18n.t(label));
+            let stacked_field = (ui.available_width() - 10.0 - 4.0).max(20.0);
+            for (axis, value) in values.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let edit = vec3_field(ui, i18n, axis, value, stacked_field, rects);
+                    if changed.is_none() {
+                        changed = edit;
+                    }
+                });
+            }
+        });
+        changed
+    }
 }
 
 pub struct EditorApp {
@@ -751,11 +818,14 @@ impl EditorApp {
                     } else {
                         crate::theme::TEXT_NORMAL
                     };
+                    let row_font = egui::FontId::proportional(14.0);
+                    let text_x = icon_rect.max.x + 6.0;
+                    let display = fit_row_label(ui, &label, &row_font, rect.max.x - text_x - 6.0);
                     ui.painter().text(
-                        egui::pos2(icon_rect.max.x + 6.0, rect.center().y),
+                        egui::pos2(text_x, rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        label.as_str(),
-                        egui::FontId::proportional(14.0),
+                        display.as_str(),
+                        row_font,
                         text_color,
                     );
                     // La selección vive dentro de esta fila plegada: un
@@ -819,138 +889,150 @@ impl EditorApp {
             ui.label(self.i18n.t(TextKey::NoSelection));
             return None;
         };
-        ui.label(
-            egui::RichText::new(hierarchy::display_label(
-                &self.world,
-                entity,
-                self.i18n.t(TextKey::UnnamedEntity),
-            ))
-            .font(egui::FontId::new(
-                15.0,
-                egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
-            ))
-            .color(crate::theme::TEXT_NORMAL),
-        );
-        ui.add_space(2.0);
-        ui.separator();
-        ui.add_space(4.0);
+        // 5f ajuste: con paneles estrechos el contenido apilado puede
+        // ser más alto que el panel; que haga scroll dentro (el
+        // titulo del panel queda fijo fuera).
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(hierarchy::display_label(
+                        &self.world,
+                        entity,
+                        self.i18n.t(TextKey::UnnamedEntity),
+                    ))
+                    .font(egui::FontId::new(
+                        15.0,
+                        egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
+                    ))
+                    .color(crate::theme::TEXT_NORMAL),
+                );
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(4.0);
 
-        if let Some(transform) = self.world.transform_of(entity) {
-            let mut position = transform.translation.to_array();
-            let mut rotation =
-                crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default();
-            let mut scale = transform.scale.to_array();
-            // 5e: solo se pintan las filas con sentido para esta
-            // entidad (la luz no tiene fila de Escala). Sin
-            // propiedades (no debería pasar con Transform presente)
-            // se muestra todo, como hasta hoy.
-            let props =
-                self.world
-                    .transform_properties(entity)
-                    .unwrap_or(gn_scene::TransformProperties {
-                        position: true,
-                        rotation: true,
-                        scale: true,
-                    });
-            let i18n = self.i18n;
-            let mut field_rects: Vec<egui::Rect> = Vec::new();
-            let (transform_edit, reset_clicked) = collapsible_section(
-                ui,
-                "inspector_transform",
-                crate::theme::ACCENT_TEXT,
-                i18n.t(TextKey::ComponentTransform),
-                Some(i18n.t(TextKey::Reset)),
-                |ui| {
-                    let mut edit = None;
-                    if props.position
-                        && let Some((axis, value)) = vec3_edit_row(
-                            ui,
-                            i18n,
-                            TextKey::Position,
-                            &mut position,
-                            &mut field_rects,
-                        )
-                    {
-                        edit = Some(InspectorEdit::Position(axis, value));
+                if let Some(transform) = self.world.transform_of(entity) {
+                    let mut position = transform.translation.to_array();
+                    let mut rotation = crate::inspector::rotation_degrees_of(&self.world, entity)
+                        .unwrap_or_default();
+                    let mut scale = transform.scale.to_array();
+                    // 5e: solo se pintan las filas con sentido para esta
+                    // entidad (la luz no tiene fila de Escala). Sin
+                    // propiedades (no debería pasar con Transform presente)
+                    // se muestra todo, como hasta hoy.
+                    let props = self.world.transform_properties(entity).unwrap_or(
+                        gn_scene::TransformProperties {
+                            position: true,
+                            rotation: true,
+                            scale: true,
+                        },
+                    );
+                    let i18n = self.i18n;
+                    let mut field_rects: Vec<egui::Rect> = Vec::new();
+                    let (transform_edit, reset_clicked) = collapsible_section(
+                        ui,
+                        "inspector_transform",
+                        crate::theme::ACCENT_TEXT,
+                        i18n.t(TextKey::ComponentTransform),
+                        Some(i18n.t(TextKey::Reset)),
+                        |ui| {
+                            let mut edit = None;
+                            if props.position
+                                && let Some((axis, value)) = vec3_edit_row(
+                                    ui,
+                                    i18n,
+                                    TextKey::Position,
+                                    &mut position,
+                                    &mut field_rects,
+                                )
+                            {
+                                edit = Some(InspectorEdit::Position(axis, value));
+                            }
+                            if props.rotation
+                                && let Some((axis, value)) = vec3_edit_row(
+                                    ui,
+                                    i18n,
+                                    TextKey::Rotation,
+                                    &mut rotation,
+                                    &mut field_rects,
+                                )
+                            {
+                                edit = Some(InspectorEdit::Rotation(axis, value));
+                            }
+                            if props.scale
+                                && let Some((axis, value)) = vec3_edit_row(
+                                    ui,
+                                    i18n,
+                                    TextKey::Scale,
+                                    &mut scale,
+                                    &mut field_rects,
+                                )
+                            {
+                                edit = Some(InspectorEdit::Scale(axis, value));
+                            }
+                            edit
+                        },
+                    );
+                    self.inspector_field_rects = field_rects;
+                    if reset_clicked {
+                        return Some((entity, InspectorEdit::Reset));
                     }
-                    if props.rotation
-                        && let Some((axis, value)) = vec3_edit_row(
-                            ui,
-                            i18n,
-                            TextKey::Rotation,
-                            &mut rotation,
-                            &mut field_rects,
-                        )
-                    {
-                        edit = Some(InspectorEdit::Rotation(axis, value));
+                    if let Some(edit) = transform_edit.flatten() {
+                        return Some((entity, edit));
                     }
-                    if props.scale
-                        && let Some((axis, value)) =
-                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects)
-                    {
-                        edit = Some(InspectorEdit::Scale(axis, value));
-                    }
-                    edit
-                },
-            );
-            self.inspector_field_rects = field_rects;
-            if reset_clicked {
-                return Some((entity, InspectorEdit::Reset));
-            }
-            if let Some(edit) = transform_edit.flatten() {
-                return Some((entity, edit));
-            }
-        }
+                }
 
-        if let Some(renderer) = self.world.mesh_renderer_of(entity) {
-            let i18n = self.i18n;
-            collapsible_section(
-                ui,
-                "inspector_mesh",
-                crate::theme::TEXT_MUTED,
-                i18n.t(TextKey::ComponentMesh),
-                None,
-                |ui| {
-                    ui.label(format!(
-                        "{}: {}",
+                if let Some(renderer) = self.world.mesh_renderer_of(entity) {
+                    let i18n = self.i18n;
+                    collapsible_section(
+                        ui,
+                        "inspector_mesh",
+                        crate::theme::TEXT_MUTED,
                         i18n.t(TextKey::ComponentMesh),
-                        renderer.mesh.key().0
-                    ));
-                    ui.label(format!(
-                        "{}: {}",
-                        i18n.t(TextKey::ComponentMaterial),
-                        renderer.material.key().0
-                    ));
-                },
-            );
-        }
+                        None,
+                        |ui| {
+                            ui.label(format!(
+                                "{}: {}",
+                                i18n.t(TextKey::ComponentMesh),
+                                renderer.mesh.key().0
+                            ));
+                            ui.label(format!(
+                                "{}: {}",
+                                i18n.t(TextKey::ComponentMaterial),
+                                renderer.material.key().0
+                            ));
+                        },
+                    );
+                }
 
-        if let Some(light) = self.world.directional_light_of(entity) {
-            let i18n = self.i18n;
-            collapsible_section(
-                ui,
-                "inspector_light",
-                crate::theme::SUN_YELLOW,
-                i18n.t(TextKey::ComponentLight),
-                None,
-                |ui| {
-                    ui.label(format!(
-                        "{}: ({:.2}, {:.2}, {:.2})",
-                        i18n.t(TextKey::LightColor),
-                        light.color[0],
-                        light.color[1],
-                        light.color[2]
-                    ));
-                    ui.label(format!(
-                        "{}: {:.2}",
-                        i18n.t(TextKey::LightIntensity),
-                        light.intensity
-                    ));
-                },
-            );
-        }
+                if let Some(light) = self.world.directional_light_of(entity) {
+                    let i18n = self.i18n;
+                    collapsible_section(
+                        ui,
+                        "inspector_light",
+                        crate::theme::SUN_YELLOW,
+                        i18n.t(TextKey::ComponentLight),
+                        None,
+                        |ui| {
+                            ui.label(format!(
+                                "{}: ({:.2}, {:.2}, {:.2})",
+                                i18n.t(TextKey::LightColor),
+                                light.color[0],
+                                light.color[1],
+                                light.color[2]
+                            ));
+                            ui.label(format!(
+                                "{}: {:.2}",
+                                i18n.t(TextKey::LightIntensity),
+                                light.intensity
+                            ));
+                        },
+                    );
+                }
 
-        None
+                None
+            })
+            .inner
     }
 
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
@@ -2000,11 +2082,18 @@ impl EditorApp {
             )
             .show(ui, |ui| {
                 panel_title(ui, self.i18n.t(TextKey::Explorer));
-                // Marcador de la etapa 1: el Explorador se llena después.
-                ui.label(
-                    egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
-                        .color(crate::theme::TEXT_MUTED),
-                );
+                // 5f ajuste: si el contenido crece más que el panel
+                // (a 720 de alto el Explorador mide 120 pt), que haga
+                // scroll dentro en vez de desbordar.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Marcador de la etapa 1: el Explorador se llena después.
+                        ui.label(
+                            egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
+                                .color(crate::theme::TEXT_MUTED),
+                        );
+                    });
             });
         shown.explorer = explorer.response.rect;
 
@@ -5315,7 +5404,129 @@ mod tests {
                 components.left()
             );
         }
+        // Lo mismo con la luz seleccionada (solo Posición y Rotación:
+        // 6 campos apilados dentro del panel de 150 pt).
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        for _ in 0..3 {
+            time += 0.016;
+            let input = egui::RawInput {
+                events: Vec::new(),
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        }
+        let light_rects = &app.inspector_field_rects;
+        assert_eq!(
+            light_rects.len(),
+            6,
+            "la luz muestra 6 campos (2 filas x 3 ejes): {light_rects:?}"
+        );
+        let light_width0 = light_rects[0].width();
+        let light_height0 = light_rects[0].height();
+        for (index, rect) in light_rects.iter().enumerate() {
+            assert!(
+                (rect.width() - light_width0).abs() <= 1.0,
+                "luz campo {index} ancho {} distinto del primero ({light_width0})",
+                rect.width()
+            );
+            assert!(
+                (rect.height() - light_height0).abs() <= 1.0,
+                "luz campo {index} alto {} distinto del primero ({light_height0})",
+                rect.height()
+            );
+            assert!(
+                rect.max.x <= components.right() - 9.0 && rect.min.x >= components.left() + 9.0,
+                "luz campo {index} {rect:?} debe caber en el panel"
+            );
+        }
         gn_log::assert_clean("test inspector_fields_align_in_equal_columns_at_minimum_width");
+    }
+
+    /// 5f ajuste (ruta real de UI): una fila de la Jerarquía con un
+    /// nombre muy largo en un panel de 150 pt se recorta con elipsis
+    /// dentro del panel (ningún texto pintado sale por la derecha).
+    #[test]
+    fn hierarchy_row_with_long_name_is_truncated_inside_the_panel() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let parent = app.world.spawn();
+        app.world
+            .insert(parent, gn_scene::Name("Padre".into()))
+            .unwrap();
+        let child = app.world.spawn();
+        app.world
+            .insert(child, gn_scene::Name("Hija".into()))
+            .unwrap();
+        let long = app.world.spawn();
+        app.world
+            .insert(
+                long,
+                gn_scene::Name("EntidadConUnNombreExtremadamenteLargoParaDesbordarElPanel".into()),
+            )
+            .unwrap();
+        app.world.set_parent(child, parent).unwrap();
+        app.world.set_parent(long, child).unwrap();
+        app.world.propagate();
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut output = None;
+        for _ in 0..4 {
+            time += 0.016;
+            let input = egui::RawInput {
+                events: Vec::new(),
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(150.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.hierarchy_panel(ui);
+            });
+            out.textures_delta.clear();
+            output = Some(out);
+        }
+        let output = output.expect("frames ejecutados");
+        let row = layout_row(&app, long);
+        assert!(
+            row.rect.max.x <= 150.0,
+            "la fila debe caber en el panel de 150 pt: {row:?}"
+        );
+        let truncated: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape_text) => {
+                    let inside = shape_text.pos.x + shape_text.galley.size().x <= 150.0;
+                    inside.then(|| shape_text.galley.text().to_string())
+                }
+                _ => None,
+            })
+            .filter(|text| text.starts_with("Entidad"))
+            .collect();
+        assert_eq!(
+            truncated.len(),
+            1,
+            "el nombre largo debe pintarse una vez, recortado: {truncated:?}"
+        );
+        assert!(
+            truncated[0].starts_with("Entidad") && truncated[0].ends_with('…'),
+            "recortado con elipsis dentro del panel: {:?}",
+            truncated[0]
+        );
+        gn_log::assert_clean("test hierarchy_row_with_long_name_is_truncated_inside_the_panel");
     }
 
     /// 5f etapa 2 (ruta real de UI): el botón «Archivo» de la barra de
