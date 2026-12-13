@@ -167,26 +167,26 @@ fn draw_hierarchy_icon(
     match kind {
         HierarchyIconKind::Mesh => {
             let at = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
-            let edge = egui::Stroke::new(0.75, egui::Color32::from_gray(30));
+            let edge = egui::Stroke::new(0.75, crate::theme::VIEWPORT_FRAME_BG);
             // Cara superior clara, izquierda media, derecha oscura.
             painter.add(egui::Shape::convex_polygon(
                 vec![at(0.0, -6.0), at(6.0, -3.0), at(0.0, 0.0), at(-6.0, -3.0)],
-                egui::Color32::from_rgb(170, 200, 240),
+                crate::theme::MESH_ICON_TOP,
                 edge,
             ));
             painter.add(egui::Shape::convex_polygon(
                 vec![at(-6.0, -3.0), at(0.0, 0.0), at(0.0, 6.0), at(-6.0, 3.0)],
-                egui::Color32::from_rgb(110, 160, 220),
+                crate::theme::MESH_ICON_LEFT,
                 edge,
             ));
             painter.add(egui::Shape::convex_polygon(
                 vec![at(0.0, 0.0), at(6.0, -3.0), at(6.0, 3.0), at(0.0, 6.0)],
-                egui::Color32::from_rgb(70, 110, 170),
+                crate::theme::MESH_ICON_RIGHT,
                 edge,
             ));
         }
         HierarchyIconKind::Light => {
-            let yellow = egui::Color32::from_rgb(250, 210, 90);
+            let yellow = crate::theme::SUN_YELLOW;
             painter.circle_filled(center, 3.5, yellow);
             for step in 0..8 {
                 let angle = step as f32 * std::f32::consts::FRAC_PI_4;
@@ -199,23 +199,20 @@ fn draw_hierarchy_icon(
             }
         }
         HierarchyIconKind::Empty => {
-            let gray = egui::Color32::from_gray(170);
+            let gray = crate::theme::TEXT_MUTED;
             painter.circle_stroke(center, 5.0, egui::Stroke::new(1.5, gray));
             painter.circle_filled(center, 1.25, gray);
         }
     }
 }
 
-/// Color del aviso «la selección está dentro de esta fila plegada» (5d):
-/// naranja, bien distinto del resaltado de selección y del hover.
-const HIERARCHY_HIDDEN_SELECTION_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 180, 90);
-
-/// Color por eje en el Inspector: X rojo, Y verde, Z azul.
+/// Color por eje en el Inspector y el gizmo: X rojo, Y verde, Z azul
+/// (los de siempre, centralizados en el tema por 5f).
 fn axis_color(axis: usize) -> egui::Color32 {
     match axis {
-        0 => egui::Color32::from_rgb(255, 90, 90),
-        1 => egui::Color32::from_rgb(110, 230, 110),
-        _ => egui::Color32::from_rgb(110, 160, 255),
+        0 => crate::theme::AXIS_X,
+        1 => crate::theme::AXIS_Y,
+        _ => crate::theme::AXIS_Z,
     }
 }
 
@@ -302,7 +299,7 @@ fn draw_scale_handles(
         painter.rect_stroke(
             tip_rect,
             egui::CornerRadius::same(2),
-            egui::Stroke::new(1.5, egui::Color32::BLACK),
+            egui::Stroke::new(1.5, crate::theme::VIEWPORT_FRAME_BG),
             egui::StrokeKind::Inside,
         );
     }
@@ -310,16 +307,16 @@ fn draw_scale_handles(
         let uniform_hovered = hover == Some(crate::gizmo::GizmoHover::Uniform);
         let size = if uniform_hovered { 18.0 } else { 14.0 };
         let fill = if uniform_hovered {
-            egui::Color32::WHITE
+            crate::theme::SELECTION_TEXT
         } else {
-            egui::Color32::from_gray(205)
+            crate::theme::TEXT_NORMAL
         };
         let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
         painter.rect_filled(rect, egui::CornerRadius::same(2), fill);
         painter.rect_stroke(
             rect,
             egui::CornerRadius::same(2),
-            egui::Stroke::new(1.5, egui::Color32::BLACK),
+            egui::Stroke::new(1.5, crate::theme::VIEWPORT_FRAME_BG),
             egui::StrokeKind::Inside,
         );
     }
@@ -337,7 +334,7 @@ fn draw_light_marker(
     selected: bool,
     hovered: bool,
 ) {
-    let yellow = egui::Color32::from_rgb(250, 210, 90);
+    let yellow = crate::theme::SUN_YELLOW;
     let center = egui::pos2(marker.center.x, marker.center.y);
     let end = egui::pos2(marker.arrow_end.x, marker.arrow_end.y);
     let delta = end - center;
@@ -353,7 +350,7 @@ fn draw_light_marker(
         painter.add(egui::Shape::convex_polygon(
             vec![tip, base + perp, base - perp],
             yellow,
-            egui::Stroke::new(1.0, egui::Color32::BLACK),
+            egui::Stroke::new(1.0, crate::theme::VIEWPORT_FRAME_BG),
         ));
     }
     let radius = if selected {
@@ -365,17 +362,21 @@ fn draw_light_marker(
         painter.circle_stroke(
             center,
             radius + 3.0,
-            egui::Stroke::new(2.0, egui::Color32::WHITE),
+            egui::Stroke::new(2.0, crate::theme::SELECTION_TEXT),
         );
     } else if hovered {
         painter.circle_stroke(
             center,
             radius + 2.0,
-            egui::Stroke::new(1.5, egui::Color32::WHITE),
+            egui::Stroke::new(1.5, crate::theme::SELECTION_TEXT),
         );
     }
     painter.circle_filled(center, radius, yellow);
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.5, egui::Color32::BLACK));
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.5, crate::theme::VIEWPORT_FRAME_BG),
+    );
 }
 
 /// Sección plegable del Inspector (5b): cabecera con flecha animada,
@@ -611,7 +612,7 @@ impl EditorApp {
                             arrow,
                             self.hierarchy_state.is_collapsed(row.entity),
                             if selected_hidden {
-                                HIERARCHY_HIDDEN_SELECTION_COLOR
+                                crate::theme::SELECTION_HIDDEN
                             } else {
                                 ui.visuals().strong_text_color()
                             },
@@ -624,7 +625,7 @@ impl EditorApp {
                     draw_hierarchy_icon(ui.painter(), icon_rect, row.kind);
                     let label = hierarchy::display_label(&self.world, row.entity, unnamed);
                     let text_color = if is_selected {
-                        egui::Color32::WHITE
+                        crate::theme::SELECTION_TEXT
                     } else {
                         ui.visuals().strong_text_color()
                     };
@@ -642,7 +643,7 @@ impl EditorApp {
                         ui.painter().circle_filled(
                             egui::pos2(rect.max.x - 12.0, rect.center().y),
                             3.5,
-                            HIERARCHY_HIDDEN_SELECTION_COLOR,
+                            crate::theme::SELECTION_HIDDEN,
                         );
                         response
                             .clone()
@@ -724,7 +725,7 @@ impl EditorApp {
             let (transform_edit, reset_clicked) = collapsible_section(
                 ui,
                 "inspector_transform",
-                egui::Color32::from_rgb(90, 150, 255),
+                crate::theme::ACCENT_TEXT,
                 i18n.t(TextKey::ComponentTransform),
                 Some(i18n.t(TextKey::Reset)),
                 |ui| {
@@ -763,7 +764,7 @@ impl EditorApp {
             collapsible_section(
                 ui,
                 "inspector_mesh",
-                egui::Color32::from_rgb(170, 170, 170),
+                crate::theme::TEXT_MUTED,
                 i18n.t(TextKey::ComponentMesh),
                 None,
                 |ui| {
@@ -786,7 +787,7 @@ impl EditorApp {
             collapsible_section(
                 ui,
                 "inspector_light",
-                egui::Color32::from_rgb(250, 210, 90),
+                crate::theme::SUN_YELLOW,
                 i18n.t(TextKey::ComponentLight),
                 None,
                 |ui| {
@@ -1669,7 +1670,7 @@ impl EditorApp {
         if let Some(texture) = &self.viewport_texture {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
             ui.painter()
-                .image(texture.id(), rect, uv, egui::Color32::WHITE);
+                .image(texture.id(), rect, uv, crate::theme::SELECTION_TEXT);
         }
         // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,
         // recortados al rect del Viewport: siempre encima de la escena
@@ -1803,9 +1804,15 @@ pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
     eframe::run_native(
         i18n.t(TextKey::AppTitle),
         options,
-        Box::new(move |_cc| match EditorApp::new(i18n, exit_after_frames) {
-            Ok(app) => Ok(Box::new(app)),
-            Err(err) => Err(Box::new(err)),
+        Box::new(move |cc| {
+            // 5f etapa 1: tema global (fuentes Inter, paleta y
+            // etiquetas no seleccionables) sobre el estilo real de
+            // la app, antes de crear la ventana de contenido.
+            crate::theme::apply(&cc.egui_ctx);
+            match EditorApp::new(i18n, exit_after_frames) {
+                Ok(app) => Ok(Box::new(app)),
+                Err(err) => Err(Box::new(err)),
+            }
         }),
     )
 }
