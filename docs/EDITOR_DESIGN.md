@@ -140,6 +140,45 @@ Estado real tras D102:
   re-renderizar la textura); rotarla sí cambia la textura (dirección,
   iluminación y sombra).
 
+## Distribución y tema (5f, hecho)
+
+Estado real tras D103:
+
+- **Distribución fija** (`gn-editor/src/layout.rs`, función pura
+  `panel_layout(tamaño) -> PanelLayout`): barra de menú a todo el
+  ancho con alto `max(alto/24, 30 pt)`, Jerarquía y Componentes a
+  3/16 del ancho cada uno, Explorador a 1/4 del alto solo bajo el
+  Viewport y el Viewport en el resto, sin huecos ni solapes ni bordes
+  arrastrables. Las fracciones son constantes con nombre
+  (`SIDE_WIDTH_FRACTION`, `EXPLORER_HEIGHT_FRACTION`,
+  `MENU_HEIGHT_FRACTION`, `MENU_MIN_HEIGHT`): cambiar la distribución
+  es tocar un número. Ventana inicial 1280x800 y mínima 1200x720
+  (a ese mínimo, laterales de 225 pt). La asignación a rectángulos es
+  manual con scopes sobre los rects de la función, sin `egui::Panel`:
+  el PanelState de egui 0.38 realimentaba el borde derecho del
+  Viewport durante los arrastres continuos (medido), y con scopes la
+  geometría es exactamente la función pura.
+- **Tema** (`gn-editor/src/theme.rs`, único sitio con colores de
+  interfaz): base `#121212`, texto `#EDEDED` (atenuado `#9A9A9A`),
+  un solo acento `#3B82F6` para selección y activo (con texto oscuro
+  encima, 5.09:1 medido por `contrast_ratio`; el blanco daría ≈3.1:1
+  y el umbral de 4.5 no baja), capas de fondos derivadas (campos,
+  hover, marco del Viewport, barra de menú) y los colores de eje
+  X/Y/Z de siempre centralizados. Estilo global con
+  `interaction.selectable_labels = false`: ninguna etiqueta ni título
+  se selecciona con el ratón, y los campos de edición siguen igual.
+- **Tipografía**: Inter Regular y SemiBold incrustadas
+  (`crates/gn-editor/assets/fonts/` con su licencia OFL, excepción
+  deliberada a no versionar binarios); test de cobertura de glifos
+  sobre todas las claves de gn-i18n en ambas familias.
+- **Inspector responsivo**: filas X/Y/Z en línea con campos iguales
+  cuando el campo llega a 44 pt; si no, apiladas (etiqueta y cada eje
+  en su línea a todo el ancho útil), sin «-0.0» nunca
+  (`format_editor_value`). Jerarquía con truncado por elipsis medido
+  con las fuentes reales. Barra superior con el botón «Archivo» (sin
+  funciones todavía) y herramientas con iconos dibujados y tooltip de
+  atajo.
+
 ## Regla futura (NO vigente todavía)
 
 Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en

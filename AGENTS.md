@@ -57,7 +57,7 @@ no desactivar la validación silenciosamente.
 
 La toolchain es `x86_64-pc-windows-msvc` con Visual Studio 2026 (D16). Para
 compilar desde una terminal que no tenga el entorno de VS cargado, invocar
-cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo.
+cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo. Excepción deliberada (5f, D103): las fuentes Inter (TTF Regular y SemiBold) y su licencia OFL en `crates/gn-editor/assets/fonts/` sí se versionan, como recurso del editor.
 
 ## Repositorio remoto y política de git
 

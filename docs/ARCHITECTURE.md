@@ -261,13 +261,26 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a-5e, hecho)
+## Editor (5a-5f, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
   `gn-rhi`). Tres paneles (Jerarquía, Explorador y Componentes) alrededor
   del Viewport central; el Explorador es un marcador. Todo texto visible pasa por
   `gn-i18n` (claves `TextKey`, español inicial).
+- Tema y distribución (5f, D103): `gn-editor/src/theme.rs` centraliza
+  la paleta (base `#121212`, texto `#EDEDED`, único acento `#3B82F6`
+  con texto oscuro encima para superar 4.5:1, capas de fondos, colores
+  de eje), la jerarquía tipográfica con la Inter incrustada (Regular y
+  SemiBold en `assets/fonts/` con su OFL) y el estilo global
+  (`interaction.selectable_labels = false`: las etiquetas no se
+  seleccionan con el ratón). `gn-editor/src/layout.rs` calcula los
+  rectángulos de los cinco paneles desde el tamaño de la ventana
+  (menú `max(alto/24, 30 pt)`, laterales 3/16 del ancho, Explorador
+  1/4 del alto solo bajo el Viewport, sin bordes arrastrables); la
+  ventana se compone asignando scopes sobre esos rects, sin
+  `egui::Panel` (su PanelState realimentaba el borde derecho del
+  Viewport durante los arrastres, medido en logs de renders).
 - Jerarquía (5d, D101): árbol clicable de las entidades del `World` con
   selección compartida con el Viewport, el Inspector, el contorno y el
   gizmo (una sola `Selection`, sin selección paralela). El módulo puro
@@ -282,7 +295,8 @@ Tests en `tests/capture.rs`.
   «Contiene la selección»). Los iconos de malla, luz y vacía se dibujan
   con el painter de egui (cubo isométrico de tres caras, sol con rayos
   y círculo hueco), sin glifos de fuente. La luz, sin malla, ya se
-  selecciona desde aquí; sigue sin contorno ni gizmo. Pasar el cursor
+  selecciona desde aquí; sigue sin contorno (con marcador y gizmo
+  desde 5e). Pasar el cursor
   por las filas no ensucia el Viewport; seleccionar marca
   `viewport_dirty` y repinta una vez (bajo demanda, como el resto).
 - El Viewport renderiza offscreen con `gn-rhi` (`Context::new_headless` +
