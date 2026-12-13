@@ -307,7 +307,7 @@ fn draw_scale_handles(
         let uniform_hovered = hover == Some(crate::gizmo::GizmoHover::Uniform);
         let size = if uniform_hovered { 18.0 } else { 14.0 };
         let fill = if uniform_hovered {
-            crate::theme::SELECTION_TEXT
+            crate::theme::ACCENT_TEXT
         } else {
             crate::theme::TEXT_NORMAL
         };
@@ -362,13 +362,13 @@ fn draw_light_marker(
         painter.circle_stroke(
             center,
             radius + 3.0,
-            egui::Stroke::new(2.0, crate::theme::SELECTION_TEXT),
+            egui::Stroke::new(2.0, crate::theme::TEXT_NORMAL),
         );
     } else if hovered {
         painter.circle_stroke(
             center,
             radius + 2.0,
-            egui::Stroke::new(1.5, crate::theme::SELECTION_TEXT),
+            egui::Stroke::new(1.5, crate::theme::TEXT_NORMAL),
         );
     }
     painter.circle_filled(center, radius, yellow);
@@ -1670,7 +1670,7 @@ impl EditorApp {
         if let Some(texture) = &self.viewport_texture {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
             ui.painter()
-                .image(texture.id(), rect, uv, crate::theme::SELECTION_TEXT);
+                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
         // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,
         // recortados al rect del Viewport: siempre encima de la escena
