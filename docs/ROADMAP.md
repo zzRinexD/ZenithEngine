@@ -143,6 +143,25 @@ decidir:
     componente cámara (usará `transform_properties`) y gizmo para la
     intensidad y el color. El resto de pendientes anteriores sigue
     vigente.
+13. Fase 5f (nuevo aspecto: tema visual y maquetación): **HECHA**
+    (paleta centralizada en `theme.rs` con contraste verificado,
+    fuente Inter incrustada con su OFL, etiquetas no seleccionables,
+    distribución fija final 3/16, 3/16 y 1/4 con barra 1/24 mín.
+    30 pt en `layout.rs`, Inspector responsivo con umbral de 44 pt,
+    herramientas con iconos dibujados y asignación manual de paneles
+    sin `egui::Panel` por el parpadeo medido al arrastrar maximizado,
+    D103, tag `5f`). Pendientes reales anotados tras el cierre, sin
+    inventar fases: el Explorador no tiene scroll (habrá que reponerlo
+    cuando tenga archivos reales, midiendo antes que no desplaza el
+    panel: medido que un ScrollArea interior desplazaba el panel
+    inferior 2 pt a 720 de alto en egui 0.38); las capturas del agente
+    salen recortadas por el escalado de pantalla de esta máquina (el
+    panel derecho no se verifica en captura completa a 1600x900, sí
+    por el test de UI de rectángulos); comprobar con un test si entrar
+    en un campo del Inspector con más de 3 decimales y salir sin
+    teclear cambia el valor por el redondeo del formateador al
+    confirmar (hoy solo existe el test puro de formato); y el resto
+    de pendientes anteriores sigue vigente.
 
 ### Observaciones del 3e.7 (2026-12-08)
 
