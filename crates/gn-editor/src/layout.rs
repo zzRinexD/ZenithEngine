@@ -1,14 +1,17 @@
-//! Distribución fija de paneles del editor (5f etapa 2): a partir del
-//! tamaño de la ventana en puntos de egui, calcula el rectángulo de
-//! cada panel. Proporciones respecto a la ventana en ese momento: la
-//! barra de menú ocupa 1/36 del alto (mínimo 24 pt) a todo el ancho;
-//! Jerarquía y Componentes, 1/4 del ancho cada uno a los lados; el
-//! Explorador, solo bajo el Viewport, 1/3 del alto; el Viewport, el
-//! resto. Sin huecos ni solapes y sin bordes arrastrables: al cambiar
-//! el tamaño de la ventana, todo se recalcula solo. Con el mínimo de
-//! ventana 1200x720 los laterales nunca bajan de 300 pt. Función pura:
-//! la ventana real la consume en `app::editor_panels` y los tests la
-//! verifican contra los rectángulos reales que egui asigna.
+//! Distribución fija de paneles del editor (5f etapa 2, ajustada en
+//! la validación en ventana): a partir del tamaño de la ventana en
+//! puntos de egui, calcula el rectángulo de cada panel. Proporciones
+//! respecto a la ventana en ese momento, como constantes con nombre
+//! para cambiarlas en un número: la barra de menú ocupa
+//! `MENU_HEIGHT_FRACTION` del alto (mínimo `MENU_MIN_HEIGHT`) a todo
+//! el ancho; Jerarquía y Componentes, `SIDE_WIDTH_FRACTION` del ancho
+//! cada uno a los lados; el Explorador, solo bajo el Viewport,
+//! `EXPLORER_HEIGHT_FRACTION` del alto; el Viewport, el resto. Sin
+//! huecos ni solapes y sin bordes arrastrables: al cambiar el tamaño
+//! de la ventana, todo se recalcula solo. Con el mínimo de ventana
+//! 1200x720 los laterales miden 150 pt. Función pura: la ventana real
+//! la consume en `app::editor_panels` y los tests la verifican contra
+//! los rectángulos reales que egui asigna.
 
 use eframe::egui;
 
@@ -23,21 +26,35 @@ pub struct PanelLayout {
     pub viewport: egui::Rect,
 }
 
-/// Alto de la barra de menú: 1/36 del alto de la ventana, con un
-/// mínimo de 24 pt (y sin pasar nunca del alto de la ventana).
+/// Fracción del ancho de la ventana para cada panel lateral
+/// (Jerarquía y Componentes): 1/8 (pedido en la validación de 5f
+/// porque a 1/4 todo se veía demasiado grande).
+pub const SIDE_WIDTH_FRACTION: f32 = 1.0 / 8.0;
+/// Fracción del alto de la ventana para el Explorador: 1/6.
+pub const EXPLORER_HEIGHT_FRACTION: f32 = 1.0 / 6.0;
+/// Fracción del alto de la ventana para la barra de menú: 1/36.
+pub const MENU_HEIGHT_FRACTION: f32 = 1.0 / 36.0;
+/// Alto mínimo de la barra de menú, en puntos de egui.
+pub const MENU_MIN_HEIGHT: f32 = 24.0;
+
+/// Alto de la barra de menú: `MENU_HEIGHT_FRACTION` del alto de la
+/// ventana, con un mínimo de `MENU_MIN_HEIGHT` (y sin pasar nunca del
+/// alto de la ventana).
 pub fn menu_height(window_height: f32) -> f32 {
-    (window_height / 36.0).max(24.0).min(window_height.max(0.0))
+    (window_height * MENU_HEIGHT_FRACTION)
+        .max(MENU_MIN_HEIGHT)
+        .min(window_height.max(0.0))
 }
 
-/// Ancho de cada panel lateral: 1/4 del ancho de la ventana.
+/// Ancho de cada panel lateral: `SIDE_WIDTH_FRACTION` del ancho.
 pub fn side_width(window_width: f32) -> f32 {
-    window_width / 4.0
+    window_width * SIDE_WIDTH_FRACTION
 }
 
-/// Alto del Explorador: 1/3 del alto de la ventana, sin comerse el
-/// Viewport en ventanas absurdamente bajas.
+/// Alto del Explorador: `EXPLORER_HEIGHT_FRACTION` del alto de la
+/// ventana, sin comerse el Viewport en ventanas absurdamente bajas.
 pub fn explorer_height(window_height: f32, menu_height: f32) -> f32 {
-    (window_height / 3.0).min((window_height - menu_height).max(0.0))
+    (window_height * EXPLORER_HEIGHT_FRACTION).min((window_height - menu_height).max(0.0))
 }
 
 /// Distribución de paneles para `window_size` (puntos de egui).
@@ -88,13 +105,25 @@ mod tests {
                 layout.menu.height() >= 24.0 - TOL,
                 "el menú nunca baja de 24 pt en {w}x{h}"
             );
-            close(layout.hierarchy.width(), w / 4.0, "ancho de Jerarquía");
-            close(layout.components.width(), w / 4.0, "ancho de Componentes");
-            close(layout.explorer.height(), h / 3.0, "alto del Explorador");
+            close(
+                layout.hierarchy.width(),
+                w / 8.0,
+                "ancho de Jerarquía (1/8)",
+            );
+            close(
+                layout.components.width(),
+                w / 8.0,
+                "ancho de Componentes (1/8)",
+            );
+            close(
+                layout.explorer.height(),
+                h / 6.0,
+                "alto del Explorador (1/6)",
+            );
             close(
                 layout.viewport.width(),
-                w / 2.0,
-                "ancho del Viewport (la mitad)",
+                w * 3.0 / 4.0,
+                "ancho del Viewport (el resto: 3/4)",
             );
             close(
                 layout.viewport.height(),
@@ -108,7 +137,7 @@ mod tests {
             );
             close(
                 layout.explorer.width(),
-                w / 2.0,
+                w * 3.0 / 4.0,
                 "el Explorador va solo bajo el Viewport",
             );
         }

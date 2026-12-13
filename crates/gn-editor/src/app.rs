@@ -5188,7 +5188,7 @@ mod tests {
     }
 
     /// 5f etapa 2 (ruta real de UI): los paneles reales que asigna
-    /// egui a 1200x720 y a 1600x900 coinciden con los rectángulos de
+    /// egui a 1200x720, 1280x800 y 1920x1080 coinciden con los rectángulos de
     /// la función pura de distribución (tolerancia de 1 pt por el
     /// redondeo de egui al asignar paneles exactos).
     #[test]
@@ -5200,7 +5200,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let mut time = 0.0;
-        for (w, h) in [(1200.0, 720.0), (1600.0, 900.0)] {
+        for (w, h) in [(1200.0, 720.0), (1280.0, 800.0), (1920.0, 1080.0)] {
             for _ in 0..2 {
                 time += 0.016;
                 let input = egui::RawInput {
