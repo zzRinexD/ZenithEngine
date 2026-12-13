@@ -82,11 +82,13 @@ pub enum TextKey {
     HierarchySelectedHidden,
     /// Aviso de que Escalar no aplica a la entidad seleccionada (5e).
     ToolScaleUnavailable,
+    /// Botón de la barra de menú superior (5f etapa 2: sin funciones todavía).
+    FileMenu,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 29] = [
+    pub const ALL: [TextKey; 30] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -116,6 +118,7 @@ impl TextKey {
         TextKey::UnnamedEntity,
         TextKey::HierarchySelectedHidden,
         TextKey::ToolScaleUnavailable,
+        TextKey::FileMenu,
     ];
 }
 
@@ -178,6 +181,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::UnnamedEntity => "Sin nombre",
         TextKey::HierarchySelectedHidden => "Contiene la selección",
         TextKey::ToolScaleUnavailable => "Escalar no aplica a este tipo de entidad",
+        TextKey::FileMenu => "Archivo",
     }
 }
 

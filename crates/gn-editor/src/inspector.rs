@@ -42,6 +42,26 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// Formato de un valor del Inspector (5f etapa 2): tres decimales
+/// significativos a lo sumo, sin ceros finales innecesarios y nunca
+/// «-0.0» (ni «-0»): un valor interno de −0.0, o tan pequeño que al
+/// redondear a tres decimales queda en cero, se muestra como «0.0».
+/// Es solo presentación: el valor guardado no cambia.
+pub fn format_editor_value(value: f64) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if rounded == 0.0 {
+        return "0.0".to_string();
+    }
+    let mut text = format!("{rounded:.3}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.push('0');
+    }
+    text
+}
+
 /// Parsea un valor tecleado como posición: solo números finitos valen
 /// (texto, NaN e inf/infinito devuelven `None` y no cambian nada).
 pub fn parse_position_value(text: &str) -> Option<f32> {
@@ -789,6 +809,24 @@ mod tests {
         );
         let angle = Vec3::from(before.direction).angle_between(Vec3::from(after.direction));
         assert!(angle > 1.0, "la dirección gira de verdad: {angle} rad");
+    }
+
+    #[test]
+    fn format_editor_value_never_shows_negative_zero() {
+        assert_eq!(format_editor_value(-0.0), "0.0");
+        assert_eq!(format_editor_value(0.0), "0.0");
+        assert_eq!(
+            format_editor_value(-0.0004),
+            "0.0",
+            "redondea a cero a 3 decimales"
+        );
+        assert_eq!(format_editor_value(0.0004), "0.0");
+        assert_eq!(format_editor_value(1.5), "1.5");
+        assert_eq!(format_editor_value(2.0), "2.0");
+        assert_eq!(format_editor_value(-63.4354), "-63.435");
+        assert_eq!(format_editor_value(-1.25), "-1.25");
+        assert!(!format_editor_value(-0.0).starts_with('-'));
+        assert_ne!(format_editor_value(-0.0001), "-0.0");
     }
 
     #[test]
