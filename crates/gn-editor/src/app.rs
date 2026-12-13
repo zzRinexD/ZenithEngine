@@ -206,6 +206,24 @@ fn draw_hierarchy_icon(
     }
 }
 
+/// Título discreto de un panel (5f etapa 2): texto pequeño en
+/// seminegrita y color atenuado sobre el fondo del panel, con un
+/// separador sutil debajo. Los títulos grandes de egui competían con
+/// el contenido; esto es una etiqueta de sección, no un titular.
+fn panel_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(egui::FontId::new(
+                11.0,
+                egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
+            ))
+            .color(crate::theme::TEXT_MUTED),
+    );
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
 /// Color por eje en el Inspector y el gizmo: X rojo, Y verde, Z azul
 /// (los de siempre, centralizados en el tema por 5f).
 fn axis_color(axis: usize) -> egui::Color32 {
@@ -322,6 +340,85 @@ fn draw_scale_handles(
     }
 }
 
+/// Icono dibujado de una herramienta del Viewport (5f etapa 2), sin
+/// glifos de fuente: Mover son cuatro flechas desde el centro, Rotar
+/// un arco con punta y Escalar un cuadrado con esquinas marcadas. El
+/// color lo pone el estado del botón (activo: sobre el acento).
+fn draw_tool_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tool: crate::gizmo::GizmoTool,
+    color: egui::Color32,
+) {
+    use crate::gizmo::GizmoTool;
+    let center = rect.center();
+    let stroke = egui::Stroke::new(2.0, color);
+    match tool {
+        GizmoTool::Move => {
+            for dir in [
+                egui::vec2(1.0, 0.0),
+                egui::vec2(-1.0, 0.0),
+                egui::vec2(0.0, 1.0),
+                egui::vec2(0.0, -1.0),
+            ] {
+                let tip = center + dir * 8.5;
+                painter.line_segment([center + dir * 2.5, tip], stroke);
+                let base = tip - dir * 4.0;
+                let perp = egui::vec2(-dir.y, dir.x) * 2.8;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, base + perp, base - perp],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            painter.circle_filled(center, 2.0, color);
+        }
+        GizmoTool::Rotate => {
+            let radius = 7.5;
+            let start = -0.7f32;
+            let sweep = 4.4f32;
+            let points: Vec<egui::Pos2> = (0..=20)
+                .map(|i| {
+                    let angle = start + sweep * i as f32 / 20.0;
+                    center + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+            let end_angle = start + sweep;
+            let tip = center + egui::vec2(end_angle.cos(), end_angle.sin()) * radius;
+            let tangent = egui::vec2(-end_angle.sin(), end_angle.cos());
+            let base = tip - tangent * 5.0;
+            let perp = egui::vec2(-tangent.y, tangent.x) * 3.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, base + perp, base - perp],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        GizmoTool::Scale => {
+            let square = egui::Rect::from_center_size(center, egui::vec2(11.0, 11.0));
+            painter.rect_stroke(
+                square,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for corner in [
+                square.left_top(),
+                square.right_top(),
+                square.left_bottom(),
+                square.right_bottom(),
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, egui::vec2(3.5, 3.5)),
+                    egui::CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+    }
+}
+
 /// Pinta el marcador de una luz direccional en el Viewport (5e):
 /// disco solar amarillo con borde oscuro y una flecha en la dirección
 /// de la luz (triángulo en la punta). Mismo overlay que el gizmo
@@ -420,7 +517,7 @@ fn collapsible_section<R>(
             .collect();
         ui.painter().add(egui::Shape::convex_polygon(
             points,
-            ui.visuals().strong_text_color(),
+            crate::theme::TEXT_NORMAL,
             egui::Stroke::NONE,
         ));
         let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
@@ -452,15 +549,23 @@ fn vec3_edit_row(
     i18n: I18n,
     label: TextKey,
     values: &mut [f32; 3],
+    rects: &mut Vec<egui::Rect>,
 ) -> Option<(usize, f32)> {
     let mut changed = None;
     ui.horizontal(|ui| {
+        // Fila compacta (5f etapa 2): huecos cortos entre etiqueta,
+        // letras y campos para que a 300 pt quepa un valor como
+        // -63.435 sin desbordar el panel.
+        ui.spacing_mut().item_spacing.x = 4.0;
         // Ancho por campo calculado sobre la fila entera (etiqueta +
         // 3 letras + 6 huecos) para que nada desborde al estrechar.
+        // El DragValue lleva ese ancho como mínimo: sin el, su rect
+        // sale del ancho del texto y las columnas no quedan iguales
+        // (medido: 32.9 frente a 35.5 pt segun el valor).
         let spacing = ui.spacing().item_spacing.x;
         let field_width =
-            ((ui.available_width() - 64.0 - 3.0 * 12.0 - 6.0 * spacing) / 3.0).max(20.0);
-        ui.add_sized([64.0, 0.0], egui::Label::new(i18n.t(label)));
+            ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * spacing) / 3.0).max(20.0);
+        ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
         for (axis, value) in values.iter_mut().enumerate() {
             let key = match axis {
                 0 => TextKey::AxisX,
@@ -468,7 +573,7 @@ fn vec3_edit_row(
                 _ => TextKey::AxisZ,
             };
             ui.add_sized(
-                [12.0, 0.0],
+                [10.0, 0.0],
                 egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
             );
             // El DragValue crece para llenar el ancho disponible (su
@@ -485,6 +590,11 @@ fn vec3_edit_row(
                         egui::DragValue::new(value)
                             .speed(0.1)
                             .max_decimals(3)
+                            // Nunca «-0.0»: el formateador redondea a
+                            // cero y lo pinta como «0.0» (5f etapa 2).
+                            .custom_formatter(|value, _range| {
+                                crate::inspector::format_editor_value(value)
+                            })
                             // Sin esto, lo tecleado se aplica tecla a
                             // tecla: un intermedio parseado que las
                             // operaciones puras rechacen (la escala 0)
@@ -492,10 +602,11 @@ fn vec3_edit_row(
                             // egui descarta el texto por obsoleto,
                             // cancelando la edición al primer carácter.
                             .update_while_editing(false)
-                            .min_size(egui::vec2(0.0, 0.0)),
+                            .min_size(egui::vec2(field_width, 0.0)),
                     )
                 })
                 .inner;
+            rects.push(response.rect);
             if response.changed() && changed.is_none() {
                 changed = Some((axis, *value));
             }
@@ -535,6 +646,14 @@ pub struct EditorApp {
     /// (5f etapa 2, tests de UI de la distribución).
     #[allow(dead_code)]
     shown_panels: Option<crate::layout::PanelLayout>,
+    /// Rectángulos de los campos X/Y/Z del Inspector en la última
+    /// pasada (5f etapa 2, tests de alineación).
+    #[allow(dead_code)]
+    inspector_field_rects: Vec<egui::Rect>,
+    /// Rectángulos y habilitación de los botones de herramienta en la
+    /// última pasada del Viewport (5f etapa 2, tests de UI).
+    #[allow(dead_code)]
+    tool_button_rects: Vec<(crate::gizmo::GizmoTool, egui::Rect, bool)>,
     /// Posición de la última pulsación izquierda (para distinguir click de
     /// arrastre): sin desplazamiento al soltar = selección.
     click_press: Option<egui::Pos2>,
@@ -569,8 +688,7 @@ impl EditorApp {
     /// queda oculta, su fila ancestro plegada lo marca
     /// (`selected_hidden`) y la selección se conserva.
     fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.i18n.t(TextKey::Hierarchy));
-        ui.separator();
+        panel_title(ui, self.i18n.t(TextKey::Hierarchy));
         let unnamed = self.i18n.t(TextKey::UnnamedEntity);
         let rows = hierarchy::visible_rows(&self.world, &self.hierarchy_state);
         let selected = self.selection.selected();
@@ -618,7 +736,7 @@ impl EditorApp {
                             if selected_hidden {
                                 crate::theme::SELECTION_HIDDEN
                             } else {
-                                ui.visuals().strong_text_color()
+                                crate::theme::TEXT_NORMAL
                             },
                         );
                     }
@@ -631,7 +749,7 @@ impl EditorApp {
                     let text_color = if is_selected {
                         crate::theme::SELECTION_TEXT
                     } else {
-                        ui.visuals().strong_text_color()
+                        crate::theme::TEXT_NORMAL
                     };
                     ui.painter().text(
                         egui::pos2(icon_rect.max.x + 6.0, rect.center().y),
@@ -695,18 +813,27 @@ impl EditorApp {
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
     /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
     fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
-        ui.heading(self.i18n.t(TextKey::Components));
-        ui.separator();
+        self.inspector_field_rects.clear();
+        panel_title(ui, self.i18n.t(TextKey::Components));
         let Some(entity) = self.selection.selected() else {
             ui.label(self.i18n.t(TextKey::NoSelection));
             return None;
         };
-        ui.heading(hierarchy::display_label(
-            &self.world,
-            entity,
-            self.i18n.t(TextKey::UnnamedEntity),
-        ));
+        ui.label(
+            egui::RichText::new(hierarchy::display_label(
+                &self.world,
+                entity,
+                self.i18n.t(TextKey::UnnamedEntity),
+            ))
+            .font(egui::FontId::new(
+                15.0,
+                egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
+            ))
+            .color(crate::theme::TEXT_NORMAL),
+        );
+        ui.add_space(2.0);
         ui.separator();
+        ui.add_space(4.0);
 
         if let Some(transform) = self.world.transform_of(entity) {
             let mut position = transform.translation.to_array();
@@ -726,6 +853,7 @@ impl EditorApp {
                         scale: true,
                     });
             let i18n = self.i18n;
+            let mut field_rects: Vec<egui::Rect> = Vec::new();
             let (transform_edit, reset_clicked) = collapsible_section(
                 ui,
                 "inspector_transform",
@@ -735,26 +863,37 @@ impl EditorApp {
                 |ui| {
                     let mut edit = None;
                     if props.position
-                        && let Some((axis, value)) =
-                            vec3_edit_row(ui, i18n, TextKey::Position, &mut position)
+                        && let Some((axis, value)) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Position,
+                            &mut position,
+                            &mut field_rects,
+                        )
                     {
                         edit = Some(InspectorEdit::Position(axis, value));
                     }
                     if props.rotation
-                        && let Some((axis, value)) =
-                            vec3_edit_row(ui, i18n, TextKey::Rotation, &mut rotation)
+                        && let Some((axis, value)) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Rotation,
+                            &mut rotation,
+                            &mut field_rects,
+                        )
                     {
                         edit = Some(InspectorEdit::Rotation(axis, value));
                     }
                     if props.scale
                         && let Some((axis, value)) =
-                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale)
+                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects)
                     {
                         edit = Some(InspectorEdit::Scale(axis, value));
                     }
                     edit
                 },
             );
+            self.inspector_field_rects = field_rects;
             if reset_clicked {
                 return Some((entity, InspectorEdit::Reset));
             }
@@ -865,6 +1004,8 @@ impl EditorApp {
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
             hierarchy_layout: Vec::new(),
             shown_panels: None,
+            inspector_field_rects: Vec::new(),
+            tool_button_rects: Vec::new(),
             click_press: None,
             tool: crate::gizmo::GizmoTool::Move,
             gizmo_hover: None,
@@ -1262,29 +1403,71 @@ impl EditorApp {
     /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.heading(self.i18n.t(TextKey::Viewport));
+        panel_title(ui, self.i18n.t(TextKey::Viewport));
         // 5c: selector de herramienta del gizmo (también W/E/R si el
         // Viewport tiene el foco). Sus textos salen de gn-i18n. 5e:
         // con una luz seleccionada, Escalar se deshabilita (una luz no
         // tiene tamaño) con su aviso por gn-i18n; R hace lo mismo abajo.
         let scale_allowed = self.scale_tool_allowed();
+        let mut tool_rects: Vec<(crate::gizmo::GizmoTool, egui::Rect, bool)> = Vec::new();
         ui.horizontal(|ui| {
-            for (tool, key) in [
-                (crate::gizmo::GizmoTool::Move, TextKey::ToolMove),
-                (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate),
-                (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale),
+            for (tool, key, shortcut) in [
+                (crate::gizmo::GizmoTool::Move, TextKey::ToolMove, "W"),
+                (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate, "E"),
+                (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale, "R"),
             ] {
                 let enabled = tool != crate::gizmo::GizmoTool::Scale || scale_allowed;
-                let response = ui.add_enabled(
-                    enabled,
-                    egui::Button::selectable(self.tool == tool, self.i18n.t(key)),
+                let active = self.tool == tool;
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(30.0, 26.0), egui::Sense::click());
+                let bg = if !enabled {
+                    crate::theme::FIELD_BG
+                } else if active {
+                    crate::theme::ACCENT
+                } else if response.hovered() {
+                    crate::theme::HOVER_BG
+                } else {
+                    crate::theme::FIELD_BG
+                };
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(5), bg);
+                ui.painter().rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(5),
+                    egui::Stroke::new(
+                        1.0,
+                        if active {
+                            crate::theme::ACCENT
+                        } else {
+                            crate::theme::BORDER
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-                if !enabled {
+                let icon_color = if !enabled {
+                    crate::theme::BORDER
+                } else if active {
+                    crate::theme::SELECTION_TEXT
+                } else if response.hovered() {
+                    crate::theme::TEXT_NORMAL
+                } else {
+                    crate::theme::TEXT_MUTED
+                };
+                draw_tool_icon(ui.painter(), rect, tool, icon_color);
+                if enabled {
+                    response
+                        .clone()
+                        .on_hover_text(format!("{} ({})", self.i18n.t(key), shortcut));
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                } else {
                     response
                         .clone()
                         .on_hover_text(self.i18n.t(TextKey::ToolScaleUnavailable));
                 }
-                if response.clicked() {
+                tool_rects.push((tool, rect, enabled));
+                if enabled && response.clicked() {
                     // Sin quedarse el foco: si no, egui bloquearía
                     // W/E/R en el Viewport (misma guarda que en 5d).
                     response.surrender_focus();
@@ -1292,6 +1475,7 @@ impl EditorApp {
                 }
             }
         });
+        self.tool_button_rects = tool_rects;
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = Some(rect);
 
@@ -1738,21 +1922,42 @@ impl EditorApp {
         }
         self.hierarchy_state.prune(&self.world);
 
-        let window_size = ui.available_rect_before_wrap().size();
+        // El tamaño sale del rect de pantalla del input actual, no del
+        // disponible antes del wrap: con la ventana recortada por el
+        // sistema operativo al pedir un tamaño mayor que la pantalla,
+        // el disponible de la primera pasada puede quedarse con el
+        // tamaño pedido y los paneles exactos se salen por la derecha
+        // (visto en captura a 1600x900 pedidas en una pantalla menor).
+        let window_size = ui
+            .ctx()
+            .input(|input| input.raw.screen_rect.map(|rect| rect.size()))
+            .unwrap_or_else(|| ui.available_rect_before_wrap().size());
         let layout = crate::layout::panel_layout(window_size);
         let mut shown = layout;
 
         let menu = egui::Panel::top("menu")
             .resizable(false)
             .exact_size(layout.menu.height())
-            .frame(egui::Frame::NONE.fill(crate::theme::MENU_BG))
-            .show(ui, |_ui| {});
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::MENU_BG)
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(ui, |ui| {
+                // 5f etapa 2: el botón Archivo existe pero no hace
+                // nada todavía (las funciones llegarán más adelante).
+                let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
+            });
         shown.menu = menu.response.rect;
 
         let hierarchy = egui::Panel::left("jerarquia")
             .resizable(false)
             .exact_size(layout.hierarchy.width())
-            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::PANEL_BG)
+                    .inner_margin(egui::Margin::same(10)),
+            )
             .show(ui, |ui| self.hierarchy_panel(ui));
         shown.hierarchy = hierarchy.response.rect;
 
@@ -1762,7 +1967,11 @@ impl EditorApp {
         let components = egui::Panel::right("componentes")
             .resizable(false)
             .exact_size(layout.components.width())
-            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::PANEL_BG)
+                    .inner_margin(egui::Margin::same(10)),
+            )
             .show(ui, |ui| self.inspector_panel(ui));
         shown.components = components.response.rect;
         if let Some((entity, edit)) = components.inner {
@@ -1784,21 +1993,27 @@ impl EditorApp {
         let explorer = egui::Panel::bottom("explorador")
             .resizable(false)
             .exact_size(layout.explorer.height())
-            .frame(egui::Frame::NONE.fill(crate::theme::PANEL_BG))
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::PANEL_BG)
+                    .inner_margin(egui::Margin::same(10)),
+            )
             .show(ui, |ui| {
-                ui.heading(self.i18n.t(TextKey::Explorer));
-                ui.separator();
-                ui.add_space(4.0);
+                panel_title(ui, self.i18n.t(TextKey::Explorer));
                 // Marcador de la etapa 1: el Explorador se llena después.
-                ui.label(self.i18n.t(TextKey::ExplorerPlaceholder));
-                // Margen inferior: sin esto el texto quedaba pegado al
-                // borde inferior de la ventana (D86).
-                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
+                        .color(crate::theme::TEXT_MUTED),
+                );
             });
         shown.explorer = explorer.response.rect;
 
         let viewport = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(crate::theme::VIEWPORT_FRAME_BG))
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::VIEWPORT_FRAME_BG)
+                    .inner_margin(egui::Margin::same(8)),
+            )
             .show(ui, |ui| self.viewport_panel(ui));
         shown.viewport = viewport.response.rect;
 
@@ -3216,10 +3431,11 @@ mod tests {
         gn_log::assert_clean("test gizmo_tool_keys_switch_only_with_the_pointer_over_the_viewport");
     }
 
-    /// 5c (ruta real de UI): hacer click en cada botón de la fila de
+    /// 5c/5f (ruta real de UI): hacer click en cada botón de la fila de
     /// herramientas del Viewport (Mover, Rotar, Escalar) cambia la
-    /// herramienta activa. Los centros se toman de los textos pintados,
-    /// como en el arnés del Inspector.
+    /// herramienta activa. Desde 5f los botones son iconos dibujados
+    /// sin texto: los centros se toman de los rects registrados de la
+    /// última pasada (`tool_button_rects`), no de textos pintados.
     #[test]
     fn gizmo_tool_buttons_switch_the_active_tool_on_click() {
         gn_log::init();
@@ -3232,31 +3448,11 @@ mod tests {
             time += 0.016;
             viewport_frame(&ctx, app, events, time)
         };
-        for _ in 0..3 {
+        for _ in 0..4 {
             frame(Vec::new(), &mut app);
         }
-        let output = frame(Vec::new(), &mut app);
-        let texts: Vec<(String, egui::Pos2)> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text) => Some((
-                    text.galley.text().to_string(),
-                    text.pos + text.galley.size() / 2.0,
-                )),
-                _ => None,
-            })
-            .collect();
-        let i18n = I18n::spanish();
-        let center_of = |label: &str| {
-            texts
-                .iter()
-                .find(|(text, _)| text.trim() == label)
-                .map(|(_, center)| *center)
-                .unwrap_or_else(|| {
-                    panic!("el botón {label} debe pintarse; textos vistos: {texts:?}")
-                })
-        };
+        let rects = app.tool_button_rects.clone();
+        assert_eq!(rects.len(), 3, "los tres botones de herramienta se pintan");
         let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -3264,19 +3460,15 @@ mod tests {
             modifiers: egui::Modifiers::default(),
         };
         assert_eq!(app.tool, crate::gizmo::GizmoTool::Move);
-        for (key, expected) in [
-            (TextKey::ToolRotate, crate::gizmo::GizmoTool::Rotate),
-            (TextKey::ToolScale, crate::gizmo::GizmoTool::Scale),
-            (TextKey::ToolMove, crate::gizmo::GizmoTool::Move),
-        ] {
-            let label = i18n.t(key);
-            let center = center_of(label);
+        for (tool, rect, enabled) in &rects {
+            assert!(*enabled, "sin selección, {tool:?} está habilitado");
+            let center = rect.center();
             frame(vec![egui::Event::PointerMoved(center)], &mut app);
             frame(vec![click(center, true)], &mut app);
             frame(vec![click(center, false)], &mut app);
             assert_eq!(
-                app.tool, expected,
-                "el click en {label} debe activar {expected:?}"
+                app.tool, *tool,
+                "el click en el botón de {tool:?} debe activarlo"
             );
         }
         gn_log::assert_clean("test gizmo_tool_buttons_switch_the_active_tool_on_click");
@@ -4034,20 +4226,14 @@ mod tests {
 
         // Con la luz seleccionada (herramienta en Mover tras la W), el
         // botón Escalar está deshabilitado: clickarlo no cambia nada.
-        let output = viewport_frame(&ctx, &mut app, Vec::new(), 21.0);
-        let scale_button = output
-            .shapes
+        // Desde 5f es un icono sin texto: su rect es el registrado.
+        let _ = viewport_frame(&ctx, &mut app, Vec::new(), 21.0);
+        let scale_button = app
+            .tool_button_rects
             .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::epaint::Shape::Text(text) => Some((
-                    text.galley.text().to_string(),
-                    text.pos + text.galley.size() / 2.0,
-                )),
-                _ => None,
-            })
-            .find(|(text, _)| text.trim() == "Escalar")
-            .map(|(_, center)| center)
-            .expect("el botón Escalar debe pintarse");
+            .find(|(tool, _, _)| *tool == crate::gizmo::GizmoTool::Scale)
+            .map(|(_, rect, _)| rect.center())
+            .expect("el botón Escalar (icono) debe pintarse");
         let press_at = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -5053,5 +5239,150 @@ mod tests {
             close("viewport", actual.viewport, expected.viewport);
         }
         gn_log::assert_clean("test panels_fill_the_window_at_fixed_proportions");
+    }
+
+    /// 5f etapa 2 (ruta real de UI): en la ventana mínima (1200x720,
+    /// panel Componentes de 300 pt), las nueve filas de campos del
+    /// Inspector (Posición, Rotación y Escala del Cubo) tienen el
+    /// mismo alto y el mismo ancho, las columnas quedan alineadas
+    /// entre filas y ningún campo sale del área útil del panel.
+    #[test]
+    fn inspector_fields_align_in_equal_columns_at_minimum_width() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            time += 0.016;
+            let input = egui::RawInput {
+                events: Vec::new(),
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        }
+        let rects = &app.inspector_field_rects;
+        assert_eq!(
+            rects.len(),
+            9,
+            "el Cubo muestra sus 9 campos (3 filas x 3 ejes): {rects:?}"
+        );
+        let width0 = rects[0].width();
+        let height0 = rects[0].height();
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(
+                (rect.width() - width0).abs() <= 1.0,
+                "campo {index} ancho {} distinto del primero ({width0})",
+                rect.width()
+            );
+            assert!(
+                (rect.height() - height0).abs() <= 1.0,
+                "campo {index} alto {} distinto del primero ({height0})",
+                rect.height()
+            );
+        }
+        for column in 0..3 {
+            let left0 = rects[column].left();
+            for row in 0..3 {
+                let rect = &rects[row * 3 + column];
+                assert!(
+                    (rect.left() - left0).abs() <= 1.0,
+                    "columna {column} fila {row}: izquierda {} vs {left0}",
+                    rect.left()
+                );
+            }
+        }
+        let components = app.shown_panels.expect("paneles mostrados").components;
+        for rect in rects {
+            assert!(
+                rect.max.x <= components.right() - 9.0,
+                "el campo {rect:?} debe caber en el panel (derecha {})",
+                components.right()
+            );
+            assert!(
+                rect.min.x >= components.left() + 9.0,
+                "el campo {rect:?} debe caber en el panel (izquierda {})",
+                components.left()
+            );
+        }
+        gn_log::assert_clean("test inspector_fields_align_in_equal_columns_at_minimum_width");
+    }
+
+    /// 5f etapa 2 (ruta real de UI): el botón «Archivo» de la barra de
+    /// menú existe en la ventana mínima y clickarlo no cambia nada
+    /// (todavía sin funciones).
+    #[test]
+    fn file_menu_button_exists_and_does_nothing() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let cube_before = app.world.transform_of(cube).expect("transform del cubo");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output
+        };
+        let mut output = frame(Vec::new(), &mut app);
+        for _ in 0..3 {
+            output = frame(Vec::new(), &mut app);
+        }
+        let center = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "Archivo" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("el botón Archivo debe pintarse en la barra de menú");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        frame(vec![press(center, true)], &mut app);
+        frame(vec![press(center, false)], &mut app);
+        assert_eq!(app.selection.selected(), None, "Archivo no selecciona nada");
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Move,
+            "Archivo no cambia la herramienta"
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(cube_before),
+            "Archivo no toca el mundo"
+        );
+        gn_log::assert_clean("test file_menu_button_exists_and_does_nothing");
     }
 }
