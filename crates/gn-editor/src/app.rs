@@ -648,9 +648,12 @@ fn vec3_edit_row(
     // Huecos cortos entre etiqueta, letras y campos en ambas
     // disposiciones: a 300 pt quepa un valor como -63.435 en línea.
     let horizontal_field = ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
-    if horizontal_field >= 48.0 {
+    if horizontal_field >= 44.0 {
         let mut changed = None;
-        ui.horizontal(|ui| {
+        // horizontal_top: con el centrado vertical por defecto de
+        // egui, los tops de una misma fila salían a distinta altura
+        // en fracciones de punto (medido: 155.5/156.2/156.6).
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
             for (axis, value) in values.iter_mut().enumerate() {
@@ -2028,7 +2031,15 @@ impl EditorApp {
             .show(ui, |ui| {
                 // 5f etapa 2: el botón Archivo existe pero no hace
                 // nada todavía (las funciones llegarán más adelante).
-                let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
+                // Centrado en vertical en la barra (30 pt al mínimo).
+                let available = ui.available_size();
+                ui.allocate_ui_with_layout(
+                    available,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
+                    },
+                );
             });
         shown.menu = menu.response.rect;
 
@@ -5301,6 +5312,10 @@ mod tests {
             let actual = app
                 .shown_panels
                 .expect("la pasada de paneles guarda sus rects");
+            eprintln!(
+                "paneles {w}x{h}: menu={:?} jerarquia={:?} componentes={:?} explorador={:?} viewport={:?}",
+                actual.menu, actual.hierarchy, actual.components, actual.explorer, actual.viewport
+            );
             // Tolerancia de 1 pt (redondeo de egui al asignar paneles
             // exactos). El desplazamiento de 2 pt que se midió en el
             // primer intento de este ajuste venía del ScrollArea
@@ -5446,6 +5461,47 @@ mod tests {
                 "luz campo {index} {rect:?} debe caber en el panel"
             );
         }
+        // Y a 1600 de ancho (panel de 300 pt) las filas vuelven a la
+        // disposición en línea: mismo top por fila, anchos iguales y
+        // dentro del panel.
+        app.selection.select(Some(cube));
+        for _ in 0..3 {
+            time += 0.016;
+            let input = egui::RawInput {
+                events: Vec::new(),
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        }
+        let wide_rects = &app.inspector_field_rects;
+        assert_eq!(wide_rects.len(), 9, "a 300 pt hay 9 campos: {wide_rects:?}");
+        let wide_components = app.shown_panels.expect("paneles mostrados").components;
+        assert!(
+            (wide_components.width() - 300.0).abs() <= 1.0,
+            "a 1600 el panel Componentes mide 300 pt: {}",
+            wide_components.width()
+        );
+        for row in 0..3 {
+            let top0 = wide_rects[row * 3].top();
+            for column in 0..3 {
+                let rect = &wide_rects[row * 3 + column];
+                assert!(
+                    (rect.top() - top0).abs() <= 1.0,
+                    "a 300 pt la fila {row} va en línea: campo {column} top {} vs {top0}",
+                    rect.top()
+                );
+                assert!(
+                    rect.max.x <= wide_components.right() - 9.0,
+                    "a 300 pt el campo {rect:?} debe caber en el panel"
+                );
+            }
+        }
         gn_log::assert_clean("test inspector_fields_align_in_equal_columns_at_minimum_width");
     }
 
@@ -5526,6 +5582,52 @@ mod tests {
             "recortado con elipsis dentro del panel: {:?}",
             truncated[0]
         );
+        // Y a 225 pt (el lateral mínimo real ahora) también recorta
+        // dentro: el nombre largo cabe truncado y nada sale del panel.
+        let mut output225 = None;
+        for _ in 0..3 {
+            time += 0.016;
+            let input = egui::RawInput {
+                events: Vec::new(),
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(225.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.hierarchy_panel(ui));
+            out.textures_delta.clear();
+            output225 = Some(out);
+        }
+        let output225 = output225.expect("frames a 225");
+        let row225 = layout_row(&app, long);
+        assert!(
+            row225.rect.max.x <= 225.0,
+            "a 225 la fila debe caber en el panel: {row225:?}"
+        );
+        let truncated225: Vec<String> = output225
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape_text) => {
+                    let inside = shape_text.pos.x + shape_text.galley.size().x <= 225.0;
+                    inside.then(|| shape_text.galley.text().to_string())
+                }
+                _ => None,
+            })
+            .filter(|text| text.starts_with("Entidad"))
+            .collect();
+        assert_eq!(
+            truncated225.len(),
+            1,
+            "a 225 el nombre largo se pinta una vez, recortado dentro: {truncated225:?}"
+        );
+        assert!(
+            truncated225[0].ends_with('…'),
+            "a 225 lleva elipsis: {:?}",
+            truncated225[0]
+        );
         gn_log::assert_clean("test hierarchy_row_with_long_name_is_truncated_inside_the_panel");
     }
 
@@ -5573,6 +5675,13 @@ mod tests {
             })
             .next()
             .expect("el botón Archivo debe pintarse en la barra de menú");
+        let menu_rect = app.shown_panels.expect("paneles mostrados").menu;
+        assert!(
+            (center.y - menu_rect.center().y).abs() <= 3.0,
+            "Archivo debe quedar centrado en la barra: centro {} vs barra {:?}",
+            center.y,
+            menu_rect.center()
+        );
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
