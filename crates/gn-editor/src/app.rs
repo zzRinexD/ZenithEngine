@@ -1989,15 +1989,16 @@ impl EditorApp {
     /// (`layout::panel_layout`): barra de menú arriba, Jerarquía y
     /// Componentes a 3/16 del ancho a los lados, Explorador a 1/4 del
     /// alto solo bajo el Viewport y este en el resto. Ningún borde se
-    /// arrastra. Los rectángulos reales que asigna egui quedan en
-    /// `shown_panels` para el test de UI de la distribución. Extraído
-    /// de `ui()` para poder ejecutar la disposición real sin ventana.
-    /// Sin línea separadora de egui (`show_separator_line(false)`):
-    /// con ella, el borde derecho del Viewport oscilaba unos píxeles
-    /// durante los arrastres del gizmo (medido en el log de renders:
-    /// ancho oscilando 1180-1195 px con la pantalla estable); sin
-    /// ella el tamaño queda constante. La separación visual la dan
-    /// los fondos distintos de cada panel.
+    /// arrastra. Asignación manual por scopes sobre los rectángulos
+    /// de la función pura, sin `egui::Panel`: el PanelState de egui
+    /// 0.38 realimentaba la asignación del panel derecho y su borde
+    /// oscilaba unos puntos durante los arrastres continuos con la
+    /// pantalla estable (medido: Componentes entre 1248 y 1260 pt y
+    /// renders de 1180 a 1195 px). Con scopes sobre rects fijos la
+    /// geometría es exactamente la función pura, sin estado que
+    /// retroalimente. Los rectángulos asignados quedan en
+    /// `shown_panels` para el test de UI. Extraído de `ui()` para
+    /// poder ejecutar la disposición real sin ventana.
     fn editor_panels(&mut self, ui: &mut egui::Ui) {
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
@@ -2015,59 +2016,52 @@ impl EditorApp {
             .input(|input| input.raw.screen_rect.map(|rect| rect.size()))
             .unwrap_or_else(|| ui.available_rect_before_wrap().size());
         let layout = crate::layout::panel_layout(window_size);
-        let mut shown = layout;
 
-        let menu = egui::Panel::top("menu")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(layout.menu.height())
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::MENU_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 2)),
-            )
-            .show(ui, |ui| {
-                // 5f etapa 2: el botón Archivo existe pero no hace
-                // nada todavía (las funciones llegarán más adelante).
-                // Centrado en vertical en la barra (30 pt al mínimo).
-                let available = ui.available_size();
-                ui.allocate_ui_with_layout(
-                    available,
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
-                    },
-                );
-            });
-        shown.menu = menu.response.rect;
+        // Fondos por región (la separación visual entre paneles).
+        for (rect, color) in [
+            (layout.menu, crate::theme::MENU_BG),
+            (layout.hierarchy, crate::theme::PANEL_BG),
+            (layout.components, crate::theme::PANEL_BG),
+            (layout.explorer, crate::theme::PANEL_BG),
+            (layout.viewport, crate::theme::VIEWPORT_FRAME_BG),
+        ] {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, color);
+        }
+        // Barra de menú: botón Archivo sin funciones todavía,
+        // centrado en vertical en la barra (30 pt al mínimo).
+        let menu_rect = egui::Rect::from_min_max(
+            egui::pos2(layout.menu.left() + 10.0, layout.menu.top() + 2.0),
+            egui::pos2(layout.menu.right() - 10.0, layout.menu.bottom() - 2.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(menu_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
+            },
+        );
 
-        let hierarchy = egui::Panel::left("jerarquia")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(layout.hierarchy.width())
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::PANEL_BG)
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ui, |ui| self.hierarchy_panel(ui));
-        shown.hierarchy = hierarchy.response.rect;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(layout.hierarchy.shrink(10.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| self.hierarchy_panel(ui),
+        );
 
         // 5b: Inspector por secciones plegables estilo Unity (ver
         // inspector_panel): la edicion vuelve como peticion y se
         // aplica tras el panel con las operaciones puras de inspector.
-        let components = egui::Panel::right("componentes")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(layout.components.width())
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::PANEL_BG)
-                    .inner_margin(egui::Margin::same(10)),
+        let edit_request = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(layout.components.shrink(10.0))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| self.inspector_panel(ui),
             )
-            .show(ui, |ui| self.inspector_panel(ui));
-        shown.components = components.response.rect;
-        if let Some((entity, edit)) = components.inner {
+            .inner;
+        if let Some((entity, edit)) = edit_request {
             let result = match edit {
                 InspectorEdit::Position(axis, value) => {
                     self.apply_position_edit(entity, axis, value)
@@ -2083,35 +2077,28 @@ impl EditorApp {
             }
         }
 
-        let explorer = egui::Panel::bottom("explorador")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_size(layout.explorer.height())
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::PANEL_BG)
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ui, |ui| {
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(layout.explorer.shrink(10.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
                 panel_title(ui, self.i18n.t(TextKey::Explorer));
                 // Marcador de la etapa 1: el Explorador se llena después.
                 ui.label(
                     egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
                         .color(crate::theme::TEXT_MUTED),
                 );
-            });
-        shown.explorer = explorer.response.rect;
+            },
+        );
 
-        let viewport = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::VIEWPORT_FRAME_BG)
-                    .inner_margin(egui::Margin::same(8)),
-            )
-            .show(ui, |ui| self.viewport_panel(ui));
-        shown.viewport = viewport.response.rect;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(layout.viewport.shrink(8.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| self.viewport_panel(ui),
+        );
 
-        self.shown_panels = Some(shown);
+        self.shown_panels = Some(layout);
     }
 }
 
@@ -5706,5 +5693,4 @@ mod tests {
         );
         gn_log::assert_clean("test file_menu_button_exists_and_does_nothing");
     }
-
 }
