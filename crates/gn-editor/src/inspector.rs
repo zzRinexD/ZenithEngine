@@ -289,6 +289,47 @@ pub fn set_scale_components(
     })
 }
 
+/// Pone el `Transform` **local** completo de `entity` a la foto dada,
+/// tal cual (5g): es la primitiva de deshacer/rehacer del historial,
+/// que reaplica instantáneas exactas —cuaternión incluido, sin
+/// renormalizar ni pasar por grados— para que volver atrás no
+/// degrade la orientación tras ciclos. Valida como el resto de
+/// operaciones (finito todo, escala > 0, rotación no degenerada) y
+/// no toca el mundo si la foto no vale; propaga como siempre.
+pub fn set_local_transform(
+    world: &mut World,
+    entity: Entity,
+    transform: Transform,
+) -> Result<bool, EditError> {
+    for component in [
+        transform.translation.x,
+        transform.translation.y,
+        transform.translation.z,
+        transform.rotation.x,
+        transform.rotation.y,
+        transform.rotation.z,
+        transform.rotation.w,
+        transform.scale.x,
+        transform.scale.y,
+        transform.scale.z,
+    ] {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    if transform.rotation.length_squared() < 1e-12 {
+        return Err(EditError::InvalidValue(transform.rotation.x));
+    }
+    for component in [transform.scale.x, transform.scale.y, transform.scale.z] {
+        if component <= 0.0 {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    modify_transform(world, entity, |current| {
+        *current = transform;
+    })
+}
+
 /// Restablece solo las propiedades del `Transform` que la entidad
 /// muestra (5e): posición y rotación siempre; la escala solo si tiene
 /// sentido para sus componentes (una luz conserva la suya, que el
@@ -809,6 +850,60 @@ mod tests {
         );
         let angle = Vec3::from(before.direction).angle_between(Vec3::from(after.direction));
         assert!(angle > 1.0, "la dirección gira de verdad: {angle} rad");
+    }
+
+    #[test]
+    fn set_local_transform_restores_the_exact_snapshot_and_rejects_invalid_ones() {
+        let (mut world, entity) = world_with_entity();
+        let snapshot = Transform {
+            translation: Vec3::new(-1.5, 0.25, 7.0),
+            rotation: Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 1.3),
+            scale: Vec3::new(0.5, 2.0, 3.25),
+        };
+        assert!(set_local_transform(&mut world, entity, snapshot).unwrap());
+        assert_eq!(world.transform_of(entity), Some(snapshot));
+        // Ir y volver deja cada componente igual, cuaternión incluido.
+        let other = Transform::default();
+        assert!(set_local_transform(&mut world, entity, other).unwrap());
+        assert!(set_local_transform(&mut world, entity, snapshot).unwrap());
+        assert_eq!(
+            world.transform_of(entity),
+            Some(snapshot),
+            "la foto se reaplica exacta, sin renormalizar"
+        );
+        assert!(
+            !set_local_transform(&mut world, entity, snapshot).unwrap(),
+            "la misma foto no es un cambio"
+        );
+
+        for bad in [
+            Transform {
+                translation: Vec3::new(f32::NAN, 0.0, 0.0),
+                ..snapshot
+            },
+            Transform {
+                rotation: Quat::IDENTITY * 0.0,
+                ..snapshot
+            },
+            Transform {
+                scale: Vec3::new(1.0, 0.0, 1.0),
+                ..snapshot
+            },
+            Transform {
+                scale: Vec3::new(1.0, -2.0, 1.0),
+                ..snapshot
+            },
+        ] {
+            assert!(matches!(
+                set_local_transform(&mut world, entity, bad).unwrap_err(),
+                EditError::InvalidValue(_)
+            ));
+            assert_eq!(
+                world.transform_of(entity),
+                Some(snapshot),
+                "no se toca nada"
+            );
+        }
     }
 
     #[test]
