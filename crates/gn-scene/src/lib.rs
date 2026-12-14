@@ -994,7 +994,7 @@ mod light_world_tests {
         assert!(lights[2].casts_shadow);
         assert_eq!(
             world.directional_light(),
-            Some(lights[0].clone()),
+            Some(lights[0]),
             "la primera de la lista es la luz histórica (D59)"
         );
         let _ = (first, second, third);
