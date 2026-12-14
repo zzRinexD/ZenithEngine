@@ -32,8 +32,8 @@ pub use line_pipeline::{
 pub use picking_pipeline::PickingPipeline;
 pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
 pub use renderer::{
-    CapturedImage, DrawItem, FOV_Y, Material, MaterialHandle, Mesh, OutlineSpec, PickItem,
-    RenderOutput, Renderer,
+    CapturedImage, DirectionalLightData, DrawItem, FOV_Y, Material, MaterialHandle, Mesh,
+    OutlineSpec, PickItem, RenderOutput, Renderer,
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,
@@ -43,7 +43,7 @@ pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
     procedural_pixels, sampler_lod_range, supports_linear_blit,
 };
-pub use uniform::CameraUniform;
+pub use uniform::{CameraUniform, MAX_DIRECTIONAL_LIGHTS};
 
 /// Resultado de las operaciones del RHI.
 pub type Result<T> = std::result::Result<T, RhiError>;
