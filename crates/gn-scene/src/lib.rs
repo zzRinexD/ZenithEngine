@@ -73,10 +73,19 @@ pub struct MeshRenderer {
 
 /// Luz direccional: color lineal e intensidad. La dirección de propagación es
 /// el -Z local de la entidad (estilo Unity, D59).
+///
+/// Con varias luces (4e, D105) cada una ilumina por su cuenta y se
+/// suman; solo una puede proyectar sombra (un solo mapa, el de 4c):
+/// `casts_shadow` marca candidatas y la regla determinista de cuál
+/// manda vive en el renderer (la primera marcada en el orden de
+/// `World::directional_lights`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DirectionalLight {
     pub color: [f32; 3],
     pub intensity: f32,
+    /// ¿Puede proyectar sombra? Por defecto `true` (como la única luz
+    /// de antes de 4e). Si hay varias marcadas, manda la primera.
+    pub casts_shadow: bool,
 }
 
 impl Default for DirectionalLight {
@@ -84,6 +93,7 @@ impl Default for DirectionalLight {
         Self {
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            casts_shadow: true,
         }
     }
 }
@@ -108,6 +118,9 @@ pub struct LightData {
     pub direction: [f32; 3],
     pub color: [f32; 3],
     pub intensity: f32,
+    /// ¿Está marcada para proyectar sombra? (4e, D105; la regla de
+    /// cuál luz sombrea de verdad vive en el renderer).
+    pub casts_shadow: bool,
 }
 /// Referencia CPU Lambert (lineal): albedo * (ambient + color*intensity*max(0,dot(N,-L))).
 pub fn lambert(
@@ -517,38 +530,40 @@ impl World {
         Some(*transform)
     }
 
-    /// Primera luz direccional del mundo (D59). Dirección = -Z local de la
-    /// entidad; si no tiene Transform se usa (0,0,-1). Con varias luces se
-    /// toma la primera; sin luces devuelve None.
-    pub fn directional_light(&self) -> Option<LightData> {
-        let (global, light) = match self
-            .inner
-            .query::<(&GlobalTransform, &DirectionalLight)>()
-            .iter()
-            .next()
-        {
-            Some((_, (global, light))) => (Some(global.0), *light),
-            None => (
-                None,
-                self.inner
-                    .query::<&DirectionalLight>()
-                    .iter()
-                    .next()
-                    .map(|(_, l)| *l)?,
-            ),
-        };
-        let direction = global
-            .map(|g| {
-                (g * Vec4::new(0.0, 0.0, -1.0, 0.0))
-                    .truncate()
-                    .normalize_or_zero()
+    /// Todas las luces direccionales del mundo (4e, D105), en el
+    /// orden de `entities()` (por índice de entidad: determinista).
+    /// Dirección = -Z global de cada entidad; si una luz no tiene
+    /// `GlobalTransform` se usa (0,0,-1). Sin límite aquí: que el
+    /// render use como máximo 8 es decisión del renderer.
+    pub fn directional_lights(&self) -> Vec<LightData> {
+        self.entities()
+            .into_iter()
+            .filter_map(|entity| {
+                let light = self.directional_light_of(entity)?;
+                let direction = self
+                    .global_transform_of(entity)
+                    .map(|g| {
+                        (g * Vec4::new(0.0, 0.0, -1.0, 0.0))
+                            .truncate()
+                            .normalize_or_zero()
+                    })
+                    .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+                Some(LightData {
+                    direction: direction.into(),
+                    color: light.color,
+                    intensity: light.intensity,
+                    casts_shadow: light.casts_shadow,
+                })
             })
-            .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
-        Some(LightData {
-            direction: direction.into(),
-            color: light.color,
-            intensity: light.intensity,
-        })
+            .collect()
+    }
+
+    /// Primera luz direccional del mundo (D59): la primera de
+    /// [`Self::directional_lights`] en el orden de `entities()`. Sin
+    /// luces devuelve `None`. Se conserva por compatibilidad; el
+    /// camino de varias luces es `directional_lights`.
+    pub fn directional_light(&self) -> Option<LightData> {
+        self.directional_lights().into_iter().next()
     }
     /// Número de entidades vivas.
     pub fn len(&self) -> usize {
@@ -808,6 +823,7 @@ mod light_world_tests {
                 DirectionalLight {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.8,
+                    casts_shadow: true,
                 },
             )
             .ok();
@@ -822,11 +838,13 @@ mod light_world_tests {
             direction: [0.0, 0.0, -1.0],
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            casts_shadow: true,
         });
         let b = Some(LightData {
             direction: [1.0, 0.0, 0.0],
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            casts_shadow: true,
         });
         assert_eq!(scene_change_reason(a, a, None), None);
         assert_eq!(
@@ -853,6 +871,7 @@ mod light_world_tests {
                 DirectionalLight {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.5,
+                    casts_shadow: true,
                 },
             )
             .ok();
@@ -898,12 +917,87 @@ mod light_world_tests {
                 DirectionalLight {
                     color: [0.0, 1.0, 0.0],
                     intensity: 0.1,
+                    casts_shadow: false,
                 },
             )
             .ok();
         world.propagate();
         let l = world.directional_light().unwrap();
         assert_eq!(l.intensity, 0.8);
+    }
+
+    /// 4e (D105): `directional_lights` devuelve todas las luces en el
+    /// orden de `entities()` (índice de entidad), con su dirección
+    /// global, color, intensidad y marca de sombra; sin luces, vacío.
+    /// `directional_light` sigue siendo la primera de esa lista.
+    #[test]
+    fn directional_lights_returns_all_in_entity_order() {
+        let mut world = World::new();
+        assert!(world.directional_lights().is_empty());
+        assert!(world.directional_light().is_none());
+
+        // Una entidad sin luz entre medias no altera el orden.
+        let _plain = world.spawn();
+        let first = light_entity(&mut world, Vec3::ZERO, Quat::IDENTITY);
+        let second = world.spawn();
+        world
+            .insert(
+                second,
+                Transform {
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                second,
+                DirectionalLight {
+                    color: [0.0, 1.0, 0.5],
+                    intensity: 0.3,
+                    casts_shadow: false,
+                },
+            )
+            .unwrap();
+        let third = world.spawn();
+        world.insert(third, Transform::default()).unwrap();
+        world
+            .insert(
+                third,
+                DirectionalLight {
+                    color: [0.25, 0.5, 1.0],
+                    intensity: 1.4,
+                    casts_shadow: true,
+                },
+            )
+            .unwrap();
+        world.propagate();
+
+        let lights = world.directional_lights();
+        assert_eq!(lights.len(), 3, "las tres luces del mundo: {lights:?}");
+        assert_eq!(lights[0].intensity, 0.8);
+        assert_eq!(lights[0].color, [1.0, 1.0, 1.0]);
+        assert!(lights[0].casts_shadow);
+        assert!(
+            (Vec3::from(lights[0].direction) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4,
+            "la primera (identidad) apunta a -Z: {:?}",
+            lights[0].direction
+        );
+        assert_eq!(lights[1].color, [0.0, 1.0, 0.5]);
+        assert!(!lights[1].casts_shadow);
+        assert!(
+            (Vec3::from(lights[1].direction) - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4,
+            "la segunda (yaw 90°) apunta a -X: {:?}",
+            lights[1].direction
+        );
+        assert_eq!(lights[2].intensity, 1.4);
+        assert!(lights[2].casts_shadow);
+        assert_eq!(
+            world.directional_light(),
+            Some(lights[0].clone()),
+            "la primera de la lista es la luz histórica (D59)"
+        );
+        let _ = (first, second, third);
     }
 }
 
@@ -963,6 +1057,7 @@ mod editor_api_tests {
         let light = DirectionalLight {
             color: [1.0, 0.5, 0.25],
             intensity: 0.7,
+            casts_shadow: false,
         };
         world.insert(lone, light).unwrap();
         assert_eq!(world.directional_light_of(lone), Some(light));
