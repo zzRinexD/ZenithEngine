@@ -13,13 +13,13 @@ use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
     Aabb, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage, GpuAllocator,
-    GpuBuffer, GridPipeline, GridVertex, LinePipeline, LineVertex, PickingPipeline, PushConstants,
-    Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump,
-    ShadowPipeline, ShadowPush, Texture, Vertex, choose_depth_format, clip_per_world,
-    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
-    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
-    destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices, line_vertices_bytes,
-    mip_level_count, procedural_pixels, texel_world_size,
+    GpuBuffer, GridPipeline, GridVertex, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
+    PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
+    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex, choose_depth_format,
+    clip_per_world, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
+    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
+    line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -351,11 +351,56 @@ pub struct Renderer {
     no_vsync: bool,
     near: f32,
     last_acquire_ms: f32,
-    light_dir: [f32; 4],
-    light_color: [f32; 4],
+    /// Luces direccionales en uso (4e, D105): como máximo
+    /// `MAX_DIRECTIONAL_LIGHTS`, en el orden recibido. Vacío =
+    /// sin luz (el shader devuelve el albedo tal cual: `--no-light`).
+    lights: Vec<DirectionalLightData>,
+    /// Ambiente escalar, sumado una sola vez (no por luz).
     ambient: f32,
-    intensity: f32,
-    light_enabled: bool,
+    /// Aviso de exceso de luces ya emitido para esta racha (el
+    /// llamante renueva la lista cada frame: sin esta guarda el log
+    /// se llenaría de avisos repetidos).
+    lights_overflow_warned: bool,
+}
+
+/// Una luz direccional para el renderer (4e, D105): dirección de
+/// propagación, color lineal, intensidad y marca de sombra. Es el
+/// espejo renderizable de `gn_scene::LightData` (`gn-rhi` no depende
+/// de `gn-scene`); quien llama convierte campo a campo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalLightData {
+    /// Dirección de propagación en mundo (hacia donde va la luz).
+    pub direction: [f32; 3],
+    /// Color lineal de la luz.
+    pub color: [f32; 3],
+    /// Intensidad que multiplica a color y al término N·L.
+    pub intensity: f32,
+    /// Candidata a proyectar la (única) sombra: manda la primera
+    /// marcada de la lista; si ninguna lo está, no hay sombra.
+    pub casts_shadow: bool,
+}
+
+/// Prepara la lista de luces para el UBO (4e, D105): se quedan las
+/// primeras `MAX_DIRECTIONAL_LIGHTS`; el segundo valor dice si hubo
+/// exceso que recortar. Función pura para poder fijar la regla con
+/// tests sin GPU.
+fn prepare_lights(lights: &[DirectionalLightData]) -> (Vec<DirectionalLightData>, bool) {
+    let overflow = lights.len() > MAX_DIRECTIONAL_LIGHTS;
+    (
+        lights
+            .iter()
+            .take(MAX_DIRECTIONAL_LIGHTS)
+            .copied()
+            .collect(),
+        overflow,
+    )
+}
+
+/// Regla de la luz con sombra (4e, D105, determinista): la primera
+/// luz marcada de la lista (ya recortada a 8). Si ninguna está
+/// marcada, `None` y no se graba ni se muestrea mapa alguno.
+fn first_shadow_light(lights: &[DirectionalLightData]) -> Option<usize> {
+    lights.iter().position(|light| light.casts_shadow)
 }
 
 impl Renderer {
@@ -847,14 +892,49 @@ impl Renderer {
             no_vsync,
             near: NEAR,
             last_acquire_ms: 0.0,
-            light_dir: [0.4, -1.0, 0.3, 0.0],
-            light_color: [1.0, 1.0, 1.0, 1.0],
+            // Defecto histórico (antes de 4e): una luz blanca de 0.85
+            // en (0.4,-1,0.3) con sombra, para quien renderice sin
+            // llamar nunca a `set_light(s)`.
+            lights: vec![DirectionalLightData {
+                direction: [0.4, -1.0, 0.3],
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.85,
+                casts_shadow: true,
+            }],
             ambient: 0.15,
-            intensity: 0.85,
-            light_enabled: true,
+            lights_overflow_warned: false,
         })
     }
 
+    /// Fija la lista completa de luces direccionales (4e, D105) y el
+    /// ambiente (que se suma una sola vez, no por luz). Se usan como
+    /// máximo las primeras `MAX_DIRECTIONAL_LIGHTS` (8): si llegan
+    /// más se recorta y se avisa una vez por racha en el log. Lista
+    /// vacía = sin luz (el shader devuelve el albedo tal cual).
+    /// Solo una proyecta sombra: la primera marcada; si ninguna lo
+    /// está, no hay pase de sombras y todas iluminan sin sombra.
+    pub fn set_lights(&mut self, lights: &[DirectionalLightData], ambient: f32) {
+        let (prepared, overflow) = prepare_lights(lights);
+        if overflow {
+            if !self.lights_overflow_warned {
+                warn!(
+                    "luces: hay {} luces direccionales y el máximo es {}: se usan las primeras {} y el resto se ignora",
+                    lights.len(),
+                    MAX_DIRECTIONAL_LIGHTS,
+                    MAX_DIRECTIONAL_LIGHTS
+                );
+                self.lights_overflow_warned = true;
+            }
+        } else {
+            self.lights_overflow_warned = false;
+        }
+        self.lights = prepared;
+        self.ambient = ambient;
+    }
+
+    /// Una sola luz (compatibilidad con el camino anterior a 4e):
+    /// equivale a `set_lights` con una luz marcada para sombra, o a
+    /// la lista vacía si `enabled` es `false` (`--no-light`).
     pub fn set_light(
         &mut self,
         dir: [f32; 3],
@@ -863,11 +943,19 @@ impl Renderer {
         ambient: f32,
         enabled: bool,
     ) {
-        self.light_dir = [dir[0], dir[1], dir[2], 0.0];
-        self.light_color = [color[0], color[1], color[2], 1.0];
-        self.intensity = intensity;
-        self.ambient = ambient;
-        self.light_enabled = enabled;
+        if enabled {
+            self.set_lights(
+                &[DirectionalLightData {
+                    direction: dir,
+                    color,
+                    intensity,
+                    casts_shadow: true,
+                }],
+                ambient,
+            );
+        } else {
+            self.set_lights(&[], ambient);
+        }
     }
 
     /// `--no-shadows`: apaga el pase de sombras y el muestreo (shadow = 1).
@@ -1312,32 +1400,61 @@ impl Renderer {
                 scene_bounds = Some(scene_bounds.map_or(world_box, |b| b.union(world_box)));
             }
         }
-        let shadows_on = self.light_enabled && self.shadows_enabled;
-        let light_dir = Vec3::new(self.light_dir[0], self.light_dir[1], self.light_dir[2]);
-        let light_dir = if light_dir.length_squared() > 1e-12 {
-            light_dir.normalize()
+        // 4e (D105): sombras solo si hay luz marcada (la primera) y
+        // el pase está habilitado; la matriz se calcula desde ESA luz.
+        let shadow_index = first_shadow_light(&self.lights);
+        let shadows_on = self.shadows_enabled && shadow_index.is_some();
+        let light_dir = shadow_index
+            .map(|index| {
+                let dir = Vec3::from_array(self.lights[index].direction);
+                if dir.length_squared() > 1e-12 {
+                    dir.normalize()
+                } else {
+                    Vec3::NEG_Y
+                }
+            })
+            .unwrap_or(Vec3::NEG_Y);
+        let shadow_light = if shadow_index.is_some() {
+            scene_bounds.map(|bounds| gn_math::light_view_proj(light_dir, (bounds.min, bounds.max)))
         } else {
-            Vec3::NEG_Y
+            None
         };
-        let shadow_light = scene_bounds
-            .map(|bounds| gn_math::light_view_proj(light_dir, (bounds.min, bounds.max)));
         let clip_per_world = shadow_light
             .map(|m| clip_per_world(m, light_dir))
             .unwrap_or(0.0);
         let texel_world = shadow_light.map(texel_world_size).unwrap_or(0.0);
+
+        // Arrays del UBO: dirección en `lights_dir`, color e
+        // intensidad (en w) en `lights_color`; el resto a cero.
+        let mut lights_dir = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
+        let mut lights_color = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
+        for (slot, light) in self.lights.iter().enumerate() {
+            lights_dir[slot] = [
+                light.direction[0],
+                light.direction[1],
+                light.direction[2],
+                0.0,
+            ];
+            lights_color[slot] = [
+                light.color[0],
+                light.color[1],
+                light.color[2],
+                light.intensity,
+            ];
+        }
 
         let uniform = CameraUniform {
             view: view_matrix.to_cols_array(),
             proj: proj.to_cols_array(),
             view_proj: view_proj.to_cols_array(),
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
-            light_dir: self.light_dir,
-            light_color: self.light_color,
+            lights_dir,
+            lights_color,
             ambient_intensity: [
                 self.ambient,
-                self.intensity,
-                if self.light_enabled { 1.0 } else { 0.0 },
-                0.0,
+                self.lights.len() as f32,
+                if self.lights.is_empty() { 0.0 } else { 1.0 },
+                shadow_index.map_or(-1.0, |index| index as f32),
             ],
             light_view_proj: shadow_light
                 .map(|m| m.to_cols_array())
@@ -3998,5 +4115,76 @@ mod offscreen_tests {
         assert_eq!(pixel(&image.rgba, 64, 32, 32), [10, 20, 30, 255]);
         assert_eq!(pixel(&image.rgba, 64, 2, 2), [0, 0, 0, 255]);
         gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
+    }
+}
+
+/// 4e (D105): reglas puras de lista de luces — recorte a 8 y cuál
+/// proyecta sombra — sin GPU.
+#[cfg(test)]
+mod multi_light_tests {
+    use super::{DirectionalLightData, MAX_DIRECTIONAL_LIGHTS, first_shadow_light, prepare_lights};
+
+    fn light(intensity: f32, casts_shadow: bool) -> DirectionalLightData {
+        DirectionalLightData {
+            direction: [0.4, -1.0, 0.3],
+            color: [1.0, 1.0, 1.0],
+            intensity,
+            casts_shadow,
+        }
+    }
+
+    #[test]
+    fn first_marked_light_casts_and_none_marked_means_no_shadow() {
+        assert_eq!(first_shadow_light(&[]), None);
+        assert_eq!(
+            first_shadow_light(&[light(0.85, false), light(0.5, false)]),
+            None,
+            "ninguna marcada: sin sombra (regla D105)"
+        );
+        assert_eq!(
+            first_shadow_light(&[light(0.85, true), light(0.5, true)]),
+            Some(0),
+            "varias marcadas: la primera"
+        );
+        assert_eq!(
+            first_shadow_light(&[light(0.85, false), light(0.5, true), light(0.2, true)]),
+            Some(1),
+            "la primera marcada aunque no sea la primera luz"
+        );
+    }
+
+    #[test]
+    fn prepare_lights_truncates_to_eight_and_reports_overflow() {
+        let many: Vec<DirectionalLightData> = (0..12).map(|i| light(i as f32, i == 11)).collect();
+        let (used, overflow) = prepare_lights(&many);
+        assert!(overflow, "12 luces desborda el máximo de 8");
+        assert_eq!(used.len(), MAX_DIRECTIONAL_LIGHTS);
+        assert_eq!(used[7].intensity, 7.0, "se quedan las 8 primeras");
+        assert_eq!(
+            first_shadow_light(&used),
+            None,
+            "la única marcada era la 12: fuera del recorte no sombrea"
+        );
+
+        let (used, overflow) = prepare_lights(&many[..3]);
+        assert!(!overflow);
+        assert_eq!(used.len(), 3);
+
+        let (used, overflow) = prepare_lights(&[]);
+        assert!(
+            !overflow && used.is_empty(),
+            "sin luces: lista vacía, sin aviso"
+        );
+    }
+
+    /// Con una luz el resultado es el de siempre (D105): el corte a
+    /// 8 y la primera marcada no cambian el caso histórico.
+    #[test]
+    fn single_light_prepares_to_itself() {
+        let one = [light(0.85, true)];
+        let (used, overflow) = prepare_lights(&one);
+        assert!(!overflow);
+        assert_eq!(used, one.to_vec());
+        assert_eq!(first_shadow_light(&used), Some(0));
     }
 }
