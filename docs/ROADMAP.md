@@ -162,6 +162,37 @@ decidir:
     teclear cambia el valor por el redondeo del formateador al
     confirmar (hoy solo existe el test puro de formato); y el resto
     de pendientes anteriores sigue vigente.
+14. Fase 5g (deshacer/rehacer): **HECHA, pendiente de validación en
+    ventana** (Ctrl+Z deshace y Ctrl+Y / Ctrl+Shift+Z rehacen sin
+    menús nuevos; un comando por arrastre del gizmo o del Inspector
+    —arrastre de campo, tecleo confirmado o Restablecer— con fotos
+    exactas del `Transform` local, rotación sin pasar por grados,
+    identidad estable por entidad `StableEntityId` para que los
+    comandos sobrevivan a recrear entidades al deshacer un borrado,
+    límite `HISTORY_LIMIT = 100` y guardas de foco/arrastre, D104 sin
+    tag: lo valida el usuario en ventana). Siguen vigentes los
+    pendientes anteriores, incluido el test de entrar/salir de un
+    campo sin teclear (5f).
+15. Hito de renderer: **varias luces direccionales** (a decidir:
+    número exacto, coste, sombras por luz o solo la primera y cómo
+    se elige; hoy `World::directional_light()` devuelve la primera y
+    el render usa una sola). Sin número de fase asignado todavía.
+16. Fase 5h (crear y eliminar entidades): **PENDIENTE (plan)** — crear Cubo,
+    Esfera, Cápsula, Plano y Luz direccional (aparecen en
+    `0, 0.5, 0`) y borrar la seleccionada, incluido un padre con
+    todos sus hijos. Se apoyará en el historial de la 5g: comandos
+    `CreateEntity`/`DeleteEntities` nuevos con ids estables y
+    remapeo al recrear al deshacer (D104); Esfera y Cápsula necesitan
+    además su malla en el renderer (pendiente desde 4a.5).
+17. Fase 5i (reordenar y reparentar): **PENDIENTE (plan)** — cambiar el orden
+    entre hermanos y el padre desde la Jerarquía (arrastrando o con
+    acciones), como comando más del historial (D104) con la
+    conversión local/global ya existente para el Transform.
+18. Fase 5j (carpetas visuales sin Transform): **PENDIENTE (plan)** —
+    carpetas en la Jerarquía que no son entidades espaciales (sin
+    `Transform` que mover con el gizmo ni que pintar en el
+    Inspector), solo para organizar; decidir si son entidades con
+    un componente marcador o algo fuera del `World`.
 
 ### Observaciones del 3e.7 (2026-12-08)
 
