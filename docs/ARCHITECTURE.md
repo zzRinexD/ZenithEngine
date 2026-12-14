@@ -261,7 +261,7 @@ Tests en `tests/capture.rs`.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
-## Editor (5a-5f, hecho)
+## Editor (5a-5g, hecho)
 
 - Crate `gn-editor` (GameDitor, D80): ventana eframe/egui con backend wgpu
   (Vulkan vía wgpu-hal; el dispositivo de la UI es independiente del de
@@ -281,6 +281,15 @@ Tests en `tests/capture.rs`.
   ventana se compone asignando scopes sobre esos rects, sin
   `egui::Panel` (su PanelState realimentaba el borde derecho del
   Viewport durante los arrastres, medido en logs de renders).
+- Deshacer/rehacer (5g, D104): `gn-editor/src/history.rs` guarda el
+  historial lineal de comandos (foto exacta antes/después del
+  `Transform` local, `HISTORY_LIMIT = 100`, atajos puros
+  Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z). Los comandos referencian entidades por
+  `StableEntityId` lógico, que el editor resuelve contra su registro
+  al aplicar: al recrear una entidad (deshacer un borrado en 5h) la
+  misma clave se remapea al handle nuevo y los comandos anteriores
+  la siguen encontrando. Crear, eliminar y reparentar serán
+  variantes más de `Command` sobre este mismo historial.
 - Jerarquía (5d, D101): árbol clicable de las entidades del `World` con
   selección compartida con el Viewport, el Inspector, el contorno y el
   gizmo (una sola `Selection`, sin selección paralela). El módulo puro

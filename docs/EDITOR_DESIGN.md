@@ -179,9 +179,9 @@ Estado real tras D103:
   funciones todavía) y herramientas con iconos dibujados y tooltip de
   atajo.
 
-## Deshacer/rehacer (5g, hecho; pendiente de validación en ventana)
+## Deshacer/rehacer (5g, hecho)
 
-Estado real tras D104:
+Estado real tras D104, validado por el usuario en ventana:
 
 - **Ctrl+Z** para deshacer y **Ctrl+Y** o **Ctrl+Shift+Z** para
   rehacer, sin menús nuevos (la barra sigue solo con «Archivo»).
@@ -203,10 +203,20 @@ Estado real tras D104:
   por entidad, no el handle generacional; el editor lo resuelve al
   aplicar. Cuando en 5h deshacer un borrado recree una entidad con
   un handle nuevo, su misma clave se remapeará al handle nuevo y
-  los comandos anteriores la seguirán encontrando (diseño en D104;
-  crear/eliminar/reparentar se añadirán como comandos más, sin
-  rehacer el historial). Límite: 100 comandos (`HISTORY_LIMIT` en
+  los comandos anteriores la seguirán encontrando (diseño en D104).
+  Límite: 100 comandos (`HISTORY_LIMIT` en
   `gn-editor/src/history.rs`).
+- **Enganche de lo estructural (5h/5i, diseñado, sin implementar)**:
+  crear, eliminar y reparentar/reordenar serán variantes nuevas de
+  `history::Command` (`CreateEntity`, `DeleteEntities`,
+  `ReparentEntity`/`ReorderEntity`), no un sistema aparte: guardarán
+  ids estables (nunca handles) para la entidad, el padre y los
+  hijos, más la instantánea de componentes necesaria para recrear.
+  Al crear o al deshacer un borrado, el editor spawnea y registra
+  la clave estable contra el handle nuevo antes de enlazar padre e
+  hijos (resueltos también por clave); al borrar retira el registro.
+  El historial lineal garantiza que, al llegar a cada comando, su
+  entidad ya está recreada y registrada.
 - **Guardas**: dentro de un campo de texto en edición, Ctrl+Z es
   del campo y no toca el historial del editor; a mitad de un
   arrastre del gizmo o navegando con la cámara capturada, el atajo
