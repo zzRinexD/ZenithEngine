@@ -108,6 +108,7 @@ pub fn build_demo_scene(
             DirectionalLight {
                 color: [1.0, 1.0, 1.0],
                 intensity: 0.85,
+                casts_shadow: true,
             },
         )
         .ok();

@@ -208,6 +208,7 @@ impl App for DemoApp {
                     gn_scene::DirectionalLight {
                         color: self.light_color,
                         intensity: self.light_intensity,
+                        casts_shadow: true,
                     },
                 )
                 .ok();
