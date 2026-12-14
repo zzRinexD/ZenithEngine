@@ -8,7 +8,7 @@
 //! mientras dura la navegación con el botón derecho se pide repintado
 //! continuo (equivalente editor a `HeldAction::CameraNav`, D67).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use eframe::egui;
 use gn_core::store::{Handle, MaterialTag, MeshTag};
@@ -584,6 +584,18 @@ fn collapsible_section<R>(
     (body_response.map(|response| response.inner), reset_clicked)
 }
 
+/// Resultado de un campo X/Y/Z en una pasada (5g): la edición si el
+/// valor cambió en este frame, y si la interacción con el campo
+/// empezó (agarrar para arrastrar o ganar el foco al teclear) o
+/// terminó (soltar o perder el foco) en este frame. El historial usa
+/// el principio/fin para agrupar toda la interacción en un comando.
+#[derive(Debug, Clone, Copy)]
+struct FieldOutcome {
+    edit: Option<(usize, f32)>,
+    started: bool,
+    ended: bool,
+}
+
 /// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
 /// y su `DragValue` con el ancho dado como mínimo (sin el mínimo, el
 /// rect sale del ancho del texto y las columnas no quedan iguales:
@@ -599,7 +611,7 @@ fn vec3_field(
     value: &mut f32,
     field_width: f32,
     rects: &mut Vec<egui::Rect>,
-) -> Option<(usize, f32)> {
+) -> FieldOutcome {
     let key = match axis {
         0 => TextKey::AxisX,
         1 => TextKey::AxisY,
@@ -631,7 +643,11 @@ fn vec3_field(
         })
         .inner;
     rects.push(response.rect);
-    response.changed().then_some((axis, *value))
+    FieldOutcome {
+        edit: response.changed().then_some((axis, *value)),
+        started: response.drag_started() || response.gained_focus(),
+        ended: response.drag_stopped() || response.lost_focus(),
+    }
 }
 
 /// Fila X/Y/Z del Inspector (5b, adaptada a paneles estrechos en
@@ -640,19 +656,22 @@ fn vec3_field(
 /// caben con un mínimo holgado por campo, la fila se apila (etiqueta
 /// en su línea y cada eje en la suya con el campo a todo el ancho
 /// útil), para que a 150 pt de panel nada desborde ni se solape.
-/// Devuelve el primer eje cuyo valor cambió en este frame.
+/// Devuelve el primer eje cuyo valor cambió en este frame y si
+/// algún campo de la fila empezó o terminó su interacción (5g).
 fn vec3_edit_row(
     ui: &mut egui::Ui,
     i18n: I18n,
     label: TextKey,
     values: &mut [f32; 3],
     rects: &mut Vec<egui::Rect>,
-) -> Option<(usize, f32)> {
+) -> (Option<(usize, f32)>, bool, bool) {
     // Huecos cortos entre etiqueta, letras y campos en ambas
     // disposiciones: a 300 pt quepa un valor como -63.435 en línea.
     let horizontal_field = ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
     if horizontal_field >= 44.0 {
         let mut changed = None;
+        let mut started = false;
+        let mut ended = false;
         // horizontal_top: con el centrado vertical por defecto de
         // egui, los tops de una misma fila salían a distinta altura
         // en fracciones de punto (medido: 155.5/156.2/156.6).
@@ -660,16 +679,19 @@ fn vec3_edit_row(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
             for (axis, value) in values.iter_mut().enumerate() {
+                let outcome = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
+                started |= outcome.started;
+                ended |= outcome.ended;
                 if changed.is_none() {
-                    changed = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
-                } else {
-                    let _ = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
+                    changed = outcome.edit;
                 }
             }
         });
-        changed
+        (changed, started, ended)
     } else {
         let mut changed = None;
+        let mut started = false;
+        let mut ended = false;
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(i18n.t(label));
@@ -677,14 +699,16 @@ fn vec3_edit_row(
             for (axis, value) in values.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let edit = vec3_field(ui, i18n, axis, value, stacked_field, rects);
+                    let outcome = vec3_field(ui, i18n, axis, value, stacked_field, rects);
+                    started |= outcome.started;
+                    ended |= outcome.ended;
                     if changed.is_none() {
-                        changed = edit;
+                        changed = outcome.edit;
                     }
                 });
             }
         });
-        changed
+        (changed, started, ended)
     }
 }
 
@@ -737,6 +761,34 @@ pub struct EditorApp {
     /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
     /// intervalo es una sola operación lógica (futura unidad de undo, D97).
     gizmo_drag: Option<crate::gizmo::GizmoDrag>,
+    /// Foto exacta del `Transform` local al agarrar el gizmo (5g): al
+    /// soltar se contrasta con la actual y el arrastre entero se
+    /// registra como un solo comando (o ninguno si no cambió nada).
+    gizmo_drag_before: Option<gn_scene::Transform>,
+    /// Historial de deshacer/rehacer (5g, D104). La selección no
+    /// forma parte de él: deshacer nunca toca la selección.
+    history: crate::history::History,
+    /// Registro de identidad estable (5g, D104): clave lógica ->
+    /// handle vivo. Los comandos guardan la clave; el handle se
+    /// resuelve al aplicar, para que recrear una entidad (5h) no
+    /// deje comandos apuntando a un handle muerto.
+    stable_ids: HashMap<crate::history::StableEntityId, gn_scene::Entity>,
+    /// Registro inverso (handle vivo -> clave lógica) para encontrar
+    /// la clave de una entidad al registrar un cambio sobre ella.
+    entity_stable_ids: HashMap<gn_scene::Entity, crate::history::StableEntityId>,
+    /// Siguiente clave estable libre: crece siempre, nunca se reusa.
+    next_stable_id: u64,
+    /// Foto del `Transform` al empezar la interacción actual con un
+    /// campo del Inspector (arrastre del campo o entrada en edición
+    /// de texto, 5g): al terminar la interacción esa foto y la actual
+    /// forman un solo comando. `None` fuera de una interacción.
+    inspector_before: Option<(gn_scene::Entity, gn_scene::Transform)>,
+    /// La interacción del Inspector terminó en la pasada de paneles
+    /// en curso (soltar el campo o perder el foco): el anfitrión lo
+    /// cierra registrando el comando tras aplicar la edición del
+    /// frame, y como red la propia pasada siguiente lo cierra al
+    /// empezar si nadie lo hizo.
+    inspector_end_pending: bool,
     /// Último rect del Viewport en puntos de egui: ancla la proyección del
     /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
     viewport_rect: Option<egui::Rect>,
@@ -889,6 +941,12 @@ impl EditorApp {
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
     /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
     fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
+        // 5g: red de cierre de la interacción anterior si el
+        // anfitrión no la cerró en su frame (p. ej. al perder el
+        // foco sin edición en el frame del cierre).
+        if self.inspector_end_pending {
+            self.finish_inspector_interaction();
+        }
         self.inspector_field_rects.clear();
         panel_title(ui, self.i18n.t(TextKey::Components));
         let Some(entity) = self.selection.selected() else {
@@ -930,6 +988,10 @@ impl EditorApp {
                     });
             let i18n = self.i18n;
             let mut field_rects: Vec<egui::Rect> = Vec::new();
+            // 5g: principio/fin de interacción de los campos, para
+            // agrupar el arrastre o el tecleo en un solo comando.
+            let mut field_started = false;
+            let mut field_ended = false;
             let (transform_edit, reset_clicked) = collapsible_section(
                 ui,
                 "inspector_transform",
@@ -938,38 +1000,61 @@ impl EditorApp {
                 Some(i18n.t(TextKey::Reset)),
                 |ui| {
                     let mut edit = None;
-                    if props.position
-                        && let Some((axis, value)) = vec3_edit_row(
+                    if props.position {
+                        let (changed, started, ended) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Position,
                             &mut position,
                             &mut field_rects,
-                        )
-                    {
-                        edit = Some(InspectorEdit::Position(axis, value));
+                        );
+                        field_started |= started;
+                        field_ended |= ended;
+                        if let Some((axis, value)) = changed {
+                            edit = Some(InspectorEdit::Position(axis, value));
+                        }
                     }
-                    if props.rotation
-                        && let Some((axis, value)) = vec3_edit_row(
+                    if props.rotation {
+                        let (changed, started, ended) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Rotation,
                             &mut rotation,
                             &mut field_rects,
-                        )
-                    {
-                        edit = Some(InspectorEdit::Rotation(axis, value));
+                        );
+                        field_started |= started;
+                        field_ended |= ended;
+                        if let Some((axis, value)) = changed {
+                            edit = Some(InspectorEdit::Rotation(axis, value));
+                        }
                     }
-                    if props.scale
-                        && let Some((axis, value)) =
-                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects)
-                    {
-                        edit = Some(InspectorEdit::Scale(axis, value));
+                    if props.scale {
+                        let (changed, started, ended) =
+                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects);
+                        field_started |= started;
+                        field_ended |= ended;
+                        if let Some((axis, value)) = changed {
+                            edit = Some(InspectorEdit::Scale(axis, value));
+                        }
                     }
                     edit
                 },
             );
             self.inspector_field_rects = field_rects;
+            // 5g: al empezar una interacción se guarda la foto exacta
+            // actual (la edición de este frame aún no se ha aplicado:
+            // el anfitrión la aplica tras el panel); al terminar se
+            // pide el cierre tras aplicar. Si ya había foto de una
+            // interacción anterior no se sobrescribe.
+            if field_started
+                && self.inspector_before.is_none()
+                && let Some(current) = self.world.transform_of(entity)
+            {
+                self.inspector_before = Some((entity, current));
+            }
+            if field_ended && self.inspector_before.is_some() {
+                self.inspector_end_pending = true;
+            }
             if reset_clicked {
                 return Some((entity, InspectorEdit::Reset));
             }
@@ -1055,6 +1140,19 @@ impl EditorApp {
         let material: Handle<MaterialTag> = renderer.default_material();
 
         let (world, _demo) = scene::build_demo_scene(i18n, plane, cube_mesh, material);
+        // 5g: identidad estable de las entidades iniciales (D104):
+        // claves 1.. en el orden de `entities()`; las que nazcan
+        // después reciben la suya al registrarse (`stable_id_for`).
+        let mut stable_ids: HashMap<crate::history::StableEntityId, gn_scene::Entity> =
+            HashMap::new();
+        let mut entity_stable_ids: HashMap<gn_scene::Entity, crate::history::StableEntityId> =
+            HashMap::new();
+        for (index, entity) in world.entities().iter().enumerate() {
+            let id = crate::history::StableEntityId(index as u64 + 1);
+            stable_ids.insert(id, *entity);
+            entity_stable_ids.insert(*entity, id);
+        }
+        let next_stable_id = stable_ids.len() as u64 + 1;
         let draw_items = world
             .instances()
             .into_iter()
@@ -1086,6 +1184,13 @@ impl EditorApp {
             tool: crate::gizmo::GizmoTool::Move,
             gizmo_hover: None,
             gizmo_drag: None,
+            gizmo_drag_before: None,
+            history: crate::history::History::new(),
+            stable_ids,
+            entity_stable_ids,
+            next_stable_id,
+            inspector_before: None,
+            inspector_end_pending: false,
             viewport_rect: None,
             pick_items_cache: None,
             viewport_size: (0, 0),
@@ -1134,6 +1239,173 @@ impl EditorApp {
     fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
         self.world.mesh_renderer_of(entity).is_some()
             || self.world.directional_light_of(entity).is_some()
+    }
+
+    /// Clave estable de una entidad viva (5g, D104): la suya si ya
+    /// está registrada; si es una entidad nueva que el registro aún
+    /// no conoce (p. ej. creada por código fuera del flujo normal),
+    /// se le asigna una clave nueva y se registra en los dos sentidos.
+    fn stable_id_for(&mut self, entity: gn_scene::Entity) -> crate::history::StableEntityId {
+        if let Some(id) = self.entity_stable_ids.get(&entity) {
+            return *id;
+        }
+        let id = crate::history::StableEntityId(self.next_stable_id);
+        self.next_stable_id += 1;
+        self.register_stable_id(entity, id);
+        id
+    }
+
+    /// Registra `id -> entity` en ambos sentidos, retirando antes
+    /// cualquier mapeo anterior de esa entidad o de esa clave. Es el
+    /// punto único de remapeo: cuando en 5h deshacer un borrado
+    /// recree una entidad con un handle nuevo, esta función apuntará
+    /// su misma clave estable al handle nuevo y los comandos
+    /// anteriores la seguirán encontrando (D104).
+    #[allow(dead_code)]
+    fn register_stable_id(&mut self, entity: gn_scene::Entity, id: crate::history::StableEntityId) {
+        if let Some(old_id) = self.entity_stable_ids.remove(&entity) {
+            self.stable_ids.remove(&old_id);
+        }
+        if let Some(old_entity) = self.stable_ids.remove(&id) {
+            self.entity_stable_ids.remove(&old_entity);
+        }
+        self.stable_ids.insert(id, entity);
+        self.entity_stable_ids.insert(entity, id);
+    }
+
+    /// Retira una entidad del registro estable (5g, D104): lo usará
+    /// el borrado de 5h al destruir. Los comandos de esa entidad
+    /// quedan en el historial con su clave: si se recrea, el remapeo
+    /// los vuelve a conectar; mientras tanto no resuelven a nadie.
+    #[allow(dead_code)]
+    fn unregister_stable_id(&mut self, entity: gn_scene::Entity) {
+        if let Some(id) = self.entity_stable_ids.remove(&entity) {
+            self.stable_ids.remove(&id);
+        }
+    }
+
+    /// Registra en el historial el cambio de `Transform` de una
+    /// entidad entre la foto `before` y la que hay ahora (5g): un
+    /// solo comando por interacción completa (arrastre del gizmo,
+    /// arrastre o tecleo en un campo, Restablecer), y ninguno si la
+    /// foto final es igual a la inicial.
+    fn record_transform_change(&mut self, entity: gn_scene::Entity, before: gn_scene::Transform) {
+        let Some(after) = self.world.transform_of(entity) else {
+            return;
+        };
+        let id = self.stable_id_for(entity);
+        if let Some(command) = crate::history::Command::set_transform(id, before, after)
+            && self.history.push(command)
+        {
+            info!(
+                "historial: cambio registrado en {} ({} para deshacer)",
+                self.world.name_of(entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
+        }
+    }
+
+    /// Cierra la interacción en curso con un campo del Inspector
+    /// (5g): la foto inicial guardada al empezar y la actual forman
+    /// un comando (o ninguno, si no cambió nada). Idempotente.
+    fn finish_inspector_interaction(&mut self) {
+        self.inspector_end_pending = false;
+        if let Some((entity, before)) = self.inspector_before.take() {
+            self.record_transform_change(entity, before);
+        }
+    }
+
+    /// ¿Reaplicar `from -> to` sobre esta entidad cambia la textura
+    /// del Viewport (5g)? La misma regla que al editar a mano (5e):
+    /// rotación con malla o luz sí (iluminación y sombra), posición o
+    /// escala solo con malla; mover una luz sigue sin re-renderizar.
+    fn transform_change_affects_texture(
+        &self,
+        entity: gn_scene::Entity,
+        from: gn_scene::Transform,
+        to: gn_scene::Transform,
+    ) -> bool {
+        if from.rotation != to.rotation {
+            self.rotation_affects_texture(entity)
+        } else {
+            self.draws_in_texture(entity)
+        }
+    }
+
+    /// Aplica un atajo de historial (5g, D104): deshace o rehace un
+    /// paso reaplicando la foto exacta, y refresca lo dibujado igual
+    /// que una edición normal (textura si toca, contorno y caché de
+    /// picking siempre). La selección no se toca nunca. Devuelve
+    /// `true` si aplicó un paso (el llamante pide el repintado de UI
+    /// para que el Inspector pinte el valor restaurado en el acto).
+    fn apply_history_shortcut(&mut self, shortcut: crate::history::HistoryShortcut) -> bool {
+        use crate::history::HistoryShortcut;
+        let result = match shortcut {
+            HistoryShortcut::Undo => self.history.undo(&mut self.world, &self.stable_ids),
+            HistoryShortcut::Redo => self.history.redo(&mut self.world, &self.stable_ids),
+        };
+        match result {
+            Ok(Some(applied)) => {
+                let affected =
+                    self.transform_change_affects_texture(applied.entity, applied.from, applied.to);
+                self.refresh_after_transform_edit(affected);
+                info!(
+                    "historial: {} en {}",
+                    match shortcut {
+                        HistoryShortcut::Undo => "deshacer",
+                        HistoryShortcut::Redo => "rehacer",
+                    },
+                    self.world.name_of(applied.entity).unwrap_or_default()
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                error!(
+                    "historial: no se pudo {}: {err}",
+                    match shortcut {
+                        HistoryShortcut::Undo => "deshacer",
+                        HistoryShortcut::Redo => "rehacer",
+                    }
+                );
+                false
+            }
+        }
+    }
+
+    /// Aplica una edición del Inspector **registrándola** (5g): el
+    /// anfitrión de `editor_panels` pasa por aquí, no por los
+    /// `apply_*` directos. Si hay una interacción de campo en curso
+    /// (foto guardada en `inspector_before`), la edición se aplica en
+    /// vivo sin registrar todavía —al terminar la interacción,
+    /// `finish_inspector_interaction` registra el conjunto como un
+    /// comando—; si no la hay (el valor tecleado que se confirma en
+    /// un frame posterior a perder el foco, o el botón Restablecer),
+    /// se registra en el acto capturando la foto previa a esta
+    /// edición. Sin cambio no se registra nada.
+    fn apply_inspector_edit_recorded(
+        &mut self,
+        entity: gn_scene::Entity,
+        edit: InspectorEdit,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = self.world.transform_of(entity);
+        let changed = match edit {
+            InspectorEdit::Position(axis, value) => {
+                self.apply_position_edit(entity, axis, value)?
+            }
+            InspectorEdit::Rotation(axis, value) => {
+                self.apply_rotation_edit(entity, axis, value)?
+            }
+            InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value)?,
+            InspectorEdit::Reset => self.apply_reset_transform(entity)?,
+        };
+        if changed
+            && self.inspector_before.is_none()
+            && let Some(before) = before
+        {
+            self.record_transform_change(entity, before);
+        }
+        Ok(changed)
     }
 
     /// Aplica una edición de posición del Inspector (etapa 3).
@@ -1558,6 +1830,7 @@ impl EditorApp {
         let (
             keys,
             pressed_keys,
+            pressed_history_keys,
             ctrl_down,
             right_down,
             delta,
@@ -1568,6 +1841,10 @@ impl EditorApp {
         ) = ctx.input(|input| {
             let mut keys = Vec::new();
             let mut pressed_keys = Vec::new();
+            // 5g: pulsaciones con sus modificadores, para decidir el
+            // atajo de historial (la decisión pura es
+            // `history::shortcut_for`).
+            let mut pressed_history_keys = Vec::new();
             let mut mouse_moved = (0.0f32, 0.0f32);
             for event in &input.events {
                 match event {
@@ -1576,11 +1853,12 @@ impl EditorApp {
                         physical_key,
                         pressed,
                         repeat,
-                        ..
+                        modifiers,
                     } => {
                         let key = physical_key.unwrap_or(*key);
                         if *pressed && !*repeat {
                             pressed_keys.push(key);
+                            pressed_history_keys.push((key, *modifiers));
                         }
                         if let Some(code) = winit_code(key) {
                             keys.push(KeyEvent {
@@ -1603,6 +1881,7 @@ impl EditorApp {
             (
                 keys,
                 pressed_keys,
+                pressed_history_keys,
                 input.modifiers.ctrl,
                 input.pointer.secondary_down(),
                 delta,
@@ -1631,6 +1910,34 @@ impl EditorApp {
                         continue;
                     }
                     self.tool = tool;
+                }
+            }
+        }
+        // 5g (D104): Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z deshacen y rehacen
+        // un paso del historial, sin importar dónde esté el puntero
+        // (es un atajo del editor, no del Viewport). Guardas: nunca
+        // con un campo de texto con el foco (`egui_wants_keyboard_input`),
+        // ni con una interacción del Inspector en curso (foto guardada:
+        // teclear o arrastrar un campo es de egui, no del historial),
+        // ni a mitad de un arrastre del gizmo o de la navegación con
+        // la cámara capturada (una acción sostenida no se mezcla con
+        // un paso de historial). Sin nada que deshacer/rehacer, el
+        // atajo no hace nada. La decisión de qué tecla es qué atajo
+        // es la función pura `history::shortcut_for`.
+        if self.gizmo_drag.is_none()
+            && self.inspector_before.is_none()
+            && !self.nav.is_captured()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            for (key, modifiers) in &pressed_history_keys {
+                if let Some(shortcut) = crate::history::shortcut_for(*key, *modifiers, false)
+                    && self.apply_history_shortcut(shortcut)
+                {
+                    // Aunque la textura no cambie (mover una luz), el
+                    // overlay y el Inspector deben repintarse con el
+                    // valor restaurado en el acto; en reposo no queda
+                    // ningún repintado continuo pedido.
+                    ctx.request_repaint();
                 }
             }
         }
@@ -1684,11 +1991,13 @@ impl EditorApp {
         // sobre un eje agarra el arrastre y consume el click (la
         // selección no cambia); arrastrar aplica el objetivo global de
         // cada frame como una sola operación por arrastre, con inicio y
-        // fin registrados para el futuro undo agrupado (D97).
+        // fin registrados; desde 5g ese intervalo es un comando del
+        // historial (D104).
         if let Some(drag) = self.gizmo_drag
             && self.selection.selected() != Some(drag.entity())
         {
             self.gizmo_drag = None;
+            self.gizmo_drag_before = None;
         }
         let view = self.gizmo_view(rect);
         let segments = self.gizmo_segments(&view);
@@ -1815,6 +2124,9 @@ impl EditorApp {
                 drag.active_axis()
             );
             self.gizmo_drag = Some(drag);
+            // 5g: la foto exacta al agarrar; al soltar, este arrastre
+            // entero será un comando (o ninguno si vuelve al origen).
+            self.gizmo_drag_before = self.world.transform_of(entity);
             started_drag = true;
             ctx.request_repaint();
         }
@@ -1873,6 +2185,10 @@ impl EditorApp {
                             end
                         );
                     }
+                }
+                // 5g: el arrastre completo es UNA operación (D104).
+                if let Some(before) = self.gizmo_drag_before.take() {
+                    self.record_transform_change(drag.entity(), before);
                 }
             }
         }
@@ -2062,19 +2378,16 @@ impl EditorApp {
             )
             .inner;
         if let Some((entity, edit)) = edit_request {
-            let result = match edit {
-                InspectorEdit::Position(axis, value) => {
-                    self.apply_position_edit(entity, axis, value)
-                }
-                InspectorEdit::Rotation(axis, value) => {
-                    self.apply_rotation_edit(entity, axis, value)
-                }
-                InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value),
-                InspectorEdit::Reset => self.apply_reset_transform(entity),
-            };
-            if let Err(err) = result {
+            // 5g: por la ruta que registra (arrastre = un comando,
+            // tecleo confirmado = otro, Restablecer = otro).
+            if let Err(err) = self.apply_inspector_edit_recorded(entity, edit) {
                 error!("inspector: no se pudo aplicar la edición: {err}");
             }
+        }
+        // 5g: si la interacción con el campo terminó en esta pasada,
+        // se cierra ahora que la edición del frame ya está aplicada.
+        if self.inspector_end_pending {
+            self.finish_inspector_interaction();
         }
 
         ui.scope_builder(
@@ -5692,5 +6005,1042 @@ mod tests {
             "Archivo no toca el mundo"
         );
         gn_log::assert_clean("test file_menu_button_exists_and_does_nothing");
+    }
+
+    // ── 5g (D104): deshacer/rehacer por la ruta real de UI ──────────
+
+    /// Un frame de los paneles completos a 1200x720 (la ruta de
+    /// `editor_panels`, con Inspector aplicando y Viewport a la vez).
+    fn panels_frame(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 0.016;
+        let input = egui::RawInput {
+            events,
+            time: Some(*time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    /// Eventos de atajo de historial (Ctrl+Z/Y, con Shift opcional):
+    /// pulsación y suelta en el mismo frame. La suelta importa: sin
+    /// ella egui marca la siguiente pulsación de la misma tecla como
+    /// repetición (y el editor no deshace dos veces con un atajo
+    /// mantenido, por diseño), así que cada atajo de estos tests debe
+    /// llegar como un gesto completo, como con un teclado real.
+    fn history_key_events(key: egui::Key, shift: bool) -> Vec<egui::Event> {
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            shift,
+            ..Default::default()
+        };
+        vec![
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
+        ]
+    }
+
+    /// 5g (ruta real de UI): un arrastre de Mover es UNA operación:
+    /// Ctrl+Z lo deshace exacto, Ctrl+Y lo rehace exacto, un segundo
+    /// Ctrl+Z sin nada más no toca nada, y una acción nueva tras
+    /// deshacer descarta el rehacer. A mitad del arrastre, Ctrl+Z no
+    /// deshace nada ni rompe el arrastre. Tras deshacer el Viewport
+    /// renderiza en ese frame y en reposo no vuelve a renderizar.
+    #[test]
+    fn undoing_a_move_gizmo_drag_restores_the_exact_transform() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let segments = view.segments(origin);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("segmento X");
+        let grab = egui::pos2(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.55,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.55,
+        );
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        frame(vec![press(grab, true)], &mut app);
+        assert!(app.gizmo_drag.is_some(), "la pulsación agarra el gizmo");
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    grab + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        // Ctrl+Z a mitad del arrastre: no deshace, no registra y el
+        // arrastre sigue vivo (el Ctrl solo activa el ajuste a rejilla
+        // de este frame, como siempre).
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert!(app.gizmo_drag.is_some(), "el arrastre sigue en curso");
+        assert_eq!(app.history.undo_len(), 0, "aún no se ha registrado nada");
+        let mid = app.world.transform_of(cube).expect("transform a mitad");
+        assert!(
+            mid.translation.x > before.translation.x + 0.3,
+            "mitad del arrastre: sigue movido, no deshecho: {mid:?}"
+        );
+        frame(vec![press(grab + egui::vec2(40.0, 0.0), false)], &mut app);
+        assert!(app.gizmo_drag.is_none(), "al soltar el arrastre termina");
+
+        let after = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras arrastrar");
+        assert!(after.translation.x > before.translation.x + 0.3);
+        assert_eq!(app.history.undo_len(), 1, "todo el arrastre es un comando");
+
+        // Ctrl+Z: vuelve exacto y renderiza en ese mismo frame; en
+        // reposo no vuelve a renderizar.
+        let renders_before_undo = app.viewport_renders;
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(before),
+            "deshacer restaura el transform exacto"
+        );
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección no se deshace"
+        );
+        assert!(
+            app.viewport_renders > renders_before_undo,
+            "el Viewport se actualiza al momento"
+        );
+        let renders_after_undo = app.viewport_renders;
+        frame(Vec::new(), &mut app);
+        frame(Vec::new(), &mut app);
+        assert_eq!(
+            app.viewport_renders, renders_after_undo,
+            "sin repintado continuo en reposo"
+        );
+
+        // Otro Ctrl+Z sin nada más: no hace nada ni da error.
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(app.world.transform_of(cube), Some(before));
+
+        // Ctrl+Y rehace exacto; Ctrl+Z + Ctrl+Shift+Z también.
+        frame(history_key_events(egui::Key::Y, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(after),
+            "Ctrl+Y rehace exacto"
+        );
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        frame(history_key_events(egui::Key::Z, true), &mut app);
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(after),
+            "Ctrl+Shift+Z también rehace"
+        );
+
+        // Acción nueva después de deshacer: lo que había para rehacer
+        // se descarta y Ctrl+Y ya no hace nada.
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(app.world.transform_of(cube), Some(before));
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        frame(vec![press(grab, true)], &mut app);
+        for step in 1..=2 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    grab + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(grab + egui::vec2(20.0, 0.0), false)], &mut app);
+        let after_new = app
+            .world
+            .transform_of(cube)
+            .expect("transform del segundo arrastre");
+        assert!(
+            !app.history.can_redo(),
+            "la acción nueva descarta el rehacer"
+        );
+        frame(history_key_events(egui::Key::Y, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(after_new),
+            "sin rehacer pendiente, Ctrl+Y no toca nada"
+        );
+        gn_log::assert_clean("test undoing_a_move_gizmo_drag_restores_the_exact_transform");
+    }
+
+    /// 5g (ruta real de UI): un arrastre de Rotar se deshace y se
+    /// rehace con el cuaternión **exacto** en cada ciclo (sin pasar
+    /// por grados), y tras 20 ciclos la rotación sigue siendo la
+    /// original bit a bit.
+    #[test]
+    fn undoing_a_rotate_gizmo_drag_restores_the_exact_quaternion_over_many_cycles() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        app.tool = crate::gizmo::GizmoTool::Rotate;
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let rings = view.ring_segments(origin);
+        let x_ring = rings.iter().find(|ring| ring.axis == 0).expect("anillo X");
+        let (grab_index, _) = x_ring
+            .points
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).expect("y finita"))
+            .expect("punto inferior del anillo X");
+        let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
+        let grab = to_pos(x_ring.points[grab_index]);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        frame(vec![press(grab, true)], &mut app);
+        assert!(
+            matches!(app.gizmo_drag, Some(crate::gizmo::GizmoDrag::Rotate(_))),
+            "la pulsación agarra el anillo"
+        );
+        let mut last = grab;
+        for step in 1..=6 {
+            let index = (grab_index + step * 2) % x_ring.points.len();
+            last = to_pos(x_ring.points[index]);
+            frame(vec![egui::Event::PointerMoved(last)], &mut app);
+        }
+        frame(vec![press(last, false)], &mut app);
+        let after = app.world.transform_of(cube).expect("transform tras rotar");
+        assert_ne!(after.rotation, before.rotation, "el arrastre gira el cubo");
+        assert_eq!(app.history.undo_len(), 1, "todo el arrastre es un comando");
+
+        for cycle in 0..20 {
+            frame(history_key_events(egui::Key::Z, false), &mut app);
+            assert_eq!(
+                app.world.transform_of(cube),
+                Some(before),
+                "ciclo {cycle}: deshacer devuelve el transform exacto"
+            );
+            frame(history_key_events(egui::Key::Y, false), &mut app);
+            assert_eq!(
+                app.world.transform_of(cube),
+                Some(after),
+                "ciclo {cycle}: rehacer devuelve el transform exacto"
+            );
+        }
+        gn_log::assert_clean(
+            "test undoing_a_rotate_gizmo_drag_restores_the_exact_quaternion_over_many_cycles",
+        );
+    }
+
+    /// 5g (ruta real de UI): un arrastre de Escalar es un comando y
+    /// se deshace/rehace con la escala exacta.
+    #[test]
+    fn undoing_a_scale_gizmo_drag_restores_the_exact_transform() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        app.tool = crate::gizmo::GizmoTool::Scale;
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, cube).expect("origen del gizmo");
+        let axes =
+            crate::gizmo::local_axes_global(&app.world, cube).expect("ejes locales globales");
+        let segments = view.segments_along(origin, axes);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("manija X");
+        let tip = egui::pos2(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.85,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.85,
+        );
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(tip)], &mut app);
+        frame(vec![press(tip, true)], &mut app);
+        assert!(app.gizmo_drag.is_some(), "la pulsación agarra la manija");
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    tip + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(tip + egui::vec2(40.0, 0.0), false)], &mut app);
+        let after = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras escalar");
+        assert!(
+            after.scale.x > 1.25,
+            "el arrastre agranda X: {:?}",
+            after.scale
+        );
+        assert_eq!(app.history.undo_len(), 1, "todo el arrastre es un comando");
+
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(before),
+            "deshacer exacto"
+        );
+        frame(history_key_events(egui::Key::Y, false), &mut app);
+        assert_eq!(app.world.transform_of(cube), Some(after), "rehacer exacto");
+        gn_log::assert_clean("test undoing_a_scale_gizmo_drag_restores_the_exact_transform");
+    }
+
+    /// 5g (ruta real de UI): rotar la luz con el gizmo es un comando;
+    /// deshacer devuelve su cuaternión exacto y con él la dirección
+    /// (iluminación y sombra) original; rehacer, la girada.
+    #[test]
+    fn undoing_a_light_rotation_restores_the_exact_direction() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        app.tool = crate::gizmo::GizmoTool::Rotate;
+        let before = app.world.transform_of(light).expect("transform antes");
+        let direction_before = gn_math::Vec3::from(
+            app.world
+                .directional_light()
+                .expect("luz del mundo")
+                .direction,
+        );
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let origin =
+            crate::inspector::global_position_of(&app.world, light).expect("origen de la luz");
+        let rings = view.ring_segments(origin);
+        let y_ring = rings.iter().find(|ring| ring.axis == 1).expect("anillo Y");
+        let (grab_index, _) = y_ring
+            .points
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).expect("y finita"))
+            .expect("punto inferior del anillo Y");
+        let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
+        let grab = to_pos(y_ring.points[grab_index]);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        frame(vec![press(grab, true)], &mut app);
+        assert!(
+            matches!(app.gizmo_drag, Some(crate::gizmo::GizmoDrag::Rotate(_))),
+            "la pulsación agarra el anillo de la luz"
+        );
+        let mut last = grab;
+        for step in 1..=6 {
+            let index = (grab_index + step * 2) % y_ring.points.len();
+            last = to_pos(y_ring.points[index]);
+            frame(vec![egui::Event::PointerMoved(last)], &mut app);
+        }
+        frame(vec![press(last, false)], &mut app);
+        let after = app.world.transform_of(light).expect("transform tras rotar");
+        let direction_after = gn_math::Vec3::from(
+            app.world
+                .directional_light()
+                .expect("luz del mundo")
+                .direction,
+        );
+        assert!(
+            direction_before.dot(direction_after) < 0.97,
+            "la dirección gira con el arrastre: {direction_before:?} -> {direction_after:?}"
+        );
+        assert_eq!(app.history.undo_len(), 1, "todo el arrastre es un comando");
+
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(light),
+            Some(before),
+            "deshacer devuelve el cuaternión exacto de la luz"
+        );
+        assert_eq!(
+            gn_math::Vec3::from(
+                app.world
+                    .directional_light()
+                    .expect("luz del mundo")
+                    .direction
+            ),
+            direction_before,
+            "y con él su dirección original"
+        );
+
+        frame(history_key_events(egui::Key::Y, false), &mut app);
+        assert_eq!(app.world.transform_of(light), Some(after), "rehacer exacto");
+        assert_eq!(
+            gn_math::Vec3::from(
+                app.world
+                    .directional_light()
+                    .expect("luz del mundo")
+                    .direction
+            ),
+            direction_after,
+            "y la dirección girada vuelve exacta"
+        );
+        gn_log::assert_clean("test undoing_a_light_rotation_restores_the_exact_direction");
+    }
+
+    /// 5g (ruta real de UI): arrastrar sobre la hija restaura con
+    /// Ctrl+Z su transform **local** exacto y, por tanto, su posición
+    /// en el mundo con el padre intacto.
+    #[test]
+    fn undoing_a_gizmo_drag_on_a_child_restores_its_local_transform() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        // Padre con posición y rotación propias.
+        app.world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(1.0, 0.0, 0.0),
+                    rotation: gn_math::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: gn_math::Vec3::ONE,
+                },
+            )
+            .unwrap();
+        let cube_mesh = app
+            .world
+            .mesh_renderer_of(cube)
+            .expect("el cubo tiene malla");
+        let child = app.world.spawn();
+        let child_before = gn_scene::Transform {
+            translation: gn_math::Vec3::new(1.0, 0.5, 0.0),
+            rotation: gn_math::Quat::from_euler(gn_math::EulerRot::YXZ, 0.4, 0.2, -0.3),
+            scale: gn_math::Vec3::new(1.0, 2.0, 1.0),
+        };
+        app.world.insert(child, child_before).unwrap();
+        app.world.insert(child, cube_mesh).unwrap();
+        app.world.set_parent(child, cube).unwrap();
+        app.world.propagate();
+        let global_before =
+            crate::inspector::global_position_of(&app.world, child).expect("global de la hija");
+        app.selection.select(Some(child));
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let view = app.gizmo_view(rect);
+        let segments = view.segments(global_before);
+        let x_segment = segments
+            .iter()
+            .find(|segment| segment.axis == 0)
+            .expect("segmento X");
+        let grab = egui::pos2(
+            x_segment.from.x + (x_segment.to.x - x_segment.from.x) * 0.55,
+            x_segment.from.y + (x_segment.to.y - x_segment.from.y) * 0.55,
+        );
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        frame(vec![egui::Event::PointerMoved(grab)], &mut app);
+        frame(vec![press(grab, true)], &mut app);
+        assert!(
+            app.gizmo_drag.is_some(),
+            "la pulsación agarra el gizmo de la hija"
+        );
+        for step in 1..=4 {
+            frame(
+                vec![egui::Event::PointerMoved(
+                    grab + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut app,
+            );
+        }
+        frame(vec![press(grab + egui::vec2(40.0, 0.0), false)], &mut app);
+        let child_after = app.world.transform_of(child).expect("local tras arrastrar");
+        assert_ne!(child_after, child_before, "el arrastre mueve a la hija");
+        assert_eq!(app.history.undo_len(), 1, "un comando");
+
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_before),
+            "deshacer devuelve la local exacta de la hija"
+        );
+        assert_eq!(
+            crate::inspector::global_position_of(&app.world, child),
+            Some(global_before),
+            "y su posición en el mundo con el padre intacto"
+        );
+        frame(history_key_events(egui::Key::Y, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_after),
+            "rehacer exacto"
+        );
+        gn_log::assert_clean("test undoing_a_gizmo_drag_on_a_child_restores_its_local_transform");
+    }
+
+    /// 5g (ruta real de UI, paneles completos): arrastrar un campo
+    /// del Inspector durante varios frames es UN comando, y
+    /// deshacer/rehacer restaura el transform exacto.
+    #[test]
+    fn dragging_an_inspector_field_is_one_undo_step() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        assert_eq!(app.inspector_field_rects.len(), 9, "los 9 campos del Cubo");
+        let center = app.inspector_field_rects[0].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        for step in 1..=8 {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(
+                    center + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![press(center + egui::vec2(80.0, 0.0), false)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+
+        let after = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras arrastrar el campo");
+        assert!(
+            after.translation.x > before.translation.x + 0.5,
+            "arrastrar el campo X mueve en el mundo: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "el arrastre entero del campo es un solo comando, no uno por frame"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(before),
+            "deshacer exacto"
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert_eq!(app.world.transform_of(cube), Some(after), "rehacer exacto");
+        assert_eq!(
+            app.selection.selected(),
+            Some(cube),
+            "la selección no se deshace"
+        );
+        gn_log::assert_clean("test dragging_an_inspector_field_is_one_undo_step");
+    }
+
+    /// 5g (ruta real de UI, paneles completos): teclear un valor y
+    /// confirmar con Enter es UN comando deshacible hasta el valor
+    /// exacto anterior.
+    #[test]
+    fn typing_in_an_inspector_field_is_one_undo_step() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let before = app.world.transform_of(cube).expect("transform antes");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        assert_eq!(app.inspector_field_rects.len(), 9, "los 9 campos del Cubo");
+        // Primer campo de Escala (X): orden Posición, Rotación, Escala.
+        let center = app.inspector_field_rects[6].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for ch in ["2", ".", "5"] {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Text(ch.to_string())],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+
+        let after = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras teclear");
+        assert_eq!(
+            after.scale,
+            gn_math::Vec3::new(2.5, 1.0, 1.0),
+            "teclear 2.5 llega"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "el tecleo confirmado es un comando"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(before),
+            "deshacer exacto"
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert_eq!(app.world.transform_of(cube), Some(after), "rehacer exacto");
+        gn_log::assert_clean("test typing_in_an_inspector_field_is_one_undo_step");
+    }
+
+    /// 5g (ruta real de UI, paneles completos): el botón Restablecer
+    /// es un comando; deshacer devuelve el transform exacto previo.
+    #[test]
+    fn reset_in_the_inspector_is_undoable() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        // Preparación por la ruta directa (sin historial): posición y
+        // escala alejadas de los valores de restablecimiento.
+        assert!(app.apply_position_edit(cube, 2, 3.0).unwrap());
+        assert!(app.apply_scale_edit(cube, 0, 2.0).unwrap());
+        let pre_reset = app
+            .world
+            .transform_of(cube)
+            .expect("transform antes de restablecer");
+        assert_eq!(app.history.undo_len(), 0, "la preparación no registra");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for _ in 0..3 {
+            output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let reset_text = I18n::spanish().t(TextKey::Reset);
+        let center = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == reset_text => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("el botón Restablecer debe pintarse");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+
+        let reset = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras restablecer");
+        assert_eq!(
+            reset,
+            gn_scene::Transform::default(),
+            "restablecer deja el defecto"
+        );
+        assert_eq!(app.history.undo_len(), 1, "Restablecer es un comando");
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(pre_reset),
+            "deshacer devuelve el transform exacto previo a restablecer"
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(reset),
+            "rehacer restablece otra vez"
+        );
+        gn_log::assert_clean("test reset_in_the_inspector_is_undoable");
+    }
+
+    /// 5g (ruta real de UI, paneles completos): con un campo del
+    /// Inspector en edición de texto, Ctrl+Z es del campo (egui), no
+    /// del historial del editor: no deshace, no consume el comando
+    /// pendiente y el mundo no cambia. Al salir del campo, el mismo
+    /// Ctrl+Z sí deshace.
+    #[test]
+    fn ctrl_z_while_editing_a_text_field_does_not_touch_the_history() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let original = app.world.transform_of(cube).expect("transform inicial");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+
+        // Primero un cambio registrado (teclear 2.5 en Escala X).
+        let scale_center = app.inspector_field_rects[6].center();
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(scale_center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(scale_center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(scale_center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for ch in ["2", ".", "5"] {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Text(ch.to_string())],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let typed = app
+            .world
+            .transform_of(cube)
+            .expect("transform tras teclear");
+        assert_eq!(typed.scale, gn_math::Vec3::new(2.5, 1.0, 1.0));
+        assert_eq!(app.history.undo_len(), 1, "hay un paso que deshacer");
+
+        // Entrar en edición en otro campo (Posición X) y teclear sin
+        // confirmar: el campo está en edición de texto.
+        let position_center = app.inspector_field_rects[0].center();
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(position_center)],
+            &mut time,
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![press(position_center, true)],
+            &mut time,
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![press(position_center, false)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("9".to_string())],
+            &mut time,
+        );
+        assert!(
+            app.inspector_before.is_some(),
+            "el campo está en edición (interacción en curso)"
+        );
+
+        // Ctrl+Z dentro del campo: del campo, no del historial.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(typed),
+            "el mundo no se deshace desde dentro del campo"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "el comando sigue ahí, sin consumir"
+        );
+        assert!(!app.history.can_redo());
+
+        // Salir del campo con Escape (cancela el texto sin confirmar;
+        // un click fuera lo confirmaría) y ahora el mismo Ctrl+Z sí
+        // deshace el editor.
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut time,
+        );
+        for _ in 0..2 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        assert!(
+            app.inspector_before.is_none(),
+            "la interacción terminó y no dejó comando fantasma"
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(typed),
+            "el 9 sin confirmar no llegó"
+        );
+        assert_eq!(app.history.undo_len(), 1, "sigue habiendo un solo paso");
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(original),
+            "fuera del campo, Ctrl+Z deshace el tecleo anterior"
+        );
+        gn_log::assert_clean("test ctrl_z_while_editing_a_text_field_does_not_touch_the_history");
     }
 }
