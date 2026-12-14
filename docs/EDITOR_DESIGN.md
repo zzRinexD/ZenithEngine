@@ -179,6 +179,41 @@ Estado real tras D103:
   funciones todavía) y herramientas con iconos dibujados y tooltip de
   atajo.
 
+## Deshacer/rehacer (5g, hecho; pendiente de validación en ventana)
+
+Estado real tras D104:
+
+- **Ctrl+Z** para deshacer y **Ctrl+Y** o **Ctrl+Shift+Z** para
+  rehacer, sin menús nuevos (la barra sigue solo con «Archivo»).
+  Las repeticiones de tecla mantenida no cuentan: un gesto es un
+  paso. Sin nada que deshacer o rehacer, el atajo no hace nada.
+- **Un comando por interacción**: cada arrastre del gizmo (Mover,
+  Rotar o Escalar, también sobre la luz), cada arrastre de un campo
+  numérico del Inspector, cada valor tecleado y confirmado y cada
+  pulsación de «Restablecer» son una sola operación; si el valor
+  final es igual al inicial no se registra nada. La selección nunca
+  se deshace. Los campos de la luz (color, intensidad) siguen de
+  solo lectura, sin comandos todavía.
+- **Fotos exactas**: el comando guarda el `Transform` local antes y
+  después y reaplica la foto tal cual (cuaternión incluido, sin
+  pasar por grados): deshacer no degrada la orientación en ciclos
+  de deshacer/rehacer, y con padre restaura la local exacta y con
+  ella la posición en el mundo.
+- **Identidad estable**: los comandos guardan un id lógico estable
+  por entidad, no el handle generacional; el editor lo resuelve al
+  aplicar. Cuando en 5h deshacer un borrado recree una entidad con
+  un handle nuevo, su misma clave se remapeará al handle nuevo y
+  los comandos anteriores la seguirán encontrando (diseño en D104;
+  crear/eliminar/reparentar se añadirán como comandos más, sin
+  rehacer el historial). Límite: 100 comandos (`HISTORY_LIMIT` en
+  `gn-editor/src/history.rs`).
+- **Guardas**: dentro de un campo de texto en edición, Ctrl+Z es
+  del campo y no toca el historial del editor; a mitad de un
+  arrastre del gizmo o navegando con la cámara capturada, el atajo
+  no hace nada raro. Tras deshacer/rehacer el Viewport se actualiza
+  en el acto (imagen, contorno, gizmo y sombras si gira la luz) con
+  el render bajo demanda intacto: en reposo no se repinta nada.
+
 ## Regla futura (NO vigente todavía)
 
 Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en
