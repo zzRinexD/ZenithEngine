@@ -70,6 +70,8 @@ pub struct Args {
     pub light_intensity: Option<f32>,
     pub ambient: Option<f32>,
     pub no_light: bool,
+    /// Luces direccionales extra (4e): una por cada `--extra-light`.
+    pub extra_lights: Vec<ExtraLightArg>,
     /// DepuraciÃ³n: carga el mismo modelo dos veces sin soltar (cachÃ©).
     pub debug_double_load: bool,
     /// DepuraciÃ³n: recarga el modelo completo N veces (retirada antes de FIF+1).
@@ -86,6 +88,17 @@ pub struct Args {
     pub scene: Option<String>,
     /// Carga un modelo `.glb`/`.gltf` y lo muestra.
     pub model: Option<std::path::PathBuf>,
+}
+
+/// Una luz extra pedida por `--extra-light` (4e, D105): dirección
+/// de propagación, intensidad, color lineal y si puede proyectar
+/// sombra. Se suma a la luz principal de `--light-dir` y siguientes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtraLightArg {
+    pub direction: (f32, f32, f32),
+    pub intensity: f32,
+    pub color: (f32, f32, f32),
+    pub casts_shadow: bool,
 }
 
 const HELP: &str = "\
@@ -122,6 +135,7 @@ Opciones:
   --cam-pos <x,y,z>            Posición inicial de la cámara.
   --cam-yaw <rad>              Yaw inicial.
   --cam-pitch <rad>            Pitch inicial.
+  --extra-light <dir;int;color;sombra>  Luz direccional extra repetible (4e): dir=x,y,z no nulo; int=intensidad; color=r,g,b; sombra=0|1. Ej.: --extra-light -0.8,-0.5,-0.6;0.7;1,0.85,0.7;0
   --scene <nombre>             Escena de demostración (hierarchy|shadows).
   --model <ruta>               Carga un modelo .glb/.gltf.
   -h, --help                   Muestra esta ayuda.
@@ -342,6 +356,15 @@ pub fn parse() -> Args {
                 );
             }
             "--no-light" => args.no_light = true,
+            "--extra-light" => {
+                let v = iter
+                    .next()
+                    .unwrap_or_else(|| die("--extra-light necesita <dir;int;color;sombra>"));
+                match parse_extra_light(&v.to_string_lossy()) {
+                    Ok(light) => args.extra_lights.push(light),
+                    Err(err) => die(&err),
+                }
+            }
             "--debug-exit-after-ms" => {
                 let value = iter
                     .next()
@@ -497,6 +520,68 @@ fn parse_fake_key(text: &str) -> (u64, winit::keyboard::KeyCode, bool) {
     (ms, key, pressed)
 }
 
+/// Parsea un `--extra-light` (4e): `<dir-x>,<dir-y>,<dir-z>;<intensidad>;<r>,<g>,<b>;<0|1>`.
+/// La dirección debe ser no nula y todo finito; cualquier campo que
+/// falte o sobre es error con el formato esperado, sin tocar nada.
+fn parse_extra_light(spec: &str) -> Result<ExtraLightArg, String> {
+    let formato = "formato: --extra-light <dir-x,dir-y,dir-z>;<intensidad>;<r,g,b>;<0|1>";
+    let fields: Vec<&str> = spec.split(';').collect();
+    if fields.len() != 4 {
+        return Err(format!(
+            "--extra-light necesita 4 campos separados por ';' (recibido '{spec}'); {formato}"
+        ));
+    }
+    let vec3 = |text: &str, name: &str| -> Result<(f32, f32, f32), String> {
+        let parts: Vec<&str> = text.split(',').collect();
+        if parts.len() != 3 {
+            return Err(format!("--extra-light: {name} debe tener 3 componentes (recibido '{text}'); {formato}"));
+        }
+        let mut values = [0.0f32; 3];
+        for (slot, part) in parts.iter().enumerate() {
+            values[slot] = part
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| format!("--extra-light: {name} no es un número ('{part}'); {formato}"))?;
+            if !values[slot].is_finite() {
+                return Err(format!("--extra-light: {name} debe ser finito (recibido '{text}'); {formato}"));
+            }
+        }
+        Ok((values[0], values[1], values[2]))
+    };
+    let direction = vec3(fields[0].trim(), "la dirección")?;
+    if direction == (0.0, 0.0, 0.0) {
+        return Err(format!(
+            "--extra-light: la dirección no puede ser nula; {formato}"
+        ));
+    }
+    let intensity: f32 = fields[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("--extra-light: la intensidad no es un número ('{}'); {formato}", fields[1]))?;
+    if !intensity.is_finite() {
+        return Err(format!(
+            "--extra-light: la intensidad debe ser finita (recibido '{}'); {formato}",
+            fields[1]
+        ));
+    }
+    let color = vec3(fields[2].trim(), "el color")?;
+    let casts_shadow = match fields[3].trim() {
+        "0" => false,
+        "1" => true,
+        other => {
+            return Err(format!(
+                "--extra-light: la sombra debe ser 0 o 1 (recibido '{other}'); {formato}"
+            ));
+        }
+    };
+    Ok(ExtraLightArg {
+        direction,
+        intensity,
+        color,
+        casts_shadow,
+    })
+}
+
 fn parse_vec3(text: &str) -> (f32, f32, f32) {
     let parts: Vec<&str> = text.split(',').collect();
     if parts.len() != 3 {
@@ -543,6 +628,51 @@ mod shadow_filter_tests {
             let result = validate_shadow_filter(*pcf, *spread);
             eprintln!("validate({pcf}, {spread}) = {result:?}");
             assert_eq!(result.is_ok(), *expected, "caso ({pcf}, {spread})");
+        }
+    }
+}
+
+#[cfg(test)]
+mod extra_light_tests {
+    use super::{ExtraLightArg, parse_extra_light};
+
+    /// 4e (D105): el formato completo parsea campo a campo.
+    #[test]
+    fn parses_a_full_extra_light_spec() {
+        let light = parse_extra_light("-0.8,-0.5,-0.6;0.7;1,0.85,0.7;0").expect("spec válido");
+        assert_eq!(
+            light,
+            ExtraLightArg {
+                direction: (-0.8, -0.5, -0.6),
+                intensity: 0.7,
+                color: (1.0, 0.85, 0.7),
+                casts_shadow: false,
+            }
+        );
+        let with_shadow = parse_extra_light("1,-1,0;0.85;1,1,1;1").expect("spec válido");
+        assert!(with_shadow.casts_shadow);
+        assert_eq!(with_shadow.direction, (1.0, -1.0, 0.0));
+    }
+
+    /// 4e: cada campo inválido se rechaza con el formato esperado.
+    #[test]
+    fn rejects_malformed_extra_light_specs() {
+        for spec in [
+            "-1,0,0;0.7;1,1,1",          // falta la sombra
+            "-1,0,0;0.7;1,1,1;0;extra",  // sobra un campo
+            "0,0,0;0.7;1,1,1;0",         // dirección nula
+            "NaN,0,0;0.7;1,1,1;0",       // dirección no finita
+            "-1,0;0.7;1,1,1;0",          // dirección de 2 componentes
+            "-1,0,0;inf;1,1,1;0",        // intensidad no finita
+            "-1,0,0;0.7;1,1;0",          // color de 2 componentes
+            "-1,0,0;0.7;1,1,1;si",       // sombra que no es 0/1
+            "x,y,z;0.7;1,1,1;0",         // no numérico
+        ] {
+            let err = parse_extra_light(spec).unwrap_err();
+            assert!(
+                err.contains("--extra-light") && err.contains("formato"),
+                "spec {spec:?}: error sin formato esperado: {err}"
+            );
         }
     }
 }
