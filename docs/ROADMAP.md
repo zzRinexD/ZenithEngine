@@ -162,17 +162,27 @@ decidir:
     teclear cambia el valor por el redondeo del formateador al
     confirmar (hoy solo existe el test puro de formato); y el resto
     de pendientes anteriores sigue vigente.
-14. Fase 5g (deshacer/rehacer): **HECHA, pendiente de validación en
-    ventana** (Ctrl+Z deshace y Ctrl+Y / Ctrl+Shift+Z rehacen sin
-    menús nuevos; un comando por arrastre del gizmo o del Inspector
-    —arrastre de campo, tecleo confirmado o Restablecer— con fotos
-    exactas del `Transform` local, rotación sin pasar por grados,
-    identidad estable por entidad `StableEntityId` para que los
-    comandos sobrevivan a recrear entidades al deshacer un borrado,
-    límite `HISTORY_LIMIT = 100` y guardas de foco/arrastre, D104 sin
-    tag: lo valida el usuario en ventana). Siguen vigentes los
-    pendientes anteriores, incluido el test de entrar/salir de un
-    campo sin teclear (5f).
+14. Fase 5g (deshacer/rehacer): **HECHA** (Ctrl+Z deshace y Ctrl+Y /
+    Ctrl+Shift+Z rehacen sin menús nuevos; un comando por arrastre
+    del gizmo o del Inspector —arrastre de campo, tecleo confirmado
+    o Restablecer— con fotos exactas del `Transform` local, rotación
+    sin pasar por grados, identidad estable por entidad
+    `StableEntityId` para que los comandos sobrevivan a recrear
+    entidades al deshacer un borrado, límite `HISTORY_LIMIT = 100` y
+    guardas de foco/arrastre, D104, tag `5g`). Validada por el usuario
+    en ventana real (gizmos, luz, Inspector, foco, casos límite y
+    reposo) sin ajustes pedidos. Pendientes reales anotados tras el
+    cierre, sin inventar fases: mantener Ctrl+Z pulsado no repite
+    (decisión deliberada de `shortcut_for`, ajustable si molesta);
+    los campos de la luz no generan comandos porque son de solo
+    lectura (cuando color e intensidad sean editables necesitarán su
+    comando); revisar `HISTORY_LIMIT` cuando existan comandos de
+    borrado, que guardan componentes y pesan más que una foto de
+    `Transform`; el historial no se guarda al cerrar (vive solo en
+    memoria de la sesión del editor); el test de entrar y salir de un
+    campo sin teclear para el redondeo a 3 decimales sigue pendiente
+    (apuntado ya tras la 5f); y el resto de pendientes anteriores
+    sigue vigente.
 15. Hito de renderer: **varias luces direccionales** (a decidir:
     número exacto, coste, sombras por luz o solo la primera y cómo
     se elige; hoy `World::directional_light()` devuelve la primera y

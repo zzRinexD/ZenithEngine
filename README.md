@@ -2,8 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 5f** (nuevo aspecto del editor: tema visual y maquetación; D103).
-> 59 tags locales y 373 tests en verde.
+> Estado: **último hito cerrado: 5g** (deshacer y rehacer en el editor con Ctrl+Z / Ctrl+Y; D104).
+> 60 tags locales y 392 tests en verde.
 
 ## Nombres (D65)
 
@@ -90,6 +90,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **5d** — Jerarquía clicable y con buen aspecto: árbol con selección compartida con el Viewport (también la luz, sin malla ni contorno), plegado con aviso de selección oculta e iconos dibujados por tipo (D101).
 - [x] **5e** — La luz direccional existe en el mundo 3D del editor: marcador con flecha de dirección clicable, gizmos de Mover y Rotar (nunca Escalar) y propiedades del Transform por tipo de entidad en `gn-scene` (D102).
 - [x] **5f** — Nuevo aspecto del editor: tema visual centralizado con fuente Inter incrustada, etiquetas no seleccionables, distribución fija de paneles (3/16, 3/16 y 1/4) e Inspector responsivo (D103).
+- [x] **5g** — Deshacer y rehacer en el editor (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z): un comando por arrastre o edición, fotos exactas del Transform e identidad estable por entidad, listo para crear y eliminar (D104).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 
 ### Hitos posteriores
