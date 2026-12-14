@@ -2453,6 +2453,95 @@ fn light_dir_lambert_end_to_end() {
     );
 }
 
+/// 4e (D105): una luz extra de `--extra-light` suma su término
+/// Lambert al de la principal y el ambiente se suma una sola vez:
+/// en cada cara, ratio contra `--no-light` = 0.15 + 0.85·N·L(la
+/// principal) + 0.85·N·L(la extra). La contraluz (-1,0,0) solo
+/// aporta en la cara +X, donde la principal no llega.
+#[test]
+fn extra_light_adds_its_lambert_term_end_to_end() {
+    let reference = capture_light("extra_no_light", &["--no-light"]);
+    let one = capture_light("extra_one", &[]);
+    let both = capture_light("extra_both", &["--extra-light", "-1,0,0;0.85;1,1,1;0"]);
+    let faces = [
+        ("frontal +Z", 410u32, 310u32, Vec3::Z),
+        ("superior +Y", 440, 240, Vec3::Y),
+        ("lateral +X", 480, 310, Vec3::X),
+    ];
+    let main_dir = Vec3::new(0.4, -1.0, 0.3);
+    // La dirección de la extra ya va normalizada en el flag.
+    let extra_dir = Vec3::new(-1.0, 0.0, 0.0);
+    let mut failures = Vec::new();
+    let mut ratio_x = (0.0f32, 0.0f32);
+    for (face, x0, y0, normal) in faces {
+        let f_one = 0.15 + 0.85 * normal.dot(-main_dir.normalize()).max(0.0);
+        let f_both = f_one + 0.85 * normal.dot(-extra_dir).max(0.0);
+        let r_one = block_linear(&one, x0, y0) / block_linear(&reference, x0, y0);
+        let r_both = block_linear(&both, x0, y0) / block_linear(&reference, x0, y0);
+        if (r_one - f_one).abs() > 0.02 {
+            failures.push(format!(
+                "una luz {face}: ratio={r_one:.4} f={f_one:.4} dif={:.4}",
+                (r_one - f_one).abs()
+            ));
+        }
+        if (r_both - f_both).abs() > 0.02 {
+            failures.push(format!(
+                "dos luces {face}: ratio={r_both:.4} f={f_both:.4} dif={:.4}",
+                (r_both - f_both).abs()
+            ));
+        }
+        if face == "lateral +X" {
+            ratio_x = (r_one, r_both);
+        }
+    }
+    if ratio_x.1 - ratio_x.0 < 0.5 {
+        failures.push(format!(
+            "la contraluz apenas aporta en +X: una={:.4} dos={:.4}",
+            ratio_x.0, ratio_x.1
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "la extra no suma como Lambert: {}",
+        failures.join(" | ")
+    );
+}
+
+#[test]
+fn invalid_extra_light_is_rejected() {
+    for spec in [
+        "0,0,0;0.7;1,1,1;0",
+        "-1,0,0;0.7;1,1,1",
+        "-1,0,0;0.7;1,1,1;si",
+        "NaN,0,0;0.7;1,1,1;0",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
+            .args(["--extra-light", spec, "--frames", "1"])
+            .output()
+            .expect("no se pudo ejecutar gn-app");
+        assert!(!output.status.success(), "--extra-light {spec} debía fallar");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--extra-light"),
+            "--extra-light {spec}: mensaje inesperado:\n{stderr}"
+        );
+    }
+}
+
+/// 4e (D105): golden de la escena por defecto con una contraluz
+/// extra sin sombra. Un golden generado con el propio código es
+/// guardia de regresión, no validación física.
+#[test]
+fn two_lights_matches_golden() {
+    let shot = capture_plain(
+        "two_lights",
+        &["--extra-light", "-0.8,-0.5,-0.6;0.7;1,0.85,0.7;0"],
+    );
+    let golden = decode(&golden("two_lights_900x600.png"));
+    let diff = max_channel_diff(&shot, &golden);
+    assert!(diff <= 3, "two_lights golden: {diff} (tol 3)");
+}
+
 /// 4c.4 (D77): caras laterales iluminadas del cubo A sin autosombra, con las
 /// configuraciones permitidas por la regla de huella.
 ///

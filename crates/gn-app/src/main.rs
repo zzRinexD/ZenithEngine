@@ -104,6 +104,8 @@ struct DemoApp {
     light_dir: [f32; 3],
     light_color: [f32; 3],
     light_intensity: f32,
+    /// Luces extra de `--extra-light` (4e), tras la principal.
+    extra_lights: Vec<cli::ExtraLightArg>,
     ambient: f32,
     light_enabled: bool,
     light_world: gn_scene::World,
@@ -214,6 +216,35 @@ impl App for DemoApp {
                 .ok();
             self.light_world.propagate();
             self.light_entity = Some(e);
+            // 4e (D105): luces extra de `--extra-light`, tras la
+            // principal y en el orden pedido (determinista).
+            for extra in &self.extra_lights {
+                let dir = extra.direction;
+                let rotation =
+                    gn_math::light_rotation_from_dir(gn_math::Vec3::new(dir.0, dir.1, dir.2))
+                        .unwrap_or(gn_math::Quat::IDENTITY);
+                let e = self.light_world.spawn();
+                self.light_world
+                    .insert(
+                        e,
+                        gn_scene::Transform {
+                            rotation,
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                self.light_world
+                    .insert(
+                        e,
+                        gn_scene::DirectionalLight {
+                            color: [extra.color.0, extra.color.1, extra.color.2],
+                            intensity: extra.intensity,
+                            casts_shadow: extra.casts_shadow,
+                        },
+                    )
+                    .ok();
+            }
+            self.light_world.propagate();
         }
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
         if self.shadows_scene {
@@ -347,8 +378,16 @@ impl App for DemoApp {
         let mut dump_now = self.shadow_dump_path.is_some()
             && !self.shadow_dumped
             && self.rendered_frames >= target;
-        if dump_now && (!self.light_enabled || !self.shadows_enabled) {
-            warn!("shadowmap: volcado omitido (sin pase de sombras: --no-light/--no-shadows)");
+        if dump_now
+            && (!self.light_enabled
+                || !self.shadows_enabled
+                || self
+                    .light_world
+                    .directional_lights()
+                    .iter()
+                    .all(|luz| !luz.casts_shadow))
+        {
+            warn!("shadowmap: volcado omitido (sin pase de sombras: --no-light/--no-shadows o ninguna luz con sombra)");
             self.shadow_dumped = true;
             dump_now = false;
         }
@@ -357,17 +396,22 @@ impl App for DemoApp {
         let mut shadow_dump = None;
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
-            let light = self.light_world.directional_light();
-            let (dir, color, intensity) = light
-                .map(|l| (l.direction, l.color, l.intensity))
-                .unwrap_or((self.light_dir, self.light_color, self.light_intensity));
-            renderer.set_light(
-                dir,
-                color,
-                intensity,
-                self.ambient,
-                self.light_enabled && light.is_some(),
-            );
+            // 4e (D105): todas las luces del mundo de luz (principal
+            // de los flags + extras), en orden; el renderer recorta
+            // a 8 con aviso y elige la sombra. Sin luces (o con
+            // `--no-light`, que no spawnea ninguna) la lista va vacía.
+            let lights: Vec<gn_rhi::DirectionalLightData> = self
+                .light_world
+                .directional_lights()
+                .into_iter()
+                .map(|luz| gn_rhi::DirectionalLightData {
+                    direction: luz.direction,
+                    color: luz.color,
+                    intensity: luz.intensity,
+                    casts_shadow: luz.casts_shadow,
+                })
+                .collect();
+            renderer.set_lights(&lights, self.ambient);
             renderer.set_shadows_enabled(self.shadows_enabled);
             renderer.set_shadow_pcf(self.shadow_pcf);
             renderer.set_shadow_spread(self.shadow_spread);
@@ -1352,6 +1396,7 @@ fn main() {
         },
         light_color: [1.0, 1.0, 1.0],
         light_intensity: light_config.intensity,
+        extra_lights: args.extra_lights,
         ambient: light_config.ambient,
         light_enabled: light_config.enabled,
         light_world: gn_scene::World::new(),
