@@ -183,10 +183,18 @@ decidir:
     campo sin teclear para el redondeo a 3 decimales sigue pendiente
     (apuntado ya tras la 5f); y el resto de pendientes anteriores
     sigue vigente.
-15. Hito de renderer: **varias luces direccionales** (a decidir:
-    número exacto, coste, sombras por luz o solo la primera y cómo
-    se elige; hoy `World::directional_light()` devuelve la primera y
-    el render usa una sola). Sin número de fase asignado todavía.
+15. Hito 4e (varias luces direccionales): **ETAPA 1 HECHA**
+    (renderer y `gn-app`: hasta 8 luces que se suman con el ambiente
+    una sola vez, una sola con sombra —la primera marcada—, sin
+    tratamiento de sobreexposición, `--extra-light` repetible para
+    generar escenas y el golden `two_lights_900x600.png`, coste
+    medido 1→8 luces ≈+0.7 ms en ambos perfiles, D105; con una luz
+    el resultado es el de antes y ningún golden existente cambió).
+    La **etapa 2 (editor)** queda pendiente de que el usuario diga
+    «continúa»: todas las luces seleccionables en el Viewport,
+    Inspector de luz editable (color, intensidad y casilla de
+    sombra) con undo, y un camino para ver dos luces sin cambiar la
+    escena por defecto.
 16. Fase 5h (crear y eliminar entidades): **PENDIENTE (plan)** — crear Cubo,
     Esfera, Cápsula, Plano y Luz direccional (aparecen en
     `0, 0.5, 0`) y borrar la seleccionada, incluido un padre con

@@ -136,6 +136,15 @@ Estado real tras D102:
   dice qué propiedades del Transform tienen sentido según los
   componentes (la luz no se escala). El Inspector no pinta la fila de
   Escala de una luz y Restablecer solo toca lo mostrado.
+- **Varias luces en el motor (4e etapa 1, D105)**: el renderer ya
+  suma hasta 8 luces direccionales (`World::directional_lights` en
+  `gn-scene`, `Renderer::set_lights` en `gn-rhi`) y solo una
+  proyecta sombra (la primera marcada; si ninguna, ninguna), con el
+  ambiente sumado una sola vez. En el editor esta etapa todavía se
+  alimenta por el atajo de una luz (la primera del mundo): que el
+  Viewport use todas, que cada luz se seleccione por su marcador y
+  que color, intensidad y la casilla de sombra sean editables en el
+  Inspector con undo es la etapa 2 de 4e, pendiente.
 - **Bajo demanda**: mover la luz solo cambia el overlay (sin
   re-renderizar la textura); rotarla sí cambia la textura (dirección,
   iluminación y sombra).

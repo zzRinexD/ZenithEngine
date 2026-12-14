@@ -67,7 +67,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
-| `uniform` | `CameraUniform` (std140, 352 B) + test de offsets. |
+| `uniform` | `CameraUniform` (std140, 576 B con el array de 8 luces) + test de offsets. |
 | `renderer` | Swapchain, frames en vuelo, depth, buffers de helpers/UBO, descriptor pool/sets, push constants, dibujo (mallas → rejilla → gizmo) y captura PNG. En 3c.6 **mallas, materiales y texturas** viven en `Cache<…>` sobre `Store` (D54/D55/D56): `upload_mesh`/`upload_material`/`upload_texture` dan handles fuertes, `DrawItem` los consume y `collect_resources` destruye diferidamente. Usa `gn_core::camera::Camera` para la vista. |
 | `error` | `RhiError` y `Result`. |
 
@@ -144,6 +144,13 @@ Tests en `tests/capture.rs`.
   centra en su texel y la sombra sigue dura. El sampler lineal se comprueba
   al crearlo y cae a NEAREST con aviso si falta soporte. Detalles, causa,
   coste medido y limitaciones: D78.
+- **4e (D105):** el shader suma hasta 8 luces direccionales
+  (`MAX_DIRECTIONAL_LIGHTS` en `uniform.rs`, UBO de 576 B con los
+  arrays `lights_dir`/`lights_color`; la intensidad viaja en el `w`
+  del color) y el ambiente se suma una sola vez. Siguen existiendo
+  un solo mapa y un solo pase: proyecta la primera luz marcada de la
+  lista ya recortada a 8 y, si ninguna está marcada, no hay sombra.
+  `Renderer::set_lights` recorta a 8 con un aviso único por racha.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
@@ -253,11 +260,11 @@ Tests en `tests/capture.rs`.
 - `App::redraw_request` permite al App pedir SceneChanged/Input; gn-app marca Input con captura y ejes no nulos o delta de raton.
 - `camera_dt` limita dt a 1/60 s al salir de reposo (D58; `crates/gn-core/src/redraw.rs`, `camera_dt` clampea a `1.0 / 60.0`).
 - Acción sostenida (D67, implementada en 3e.7): `HeldActions` es un conjunto de `HeldAction` con nombre (hoy `CameraNav`) en `gn-core`. Mientras haya alguna, `plan_from_host_state` devuelve `Poll` y `should_render_with` dibuja siempre; al soltar la última se registra un motivo Input, hay 250 ms de margen y luego reposo. El Host adquiere al empezar la captura y libera al terminar, y `release_all` cubre foco perdido, cierre, salida y fallo de captura. `--debug-no-hold` desactiva la regla para comparar.
-## Iluminación (4a)
+## Iluminación (4a y 4e)
 
-- `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia.
-- `CameraUniform` 352 B con luz y sombras; shader Lambert en lineal; texturas/materiales sin cambios.
-- `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la luz.
+- `DirectionalLight` (gn-scene) + `lambert`/`normal_matrix` CPU de referencia. Desde 4e el componente lleva además `casts_shadow` y el mundo se recorre entero con `World::directional_lights()` (aditivo; `directional_light()` sigue devolviendo la primera).
+- `CameraUniform` con luz y sombras; shader Lambert en lineal sumando hasta 8 luces (576 B desde 4e); texturas/materiales sin cambios. Sin tratamiento de sobreexposición: la suma es lineal y la saturación llega solo al codificar la salida (D105).
+- `--no-light` deja el render como 3e; `--light-dir/--light-intensity/--ambient` configuran la primera luz. `--extra-light <dir;int;color;0|1>` (repetible, 4e) añade contraluces para generar escenas con varias luces y goldens.
 - `--light-dir x,y,z`: dirección de propagación, vector no nulo y finito; se normaliza internamente; por defecto `(0.4,-1,0.3)`. `gn-math::light_rotation_from_dir` convierte la dirección a `Quat` (-Z local → `dir.normalize()`); el Host solo inserta el `Transform`. (D63.)
 - El plano de `--scene shadows` recibe Lambert como cualquier malla (normal +Y): con la luz por defecto su factor es f = 0.15 + 0.85·(1/√1.25) ≈ 0.9103.
 
