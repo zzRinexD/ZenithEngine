@@ -2759,6 +2759,161 @@ fn two_shadow_lights_cast_two_shadows_end_to_end() {
     );
 }
 
+/// 4e revisión punto A: con la segunda luz espejo de la principal
+/// (-0.4,-1,-0.3 frente a 0.4,-1,0.3, misma intensidad 0.85 y blanco,
+/// ambas con sombra), las dos sombras deben salir igual de oscuras
+/// sobre el suelo: la zona tapada solo para una luz y visible para
+/// la otra tiene el mismo factor en ambos casos (0.15 + 0.85·N·L). Si
+/// el slot 1 usara mal su matriz, sus parámetros o su orientación,
+/// su categoría daría otro número y este test fallaría.
+#[test]
+fn mirror_shadow_lights_cast_equally_dark_shadows_end_to_end() {
+    let reference = capture_plain("mirror_no_light", &["--scene", "shadows", "--no-light"]);
+    let both = capture_plain(
+        "mirror_both",
+        &[
+            "--scene",
+            "shadows",
+            "--extra-light",
+            "-0.4,-1,-0.3;0.85;1,1,1;1",
+        ],
+    );
+    // Misma geometría y cámara que el test de dos sombras: suelo
+    // clasificado por trazado de rayos contra los cubos A y B.
+    let position = Vec3::new(0.0, 12.0, 6.0);
+    let look = (Vec3::ZERO - position).normalize();
+    let view = gn_core::Camera::new(position, look.x.atan2(-look.z), look.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 900.0 / 600.0, 0.1);
+    let vp = proj * view;
+    let pixel_of = |p: Vec3| -> (i32, i32) {
+        let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        (
+            ((ndc.x + 1.0) * 0.5 * 900.0) as i32,
+            ((1.0 - ndc.y) * 0.5 * 600.0) as i32,
+        )
+    };
+    let cubes = [
+        (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+        (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+    ];
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    let main_dir = Vec3::new(0.4, -1.0, 0.3).normalize();
+    let extra_dir = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let shadowed_by = |p: Vec3, light_dir: Vec3| -> bool {
+        let to_light = -light_dir;
+        cubes
+            .iter()
+            .any(|(lo, hi)| slab(p, to_light, *lo, *hi).is_some_and(|t| t > 1e-4))
+    };
+    let cube_rects: Vec<(i32, i32, i32, i32)> = cubes
+        .iter()
+        .map(|(lo, hi)| {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for cx in [lo.x, hi.x] {
+                for cy in [lo.y, hi.y] {
+                    for cz in [lo.z, hi.z] {
+                        let (px, py) = pixel_of(Vec3::new(cx, cy, cz));
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                }
+            }
+            (min_x - 3, min_y - 3, max_x + 3, max_y + 3)
+        })
+        .collect();
+    // Categorías por (tapado principal, tapado extra): 0 ambas
+    // visibles, 1 solo extra tapa, 2 solo principal tapa, 3 ambas tapan.
+    // Rejilla fina (paso 0.1): la zona tapada para ambas es pequeña
+    // con luces espejo y necesita puntos de sobra para su mediana.
+    let mut cats: Vec<Vec<f32>> = vec![Vec::new(); 4];
+    let mut step = -45i32;
+    while step <= 45 {
+        let mut step_z = -45i32;
+        while step_z <= 45 {
+            let p = Vec3::new(step as f32 * 0.1, 0.0, step_z as f32 * 0.1);
+            let (px, py) = pixel_of(p);
+            let inside_cube = cube_rects
+                .iter()
+                .any(|r| px >= r.0 && py >= r.1 && px <= r.2 && py <= r.3);
+            if px > 2 && px < 897 && py > 2 && py < 597 && !inside_cube {
+                let base = lum_at(&reference, px as u32, py as u32);
+                if base > 0.02 {
+                    let key = (shadowed_by(p, main_dir) as usize) * 2
+                        + (shadowed_by(p, extra_dir) as usize);
+                    cats[key].push(lum_at(&both, px as u32, py as u32) / base);
+                }
+            }
+            step_z += 1;
+        }
+        step += 1;
+    }
+    let median = |values: &[f32]| -> f32 {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).expect("ratios finitos"));
+        sorted[sorted.len() / 2]
+    };
+    for (key, name) in [
+        "tapado solo para la extra",
+        "tapado solo para la principal",
+        "tapado para ambas",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let index = key + 1;
+        assert!(
+            cats[index].len() >= 20,
+            "la categoría {name} tiene solo {} puntos",
+            cats[index].len()
+        );
+    }
+    let only_extra = median(&cats[1]);
+    let only_main = median(&cats[2]);
+    let both_shadow = median(&cats[3]);
+    let expected_one_shadow = 0.15 + 0.85 / (0.4f32 * 0.4 + 1.0 + 0.3 * 0.3).sqrt();
+    assert!(
+        (only_extra - expected_one_shadow).abs() <= 0.06,
+        "sombra de la extra: ratio={only_extra:.3} esperado={expected_one_shadow:.3}"
+    );
+    assert!(
+        (only_main - expected_one_shadow).abs() <= 0.06,
+        "sombra de la principal: ratio={only_main:.3} esperado={expected_one_shadow:.3}"
+    );
+    assert!(
+        (only_extra - only_main).abs() <= 0.03,
+        "las dos sombras no salen igual de oscuras: extra={only_extra:.3} principal={only_main:.3}"
+    );
+    assert!(
+        (both_shadow - 0.15).abs() <= 0.06,
+        "tapado para ambas: ratio={both_shadow:.3} esperado=0.150"
+    );
+}
+
 /// 4c.4 (D77): caras laterales iluminadas del cubo A sin autosombra, con las
 /// configuraciones permitidas por la regla de huella.
 ///
