@@ -157,7 +157,13 @@ Tests en `tests/capture.rs`.
 - La matriz de la luz se calcula por frame en CPU:
   `gn_math::light_view_proj(dir, (min,max))` sobre la unión de las cajas locales
   de las mallas transformadas por su matriz de modelo (`GpuMesh::bounds`).
-- El mapa se redibuja cada frame y se destruye al cerrar.
+- Los mapas nacen bajo demanda por slot de sombra (2 al arrancar,
+  128 MiB; hasta 512 MiB con 4 slots) y se destruyen al cerrar. Su
+  contenido se cachea por huella (dirección de la luz, caja de la
+  escena e ítems que proyectan): sin cambios en la huella el pase
+  no se repite, aunque la cámara se mueva; el volcado fuerza el
+  pase del slot 0. Es la caché 4c.6 parcial (los mapas no se
+  liberan al bajar el número de luces con sombra).
   `--debug-dump-shadowmap <ruta>` lo copia a un fichero f32 LE crudo
   (4096×4096, sin cabecera). `--no-shadows` apaga el pase y el muestreo.
 
