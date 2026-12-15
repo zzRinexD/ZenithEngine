@@ -8045,7 +8045,7 @@ mod tests {
             (1920.0, 1080.0),
             (2560.0, 1440.0),
         ] {
-            let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            let frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
                 let input = egui::RawInput {
                     events,
                     screen_rect: Some(egui::Rect::from_min_size(
