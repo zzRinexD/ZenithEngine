@@ -365,6 +365,15 @@ pub struct Renderer {
     lights_overflow_warned: bool,
     /// Igual para el exceso de luces con sombra sobre el tope de 4.
     shadow_overflow_warned: bool,
+    /// Pases de sombras grabados en total (4e revisión): el contador
+    /// que permite probar que la caché no repite pases sin cambios.
+    /// `Cell` porque `record` graba con `&self` (presta el device).
+    shadow_passes: std::cell::Cell<u64>,
+    /// Huella de la escena/luz con la que se grabó cada mapa
+    /// `[slot][frame]` (caché 4c.6 parcial, D105): si la huella actual
+    /// coincide, el mapa se reutiliza sin regrabar el pase. Por frame
+    /// en vuelo porque cada uno tiene su propia imagen.
+    shadow_cache: [[Option<u64>; FRAMES_IN_FLIGHT]; MAX_SHADOW_LIGHTS],
 }
 
 /// Una luz direccional para el renderer (4e, D105): dirección de
@@ -425,6 +434,61 @@ fn shadow_slots(lights: &[DirectionalLightData]) -> (Vec<i32>, bool) {
         }
     }
     (slots, overflow)
+}
+
+/// Huella de todo lo que cambia el CONTENIDO de un mapa de sombras
+/// (4e revisión, caché 4c.6): dirección de la luz de ese slot,
+/// caja envolvente de la escena e ítems que proyectan (malla,
+/// validez y matriz de modelo). No incluye cámara (el mapa no
+/// depende de ella: mover solo la cámara reutiliza), ni color,
+/// intensidad o ambiente (no afectan a la profundidad grabada), ni
+/// el radio/spread del PCF (solo afectan al muestreo posterior).
+fn shadow_fingerprint(
+    draw_items: &[DrawItem],
+    valid_items: &[(bool, bool)],
+    bounds: Option<&Aabb>,
+    light_dir: Vec3,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for value in [light_dir.x, light_dir.y, light_dir.z] {
+        value.to_bits().hash(&mut hasher);
+    }
+    match bounds {
+        Some(bounds) => {
+            true.hash(&mut hasher);
+            for value in [
+                bounds.min.x,
+                bounds.min.y,
+                bounds.min.z,
+                bounds.max.x,
+                bounds.max.y,
+                bounds.max.z,
+            ] {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+        None => false.hash(&mut hasher),
+    }
+    for (item, (mesh_ok, _)) in draw_items.iter().zip(valid_items.iter()) {
+        mesh_ok.hash(&mut hasher);
+        item.mesh.key().hash(&mut hasher);
+        for value in item.model.to_cols_array() {
+            value.to_bits().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Plan de un slot de sombra para este frame (4e revisión): su matriz
+/// de luz, la huella con la que quedaría grabado y si el pase debe
+/// regrabarse (huella distinta a la guardada para este frame en
+/// vuelo, o nunca grabado).
+struct ShadowSlotPlan {
+    slot: usize,
+    matrix: Mat4,
+    fingerprint: u64,
+    needs_record: bool,
 }
 
 impl Renderer {
@@ -654,31 +718,30 @@ impl Renderer {
                 "D32_SFLOAT con features {shadow_features:?} no soporta {needed:?} para el mapa de sombras"
             )));
         }
-        // Un mapa por slot de sombra y frame en vuelo (4e revisión):
-        // 4 slots × 2 frames × 64 MiB (4096² D32) en el peor caso. Se
-        // crean todos al arrancar para que ningún cambio de luces en
-        // caliente tenga que asignar memoria a mitad de frame; si el
-        // dispositivo no los admite, la creación del renderer falla
-        // con el error de asignación, no en silencio.
+        // Mapas de sombras BAJO DEMANDA (4e revisión, D105): al
+        // arrancar solo existen los del slot 0 (2 imágenes × 64 MiB =
+        // 128 MiB, como antes del 4e). Los slots 1..3 se crean la
+        // primera vez que una lista de luces los necesita
+        // (`ensure_shadow_maps`), nunca por adelantado: con una luz
+        // el coste de memoria es el histórico y con cuatro llega a
+        // los 512 MiB del peor caso.
         let mut shadow_images: [Vec<Option<DepthImage>>; MAX_SHADOW_LIGHTS] =
             std::array::from_fn(|_| Vec::with_capacity(FRAMES_IN_FLIGHT));
-        for slot in shadow_images.iter_mut() {
-            for _ in 0..FRAMES_IN_FLIGHT {
-                let image = create_depth_with_usage(
-                    &ctx,
-                    &mut allocator,
-                    shadow_format,
-                    vk::Extent2D {
-                        width: SHADOW_MAP_SIZE,
-                        height: SHADOW_MAP_SIZE,
-                    },
-                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                        | vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
-                )?;
-                init_shadow_layout(&ctx, command_pool, &image)?;
-                slot.push(Some(image));
-            }
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let image = create_depth_with_usage(
+                &ctx,
+                &mut allocator,
+                shadow_format,
+                vk::Extent2D {
+                    width: SHADOW_MAP_SIZE,
+                    height: SHADOW_MAP_SIZE,
+                },
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            init_shadow_layout(&ctx, command_pool, &image)?;
+            shadow_images[0].push(Some(image));
         }
         let shadow_sampler = create_shadow_sampler(&ctx)?;
 
@@ -696,14 +759,21 @@ impl Renderer {
                     .range(CameraUniform::SIZE as u64)
             })
             .collect();
-        // Infos por frame y slot; el slot 0 es el fondo de los sin uso.
+        // Infos por frame y slot; los slots aún no creados enlazan la
+        // imagen del slot 0 de ese frame (descriptor válido siempre).
         let shadow_image_infos: Vec<Vec<vk::DescriptorImageInfo>> = (0..FRAMES_IN_FLIGHT)
             .map(|frame| {
                 shadow_images
                     .iter()
                     .map(|slot| {
+                        let image = slot
+                            .get(frame)
+                            .and_then(|image| image.as_ref())
+                            .unwrap_or_else(|| {
+                                shadow_images[0][frame].as_ref().expect("mapa del slot 0")
+                            });
                         vk::DescriptorImageInfo::default()
-                            .image_view(slot[frame].as_ref().expect("mapa de sombras").view)
+                            .image_view(image.view)
                             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                     })
                     .collect()
@@ -950,7 +1020,106 @@ impl Renderer {
             ambient: 0.15,
             lights_overflow_warned: false,
             shadow_overflow_warned: false,
+            shadow_passes: std::cell::Cell::new(0),
+            shadow_cache: [[None; FRAMES_IN_FLIGHT]; MAX_SHADOW_LIGHTS],
         })
+    }
+
+    /// Número de mapas de sombras creados hasta ahora (4e revisión):
+    /// 2 por cada slot de sombra que alguna lista de luces ha usado
+    /// ya (slot 0 siempre). Cada mapa ocupa 64 MiB (4096² D32).
+    pub fn allocated_shadow_maps(&self) -> usize {
+        self.shadow_images
+            .iter()
+            .map(|slot| slot.iter().filter(|image| image.is_some()).count())
+            .sum()
+    }
+
+    /// Pases de sombras grabados en total (4e revisión): la métrica
+    /// con la que se prueba que la caché no repite pases sin cambios.
+    pub fn shadow_passes_recorded(&self) -> u64 {
+        self.shadow_passes.get()
+    }
+
+    /// Crea los mapas de los slots de sombra que falten para cubrir
+    /// `slots_needed` (4e revisión, bajo demanda): con 1 luz con
+    /// sombra no crea nada nuevo (128 MiB históricos: los 2 del
+    /// slot 0); con 2 crea el slot 1 (256 MiB en total); el máximo
+    /// son 4 slots (512 MiB). Al crear espera al dispositivo y
+    /// actualiza los bindings de esos slots en ambos descriptor sets
+    /// de frame; los slots ya creados no se tocan ni se liberan
+    /// nunca hasta el cierre (el coste se paga una vez por máximo
+    /// alcanzado en la vida del renderer).
+    fn ensure_shadow_maps(&mut self, slots_needed: usize) -> Result<()> {
+        let needed = slots_needed.min(MAX_SHADOW_LIGHTS).max(1);
+        let missing: Vec<usize> = (0..needed)
+            .filter(|slot| self.shadow_images[*slot].len() < FRAMES_IN_FLIGHT)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Sin submits en vuelo antes de tocar descriptores e imágenes.
+        unsafe {
+            self.ctx.device.device_wait_idle()?;
+        }
+        let shadow_format = vk::Format::D32_SFLOAT;
+        for slot in &missing {
+            while self.shadow_images[*slot].len() < FRAMES_IN_FLIGHT {
+                let image = create_depth_with_usage(
+                    &self.ctx,
+                    &mut self.allocator,
+                    shadow_format,
+                    vk::Extent2D {
+                        width: SHADOW_MAP_SIZE,
+                        height: SHADOW_MAP_SIZE,
+                    },
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                init_shadow_layout(&self.ctx, self.command_pool, &image)?;
+                self.shadow_images[*slot].push(Some(image));
+            }
+        }
+        // Actualizar los bindings de los slots creados en los dos sets.
+        let slot_bindings = [1u32, 3, 4, 5];
+        // Primero todas las infos (los writes prestan de ellas).
+        let mut infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        for (frame, _) in self.descriptor_sets.iter().enumerate() {
+            for slot in &missing {
+                infos.push(
+                    vk::DescriptorImageInfo::default()
+                        .image_view(
+                            self.shadow_images[*slot][frame]
+                                .as_ref()
+                                .expect("mapa recién creado")
+                                .view,
+                        )
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                );
+            }
+        }
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        let mut info_index = 0usize;
+        for set in self.descriptor_sets.iter() {
+            for slot in &missing {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(slot_bindings[*slot])
+                        .dst_array_element(0)
+                        .descriptor_count(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(slice::from_ref(&infos[info_index])),
+                );
+                info_index += 1;
+            }
+        }
+        // SAFETY: sets e imágenes vivos; sin submits en vuelo tras el wait.
+        unsafe {
+            self.ctx.device.update_descriptor_sets(&writes, &[]);
+        }
+        Ok(())
     }
 
     /// Fija la lista completa de luces direccionales (4e, D105) y el
@@ -1443,7 +1612,8 @@ impl Renderer {
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
         aspect: f32,
-    ) -> (CameraUniform, Vec<(usize, Mat4)>, bool) {
+        frame: usize,
+    ) -> (CameraUniform, Vec<ShadowSlotPlan>, bool) {
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
         let view_matrix = camera.view();
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
@@ -1468,7 +1638,7 @@ impl Renderer {
         // propia matriz de luz (misma caja de escena, su dirección) y
         // sus propios parámetros de bias; sin slots no hay pases.
         let (slots, _) = shadow_slots(&self.lights);
-        let mut shadow_lights: Vec<(usize, Mat4)> = Vec::new();
+        let mut shadow_plans: Vec<ShadowSlotPlan> = Vec::new();
         let mut light_view_projs = [Mat4::IDENTITY.to_cols_array(); MAX_SHADOW_LIGHTS];
         let mut shadow_params = [[0.0f32; 4]; MAX_SHADOW_LIGHTS];
         let mut texel_world_slot0 = 0.0f32;
@@ -1497,15 +1667,25 @@ impl Renderer {
                     SHADOW_BIAS_SLOPE,
                     texel_world,
                 ];
-                shadow_lights.push((slot, matrix));
+                // Caché (4c.6 parcial): este slot/frame solo regraba
+                // si la huella (dirección + escena) cambió desde que
+                // se grabó su imagen actual.
+                let fingerprint = shadow_fingerprint(draw_items, valid_items, Some(&bounds), dir);
+                let needs_record = self.shadow_cache[slot][frame] != Some(fingerprint);
+                shadow_plans.push(ShadowSlotPlan {
+                    slot,
+                    matrix,
+                    fingerprint,
+                    needs_record,
+                });
             }
         }
-        let shadows_on = self.shadows_enabled && !shadow_lights.is_empty();
+        let shadows_on = self.shadows_enabled && !shadow_plans.is_empty();
         if !shadows_on {
             // Sin pases: el shader no muestrea (params a cero por slot).
             shadow_params = [[0.0f32; 4]; MAX_SHADOW_LIGHTS];
         }
-        let shadow_count = shadow_lights.len() as f32;
+        let shadow_count = shadow_plans.len() as f32;
 
         // Arrays del UBO: dirección y slot (en w) en `lights_dir`,
         // color e intensidad (en w) en `lights_color`; resto a cero.
@@ -1551,7 +1731,7 @@ impl Renderer {
                 self.shadow_spread,
             ],
         };
-        (uniform, shadow_lights, shadows_on)
+        (uniform, shadow_plans, shadows_on)
     }
 
     /// Dibuja un frame. `angle` en radianes (determinista en captura).
@@ -1588,13 +1768,28 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let (uniform, shadow_lights, shadows_on) =
-            self.frame_uniform(camera, draw_items, &valid_items, aspect);
-        let shadow_lights = if shadows_on {
-            shadow_lights
+        let (uniform, shadow_plans, shadows_on) =
+            self.frame_uniform(camera, draw_items, &valid_items, aspect, frame);
+        self.ensure_shadow_maps(shadow_plans.len())?;
+        // Solo regraban los slots cuya huella cambió en este frame.
+        let mut shadow_lights: Vec<(usize, Mat4)> = if shadows_on {
+            shadow_plans
+                .iter()
+                .filter(|plan| plan.needs_record)
+                .map(|plan| (plan.slot, plan.matrix))
+                .collect()
         } else {
             Vec::new()
         };
+        // El volcado lee el mapa del slot 0 copiándolo en su pase: si
+        // la caché lo iba a saltar, se regraba este frame.
+        if dump_shadowmap
+            && shadows_on
+            && !shadow_lights.iter().any(|(slot, _)| *slot == 0)
+            && let Some(plan) = shadow_plans.iter().find(|plan| plan.slot == 0)
+        {
+            shadow_lights.push((plan.slot, plan.matrix));
+        }
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -1683,6 +1878,13 @@ impl Renderer {
                 draw_items,
                 &valid_items,
             )?;
+        }
+        // La grabación salió bien: la huella queda guardada por slot
+        // y frame, y los siguientes frames reutilizan el mapa.
+        for (slot, _) in &shadow_lights {
+            if let Some(plan) = shadow_plans.iter().find(|plan| plan.slot == *slot) {
+                self.shadow_cache[plan.slot][frame] = Some(plan.fingerprint);
+            }
         }
 
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -1828,10 +2030,16 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = width as f32 / height as f32;
-        let (uniform, shadow_lights, shadows_on) =
-            self.frame_uniform(camera, draw_items, &valid_items, aspect);
-        let shadow_lights = if shadows_on {
-            shadow_lights
+        let (uniform, shadow_plans, shadows_on) =
+            self.frame_uniform(camera, draw_items, &valid_items, aspect, frame);
+        self.ensure_shadow_maps(shadow_plans.len())?;
+        // Solo regraban los slots cuya huella cambió en este frame.
+        let shadow_lights: Vec<(usize, Mat4)> = if shadows_on {
+            shadow_plans
+                .iter()
+                .filter(|plan| plan.needs_record)
+                .map(|plan| (plan.slot, plan.matrix))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1885,6 +2093,11 @@ impl Renderer {
                 draw_items,
                 &valid_items,
             )?;
+        }
+        for (slot, _) in &shadow_lights {
+            if let Some(plan) = shadow_plans.iter().find(|plan| plan.slot == *slot) {
+                self.shadow_cache[plan.slot][frame] = Some(plan.fingerprint);
+            }
         }
 
         let submit = vk::SubmitInfo::default()
@@ -2199,7 +2412,7 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = width as f32 / height as f32;
-        let (uniform, _, _) = self.frame_uniform(camera, &draw_items, &valid_items, aspect);
+        let (uniform, _, _) = self.frame_uniform(camera, &draw_items, &valid_items, aspect, frame);
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -3196,6 +3409,7 @@ impl Renderer {
         let Some(shadow) = self.shadow_images[slot][frame].as_ref() else {
             return Ok(());
         };
+        self.shadow_passes.set(self.shadow_passes.get() + 1);
         let device = &self.ctx.device;
 
         let range = vk::ImageSubresourceRange::default()
@@ -4204,6 +4418,124 @@ mod offscreen_tests {
         assert_eq!(pixel(&image.rgba, 64, 2, 2), [0, 0, 0, 255]);
         gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
     }
+
+    /// 4e revisión (caché 4c.6 parcial + mapas bajo demanda): con dos
+    /// luces con sombra, mover solo la cámara NO repite pases (tras
+    /// grabar ambos frames en vuelo); mover el objeto, mover una luz
+    /// o cambiar la lista sí invalida y regraba, nunca deja sombra
+    /// vieja. Los mapas nacen bajo demanda: 2 al crear (slot 0) y 4
+    /// tras usar dos slots.
+    #[test]
+    fn shadow_cache_reuses_maps_until_inputs_change() {
+        use super::DirectionalLightData;
+
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        assert_eq!(
+            renderer.allocated_shadow_maps(),
+            2,
+            "al arrancar solo existen los 2 mapas del slot 0 (128 MiB)"
+        );
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let moved_camera = Camera::new(Vec3::new(0.8, 2.0, 6.0), 0.1, -0.3);
+        let cube_mesh = renderer.cube_mesh();
+        let cube_material = renderer.default_material();
+        let item = |x: f32| {
+            vec![DrawItem {
+                mesh: cube_mesh.clone(),
+                material: cube_material.clone(),
+                model: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+            }]
+        };
+        let luz = |direction: [f32; 3], casts_shadow: bool| DirectionalLightData {
+            direction,
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.85,
+            casts_shadow,
+        };
+        renderer.set_lights(
+            &[luz([0.4, -1.0, 0.3], true), luz([-0.8, -0.5, -0.6], true)],
+            0.15,
+        );
+        assert_eq!(
+            renderer.allocated_shadow_maps(),
+            2,
+            "fijar las luces no crea mapas: nacen al primer render que los usa"
+        );
+
+        let mut render = |renderer: &mut Renderer, camera: &Camera, items: &[DrawItem]| {
+            renderer
+                .render_offscreen(64, 64, camera, items)
+                .expect("render offscreen de la caché");
+        };
+        // Frame 0 y frame 1 graban sus dos slots; el tercero (cámara
+        // movida, misma escena) ya no repite ningún pase.
+        let _ = render(&mut renderer, &camera, &item(0.0));
+        assert_eq!(renderer.shadow_passes_recorded(), 2, "frame 0: dos pases");
+        assert_eq!(
+            renderer.allocated_shadow_maps(),
+            4,
+            "dos slots en uso: 4 mapas (256 MiB)"
+        );
+        let _ = render(&mut renderer, &camera, &item(0.0));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            4,
+            "frame 1: su imagen estaba virgen, regraba los dos slots"
+        );
+        let _ = render(&mut renderer, &moved_camera, &item(0.0));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            4,
+            "solo cambia la cámara: la caché reutiliza ambos mapas"
+        );
+        // Mover el objeto invalida los dos frames por turno.
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            6,
+            "objeto movido: regraba"
+        );
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            8,
+            "el otro frame en vuelo también estaba viejo"
+        );
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(renderer.shadow_passes_recorded(), 8, "estable otra vez");
+        // Cambiar la dirección de la segunda luz invalida igual.
+        renderer.set_lights(
+            &[luz([0.4, -1.0, 0.3], true), luz([0.9, -1.0, 0.2], true)],
+            0.15,
+        );
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            9,
+            "girada solo la extra: regraba su slot; el 0 se reutiliza"
+        );
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(renderer.shadow_passes_recorded(), 10, "y su frame gemelo");
+        // Desmarcar la segunda: el slot 0 conserva su huella y no
+        // regraba; el slot 1 deja de muestrearse (sin pase).
+        renderer.set_lights(&[luz([0.4, -1.0, 0.3], true)], 0.15);
+        let _ = render(&mut renderer, &moved_camera, &item(0.5));
+        assert_eq!(
+            renderer.shadow_passes_recorded(),
+            10,
+            "desmarcar no invalida el mapa del slot 0 ni regraba el 1"
+        );
+        assert_eq!(
+            renderer.allocated_shadow_maps(),
+            4,
+            "los mapas ya creados se conservan hasta el cierre"
+        );
+        gn_log::assert_clean("test shadow_cache_reuses_maps_until_inputs_change");
+    }
 }
 
 /// 4e revisión (D105): reglas de la lista de luces — recorte a 8,
@@ -4212,8 +4544,12 @@ mod offscreen_tests {
 mod multi_light_tests {
     use std::sync::Arc;
 
+    use gn_core::store::{Handle, MaterialTag, MeshTag};
+    use gn_math::{Mat4, Vec3};
+
     use super::{
-        DirectionalLightData, MAX_DIRECTIONAL_LIGHTS, Renderer, prepare_lights, shadow_slots,
+        Aabb, DirectionalLightData, DrawItem, MAX_DIRECTIONAL_LIGHTS, Renderer, prepare_lights,
+        shadow_fingerprint, shadow_slots,
     };
     use crate::Context;
 
@@ -4330,5 +4666,55 @@ mod multi_light_tests {
             "una racha nueva vuelve a avisar"
         );
         gn_log::assert_clean("test set_lights_warns_once_per_shadow_overflow_streak");
+    }
+
+    /// La huella de la caché solo cambia con lo que cambia el
+    /// contenido del mapa: dirección de la luz, caja de la escena e
+    /// ítems que proyectan (malla, validez, matriz de modelo).
+    #[test]
+    fn shadow_fingerprint_changes_only_with_map_inputs() {
+        let bounds = Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+        };
+        let dir = Vec3::new(0.4, -1.0, 0.3);
+        let item = |mesh_index: u32, x: f32| DrawItem {
+            mesh: Handle::<MeshTag>::stale(mesh_index, 0),
+            material: Handle::<MaterialTag>::stale(0, 0),
+            model: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+        };
+        let items = vec![item(1, 0.0)];
+        let valid = [(true, false)];
+        let base = shadow_fingerprint(&items, &valid, Some(&bounds), dir);
+        assert_eq!(
+            shadow_fingerprint(&items, &valid, Some(&bounds), dir),
+            base,
+            "mismos insumos, misma huella (reutilizar)"
+        );
+        assert_ne!(
+            shadow_fingerprint(&[item(1, 0.5)], &valid, Some(&bounds), dir),
+            base,
+            "mover un objeto que proyecta cambia la huella"
+        );
+        assert_ne!(
+            shadow_fingerprint(&items, &valid, Some(&bounds), Vec3::new(-0.4, -1.0, 0.3)),
+            base,
+            "cambiar la dirección de la luz cambia la huella"
+        );
+        assert_ne!(
+            shadow_fingerprint(&[item(2, 0.0)], &valid, Some(&bounds), dir),
+            base,
+            "cambiar la malla proyectada cambia la huella"
+        );
+        assert_ne!(
+            shadow_fingerprint(&items, &[(false, false)], Some(&bounds), dir),
+            base,
+            "perder la validez de la malla cambia la huella"
+        );
+        assert_ne!(
+            shadow_fingerprint(&items, &valid, None, dir),
+            base,
+            "quitar la caja de la escena cambia la huella"
+        );
     }
 }
