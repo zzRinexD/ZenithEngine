@@ -8099,21 +8099,19 @@ mod tests {
             // en la salida de pintado): el cuadrado de color sin
             // palabra dentro del rect sería el fallo de la captura.
             let panel = app.shown_panels.expect("paneles mostrados").components;
-            for title in ["Transform"] {
-                let center = output
-                    .shapes
-                    .iter()
-                    .filter_map(|clipped| match &clipped.shape {
-                        egui::epaint::Shape::Text(text) if text.galley.text().trim() == title => {
-                            Some(text.pos + text.galley.size() / 2.0)
-                        }
-                        _ => None,
-                    });
-                assert!(
-                    center.into_iter().any(|c| panel.contains(c)),
-                    "{w}x{h}: la palabra «{title}» debe caer dentro del panel {panel:?}"
-                );
-            }
+            let center = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text().trim() == "Transform" => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                });
+            assert!(
+                center.into_iter().any(|c| panel.contains(c)),
+                "{w}x{h}: la palabra «Transform» debe caer dentro del panel {panel:?}"
+            );
 
             app.selection.select(Some(light));
             let mut output = frame(Vec::new(), &mut app);
