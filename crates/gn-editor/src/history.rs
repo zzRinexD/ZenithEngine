@@ -39,7 +39,9 @@ use std::{collections::HashMap, collections::VecDeque, fmt};
 
 use gn_scene::{Entity, Transform, World};
 
-use crate::inspector::{EditError, set_local_transform};
+use crate::inspector::{
+    EditError, LightProperties, light_properties_of, set_light_properties, set_local_transform,
+};
 
 /// Máximo de comandos que guarda el historial (5g, D104): un arrastre
 /// largo del Inspector o del gizmo es **un** comando, así que 100
@@ -91,11 +93,13 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
-/// Un comando deshacible. Hoy solo hay cambios de `Transform` local
-/// (gizmo e Inspector, 5g); las variantes estructurales de 5h/5i
-/// (`CreateEntity`, `DeleteEntities`, `ReparentEntity`) se añadirán
-/// aquí con instantáneas de componentes e ids estables, sin cambiar
-/// el historial (D104).
+/// Un comando deshacible. Hay cambios de `Transform` local (gizmo e
+/// Inspector, 5g) y de propiedades de luz (color, intensidad y marca
+/// de sombra, 4e etapa 2), ambos con foto antes/después; las
+/// variantes estructurales de 5h/5i (`CreateEntity`,
+/// `DeleteEntities`, `ReparentEntity`) se añadirán aquí con
+/// instantáneas de componentes e ids estables, sin cambiar el
+/// historial (D104).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     /// El `Transform` **local** de una entidad pasó de `before` a
@@ -109,6 +113,17 @@ pub enum Command {
         before: Transform,
         /// Foto exacta después del cambio.
         after: Transform,
+    },
+    /// Las propiedades editables de una luz direccional pasaron de
+    /// `before` a `after` (4e etapa 2): color, intensidad y si
+    /// proyecta sombra, fotografiadas enteras como en `SetTransform`.
+    SetLightProperties {
+        /// Entidad afectada, por su id estable (nunca el handle).
+        entity: StableEntityId,
+        /// Foto exacta antes del cambio.
+        before: LightProperties,
+        /// Foto exacta después del cambio.
+        after: LightProperties,
     },
 }
 
@@ -129,10 +144,27 @@ impl Command {
         })
     }
 
+    /// Comando de cambio de propiedades de luz, o `None` si no cambia
+    /// nada (mismos foto antes y después, p. ej. soltar un campo donde
+    /// empezó). Los cambios nulos no se registran.
+    pub fn set_light_properties(
+        entity: StableEntityId,
+        before: LightProperties,
+        after: LightProperties,
+    ) -> Option<Self> {
+        (before != after).then_some(Self::SetLightProperties {
+            entity,
+            before,
+            after,
+        })
+    }
+
     /// Entidad afectada, por su id estable.
     pub fn entity(&self) -> StableEntityId {
         match self {
-            Command::SetTransform { entity, .. } => *entity,
+            Command::SetTransform { entity, .. } | Command::SetLightProperties { entity, .. } => {
+                *entity
+            }
         }
     }
 
@@ -140,14 +172,32 @@ impl Command {
     pub fn is_noop(&self) -> bool {
         match self {
             Command::SetTransform { before, after, .. } => before == after,
+            Command::SetLightProperties { before, after, .. } => before == after,
         }
     }
 }
 
-/// Resultado de reaplicar un comando: qué entidad se tocó y de qué
-/// transform a qué (la foto reaplicada). Lo consume el editor para
-/// refrescar lo dibujado con la misma regla de textura que una
-/// edición normal (mover una luz no re-renderiza, rotarla sí, 5e).
+/// Resultado de reaplicar un comando: qué entidad se tocó y qué foto
+/// se reaplicó. Lo consume el editor para refrescar lo dibujado con
+/// la misma regla de textura que una edición normal (mover una luz
+/// no re-renderiza, rotarla sí, 5e; cualquier propiedad de luz sí
+/// cambia la imagen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Applied {
+    /// Se reaplicó una foto del `Transform` local.
+    Transform(AppliedTransform),
+    /// Se reaplicó una foto de propiedades de luz.
+    LightProperties {
+        /// Entidad tocada (handle vivo resuelto en el momento).
+        entity: Entity,
+        /// Propiedades que había justo antes de reaplicar.
+        from: LightProperties,
+        /// Foto reaplicada (la que quedó en la luz).
+        to: LightProperties,
+    },
+}
+
+/// Detalle de un aplicado de `SetTransform`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppliedTransform {
     /// Entidad tocada (handle vivo resuelto en el momento).
@@ -218,7 +268,7 @@ impl History {
         &mut self,
         world: &mut World,
         entities: &HashMap<StableEntityId, Entity>,
-    ) -> Result<Option<AppliedTransform>, HistoryError> {
+    ) -> Result<Option<Applied>, HistoryError> {
         let Some(command) = self.undo_stack.back().copied() else {
             return Ok(None);
         };
@@ -235,7 +285,7 @@ impl History {
         &mut self,
         world: &mut World,
         entities: &HashMap<StableEntityId, Entity>,
-    ) -> Result<Option<AppliedTransform>, HistoryError> {
+    ) -> Result<Option<Applied>, HistoryError> {
         let Some(command) = self.redo_stack.pop() else {
             return Ok(None);
         };
@@ -261,26 +311,28 @@ fn apply_command(
     entities: &HashMap<StableEntityId, Entity>,
     command: &Command,
     use_before: bool,
-) -> Result<AppliedTransform, HistoryError> {
+) -> Result<Applied, HistoryError> {
     let id = command.entity();
     let entity = entities
         .get(&id)
         .copied()
         .ok_or(HistoryError::UnknownEntity(id))?;
-    let from = world
-        .transform_of(entity)
-        .ok_or(HistoryError::StaleEntity(id))?;
-    let to = match command {
+    match command {
         Command::SetTransform { before, after, .. } => {
-            if use_before {
-                *before
-            } else {
-                *after
-            }
+            let from = world
+                .transform_of(entity)
+                .ok_or(HistoryError::StaleEntity(id))?;
+            let to = if use_before { *before } else { *after };
+            set_local_transform(world, entity, to).map_err(HistoryError::Edit)?;
+            Ok(Applied::Transform(AppliedTransform { entity, from, to }))
         }
-    };
-    set_local_transform(world, entity, to).map_err(HistoryError::Edit)?;
-    Ok(AppliedTransform { entity, from, to })
+        Command::SetLightProperties { before, after, .. } => {
+            let from = light_properties_of(world, entity).ok_or(HistoryError::StaleEntity(id))?;
+            let to = if use_before { *before } else { *after };
+            set_light_properties(world, entity, to).map_err(HistoryError::Edit)?;
+            Ok(Applied::LightProperties { entity, from, to })
+        }
+    }
 }
 
 /// Atajo de teclado del historial (5g): qué pide el usuario, sin
@@ -359,10 +411,13 @@ mod tests {
         // La edición original se aplicó en su momento sobre el mundo.
         set_local_transform(&mut world, entity, after).unwrap();
 
-        let applied = history
+        let Applied::Transform(applied) = history
             .undo(&mut world, &entities)
             .unwrap()
-            .expect("deshace");
+            .expect("deshace")
+        else {
+            panic!("un SetTransform deshecho es Applied::Transform")
+        };
         assert_eq!(applied.entity, entity);
         assert_eq!(applied.from, after);
         assert_eq!(applied.to, before);
@@ -372,13 +427,75 @@ mod tests {
             "deshacer vuelve exactamente a la foto anterior"
         );
 
-        let applied = history
+        let Applied::Transform(applied) = history
             .redo(&mut world, &entities)
             .unwrap()
-            .expect("rehace");
+            .expect("rehace")
+        else {
+            panic!("un SetTransform rehecho es Applied::Transform")
+        };
         assert_eq!(applied.from, before);
         assert_eq!(world.transform_of(entity), Some(after));
         assert!(history.can_undo() && !history.can_redo());
+    }
+
+    /// 4e etapa 2: las propiedades de la luz se deshacen/rehacen con
+    /// su foto exacta (color, intensidad y marca de sombra) y un
+    /// comando nulo no se registra.
+    #[test]
+    fn light_properties_undo_and_redo_restores_the_exact_snapshot() {
+        use crate::inspector::{LightProperties, light_properties_of, set_light_properties};
+
+        let mut world = World::new();
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                DirectionalLight {
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.85,
+                    casts_shadow: true,
+                },
+            )
+            .unwrap();
+        let before = LightProperties {
+            color: [1.0, 1.0, 1.0],
+            intensity: 0.85,
+            casts_shadow: true,
+        };
+        let after = LightProperties {
+            color: [1.0, 0.85, 0.7],
+            intensity: 0.5,
+            casts_shadow: false,
+        };
+        let entities = registry(&[(9, entity)]);
+
+        assert_eq!(
+            Command::set_light_properties(StableEntityId(9), before, before),
+            None,
+            "sin cambio no hay comando"
+        );
+        let mut history = History::new();
+        assert!(history.push(
+            Command::set_light_properties(StableEntityId(9), before, after).expect("cambia")
+        ));
+        set_light_properties(&mut world, entity, after).unwrap();
+
+        let applied = history
+            .undo(&mut world, &entities)
+            .unwrap()
+            .expect("deshace");
+        assert_eq!(
+            applied,
+            Applied::LightProperties {
+                entity,
+                from: after,
+                to: before,
+            }
+        );
+        assert_eq!(light_properties_of(&world, entity), Some(before));
+        history.redo(&mut world, &entities).unwrap();
+        assert_eq!(light_properties_of(&world, entity), Some(after));
     }
 
     #[test]
