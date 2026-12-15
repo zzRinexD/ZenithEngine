@@ -72,6 +72,12 @@ pub enum TextKey {
     LightColor,
     /// Intensidad de la luz (editable desde 4e etapa 2).
     LightIntensity,
+    /// Canal rojo del color de la luz (4e revisión: R/G/B, no X/Y/Z).
+    ColorRed,
+    /// Canal verde del color de la luz.
+    ColorGreen,
+    /// Canal azul del color de la luz.
+    ColorBlue,
     /// Botón de restablecer el Transform.
     Reset,
     /// Herramienta de mover del gizmo del Viewport (5c).
@@ -180,6 +186,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentLight => "Luz direccional",
         TextKey::LightColor => "Color",
         TextKey::LightIntensity => "Intensidad",
+        TextKey::ColorRed => "R",
+        TextKey::ColorGreen => "G",
+        TextKey::ColorBlue => "B",
         TextKey::Reset => "Restablecer",
         TextKey::ToolMove => "Mover",
         TextKey::ToolRotate => "Rotar",
