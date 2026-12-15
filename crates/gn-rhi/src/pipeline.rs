@@ -301,24 +301,32 @@ impl CubePipeline {
             .offset(0)
             .size(push_size);
 
-        // Descriptor set layout 0: UBO de cámara (binding 0) + mapa de sombras
-        // (binding 1 imagen de profundidad, binding 2 sampler de comparación).
+        // Descriptor set layout 0: UBO de cámara (binding 0) + mapas de
+        // sombras (binding 1 = slot 0, 3/4/5 = slots 1/2/3, 4e revisión;
+        // uno por luz con sombra, la misma imagen de fondo si el slot no
+        // se usa) + sampler de comparación (binding 2).
+        let sampled_image_binding = |binding: u32| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        };
         let descriptor_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            sampled_image_binding(1),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(2)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            sampled_image_binding(3),
+            sampled_image_binding(4),
+            sampled_image_binding(5),
         ];
         let descriptor_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&descriptor_bindings);
