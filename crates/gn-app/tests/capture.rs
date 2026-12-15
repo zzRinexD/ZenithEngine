@@ -2528,18 +2528,235 @@ fn invalid_extra_light_is_rejected() {
     }
 }
 
-/// 4e (D105): golden de la escena por defecto con una contraluz
-/// extra sin sombra. Un golden generado con el propio código es
+/// 4e revisión (D105): golden de `--scene shadows` con dos luces,
+/// las dos con sombra (principal por defecto y contraluz
+/// -0.8,-0.5,-0.6 cálida al 0.7): deben verse las dos sombras de los
+/// cubos en el plano. Un golden generado con el propio código es
 /// guardia de regresión, no validación física.
 #[test]
 fn two_lights_matches_golden() {
     let shot = capture_plain(
         "two_lights",
-        &["--extra-light", "-0.8,-0.5,-0.6;0.7;1,0.85,0.7;0"],
+        &[
+            "--scene",
+            "shadows",
+            "--extra-light",
+            "-0.8,-0.5,-0.6;0.7;1,0.85,0.7;1",
+        ],
     );
     let golden = decode(&golden("two_lights_900x600.png"));
     let diff = max_channel_diff(&shot, &golden);
     assert!(diff <= 3, "two_lights golden: {diff} (tol 3)");
+}
+
+/// 4e revisión (D105): con las dos luces marcadas hay DOS sombras en
+/// el plano, una por luz, y con la segunda marcada sin sombra vuelve
+/// a haber una. Medición analítica sin golden: puntos del suelo
+/// clasificados por trazado de rayos contra los cubos A y B en las
+/// cuatro categorías (tapado/no tapado por cada luz); por categoría,
+/// la mediana del ratio de luminancia lineal contra `--no-light`
+/// debe dar el factor Lambert de las luces que SI llegan a esa zona
+/// (ambiente 0.15 una vez + 0.85·N·L principal + 0.61·N·L extra en
+/// luminancia, con N·L 0.894 y 0.447 en el suelo): visible para
+/// ambas 1.18, tapado solo para la extra 0.91, tapado solo para la
+/// principal 0.42, tapado para ambas 0.15. Si la extra dejara de
+/// proyectar, su categoría tapada daría 1.18 también con sombra; si
+/// proyectara marcada sin sombra, la misma categoría daría 0.91
+/// también sin marcar. El test falla en ambos casos.
+#[test]
+fn two_shadow_lights_cast_two_shadows_end_to_end() {
+    let reference = capture_plain("twosh_no_light", &["--scene", "shadows", "--no-light"]);
+    let one = capture_plain("twosh_main_only", &["--scene", "shadows"]);
+    let both_cast = capture_plain(
+        "twosh_both_cast",
+        &[
+            "--scene",
+            "shadows",
+            "--extra-light",
+            "-0.8,-0.5,-0.6;0.7;1,0.85,0.7;1",
+        ],
+    );
+    let both_no_cast = capture_plain(
+        "twosh_both_no_cast",
+        &[
+            "--scene",
+            "shadows",
+            "--extra-light",
+            "-0.8,-0.5,-0.6;0.7;1,0.85,0.7;0",
+        ],
+    );
+
+    // Cámara por defecto de la escena shadows (main.rs::shadows_camera).
+    let position = Vec3::new(0.0, 12.0, 6.0);
+    let look = (Vec3::ZERO - position).normalize();
+    let view = gn_core::Camera::new(position, look.x.atan2(-look.z), look.y.asin()).view();
+    let proj = gn_core::reverse_z_perspective(1.2, 900.0 / 600.0, 0.1);
+    let vp = proj * view;
+    let pixel_of = |p: Vec3| -> (i32, i32) {
+        let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        (
+            ((ndc.x + 1.0) * 0.5 * 900.0) as i32,
+            ((1.0 - ndc.y) * 0.5 * 600.0) as i32,
+        )
+    };
+    // Cajas de los cubos A y B de la escena shadows.
+    let cubes = [
+        (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
+        (Vec3::new(-2.5, 2.0, -1.5), Vec3::new(-1.5, 3.0, -0.5)),
+    ];
+    let slab = |origin: Vec3, d: Vec3, min: Vec3, max: Vec3| -> Option<f32> {
+        let mut t0 = 0.0f32;
+        let mut t1 = f32::INFINITY;
+        for axis in 0..3 {
+            let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
+            if dd.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+        }
+        (t0 <= t1 && t1 > 0.0).then_some(t0.max(0.0))
+    };
+    let main_dir = Vec3::new(0.4, -1.0, 0.3).normalize();
+    let extra_dir = Vec3::new(-0.8, -0.5, -0.6).normalize();
+    let shadowed_by = |p: Vec3, light_dir: Vec3| -> bool {
+        let to_light = -light_dir;
+        cubes
+            .iter()
+            .any(|(lo, hi)| slab(p, to_light, *lo, *hi).is_some_and(|t| t > 1e-4))
+    };
+    // Rectángulos en pantalla de los cubos (con margen): un punto del
+    // suelo cuya proyección cae dentro puede estar tapado por el cubo
+    // desde la cámara; se descarta para no medir píxeles del cubo.
+    let cube_rects: Vec<(i32, i32, i32, i32)> = cubes
+        .iter()
+        .map(|(lo, hi)| {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for cx in [lo.x, hi.x] {
+                for cy in [lo.y, hi.y] {
+                    for cz in [lo.z, hi.z] {
+                        let (px, py) = pixel_of(Vec3::new(cx, cy, cz));
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                }
+            }
+            (min_x - 3, min_y - 3, max_x + 3, max_y + 3)
+        })
+        .collect();
+
+    // Categorías: (tapado por la principal, tapado por la extra).
+    let mut cats: Vec<Vec<(f32, f32, f32, f32)>> = vec![Vec::new(); 4];
+    let mut step = -45i32;
+    while step <= 45 {
+        let mut step_z = -45i32;
+        while step_z <= 45 {
+            let p = Vec3::new(step as f32 * 0.1, 0.0, step_z as f32 * 0.1);
+            let (px, py) = pixel_of(p);
+            let inside_cube = cube_rects
+                .iter()
+                .any(|r| px >= r.0 && py >= r.1 && px <= r.2 && py <= r.3);
+            if px > 2 && px < 897 && py > 2 && py < 597 && !inside_cube {
+                let base = lum_at(&reference, px as u32, py as u32);
+                if base > 0.02 {
+                    let key = (shadowed_by(p, main_dir) as usize) * 2
+                        + (shadowed_by(p, extra_dir) as usize);
+                    cats[key].push((
+                        lum_at(&one, px as u32, py as u32) / base,
+                        lum_at(&both_cast, px as u32, py as u32) / base,
+                        lum_at(&both_no_cast, px as u32, py as u32) / base,
+                        base,
+                    ));
+                }
+            }
+            step_z += 2;
+        }
+        step += 2;
+    }
+    let median = |values: &[f32]| -> f32 {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).expect("ratios finitos"));
+        sorted[sorted.len() / 2]
+    };
+    let medians: Vec<Option<[f32; 3]>> = cats
+        .iter()
+        .map(|cat| {
+            (!cat.is_empty()).then(|| {
+                [
+                    median(&cat.iter().map(|v| v.0).collect::<Vec<f32>>()),
+                    median(&cat.iter().map(|v| v.1).collect::<Vec<f32>>()),
+                    median(&cat.iter().map(|v| v.2).collect::<Vec<f32>>()),
+                ]
+            })
+        })
+        .collect();
+    let names = [
+        "visible para ambas",
+        "tapado solo para la extra",
+        "tapado solo para la principal",
+        "tapado para ambas",
+    ];
+    for (key, name) in names.iter().enumerate() {
+        assert!(
+            cats[key].len() >= 20,
+            "la categoría {name} tiene solo {} puntos (muestreo insuficiente)",
+            cats[key].len()
+        );
+    }
+    // Índices de categoría: bit principal ×2 + bit extra (0 visible
+    // para ambas, 1 tapada solo para la extra, 2 tapada solo para la
+    // principal, 3 tapada para ambas).
+    let visible_both = medians[0].expect("categoría 0");
+    let main_lit_extra_shadow = medians[1].expect("categoría 1");
+    let main_shadow_extra_lit = medians[2].expect("categoría 2");
+    let both_shadow = medians[3].expect("categoría 3");
+    let mut failures = Vec::new();
+    let check = |label: &str, value: f32, expected: f32, tol: f32, failures: &mut Vec<String>| {
+        if (value - expected).abs() > tol {
+            failures.push(format!(
+                "{label}: ratio={value:.3} esperado={expected:.3} dif={:.3}",
+                (value - expected).abs()
+            ));
+        }
+    };
+    check("visible para ambas (dos luces con sombra)", visible_both[1], 1.183, 0.08, &mut failures);
+    check("tapado solo para extra (con sombra)", main_lit_extra_shadow[1], 0.910, 0.08, &mut failures);
+    check("tapado solo para extra (marcada sin sombra)", main_lit_extra_shadow[2], 1.183, 0.08, &mut failures);
+    check("tapado solo para principal (con sombra)", main_shadow_extra_lit[1], 0.423, 0.08, &mut failures);
+    check("tapado para ambas (con sombra)", both_shadow[1], 0.15, 0.08, &mut failures);
+    check("tapado solo para principal (solo principal)", main_shadow_extra_lit[0], 0.15, 0.08, &mut failures);
+    if main_lit_extra_shadow[2] - main_lit_extra_shadow[1] < 0.15 {
+        failures.push(format!(
+            "la sombra de la extra apenas se nota: con={:.3} sin={:.3}",
+            main_lit_extra_shadow[1], main_lit_extra_shadow[2]
+        ));
+    }
+    if main_shadow_extra_lit[1] - main_shadow_extra_lit[0] < 0.15 {
+        failures.push(format!(
+            "la extra apenas ilumina la sombra de la principal: solo={:.3} dos={:.3}",
+            main_shadow_extra_lit[0], main_shadow_extra_lit[1]
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "categorías (conteos {:?}, medianas principal/dos-con-sombra/dos-sin-sombra {:?}): {}",
+        cats.iter().map(|c| c.len()).collect::<Vec<_>>(),
+        medians,
+        failures.join(" | ")
+    );
 }
 
 /// 4c.4 (D77): caras laterales iluminadas del cubo A sin autosombra, con las
