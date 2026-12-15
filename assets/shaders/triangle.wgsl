@@ -217,7 +217,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         // SU mapa con el mismo PCF; las demás van con shadow = 1.
         var shadow = 1.0;
         let slot = i32(camera.lights_dir[li].w);
-        if (slot >= 0 && camera.shadow_params[slot].x > 0.0) {
+        // Sin aporte de esta luz (ndotl = 0) el término es cero con
+        // cualquier sombra: no muestrear su mapa sale idéntico.
+        if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x > 0.0) {
             let params = camera.shadow_params[slot];
             let m = camera.light_view_projs[slot];
             if (slot == 0) {
