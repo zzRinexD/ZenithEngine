@@ -637,6 +637,39 @@ struct FieldOutcome {
     ended: bool,
 }
 
+/// Ancho en pantalla que ocupa un texto del Inspector con las
+/// fuentes reales (4e revisión): la decisión de apilar o no una
+/// fila se toma contra esto, no contra un umbral fijo, porque un
+/// `DragValue` pide el ancho de SU texto y puede desbordar el panel
+/// si el campo es más estrecho que el valor (medido: el campo de
+/// Intensidad con 12345.678 salía con 173 pt de rect).
+fn editor_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(13.5));
+    ui.ctx().fonts_mut(|fonts| {
+        fonts
+            .layout_job(egui::text::LayoutJob::simple(
+                text.to_string(),
+                font,
+                crate::theme::TEXT_NORMAL,
+                f32::INFINITY,
+            ))
+            .size()
+            .x
+    })
+}
+
+/// Ancho que necesita el campo de un valor para mostrarlo entero:
+/// el texto ya formateado como lo pinta el campo más el marco
+/// interior del `DragValue`.
+fn editor_value_width(ui: &egui::Ui, value: f32) -> f32 {
+    editor_text_width(ui, &crate::inspector::format_editor_value(value as f64)) + 24.0
+}
+
 /// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
 /// y su `DragValue` con el ancho dado como mínimo (sin el mínimo, el
 /// rect sale del ancho del texto y las columnas no quedan iguales:
@@ -649,15 +682,12 @@ fn vec3_field(
     ui: &mut egui::Ui,
     i18n: I18n,
     axis: usize,
+    axis_label: TextKey,
     value: &mut f32,
     field_width: f32,
     rects: &mut Vec<egui::Rect>,
 ) -> FieldOutcome {
-    let key = match axis {
-        0 => TextKey::AxisX,
-        1 => TextKey::AxisY,
-        _ => TextKey::AxisZ,
-    };
+    let key = axis_label;
     ui.add_sized(
         [10.0, 0.0],
         egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
@@ -665,7 +695,12 @@ fn vec3_field(
     let response = ui
         .scope(|ui| {
             ui.set_width(field_width);
-            ui.add(
+            // `add_sized`: el rect es EXACTAMENTE field_width aunque
+            // el texto pida más (sin esto el DragValue desborda el
+            // panel con valores largos; el ancho ya se eligió para
+            // que el texto quepa, en línea o apilado).
+            ui.add_sized(
+                [field_width, 0.0],
                 egui::DragValue::new(value)
                     .speed(0.1)
                     .max_decimals(3)
@@ -706,7 +741,8 @@ fn scalar_field(
     let response = ui
         .scope(|ui| {
             ui.set_width(field_width);
-            ui.add(
+            ui.add_sized(
+                [field_width, 0.0],
                 egui::DragValue::new(value)
                     .speed(0.1)
                     .max_decimals(3)
@@ -736,13 +772,27 @@ fn vec3_edit_row(
     ui: &mut egui::Ui,
     i18n: I18n,
     label: TextKey,
+    axis_labels: [TextKey; 3],
     values: &mut [f32; 3],
     rects: &mut Vec<egui::Rect>,
 ) -> (Option<(usize, f32)>, bool, bool) {
     // Huecos cortos entre etiqueta, letras y campos en ambas
     // disposiciones: a 300 pt quepa un valor como -63.435 en línea.
-    let horizontal_field = ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
-    if horizontal_field >= 44.0 {
+    // En línea solo si, además del umbral mínimo de 44 pt por campo,
+    // el texto REAL de los tres valores cabe en el ancho por campo
+    // que deja el panel (4e revisión: con -157.426 el campo pedía
+    // más que su hueco y el tercero salía del panel). Si no cabe,
+    // se apila a todo el ancho útil, donde siempre cabe.
+    // -16: el área de scroll del panel reserva su scrollbar y el
+    // ancho disponible la sobreestima (medido: el último campo
+    // asomaba ~8 pt por la derecha del área interior).
+    let available = (ui.available_width() - 16.0).max(0.0);
+    let horizontal_field = ((available - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
+    let needed = values
+        .iter()
+        .map(|value| editor_value_width(ui, *value))
+        .fold(0.0f32, f32::max);
+    if horizontal_field >= 44.0 && needed <= horizontal_field {
         let mut changed = None;
         let mut started = false;
         let mut ended = false;
@@ -753,7 +803,15 @@ fn vec3_edit_row(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
             for (axis, value) in values.iter_mut().enumerate() {
-                let outcome = vec3_field(ui, i18n, axis, value, horizontal_field, rects);
+                let outcome = vec3_field(
+                    ui,
+                    i18n,
+                    axis,
+                    axis_labels[axis],
+                    value,
+                    horizontal_field,
+                    rects,
+                );
                 started |= outcome.started;
                 ended |= outcome.ended;
                 if changed.is_none() {
@@ -773,7 +831,15 @@ fn vec3_edit_row(
             for (axis, value) in values.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let outcome = vec3_field(ui, i18n, axis, value, stacked_field, rects);
+                    let outcome = vec3_field(
+                        ui,
+                        i18n,
+                        axis,
+                        axis_labels[axis],
+                        value,
+                        stacked_field,
+                        rects,
+                    );
                     started |= outcome.started;
                     ended |= outcome.ended;
                     if changed.is_none() {
@@ -1094,6 +1160,7 @@ impl EditorApp {
                             ui,
                             i18n,
                             TextKey::Position,
+                            [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut position,
                             &mut field_rects,
                         );
@@ -1108,6 +1175,7 @@ impl EditorApp {
                             ui,
                             i18n,
                             TextKey::Rotation,
+                            [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut rotation,
                             &mut field_rects,
                         );
@@ -1118,8 +1186,14 @@ impl EditorApp {
                         }
                     }
                     if props.scale {
-                        let (changed, started, ended) =
-                            vec3_edit_row(ui, i18n, TextKey::Scale, &mut scale, &mut field_rects);
+                        let (changed, started, ended) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Scale,
+                            [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
+                            &mut scale,
+                            &mut field_rects,
+                        );
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
@@ -1200,6 +1274,7 @@ impl EditorApp {
                         ui,
                         i18n,
                         TextKey::LightColor,
+                        [TextKey::ColorRed, TextKey::ColorGreen, TextKey::ColorBlue],
                         &mut color,
                         &mut light_field_rects,
                     );
@@ -1209,14 +1284,28 @@ impl EditorApp {
                         edit = Some(InspectorEdit::LightColor(axis, value));
                     }
                     // Intensidad: etiqueta fija + campo único; el
-                    // ancho sigue la misma regla que las filas X/Y/Z.
+                    // ancho sigue la misma regla que las filas X/Y/Z y
+                    // se ensancha al texto real si cabe tras la
+                    // etiqueta (un valor como 12345.678 no debe pedir
+                    // más que el panel: el rect del campo se acota al
+                    // hueco tras la etiqueta).
+                    let available = ui.available_width();
                     let horizontal_field =
-                        ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
-                    let field_width = if horizontal_field >= 44.0 {
+                        ((available - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
+                    let after_label = (available - 58.0 - 4.0 - 16.0).max(20.0);
+                    // Sin hueco para campos en línea, la etiqueta se
+                    // queda a la izquierda y el campo ocupa lo que
+                    // sobra tras ella (nunca el ancho entero: eso
+                    // desbordaba el panel por la etiqueta).
+                    let mut field_width = if horizontal_field >= 44.0 {
                         horizontal_field
                     } else {
-                        (ui.available_width() - 10.0 - 4.0).max(20.0)
+                        after_label
                     };
+                    let needed = editor_value_width(ui, intensity);
+                    if needed > field_width && needed <= after_label {
+                        field_width = needed;
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_sized(
@@ -7907,5 +7996,187 @@ mod tests {
             "R no cambia a Escalar con la contraluz seleccionada"
         );
         gn_log::assert_clean("test selecting_the_second_light_by_its_marker_disables_scale");
+    }
+
+    /// 4e revisión (ruta real de UI): en cualquier tamaño de ventana
+    /// permitido, los tres campos de Posición, Rotación, Escala y
+    /// Color quedan COMPLETOS dentro del panel Componentes, incluso
+    /// con valores largos (los DragValue no desbordan por el ancho
+    /// que pide su texto). También fija que las cabeceras de sección
+    /// (Transform, Luz direccional) se pintan con su palabra dentro
+    /// del panel en todos los tamaños.
+    #[test]
+    fn inspector_fields_fit_inside_the_panel_at_any_window_size() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let light = find_demo(&app, "Luz direccional");
+        // Valores largos válidos en las tres filas del Transform.
+        assert!(app.apply_position_edit(cube, 0, 12345.678).unwrap());
+        assert!(app.apply_position_edit(cube, 1, -0.001).unwrap());
+        assert!(app.apply_position_edit(cube, 2, 1000.0).unwrap());
+        assert!(app.apply_rotation_edit(cube, 0, -32.221).unwrap());
+        assert!(app.apply_rotation_edit(cube, 2, -157.426).unwrap());
+        assert!(app.apply_scale_edit(cube, 0, 12345.678).unwrap());
+        assert!(app.apply_scale_edit(cube, 1, 1000.0).unwrap());
+        assert!(app.apply_scale_edit(cube, 2, 0.001).unwrap());
+        // Y en la luz: posición larga y color/intensidad largos.
+        assert!(app.apply_position_edit(light, 0, -157.426).unwrap());
+        assert!(
+            crate::inspector::set_light_properties(
+                &mut app.world,
+                light,
+                crate::inspector::LightProperties {
+                    color: [12345.678, 0.001, 1000.0],
+                    intensity: 12345.678,
+                    casts_shadow: true,
+                },
+            )
+            .unwrap()
+        );
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        for (w, h) in [
+            (1200.0, 720.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+                output.textures_delta.clear();
+                output
+            };
+            let inside_panel = |app: &EditorApp, rect: egui::Rect| {
+                let panel = app.shown_panels.expect("paneles mostrados").components;
+                rect.min.x >= panel.min.x + 2.0
+                    && rect.max.x <= panel.max.x - 2.0
+                    && rect.min.y >= panel.min.y
+                    && rect.max.y <= panel.max.y
+            };
+
+            app.selection.select(Some(cube));
+            let mut output = frame(Vec::new(), &mut app);
+            for _ in 0..4 {
+                output = frame(Vec::new(), &mut app);
+            }
+            assert_eq!(
+                app.inspector_field_rects.len(),
+                9,
+                "{w}x{h}: 9 campos del Cubo"
+            );
+            for (index, rect) in app.inspector_field_rects.iter().enumerate() {
+                assert!(
+                    inside_panel(&app, *rect),
+                    "{w}x{h} campo {index} fuera del panel: {rect:?} (panel {:?})",
+                    app.shown_panels.expect("paneles").components
+                );
+            }
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.trim() == "Transform"),
+                "{w}x{h}: la cabecera Transform debe verse: {texts:?}"
+            );
+            // Y su palabra debe caer dentro del panel (no solo existir
+            // en la salida de pintado): el cuadrado de color sin
+            // palabra dentro del rect sería el fallo de la captura.
+            let panel = app.shown_panels.expect("paneles mostrados").components;
+            for title in ["Transform"] {
+                let center = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text().trim() == title => {
+                            Some(text.pos + text.galley.size() / 2.0)
+                        }
+                        _ => None,
+                    });
+                assert!(
+                    center.into_iter().any(|c| panel.contains(c)),
+                    "{w}x{h}: la palabra «{title}» debe caer dentro del panel {panel:?}"
+                );
+            }
+
+            app.selection.select(Some(light));
+            let mut output = frame(Vec::new(), &mut app);
+            for _ in 0..4 {
+                output = frame(Vec::new(), &mut app);
+            }
+            assert_eq!(
+                app.light_field_rects.len(),
+                4,
+                "{w}x{h}: color RGB + intensidad de la luz: {:?}",
+                app.light_field_rects
+            );
+            for (index, rect) in app.light_field_rects.iter().enumerate() {
+                assert!(
+                    inside_panel(&app, *rect),
+                    "{w}x{h} campo de luz {index} fuera del panel: {rect:?} (panel {:?})",
+                    app.shown_panels.expect("paneles").components
+                );
+            }
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            for title in [
+                "Transform",
+                "Luz direccional",
+                "Color",
+                "Intensidad",
+                "Proyecta sombra",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t.trim() == title),
+                    "{w}x{h}: debe verse «{title}»: {texts:?}"
+                );
+            }
+            let panel = app.shown_panels.expect("paneles mostrados").components;
+            for title in ["Transform", "Luz direccional"] {
+                let center = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text().trim() == title => {
+                            Some(text.pos + text.galley.size() / 2.0)
+                        }
+                        _ => None,
+                    });
+                assert!(
+                    center.into_iter().any(|c| panel.contains(c)),
+                    "{w}x{h}: la palabra «{title}» debe caer dentro del panel {panel:?}"
+                );
+            }
+            // Los canales del color se llaman R/G/B, no X/Y/Z.
+            for channel in ["R", "G", "B"] {
+                assert!(
+                    texts.iter().any(|t| t.trim() == channel),
+                    "{w}x{h}: el canal {channel} del color debe verse: {texts:?}"
+                );
+            }
+        }
+        gn_log::assert_clean("test inspector_fields_fit_inside_the_panel_at_any_window_size");
     }
 }
