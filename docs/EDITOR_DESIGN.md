@@ -138,8 +138,8 @@ Estado real tras D102:
   Escala de una luz y Restablecer solo toca lo mostrado.
 - **Varias luces en el motor (4e etapa 1, D105)**: el renderer ya
   suma hasta 8 luces direccionales (`World::directional_lights` en
-  `gn-scene`, `Renderer::set_lights` en `gn-rhi`) y solo una
-  proyecta sombra (la primera marcada; si ninguna, ninguna), con el
+  `gn-scene`, `Renderer::set_lights` en `gn-rhi`) y cada luz marcada
+  proyecta su propia sombra (tope 4; si ninguna, ninguna), con el
   ambiente sumado una sola vez. En el editor esta etapa todavía se
   alimenta por el atajo de una luz (la primera del mundo): que el
   Viewport use todas, que cada luz se seleccione por su marcador y

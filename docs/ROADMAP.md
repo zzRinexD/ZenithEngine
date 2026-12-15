@@ -185,11 +185,13 @@ decidir:
     sigue vigente.
 15. Hito 4e (varias luces direccionales): **ETAPA 1 HECHA**
     (renderer y `gn-app`: hasta 8 luces que se suman con el ambiente
-    una sola vez, una sola con sombra —la primera marcada—, sin
-    tratamiento de sobreexposición, `--extra-light` repetible para
-    generar escenas y el golden `two_lights_900x600.png`, coste
-    medido 1→8 luces ≈+0.7 ms en ambos perfiles, D105; con una luz
-    el resultado es el de antes y ningún golden existente cambió).
+    una sola vez y una sombra propia por luz marcada, tope 4 con la
+    misma calidad de 4096², sin tratamiento de sobreexposición,
+    `--extra-light` repetible para generar escenas y el golden
+    `two_lights_900x600.png` con dos luces con sombra, coste medido
+    con 1/2/4 luces con sombra en release 8.71/14.68/27.11 ms
+    (D105); con una luz el resultado es el de antes y ningún golden
+    existente cambió).
     La **etapa 2 (editor)** queda pendiente de que el usuario diga
     «continúa»: todas las luces seleccionables en el Viewport,
     Inspector de luz editable (color, intensidad y casilla de
