@@ -14,12 +14,12 @@ use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 use crate::{
     Aabb, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage, GpuAllocator,
     GpuBuffer, GridPipeline, GridVertex, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
-    PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
-    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex, choose_depth_format,
-    clip_per_world, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
-    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
-    destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices, grid_vertices,
-    line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
+    MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
+    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex,
+    choose_depth_format, clip_per_world, composite_pipeline::CompositePush, create_depth,
+    create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture, cube_indices,
+    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices,
+    grid_vertices, line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -328,10 +328,12 @@ pub struct Renderer {
     grid_vertex_buffer: Option<GpuBuffer>,
     grid_index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
-    /// Un mapa de sombras por frame en vuelo (D75): el frame N+1 no puede
-    /// reescribir el que la GPU aún lee para el frame N. `Option` solo para
-    /// poder liberarlos en `Drop`.
-    shadow_images: Vec<Option<DepthImage>>,
+    /// Mapas de sombras por slot y frame en vuelo (D75, 4e revisión):
+    /// índice `[slot][frame]`, con un mapa de 4096² por luz que
+    /// proyecta (máximo `MAX_SHADOW_LIGHTS`). El frame N+1 no puede
+    /// reescribir el que la GPU aún lee para el frame N. `Option`
+    /// solo para poder liberarlos en `Drop`.
+    shadow_images: [Vec<Option<DepthImage>>; MAX_SHADOW_LIGHTS],
     shadow_pipeline: ShadowPipeline,
     shadow_sampler: vk::Sampler,
     /// `--no-shadows`: sin pase y el shader devuelve shadow = 1.
@@ -361,6 +363,8 @@ pub struct Renderer {
     /// llamante renueva la lista cada frame: sin esta guarda el log
     /// se llenaría de avisos repetidos).
     lights_overflow_warned: bool,
+    /// Igual para el exceso de luces con sombra sobre el tope de 4.
+    shadow_overflow_warned: bool,
 }
 
 /// Una luz direccional para el renderer (4e, D105): dirección de
@@ -375,8 +379,9 @@ pub struct DirectionalLightData {
     pub color: [f32; 3],
     /// Intensidad que multiplica a color y al término N·L.
     pub intensity: f32,
-    /// Candidata a proyectar la (única) sombra: manda la primera
-    /// marcada de la lista; si ninguna lo está, no hay sombra.
+    /// Candidata a proyectar su propia sombra: las marcadas reciben
+    /// slot en orden (máximo `MAX_SHADOW_LIGHTS`); el resto ilumina
+    /// sin sombra.
     pub casts_shadow: bool,
 }
 
@@ -396,11 +401,30 @@ fn prepare_lights(lights: &[DirectionalLightData]) -> (Vec<DirectionalLightData>
     )
 }
 
-/// Regla de la luz con sombra (4e, D105, determinista): la primera
-/// luz marcada de la lista (ya recortada a 8). Si ninguna está
-/// marcada, `None` y no se graba ni se muestrea mapa alguno.
-fn first_shadow_light(lights: &[DirectionalLightData]) -> Option<usize> {
-    lights.iter().position(|light| light.casts_shadow)
+/// Regla de los slots de sombra (4e revisión, D105, determinista):
+/// cada luz marcada recibe el siguiente slot libre (0..4) en el
+/// orden de la lista ya recortada a 8; las no marcadas y las que
+/// exceden el tope de 4 reciben -1 (iluminan sin sombra). El segundo
+/// valor dice si hubo exceso sobre el tope. Función pura para fijar
+/// la regla con tests sin GPU.
+fn shadow_slots(lights: &[DirectionalLightData]) -> (Vec<i32>, bool) {
+    let mut slots = Vec::with_capacity(lights.len());
+    let mut next_slot = 0i32;
+    let mut overflow = false;
+    for light in lights {
+        if light.casts_shadow {
+            if (next_slot as usize) < MAX_SHADOW_LIGHTS {
+                slots.push(next_slot);
+                next_slot += 1;
+            } else {
+                slots.push(-1);
+                overflow = true;
+            }
+        } else {
+            slots.push(-1);
+        }
+    }
+    (slots, overflow)
 }
 
 impl Renderer {
@@ -552,9 +576,10 @@ impl Renderer {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            // Una imagen de sombras por slot y frame en vuelo (4e revisión).
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(MAX_MATERIALS + FRAMES_IN_FLIGHT as u32),
+                .descriptor_count(MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(MAX_MATERIALS + FRAMES_IN_FLIGHT as u32),
@@ -629,27 +654,39 @@ impl Renderer {
                 "D32_SFLOAT con features {shadow_features:?} no soporta {needed:?} para el mapa de sombras"
             )));
         }
-        let mut shadow_images: Vec<Option<DepthImage>> = Vec::with_capacity(FRAMES_IN_FLIGHT);
-        for _ in 0..FRAMES_IN_FLIGHT {
-            let image = create_depth_with_usage(
-                &ctx,
-                &mut allocator,
-                shadow_format,
-                vk::Extent2D {
-                    width: SHADOW_MAP_SIZE,
-                    height: SHADOW_MAP_SIZE,
-                },
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::TRANSFER_SRC,
-            )?;
-            init_shadow_layout(&ctx, command_pool, &image)?;
-            shadow_images.push(Some(image));
+        // Un mapa por slot de sombra y frame en vuelo (4e revisión):
+        // 4 slots × 2 frames × 64 MiB (4096² D32) en el peor caso. Se
+        // crean todos al arrancar para que ningún cambio de luces en
+        // caliente tenga que asignar memoria a mitad de frame; si el
+        // dispositivo no los admite, la creación del renderer falla
+        // con el error de asignación, no en silencio.
+        let mut shadow_images: [Vec<Option<DepthImage>>; MAX_SHADOW_LIGHTS] =
+            std::array::from_fn(|_| Vec::with_capacity(FRAMES_IN_FLIGHT));
+        for slot in shadow_images.iter_mut() {
+            for _ in 0..FRAMES_IN_FLIGHT {
+                let image = create_depth_with_usage(
+                    &ctx,
+                    &mut allocator,
+                    shadow_format,
+                    vk::Extent2D {
+                        width: SHADOW_MAP_SIZE,
+                        height: SHADOW_MAP_SIZE,
+                    },
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )?;
+                init_shadow_layout(&ctx, command_pool, &image)?;
+                slot.push(Some(image));
+            }
         }
         let shadow_sampler = create_shadow_sampler(&ctx)?;
 
-        // Actualizamos los descriptor sets con el UBO y el mapa de sombras de
-        // cada frame (set 0: binding 0 UBO, 1 imagen, 2 sampler de comparación).
+        // Actualizamos los descriptor sets con el UBO y los mapas de
+        // sombras de cada frame (set 0: binding 0 UBO, 1/3/4/5 imágenes
+        // de los slots 0..3, 2 sampler de comparación). Los slots sin
+        // uso enlazan la imagen del slot 0 de ese frame: descriptor
+        // válido siempre, sin muestrear (el shader no entra en ellos).
         let buffer_infos: Vec<vk::DescriptorBufferInfo> = uniform_buffers
             .iter()
             .map(|buffer| {
@@ -659,12 +696,17 @@ impl Renderer {
                     .range(CameraUniform::SIZE as u64)
             })
             .collect();
-        let shadow_image_infos: Vec<vk::DescriptorImageInfo> = shadow_images
-            .iter()
-            .map(|image| {
-                vk::DescriptorImageInfo::default()
-                    .image_view(image.as_ref().expect("mapa de sombras").view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        // Infos por frame y slot; el slot 0 es el fondo de los sin uso.
+        let shadow_image_infos: Vec<Vec<vk::DescriptorImageInfo>> = (0..FRAMES_IN_FLIGHT)
+            .map(|frame| {
+                shadow_images
+                    .iter()
+                    .map(|slot| {
+                        vk::DescriptorImageInfo::default()
+                            .image_view(slot[frame].as_ref().expect("mapa de sombras").view)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    })
+                    .collect()
             })
             .collect();
         let shadow_sampler_infos: Vec<vk::DescriptorImageInfo> = (0..FRAMES_IN_FLIGHT)
@@ -683,16 +725,20 @@ impl Renderer {
                     .buffer_info(slice::from_ref(info))
             })
             .collect();
+        // Bindings de imagen por slot: 1, 3, 4, 5 (el 2 es el sampler).
+        let slot_bindings = [1u32, 3, 4, 5];
         for (i, set) in descriptor_sets.iter().enumerate() {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(1)
-                    .dst_array_element(0)
-                    .descriptor_count(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(slice::from_ref(&shadow_image_infos[i])),
-            );
+            for (slot, binding) in slot_bindings.iter().enumerate() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(*binding)
+                        .dst_array_element(0)
+                        .descriptor_count(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(slice::from_ref(&shadow_image_infos[i][slot])),
+                );
+            }
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(*set)
@@ -903,18 +949,21 @@ impl Renderer {
             }],
             ambient: 0.15,
             lights_overflow_warned: false,
+            shadow_overflow_warned: false,
         })
     }
 
     /// Fija la lista completa de luces direccionales (4e, D105) y el
     /// ambiente (que se suma una sola vez, no por luz). Se usan como
-    /// máximo las primeras `MAX_DIRECTIONAL_LIGHTS` (8): si llegan
-    /// más se recorta y se avisa una vez por racha en el log. Lista
-    /// vacía = sin luz (el shader devuelve el albedo tal cual).
-    /// Solo una proyecta sombra: la primera marcada; si ninguna lo
-    /// está, no hay pase de sombras y todas iluminan sin sombra.
-    pub fn set_lights(&mut self, lights: &[DirectionalLightData], ambient: f32) {
+    /// máximo las primeras `MAX_DIRECTIONAL_LIGHTS` (8) y proyectan
+    /// sombra como máximo las 4 primeras marcadas: los excesos se
+    /// recortan avisando una vez por racha en el log. Lista vacía =
+    /// sin luz (el shader devuelve el albedo tal cual). Devuelve
+    /// `true` si esta llamada emitió alguno de los dos avisos (los
+    /// llamantes que renuevan la lista cada frame pueden ignorarlo).
+    pub fn set_lights(&mut self, lights: &[DirectionalLightData], ambient: f32) -> bool {
         let (prepared, overflow) = prepare_lights(lights);
+        let mut warned = false;
         if overflow {
             if !self.lights_overflow_warned {
                 warn!(
@@ -924,12 +973,27 @@ impl Renderer {
                     MAX_DIRECTIONAL_LIGHTS
                 );
                 self.lights_overflow_warned = true;
+                warned = true;
             }
         } else {
             self.lights_overflow_warned = false;
         }
+        let (_, shadow_overflow) = shadow_slots(&prepared);
+        if shadow_overflow {
+            if !self.shadow_overflow_warned {
+                warn!(
+                    "luces: hay más de {} luces marcadas para proyectar sombra: solo proyectan las primeras {} y el resto ilumina sin sombra",
+                    MAX_SHADOW_LIGHTS, MAX_SHADOW_LIGHTS
+                );
+                self.shadow_overflow_warned = true;
+                warned = true;
+            }
+        } else {
+            self.shadow_overflow_warned = false;
+        }
         self.lights = prepared;
         self.ambient = ambient;
+        warned
     }
 
     /// Una sola luz (compatibilidad con el camino anterior a 4e):
@@ -1379,7 +1443,7 @@ impl Renderer {
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
         aspect: f32,
-    ) -> (CameraUniform, Option<Mat4>, bool) {
+    ) -> (CameraUniform, Vec<(usize, Mat4)>, bool) {
         // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
         let view_matrix = camera.view();
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
@@ -1400,42 +1464,61 @@ impl Renderer {
                 scene_bounds = Some(scene_bounds.map_or(world_box, |b| b.union(world_box)));
             }
         }
-        // 4e (D105): sombras solo si hay luz marcada (la primera) y
-        // el pase está habilitado; la matriz se calcula desde ESA luz.
-        let shadow_index = first_shadow_light(&self.lights);
-        let shadows_on = self.shadows_enabled && shadow_index.is_some();
-        let light_dir = shadow_index
-            .map(|index| {
-                let dir = Vec3::from_array(self.lights[index].direction);
-                if dir.length_squared() > 1e-12 {
+        // 4e revisión (D105): cada luz marcada con slot tiene su
+        // propia matriz de luz (misma caja de escena, su dirección) y
+        // sus propios parámetros de bias; sin slots no hay pases.
+        let (slots, _) = shadow_slots(&self.lights);
+        let mut shadow_lights: Vec<(usize, Mat4)> = Vec::new();
+        let mut light_view_projs = [Mat4::IDENTITY.to_cols_array(); MAX_SHADOW_LIGHTS];
+        let mut shadow_params = [[0.0f32; 4]; MAX_SHADOW_LIGHTS];
+        let mut texel_world_slot0 = 0.0f32;
+        if let Some(bounds) = scene_bounds {
+            for (index, light) in self.lights.iter().enumerate() {
+                let slot = slots[index];
+                if slot < 0 {
+                    continue;
+                }
+                let dir = Vec3::from_array(light.direction);
+                let dir = if dir.length_squared() > 1e-12 {
                     dir.normalize()
                 } else {
                     Vec3::NEG_Y
+                };
+                let matrix = gn_math::light_view_proj(dir, (bounds.min, bounds.max));
+                let slot = slot as usize;
+                light_view_projs[slot] = matrix.to_cols_array();
+                let texel_world = texel_world_size(matrix);
+                if slot == 0 {
+                    texel_world_slot0 = texel_world;
                 }
-            })
-            .unwrap_or(Vec3::NEG_Y);
-        let shadow_light = if shadow_index.is_some() {
-            scene_bounds.map(|bounds| gn_math::light_view_proj(light_dir, (bounds.min, bounds.max)))
-        } else {
-            None
-        };
-        let clip_per_world = shadow_light
-            .map(|m| clip_per_world(m, light_dir))
-            .unwrap_or(0.0);
-        let texel_world = shadow_light.map(texel_world_size).unwrap_or(0.0);
+                shadow_params[slot] = [
+                    clip_per_world(matrix, dir),
+                    SHADOW_BIAS_BASE,
+                    SHADOW_BIAS_SLOPE,
+                    texel_world,
+                ];
+                shadow_lights.push((slot, matrix));
+            }
+        }
+        let shadows_on = self.shadows_enabled && !shadow_lights.is_empty();
+        if !shadows_on {
+            // Sin pases: el shader no muestrea (params a cero por slot).
+            shadow_params = [[0.0f32; 4]; MAX_SHADOW_LIGHTS];
+        }
+        let shadow_count = shadow_lights.len() as f32;
 
-        // Arrays del UBO: dirección en `lights_dir`, color e
-        // intensidad (en w) en `lights_color`; el resto a cero.
+        // Arrays del UBO: dirección y slot (en w) en `lights_dir`,
+        // color e intensidad (en w) en `lights_color`; resto a cero.
         let mut lights_dir = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
         let mut lights_color = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
-        for (slot, light) in self.lights.iter().enumerate() {
-            lights_dir[slot] = [
+        for (index, light) in self.lights.iter().enumerate() {
+            lights_dir[index] = [
                 light.direction[0],
                 light.direction[1],
                 light.direction[2],
-                0.0,
+                slots[index] as f32,
             ];
-            lights_color[slot] = [
+            lights_color[index] = [
                 light.color[0],
                 light.color[1],
                 light.color[2],
@@ -1454,31 +1537,21 @@ impl Renderer {
                 self.ambient,
                 self.lights.len() as f32,
                 if self.lights.is_empty() { 0.0 } else { 1.0 },
-                shadow_index.map_or(-1.0, |index| index as f32),
+                shadow_count,
             ],
-            light_view_proj: shadow_light
-                .map(|m| m.to_cols_array())
-                .unwrap_or(Mat4::IDENTITY.to_cols_array()),
-            // x=usar sombras, y=clip por mundo, z=bias base, w=bias pendiente.
-            shadow_params: [
-                if shadows_on && shadow_light.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
-                clip_per_world,
-                SHADOW_BIAS_BASE,
-                SHADOW_BIAS_SLOPE,
-            ],
-            // x=radio PCF, y=texel en uv, z=texel en mundo, w=spread (D77).
+            light_view_projs,
+            // Por slot: x=clip por mundo (0 apaga el muestreo de ese
+            // slot), y=bias base, z=bias de pendiente, w=texel en mundo.
+            shadow_params,
+            // x=radio PCF, y=texel en uv, z=texel en mundo del slot 0, w=spread (D77).
             shadow_pcf: [
                 self.shadow_pcf_radius as f32,
                 1.0 / SHADOW_MAP_SIZE as f32,
-                texel_world,
+                texel_world_slot0,
                 self.shadow_spread,
             ],
         };
-        (uniform, shadow_light, shadows_on)
+        (uniform, shadow_lights, shadows_on)
     }
 
     /// Dibuja un frame. `angle` en radianes (determinista en captura).
@@ -1515,9 +1588,13 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = self.extent.width as f32 / self.extent.height as f32;
-        let (uniform, shadow_light, shadows_on) =
+        let (uniform, shadow_lights, shadows_on) =
             self.frame_uniform(camera, draw_items, &valid_items, aspect);
-        let shadow_light = if shadows_on { shadow_light } else { None };
+        let shadow_lights = if shadows_on {
+            shadow_lights
+        } else {
+            Vec::new()
+        };
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -1600,7 +1677,7 @@ impl Renderer {
                 vk::ImageLayout::PRESENT_SRC_KHR,
                 readback.as_ref(),
                 shadow_readback.as_ref(),
-                shadow_light,
+                &shadow_lights,
                 row_pitch,
                 camera,
                 draw_items,
@@ -1751,9 +1828,13 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = width as f32 / height as f32;
-        let (uniform, shadow_light, shadows_on) =
+        let (uniform, shadow_lights, shadows_on) =
             self.frame_uniform(camera, draw_items, &valid_items, aspect);
-        let shadow_light = if shadows_on { shadow_light } else { None };
+        let shadow_lights = if shadows_on {
+            shadow_lights
+        } else {
+            Vec::new()
+        };
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -1798,7 +1879,7 @@ impl Renderer {
                     Some(&readback)
                 },
                 None,
-                shadow_light,
+                &shadow_lights,
                 row_pitch,
                 camera,
                 draw_items,
@@ -2824,7 +2905,7 @@ impl Renderer {
         final_layout: vk::ImageLayout,
         readback: Option<&GpuBuffer>,
         shadow_readback: Option<&GpuBuffer>,
-        shadow_light: Option<Mat4>,
+        shadow_lights: &[(usize, Mat4)],
         row_pitch: u32,
         camera: &Camera,
         draw_items: &[DrawItem],
@@ -2855,17 +2936,20 @@ impl Renderer {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            // Pase de sombras ANTES del pase principal (4c.1/D75). No cambia la
-            // imagen por sí mismo, pero el mapa que escribe lo muestrea el pase
-            // principal en este mismo frame.
-            if let Some(light_view_proj) = shadow_light {
+            // Pases de sombras ANTES del pase principal (4c.1/D75, 4e
+            // revisión): uno por luz con slot, cada uno en su mapa. No
+            // cambian la imagen por sí mismos, pero los mapas que
+            // escriben los muestrea el pase principal en este frame.
+            // El volcado lee solo el slot 0 (la primera luz con sombra).
+            for (slot, light_view_proj) in shadow_lights {
                 self.record_shadow_pass(
                     command_buffer,
                     frame,
+                    *slot,
                     draw_items,
                     valid_items,
-                    light_view_proj,
-                    shadow_readback,
+                    *light_view_proj,
+                    if *slot == 0 { shadow_readback } else { None },
                 )?;
             }
 
@@ -3091,8 +3175,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Graba el pase de profundidad desde la luz en el mapa de sombras del frame
-    /// `frame` (D75) y, si `readback` existe, copia el mapa a ese buffer.
+    /// Graba el pase de profundidad desde una luz en el mapa del slot
+    /// `slot` del frame `frame` (D75, 4e revisión) y, si `readback`
+    /// existe, copia el mapa a ese buffer.
     ///
     /// `light_view_proj` lo calcula el llamador con `gn_math::light_view_proj`
     /// a partir de la dirección de la luz y la caja de la escena, para que el
@@ -3102,12 +3187,13 @@ impl Renderer {
         &self,
         command_buffer: vk::CommandBuffer,
         frame: usize,
+        slot: usize,
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
         light_view_proj: Mat4,
         readback: Option<&GpuBuffer>,
     ) -> Result<()> {
-        let Some(shadow) = self.shadow_images[frame].as_ref() else {
+        let Some(shadow) = self.shadow_images[slot][frame].as_ref() else {
             return Ok(());
         };
         let device = &self.ctx.device;
@@ -3518,9 +3604,11 @@ impl Drop for Renderer {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
                     .expect("no se pudo liberar el depth");
             }
-            for shadow in self.shadow_images.drain(..).flatten() {
-                destroy_depth(&self.ctx, &mut self.allocator, shadow)
-                    .expect("no se pudo liberar un mapa de sombras");
+            for slot in self.shadow_images.iter_mut() {
+                for shadow in slot.drain(..).flatten() {
+                    destroy_depth(&self.ctx, &mut self.allocator, shadow)
+                        .expect("no se pudo liberar un mapa de sombras");
+                }
             }
             for depth in self.offscreen_depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
@@ -4118,11 +4206,16 @@ mod offscreen_tests {
     }
 }
 
-/// 4e (D105): reglas puras de lista de luces — recorte a 8 y cuál
-/// proyecta sombra — sin GPU.
+/// 4e revisión (D105): reglas de la lista de luces — recorte a 8,
+/// slots de sombra hasta 4 y aviso único — con y sin GPU.
 #[cfg(test)]
 mod multi_light_tests {
-    use super::{DirectionalLightData, MAX_DIRECTIONAL_LIGHTS, first_shadow_light, prepare_lights};
+    use std::sync::Arc;
+
+    use super::{
+        DirectionalLightData, MAX_DIRECTIONAL_LIGHTS, Renderer, prepare_lights, shadow_slots,
+    };
+    use crate::Context;
 
     fn light(intensity: f32, casts_shadow: bool) -> DirectionalLightData {
         DirectionalLightData {
@@ -4133,24 +4226,40 @@ mod multi_light_tests {
         }
     }
 
+    /// Cada luz marcada recibe SU slot en orden (dos marcadas, dos
+    /// sombras); ninguna marcada, ningún slot.
     #[test]
-    fn first_marked_light_casts_and_none_marked_means_no_shadow() {
-        assert_eq!(first_shadow_light(&[]), None);
+    fn each_marked_light_gets_its_own_shadow_slot_in_order() {
+        assert_eq!(shadow_slots(&[]), (Vec::new(), false));
         assert_eq!(
-            first_shadow_light(&[light(0.85, false), light(0.5, false)]),
-            None,
+            shadow_slots(&[light(0.85, false), light(0.5, false)]),
+            (vec![-1, -1], false),
             "ninguna marcada: sin sombra (regla D105)"
         );
         assert_eq!(
-            first_shadow_light(&[light(0.85, true), light(0.5, true)]),
-            Some(0),
-            "varias marcadas: la primera"
+            shadow_slots(&[light(0.85, true), light(0.5, true)]),
+            (vec![0, 1], false),
+            "dos marcadas: dos slots, dos sombras"
         );
         assert_eq!(
-            first_shadow_light(&[light(0.85, false), light(0.5, true), light(0.2, true)]),
-            Some(1),
-            "la primera marcada aunque no sea la primera luz"
+            shadow_slots(&[light(0.85, false), light(0.5, true), light(0.2, true)]),
+            (vec![-1, 0, 1], false),
+            "las no marcadas no consumen slot"
         );
+    }
+
+    /// Tope de 4 con sombra: la quinta marcada ilumina sin sombra y
+    /// se reporta el exceso; exactamente 4 no desborda.
+    #[test]
+    fn shadow_slots_cap_at_four_marked_lights() {
+        let six: Vec<DirectionalLightData> = (0..6).map(|i| light(i as f32, true)).collect();
+        assert_eq!(
+            shadow_slots(&six),
+            (vec![0, 1, 2, 3, -1, -1], true),
+            "solo proyectan las 4 primeras marcadas"
+        );
+        let four: Vec<DirectionalLightData> = (0..4).map(|i| light(i as f32, true)).collect();
+        assert_eq!(shadow_slots(&four), (vec![0, 1, 2, 3], false));
     }
 
     #[test]
@@ -4161,8 +4270,8 @@ mod multi_light_tests {
         assert_eq!(used.len(), MAX_DIRECTIONAL_LIGHTS);
         assert_eq!(used[7].intensity, 7.0, "se quedan las 8 primeras");
         assert_eq!(
-            first_shadow_light(&used),
-            None,
+            shadow_slots(&used),
+            (vec![-1; MAX_DIRECTIONAL_LIGHTS], false),
             "la única marcada era la 12: fuera del recorte no sombrea"
         );
 
@@ -4178,13 +4287,48 @@ mod multi_light_tests {
     }
 
     /// Con una luz el resultado es el de siempre (D105): el corte a
-    /// 8 y la primera marcada no cambian el caso histórico.
+    /// 8 y el slot 0 conservan el caso histórico.
     #[test]
     fn single_light_prepares_to_itself() {
         let one = [light(0.85, true)];
         let (used, overflow) = prepare_lights(&one);
         assert!(!overflow);
         assert_eq!(used, one.to_vec());
-        assert_eq!(first_shadow_light(&used), Some(0));
+        assert_eq!(shadow_slots(&used), (vec![0], false));
+    }
+
+    /// El aviso de exceso de sombras sale una vez por racha:
+    /// `set_lights` devuelve si esta llamada avisó, y una lista sin
+    /// exceso rearme la guarda para la siguiente racha.
+    #[test]
+    fn set_lights_warns_once_per_shadow_overflow_streak() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        // Clon guardado fuera, como en el resto de tests GPU: el
+        // dispositivo debe caer después de que el renderer suelte su
+        // allocator, no al caer el campo `context` del renderer.
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let marked = |count: usize| -> Vec<DirectionalLightData> {
+            (0..count).map(|_| light(0.85, true)).collect()
+        };
+        assert!(
+            renderer.set_lights(&marked(6), 0.15),
+            "la primera llamada con 6 marcadas avisa"
+        );
+        assert!(
+            !renderer.set_lights(&marked(6), 0.15),
+            "a mitad de la racha no repite el aviso"
+        );
+        assert!(
+            !renderer.set_lights(&marked(4), 0.15),
+            "sin exceso no hay aviso (y rearme la guarda)"
+        );
+        assert!(
+            renderer.set_lights(&marked(5), 0.15),
+            "una racha nueva vuelve a avisar"
+        );
+        gn_log::assert_clean("test set_lights_warns_once_per_shadow_overflow_streak");
     }
 }

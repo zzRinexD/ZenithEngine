@@ -1,8 +1,8 @@
 // Cubo texturizado con Lambert de hasta 8 luces direccionales (4e,
-// D105) + sombra de una sola de ellas (D75). Cámara, luces y sombras
-// en UBO (set 0), material en set 1. UV origen arriba-izquierda
-// (D37). El pase principal es reverse-Z; el mapa de sombras usa
-// profundidad normal, son independientes.
+// D105): cada luz marcada proyecta su propia sombra (D75, máx. 4).
+// Cámara, luces y sombras en UBO (set 0), material en set 1. UV
+// origen arriba-izquierda (D37). El pase principal es reverse-Z;
+// los mapas de sombras usan profundidad normal, son independientes.
 
 struct VertexInput {
     @location(0) position: vec3f,
@@ -23,22 +23,30 @@ struct Camera {
     view_proj: mat4x4f,
     camera_pos: vec4f,
     // 4e: hasta 8 luces; solo valen las primeras
-    // ambient_intensity.y. En lights_color, w = intensidad.
+    // ambient_intensity.y. En lights_color, w = intensidad; en
+    // lights_dir, w = slot de sombra de esa luz (-1 si no proyecta).
     lights_dir: array<vec4f, 8>,
     lights_color: array<vec4f, 8>,
     // x=ambiente (una sola vez), y=número de luces, z=habilitada,
-    // w=índice de la luz con sombra (-1 si ninguna).
+    // w=número de luces con sombra asignadas.
     ambient_intensity: vec4f,
-    light_view_proj: mat4x4f,
-    // x=usar sombras (0/1), y=clip por mundo, z=bias base, w=bias de pendiente.
-    shadow_params: vec4f,
+    // Una matriz de luz por slot de sombra (4e revisión).
+    light_view_projs: array<mat4x4f, 4>,
+    // Por slot: x=clip por mundo (0 = slot sin uso), y=bias base,
+    // z=bias de pendiente, w=texel en mundo.
+    shadow_params: array<vec4f, 4>,
     // x=radio PCF (0..3), y=1/2048 (texel en uv), z=texel en mundo, w=reservado.
     shadow_pcf: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var shadow_map: texture_depth_2d;
+// Un mapa por slot de sombra (4e revisión); los slots sin uso
+// enlazan la imagen del slot 0 y nunca se muestrean.
+@group(0) @binding(1) var shadow_map0: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var shadow_map1: texture_depth_2d;
+@group(0) @binding(4) var shadow_map2: texture_depth_2d;
+@group(0) @binding(5) var shadow_map3: texture_depth_2d;
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 
@@ -88,6 +96,107 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return output;
 }
 
+// Factor de sombra de UN mapa (D75-D78, igual para cada luz con
+// sombra en 4e revisión): PCF promediando comparaciones vecinas
+// sobre `map` con la matriz y los parámetros de su slot. Fuera del
+// mapa o más allá del far: iluminado (1.0).
+fn shadow_factor(
+    map: texture_depth_2d,
+    view_proj: mat4x4f,
+    params: vec4f,
+    world_pos: vec3f,
+    n: vec3f,
+    ndotl: f32,
+) -> f32 {
+    let light_clip = view_proj * vec4f(world_pos, 1.0);
+    let light_ndc = light_clip.xyz / light_clip.w;
+    // Misma convención de filas que el pase de sombras (viewport positivo,
+    // verificado con el volcado de 4c.1): u = (x+1)/2, v = (1-y)/2.
+    let uv = vec2f(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
+    if (light_ndc.z > 1.0 || !all(uv >= vec2f(0.0)) || !all(uv <= vec2f(1.0))) {
+        return 1.0;
+    }
+    let tan_theta = min(
+        sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
+        2.0,
+    );
+    // Bias constante + pendiente (total ≤ 0.05, D76/D77), en las
+    // unidades de clip de ESTA luz (params.x).
+    let bias = min(
+        params.y + params.z * tan_theta,
+        0.05,
+    ) * params.x;
+
+    // Sesgo de plano receptor (D77): gradiente de profundidad de clip
+    // de luz por unidad de uv, a partir de la normal y de las filas de
+    // la matriz. La proyección es ortográfica (afín), así que el
+    // gradiente es constante sobre el plano del receptor.
+    let m = view_proj;
+    let r0 = vec3f(m[0][0], m[1][0], m[2][0]);
+    let r1 = vec3f(m[0][1], m[1][1], m[2][1]);
+    let r2 = vec3f(m[0][2], m[1][2], m[2][2]);
+    let dir_u = cross(r1, n);
+    let dir_v = cross(r0, n);
+    let den_u = dot(r0, dir_u);
+    let den_v = dot(r1, dir_v);
+    var grad = vec2f(0.0);
+    if (abs(den_u) > 1e-9) {
+        grad.x = 2.0 * dot(r2, dir_u) / den_u;
+    }
+    if (abs(den_v) > 1e-9) {
+        grad.y = -2.0 * dot(r2, dir_v) / den_v;
+    }
+    // Clamp de caras rasantes: equivale a tanθ ≤ 5.
+    let max_grad = 5.0 * params.w * params.x / camera.shadow_pcf.y;
+    grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
+
+    let radius = i32(camera.shadow_pcf.x);
+    var sum = 0.0;
+    var taps = 0.0;
+    if (radius == 0) {
+        // Con radio 0 el tap se centra en su texel: con el sampler
+        // lineal reproduce la sombra dura anterior.
+        let texel_uv = camera.shadow_pcf.y;
+        let sample_uv = clamp(
+            (floor(uv / texel_uv) + 0.5) * texel_uv,
+            vec2f(0.5 * texel_uv),
+            vec2f(1.0 - 0.5 * texel_uv),
+        );
+        sum = textureSampleCompare(
+            map,
+            shadow_sampler,
+            sample_uv,
+            light_ndc.z - bias,
+        );
+        taps = 1.0;
+    } else {
+        // Disco Vogel dentro de la huella r*spread (D77): las
+        // proyecciones de los 32 taps sobre la normal del borde
+        // quedan a menos de un texel entre sí, sin mesetas. El
+        // radio en texels se dobla para conservar en mundo la
+        // anchura de penumbra que tenía con el mapa de 2048.
+        let footprint_uv = camera.shadow_pcf.y * f32(radius)
+            * camera.shadow_pcf.w * 2.0;
+        for (var i = 0; i < 32; i = i + 1) {
+            let off = PCF_DISK_OFFSETS[i] * footprint_uv;
+            let tap_uv = uv + off;
+            taps = taps + 1.0;
+            if (all(tap_uv >= vec2f(0.0)) && all(tap_uv <= vec2f(1.0))) {
+                let z_ref = light_ndc.z + dot(grad, off) - bias;
+                sum = sum + textureSampleCompare(
+                    map,
+                    shadow_sampler,
+                    tap_uv,
+                    z_ref,
+                );
+            } else {
+                sum = sum + 1.0;
+            }
+        }
+    }
+    return sum / taps;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let base = textureSample(albedo, samp, input.uv) * push.color;
@@ -99,103 +208,27 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // NdotL*shadow, término a término.
     let enabled = camera.ambient_intensity.z;
     let light_count = i32(camera.ambient_intensity.y);
-    let shadow_index = i32(camera.ambient_intensity.w);
     var radiance = vec3f(camera.ambient_intensity.x);
     for (var li = 0; li < light_count; li = li + 1) {
         let l = normalize(-camera.lights_dir[li].xyz);
         let ndotl = max(0.0, dot(n, l));
 
-        // Sombra (D75/D76): solo la luz con sombra muestrea el mapa
-        // (PCF promediando comparaciones vecinas); las demás van con
-        // shadow = 1. Fuera del mapa o más allá del far: iluminado.
+        // Sombra (D75/D76, 4e revisión): cada luz con slot muestrea
+        // SU mapa con el mismo PCF; las demás van con shadow = 1.
         var shadow = 1.0;
-        if (li == shadow_index && camera.shadow_params.x > 0.5) {
-            let light_clip = camera.light_view_proj * vec4f(input.world_pos, 1.0);
-            let light_ndc = light_clip.xyz / light_clip.w;
-            // Misma convención de filas que el pase de sombras (viewport positivo,
-            // verificado con el volcado de 4c.1): u = (x+1)/2, v = (1-y)/2.
-            let uv = vec2f(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
-            if (light_ndc.z <= 1.0 && all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0))) {
-                let tan_theta = min(
-                    sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
-                    2.0,
-                );
-                // Bias constante + pendiente (total ≤ 0.05, D76/D77).
-                let bias = min(
-                    camera.shadow_params.z + camera.shadow_params.w * tan_theta,
-                    0.05,
-                ) * camera.shadow_params.y;
-
-                // Sesgo de plano receptor (D77): gradiente de profundidad de clip
-                // de luz por unidad de uv, a partir de la normal y de las filas de
-                // la matriz. La proyección es ortográfica (afín), así que el
-                // gradiente es constante sobre el plano del receptor.
-                let m = camera.light_view_proj;
-                let r0 = vec3f(m[0][0], m[1][0], m[2][0]);
-                let r1 = vec3f(m[0][1], m[1][1], m[2][1]);
-                let r2 = vec3f(m[0][2], m[1][2], m[2][2]);
-                let dir_u = cross(r1, n);
-                let dir_v = cross(r0, n);
-                let den_u = dot(r0, dir_u);
-                let den_v = dot(r1, dir_v);
-                var grad = vec2f(0.0);
-                if (abs(den_u) > 1e-9) {
-                    grad.x = 2.0 * dot(r2, dir_u) / den_u;
-                }
-                if (abs(den_v) > 1e-9) {
-                    grad.y = -2.0 * dot(r2, dir_v) / den_v;
-                }
-                // Clamp de caras rasantes: equivale a tanθ ≤ 5.
-                let max_grad = 5.0 * camera.shadow_pcf.z * camera.shadow_params.y
-                    / camera.shadow_pcf.y;
-                grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
-
-                let radius = i32(camera.shadow_pcf.x);
-                var sum = 0.0;
-                var taps = 0.0;
-                if (radius == 0) {
-                    // Con radio 0 el tap se centra en su texel: con el sampler
-                    // lineal reproduce la sombra dura anterior.
-                    let texel_uv = camera.shadow_pcf.y;
-                    let sample_uv = clamp(
-                        (floor(uv / texel_uv) + 0.5) * texel_uv,
-                        vec2f(0.5 * texel_uv),
-                        vec2f(1.0 - 0.5 * texel_uv),
-                    );
-                    sum = textureSampleCompare(
-                        shadow_map,
-                        shadow_sampler,
-                        sample_uv,
-                        light_ndc.z - bias,
-                    );
-                    taps = 1.0;
-                } else {
-                    // Disco Vogel dentro de la huella r*spread (D77): las
-                    // proyecciones de los 32 taps sobre la normal del borde
-                    // quedan a menos de un texel entre sí, sin mesetas. El
-                    // radio en texels se dobla para conservar en mundo la
-                    // anchura de penumbra que tenía con el mapa de 2048.
-                    let footprint_uv = camera.shadow_pcf.y * f32(radius)
-                        * camera.shadow_pcf.w * 2.0;
-                    for (var i = 0; i < 32; i = i + 1) {
-                        let off = PCF_DISK_OFFSETS[i] * footprint_uv;
-                        let tap_uv = uv + off;
-                        taps = taps + 1.0;
-                        if (all(tap_uv >= vec2f(0.0)) && all(tap_uv <= vec2f(1.0))) {
-                            let z_ref = light_ndc.z + dot(grad, off) - bias;
-                            sum = sum + textureSampleCompare(
-                                shadow_map,
-                                shadow_sampler,
-                                tap_uv,
-                                z_ref,
-                            );
-                        } else {
-                            sum = sum + 1.0;
-                        }
-                    }
-                }
-                shadow = sum / taps;
-        }
+        let slot = i32(camera.lights_dir[li].w);
+        if (slot >= 0 && camera.shadow_params[slot].x > 0.0) {
+            let params = camera.shadow_params[slot];
+            let m = camera.light_view_projs[slot];
+            if (slot == 0) {
+                shadow = shadow_factor(shadow_map0, m, params, input.world_pos, n, ndotl);
+            } else if (slot == 1) {
+                shadow = shadow_factor(shadow_map1, m, params, input.world_pos, n, ndotl);
+            } else if (slot == 2) {
+                shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl);
+            } else {
+                shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl);
+            }
         }
         radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow;
     }

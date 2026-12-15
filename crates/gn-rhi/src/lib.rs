@@ -43,7 +43,7 @@ pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
     procedural_pixels, sampler_lod_range, supports_linear_blit,
 };
-pub use uniform::{CameraUniform, MAX_DIRECTIONAL_LIGHTS};
+pub use uniform::{CameraUniform, MAX_DIRECTIONAL_LIGHTS, MAX_SHADOW_LIGHTS};
 
 /// Resultado de las operaciones del RHI.
 pub type Result<T> = std::result::Result<T, RhiError>;
