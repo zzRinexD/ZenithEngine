@@ -8378,7 +8378,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let mut frame_at = |events: Vec<egui::Event>, app: &mut EditorApp, w: f32, h: f32| {
+        let frame_at = |events: Vec<egui::Event>, app: &mut EditorApp, w: f32, h: f32| {
             let input = egui::RawInput {
                 events,
                 time: Some(app.frames as f64 * 0.016 + 1.0),
