@@ -392,6 +392,17 @@ Tests en `tests/capture.rs`.
   re-renderiza la textura (solo cambia el overlay); rotarla sí
   (cambia dirección, iluminación y sombra). La luz de la demo vive en
   (2.2, 1.6, 0) con su dirección intacta de 5c.1.
+- Varias luces en el editor (4e etapa 2, D105): el Viewport pasa
+  TODAS las luces del mundo al renderer (con su marca de sombra)
+  en cada render; cada luz se selecciona por su marcador con la
+  prioridad de D102 y Escalar deshabilitado con cualquiera. El
+  Inspector edita color, intensidad y la casilla «Proyecta sombra»
+  de la luz con undo (`Command::SetLightProperties`), valida
+  finitos e intensidad >= 0 y agrupa por interacción como el
+  Transform. El flag de arranque `--second-light` añade una
+  contraluz con sombra a la demo sin cambiarla por defecto. Con la
+  caché de mapas, mover una luz no regraba sombras (su posición no
+  entra en la huella) y editarla sí actualiza los slots afectados.
 - Pendiente tras la 5e (ver `docs/ROADMAP.md`): otros tipos de luz
   (puntual, foco), luz ambiental como componente propio (hoy es el
   parámetro `--ambient`), componente cámara (usará

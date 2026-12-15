@@ -193,11 +193,13 @@ decidir:
     de sombras 4c.6 parcial (mover solo la cámara no repite los
     pases; coste separado de pase y de muestreo en D105); con una
     luz el resultado es el de antes y ningún golden existente cambió).
-    La **etapa 2 (editor)** queda pendiente de que el usuario diga
-    «continúa»: todas las luces seleccionables en el Viewport,
-    Inspector de luz editable (color, intensidad y casilla de
-    sombra) con undo, y un camino para ver dos luces sin cambiar la
-    escena por defecto.
+    La **etapa 2 (editor)** está **HECHA, pendiente de validación en
+    ventana** (el Viewport pasa todas las luces del mundo con su
+    marca de sombra, cada luz seleccionable por su marcador con
+    Escalar deshabilitado, Inspector de luz editable —color,
+    intensidad y casilla de sombra— con undo por interacción y
+    flag `--second-light` para ver dos luces sin cambiar la escena
+    por defecto, todo con la caché de sombras activa).
 16. Fase 5h (crear y eliminar entidades): **PENDIENTE (plan)** — crear Cubo,
     Esfera, Cápsula, Plano y Luz direccional (aparecen en
     `0, 0.5, 0`) y borrar la seleccionada, incluido un padre con
