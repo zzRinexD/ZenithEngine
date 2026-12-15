@@ -188,10 +188,11 @@ decidir:
     una sola vez y una sombra propia por luz marcada, tope 4 con la
     misma calidad de 4096², sin tratamiento de sobreexposición,
     `--extra-light` repetible para generar escenas y el golden
-    `two_lights_900x600.png` con dos luces con sombra, coste medido
-    con 1/2/4 luces con sombra en release 8.71/14.68/27.11 ms
-    (D105); con una luz el resultado es el de antes y ningún golden
-    existente cambió).
+    `two_lights_900x600.png` con dos luces con sombra, mapas de
+    sombra bajo demanda (128/256/512 MiB con 1/2/4 luces) y caché
+    de sombras 4c.6 parcial (mover solo la cámara no repite los
+    pases; coste separado de pase y de muestreo en D105); con una
+    luz el resultado es el de antes y ningún golden existente cambió).
     La **etapa 2 (editor)** queda pendiente de que el usuario diga
     «continúa»: todas las luces seleccionables en el Viewport,
     Inspector de luz editable (color, intensidad y casilla de
@@ -340,8 +341,13 @@ Vogel sobre mapa de 4096 y sampler lineal comprobado.
 - **Bug de captura tras Alt+Tab (D79)**: corregido; al volver con el botón ya
   suelto fuera no se recaptura, y con el botón aún apretado se reengancha
   como en D71.
-- **4c.6**: caché/invalidación del mapa de sombras: no redibujar si no cambian
-  las luces ni los casters, con invalidación explícita.
+- **4c.6**: caché/invalidación del mapa de sombras: **HECHA PARCIAL
+  en 4e** (D105: huella por slot y frame en vuelo de dirección de luz,
+  caja e ítems que proyectan; mover solo la cámara reutiliza los
+  mapas y cualquier cambio de esos insumos regraba, nunca una sombra
+  vieja). Falta para cerrarla del todo: liberar los mapas de slots ya
+  no usados al bajar el número de luces con sombra (hoy se conservan
+  hasta el cierre) y medir el coste formal con timestamps de GPU.
 - **Material como recurso y 4b PBR siguen pospuestos** (decisión del usuario): no
   se tocan en 4c.
 - **Coste de las sombras medido en FPS (D78)**: con el mapa de 4096² el FPS
