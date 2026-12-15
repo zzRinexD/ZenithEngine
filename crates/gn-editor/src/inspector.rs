@@ -330,6 +330,61 @@ pub fn set_local_transform(
     })
 }
 
+/// Foto editable de una luz direccional (4e etapa 2): color lineal,
+/// intensidad y marca de sombra. Es el estado que el historial
+/// deshace/rehace por completo (sin pasar por el Transform).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightProperties {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub casts_shadow: bool,
+}
+
+/// Propiedades actuales de la luz de la entidad, si la tiene.
+pub fn light_properties_of(world: &World, entity: Entity) -> Option<LightProperties> {
+    world
+        .directional_light_of(entity)
+        .map(|light| LightProperties {
+            color: light.color,
+            intensity: light.intensity,
+            casts_shadow: light.casts_shadow,
+        })
+}
+
+/// Pone las propiedades editables de la luz de `entity` (4e etapa 2):
+/// color e intensidad finitos (intensidad además >= 0) o error sin
+/// tocar el mundo; entidad sin luz o muerta es `StaleEntity`.
+/// Devuelve `true` si algo cambió de verdad.
+pub fn set_light_properties(
+    world: &mut World,
+    entity: Entity,
+    properties: LightProperties,
+) -> Result<bool, EditError> {
+    for component in properties.color {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    if !properties.intensity.is_finite() || properties.intensity < 0.0 {
+        return Err(EditError::InvalidValue(properties.intensity));
+    }
+    let current = light_properties_of(world, entity).ok_or(EditError::StaleEntity)?;
+    if current == properties {
+        return Ok(false);
+    }
+    world
+        .insert(
+            entity,
+            gn_scene::DirectionalLight {
+                color: properties.color,
+                intensity: properties.intensity,
+                casts_shadow: properties.casts_shadow,
+            },
+        )
+        .map_err(|_| EditError::StaleEntity)?;
+    Ok(true)
+}
+
 /// Restablece solo las propiedades del `Transform` que la entidad
 /// muestra (5e): posición y rotación siempre; la escala solo si tiene
 /// sentido para sus componentes (una luz conserva la suya, que el
@@ -904,6 +959,69 @@ mod tests {
                 "no se toca nada"
             );
         }
+    }
+
+    /// 4e etapa 2: las propiedades de la luz se escriben tal cual,
+    /// los valores inválidos no tocan el mundo y sin luz es error.
+    #[test]
+    fn set_light_properties_validates_and_applies() {
+        use gn_scene::DirectionalLight;
+
+        let mut world = World::new();
+        let light = world.spawn();
+        world
+            .insert(
+                light,
+                DirectionalLight {
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.85,
+                    casts_shadow: true,
+                },
+            )
+            .unwrap();
+        let plain = world.spawn();
+
+        let updated = LightProperties {
+            color: [1.0, 0.85, 0.7],
+            intensity: 0.5,
+            casts_shadow: false,
+        };
+        assert!(set_light_properties(&mut world, light, updated).unwrap());
+        assert_eq!(light_properties_of(&world, light), Some(updated));
+        assert!(
+            !set_light_properties(&mut world, light, updated).unwrap(),
+            "la misma foto no es un cambio"
+        );
+
+        for bad in [
+            LightProperties {
+                intensity: -1.0,
+                ..updated
+            },
+            LightProperties {
+                intensity: f32::NAN,
+                ..updated
+            },
+            LightProperties {
+                color: [f32::INFINITY, 0.0, 0.0],
+                ..updated
+            },
+        ] {
+            assert!(matches!(
+                set_light_properties(&mut world, light, bad).unwrap_err(),
+                EditError::InvalidValue(_)
+            ));
+            assert_eq!(
+                light_properties_of(&world, light),
+                Some(updated),
+                "un valor inválido no toca la luz"
+            );
+        }
+        assert_eq!(
+            set_light_properties(&mut world, plain, updated).unwrap_err(),
+            EditError::StaleEntity,
+            "una entidad sin luz no tiene propiedades que poner"
+        );
     }
 
     #[test]

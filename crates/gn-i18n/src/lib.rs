@@ -46,6 +46,10 @@ pub enum TextKey {
     DemoCube,
     /// Nombre de la entidad luz de la escena de demostración.
     DemoLight,
+    /// Nombre de la segunda luz (contraluz) con `--second-light` (4e etapa 2).
+    DemoLightSecondary,
+    /// Casilla de sombra del Inspector de la luz (4e etapa 2).
+    ShadowCasting,
     /// Etiqueta de la posición editable en el Inspector (etapa 3).
     Position,
     /// Ejes de la posición editable.
@@ -64,9 +68,9 @@ pub enum TextKey {
     ComponentMaterial,
     /// Nombre del componente de luz en el Inspector.
     ComponentLight,
-    /// Color de la luz (solo lectura).
+    /// Color de la luz (editable desde 4e etapa 2).
     LightColor,
-    /// Intensidad de la luz (solo lectura).
+    /// Intensidad de la luz (editable desde 4e etapa 2).
     LightIntensity,
     /// Botón de restablecer el Transform.
     Reset,
@@ -162,6 +166,8 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoPlane => "Plano",
         TextKey::DemoCube => "Cubo",
         TextKey::DemoLight => "Luz direccional",
+        TextKey::DemoLightSecondary => "Contraluz",
+        TextKey::ShadowCasting => "Proyecta sombra",
         TextKey::Position => "Posición",
         TextKey::AxisX => "X",
         TextKey::AxisY => "Y",

@@ -26,9 +26,25 @@ use crate::{
     selection::{Selection, click_pixel, entity_at_color, pick_items},
 };
 
+/// Argumentos de línea de comandos del editor ya parseados (4e etapa 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditorFlags {
+    /// Salir tras N frames (modo humo, como siempre).
+    pub exit_after_frames: Option<u64>,
+    /// Añadir una segunda luz con sombra a la escena demo al arrancar
+    /// (`--second-light`): la escena por defecto no cambia sin el flag.
+    pub second_light: bool,
+}
+
 /// Argumentos de línea de comandos ya sin el nombre del programa.
 pub fn parse_exit_after_frames(args: &[String]) -> Result<Option<u64>, String> {
-    let mut exit_after_frames = None;
+    parse_editor_flags(args).map(|flags| flags.exit_after_frames)
+}
+
+/// Parsea los flags del editor: `--exit-after-frames N` (humo) y
+/// `--second-light` (4e etapa 2: segunda luz con sombra al arrancar).
+pub fn parse_editor_flags(args: &[String]) -> Result<EditorFlags, String> {
+    let mut flags = EditorFlags::default();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -42,15 +58,18 @@ pub fn parse_exit_after_frames(args: &[String]) -> Result<Option<u64>, String> {
             if frames == 0 {
                 return Err("--exit-after-frames debe ser un entero >= 1 (recibido 0)".to_string());
             }
-            exit_after_frames = Some(frames);
+            flags.exit_after_frames = Some(frames);
             index += 2;
+        } else if arg == "--second-light" {
+            flags.second_light = true;
+            index += 1;
         } else {
             return Err(format!(
-                "argumento no reconocido: {arg} (uso: gn-editor [--exit-after-frames N])"
+                "argumento no reconocido: {arg} (uso: gn-editor [--exit-after-frames N] [--second-light])"
             ));
         }
     }
-    Ok(exit_after_frames)
+    Ok(flags)
 }
 
 /// Traduce una tecla de egui (física si está disponible) a `KeyCode` de
@@ -72,6 +91,22 @@ fn winit_code(key: egui::Key) -> Option<KeyCode> {
         egui::Key::ControlLeft => W::ControlLeft,
         _ => return None,
     })
+}
+
+/// Todas las luces del mundo convertidas al espejo del renderer
+/// (4e etapa 2): el Viewport ilumina con todas, cada una con su
+/// marca de sombra, en el orden de `World::directional_lights`.
+fn directional_lights_for_renderer(world: &World) -> Vec<gn_rhi::DirectionalLightData> {
+    world
+        .directional_lights()
+        .into_iter()
+        .map(|luz| gn_rhi::DirectionalLightData {
+            direction: luz.direction,
+            color: luz.color,
+            intensity: luz.intensity,
+            casts_shadow: luz.casts_shadow,
+        })
+        .collect()
 }
 
 /// ¿Hay que recrear la textura del viewport en vez de actualizarla con
@@ -98,6 +133,12 @@ enum InspectorEdit {
     Rotation(usize, f32),
     Scale(usize, f32),
     Reset,
+    /// Canal de color de la luz (4e etapa 2).
+    LightColor(usize, f32),
+    /// Intensidad de la luz (4e etapa 2).
+    LightIntensity(f32),
+    /// Casilla «Proyecta sombra» de la luz (4e etapa 2).
+    LightShadow(bool),
 }
 
 /// Altura de una fila de la Jerarquía en puntos (5d): cómoda para
@@ -650,6 +691,39 @@ fn vec3_field(
     }
 }
 
+/// Campo numérico único del Inspector (intensidad de la luz, 4e
+/// etapa 2): el mismo `DragValue` que las filas X/Y/Z (velocidad,
+/// 3 decimales, sin «-0.0», sin aplicar lo tecleado hasta confirmar
+/// —arreglo 12229e9—) y el mismo ciclo de interacción
+/// (empezar/terminar) para agruparlo en un comando. Devuelve
+/// (cambió, empezó, terminó).
+fn scalar_field(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    field_width: f32,
+    rects: &mut Vec<egui::Rect>,
+) -> (bool, bool, bool) {
+    let response = ui
+        .scope(|ui| {
+            ui.set_width(field_width);
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.1)
+                    .max_decimals(3)
+                    .custom_formatter(|value, _range| crate::inspector::format_editor_value(value))
+                    .update_while_editing(false)
+                    .min_size(egui::vec2(field_width, 0.0)),
+            )
+        })
+        .inner;
+    rects.push(response.rect);
+    (
+        response.changed(),
+        response.drag_started() || response.gained_focus(),
+        response.drag_stopped() || response.lost_focus(),
+    )
+}
+
 /// Fila X/Y/Z del Inspector (5b, adaptada a paneles estrechos en
 /// 5f): con ancho de sobra, etiqueta a la izquierda y los tres campos
 /// en la misma línea repartiendo el ancho (como siempre); si no
@@ -789,6 +863,18 @@ pub struct EditorApp {
     /// frame, y como red la propia pasada siguiente lo cierra al
     /// empezar si nadie lo hizo.
     inspector_end_pending: bool,
+    /// Igual para la interacción con los campos de la luz (4e etapa
+    /// 2): foto de sus propiedades al empezar (arrastre de campo o
+    /// tecleo) y cierre al terminar, un comando por interacción.
+    inspector_light_before: Option<(gn_scene::Entity, crate::inspector::LightProperties)>,
+    inspector_light_end_pending: bool,
+    /// Rectángulos de los campos de la luz en la última pasada
+    /// (tests de UI de la etapa 2).
+    #[allow(dead_code)]
+    light_field_rects: Vec<egui::Rect>,
+    /// Rect de la casilla «Proyecta sombra» en la última pasada.
+    #[allow(dead_code)]
+    light_shadow_rect: Option<egui::Rect>,
     /// Último rect del Viewport en puntos de egui: ancla la proyección del
     /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
     viewport_rect: Option<egui::Rect>,
@@ -947,6 +1033,9 @@ impl EditorApp {
         if self.inspector_end_pending {
             self.finish_inspector_interaction();
         }
+        if self.inspector_light_end_pending {
+            self.finish_light_interaction();
+        }
         self.inspector_field_rects.clear();
         panel_title(ui, self.i18n.t(TextKey::Components));
         let Some(entity) = self.selection.selected() else {
@@ -1087,34 +1176,101 @@ impl EditorApp {
         }
 
         if let Some(light) = self.world.directional_light_of(entity) {
+            // 4e etapa 2: color, intensidad y sombra EDITABLES, con la
+            // misma agrupación por interacción que el Transform (un
+            // arrastre de campo = un comando; teclear y confirmar =
+            // otro; la casilla al momento = otro).
             let i18n = self.i18n;
-            collapsible_section(
+            let mut color = light.color;
+            let mut intensity = light.intensity;
+            let mut casts_shadow = light.casts_shadow;
+            let mut light_field_rects: Vec<egui::Rect> = Vec::new();
+            let mut light_started = false;
+            let mut light_ended = false;
+            let mut shadow_rect: Option<egui::Rect> = None;
+            let (light_edit, _) = collapsible_section(
                 ui,
                 "inspector_light",
                 crate::theme::SUN_YELLOW,
                 i18n.t(TextKey::ComponentLight),
                 None,
                 |ui| {
-                    ui.label(format!(
-                        "{}: ({:.2}, {:.2}, {:.2})",
-                        i18n.t(TextKey::LightColor),
-                        light.color[0],
-                        light.color[1],
-                        light.color[2]
-                    ));
-                    ui.label(format!(
-                        "{}: {:.2}",
-                        i18n.t(TextKey::LightIntensity),
-                        light.intensity
-                    ));
+                    let mut edit = None;
+                    let (changed, started, ended) = vec3_edit_row(
+                        ui,
+                        i18n,
+                        TextKey::LightColor,
+                        &mut color,
+                        &mut light_field_rects,
+                    );
+                    light_started |= started;
+                    light_ended |= ended;
+                    if let Some((axis, value)) = changed {
+                        edit = Some(InspectorEdit::LightColor(axis, value));
+                    }
+                    // Intensidad: etiqueta fija + campo único; el
+                    // ancho sigue la misma regla que las filas X/Y/Z.
+                    let horizontal_field =
+                        ((ui.available_width() - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
+                    let field_width = if horizontal_field >= 44.0 {
+                        horizontal_field
+                    } else {
+                        (ui.available_width() - 10.0 - 4.0).max(20.0)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_sized(
+                            [58.0, 0.0],
+                            egui::Label::new(i18n.t(TextKey::LightIntensity)),
+                        );
+                        let (changed, started, ended) =
+                            scalar_field(ui, &mut intensity, field_width, &mut light_field_rects);
+                        light_started |= started;
+                        light_ended |= ended;
+                        if changed {
+                            edit = Some(InspectorEdit::LightIntensity(intensity));
+                        }
+                    });
+                    let checkbox = ui.checkbox(&mut casts_shadow, i18n.t(TextKey::ShadowCasting));
+                    shadow_rect = Some(checkbox.rect);
+                    if checkbox.clicked() {
+                        edit = Some(InspectorEdit::LightShadow(casts_shadow));
+                    }
+                    edit
                 },
             );
+            self.light_field_rects = light_field_rects;
+            self.light_shadow_rect = shadow_rect;
+            if light_started
+                && self.inspector_light_before.is_none()
+                && let Some(current) = crate::inspector::light_properties_of(&self.world, entity)
+            {
+                self.inspector_light_before = Some((entity, current));
+            }
+            if light_ended && self.inspector_light_before.is_some() {
+                self.inspector_light_end_pending = true;
+            }
+            if let Some(edit) = light_edit.flatten() {
+                return Some((entity, edit));
+            }
         }
 
         None
     }
 
+    #[allow(dead_code)] // los tests construyen el editor por aquí
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
+        Self::new_with_options(i18n, exit_after_frames, false)
+    }
+
+    /// Como `new`, con la opción de arrancar con una segunda luz con
+    /// sombra en la escena demo (`--second-light`, 4e etapa 2): la
+    /// escena por defecto no cambia sin el flag.
+    fn new_with_options(
+        i18n: I18n,
+        exit_after_frames: Option<u64>,
+        second_light: bool,
+    ) -> Result<Self, gn_rhi::RhiError> {
         let context = Arc::new(Context::new_headless()?);
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)?;
         // 5c.1 (D100): con sombras, como en gn-app y con la misma
@@ -1139,7 +1295,42 @@ impl EditorApp {
         let cube_mesh: Handle<MeshTag> = renderer.cube_mesh();
         let material: Handle<MaterialTag> = renderer.default_material();
 
-        let (world, _demo) = scene::build_demo_scene(i18n, plane, cube_mesh, material);
+        let (mut world, _demo) = scene::build_demo_scene(i18n, plane, cube_mesh, material);
+        if second_light {
+            // 4e etapa 2: contraluz especular a la principal (misma
+            // altura, lado opuesto) con sombra, para ver dos sombras
+            // sin tocar la escena por defecto.
+            let contraluz = world.spawn();
+            let rotation = gn_math::light_rotation_from_dir(gn_math::Vec3::new(-0.4, -1.0, -0.3))
+                .unwrap_or(gn_math::Quat::IDENTITY);
+            world
+                .insert(
+                    contraluz,
+                    gn_scene::Name(i18n.t(TextKey::DemoLightSecondary).to_string()),
+                )
+                .ok();
+            world
+                .insert(
+                    contraluz,
+                    gn_scene::Transform {
+                        translation: gn_math::Vec3::new(-2.2, 1.6, 0.0),
+                        rotation,
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            world
+                .insert(
+                    contraluz,
+                    gn_scene::DirectionalLight {
+                        color: [1.0, 0.85, 0.7],
+                        intensity: 0.7,
+                        casts_shadow: true,
+                    },
+                )
+                .ok();
+            world.propagate();
+        }
         // 5g: identidad estable de las entidades iniciales (D104):
         // claves 1.. en el orden de `entities()`; las que nazcan
         // después reciben la suya al registrarse (`stable_id_for`).
@@ -1191,6 +1382,10 @@ impl EditorApp {
             next_stable_id,
             inspector_before: None,
             inspector_end_pending: false,
+            inspector_light_before: None,
+            inspector_light_end_pending: false,
+            light_field_rects: Vec::new(),
+            light_shadow_rect: None,
             viewport_rect: None,
             pick_items_cache: None,
             viewport_size: (0, 0),
@@ -1346,16 +1541,30 @@ impl EditorApp {
         };
         match result {
             Ok(Some(applied)) => {
-                let affected =
-                    self.transform_change_affects_texture(applied.entity, applied.from, applied.to);
-                self.refresh_after_transform_edit(affected);
+                let entity = match applied {
+                    crate::history::Applied::Transform(applied) => {
+                        let affected = self.transform_change_affects_texture(
+                            applied.entity,
+                            applied.from,
+                            applied.to,
+                        );
+                        self.refresh_after_transform_edit(affected);
+                        applied.entity
+                    }
+                    crate::history::Applied::LightProperties { entity, .. } => {
+                        // Cualquier propiedad de luz cambia la imagen
+                        // (iluminación y, si proyecta, su sombra).
+                        self.refresh_after_transform_edit(true);
+                        entity
+                    }
+                };
                 info!(
                     "historial: {} en {}",
                     match shortcut {
                         HistoryShortcut::Undo => "deshacer",
                         HistoryShortcut::Redo => "rehacer",
                     },
-                    self.world.name_of(applied.entity).unwrap_or_default()
+                    self.world.name_of(entity).unwrap_or_default()
                 );
                 true
             }
@@ -1371,6 +1580,90 @@ impl EditorApp {
                 false
             }
         }
+    }
+
+    /// Registra en el historial el cambio de propiedades de luz
+    /// entre la foto `before` y la actual (4e etapa 2): un comando
+    /// por interacción completa, ninguno si no cambió nada.
+    fn record_light_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        before: crate::inspector::LightProperties,
+    ) {
+        let Some(after) = crate::inspector::light_properties_of(&self.world, entity) else {
+            return;
+        };
+        let id = self.stable_id_for(entity);
+        if let Some(command) = crate::history::Command::set_light_properties(id, before, after)
+            && self.history.push(command)
+        {
+            info!(
+                "historial: luz actualizada en {} ({} para deshacer)",
+                self.world.name_of(entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
+        }
+    }
+
+    /// Cierra la interacción en curso con los campos de la luz
+    /// (4e etapa 2): foto inicial contra la actual, un comando.
+    fn finish_light_interaction(&mut self) {
+        self.inspector_light_end_pending = false;
+        if let Some((entity, before)) = self.inspector_light_before.take() {
+            self.record_light_change(entity, before);
+        }
+    }
+
+    /// Aplica unas propiedades de luz completas con refresco (4e
+    /// etapa 2): cualquier cambio en la luz altera la imagen
+    /// (iluminación y, si proyecta, su sombra vía caché del renderer).
+    fn apply_light_properties_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        properties: crate::inspector::LightProperties,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_light_properties(&mut self.world, entity, properties)?;
+        if changed {
+            self.refresh_after_transform_edit(true);
+        }
+        Ok(changed)
+    }
+
+    fn apply_light_color_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        axis: usize,
+        value: f32,
+    ) -> Result<bool, crate::inspector::EditError> {
+        if axis > 2 {
+            return Err(crate::inspector::EditError::InvalidAxis(axis));
+        }
+        let mut properties = crate::inspector::light_properties_of(&self.world, entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        properties.color[axis] = value;
+        self.apply_light_properties_edit(entity, properties)
+    }
+
+    fn apply_light_intensity_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        value: f32,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let mut properties = crate::inspector::light_properties_of(&self.world, entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        properties.intensity = value;
+        self.apply_light_properties_edit(entity, properties)
+    }
+
+    fn apply_light_shadow_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        casts_shadow: bool,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let mut properties = crate::inspector::light_properties_of(&self.world, entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        properties.casts_shadow = casts_shadow;
+        self.apply_light_properties_edit(entity, properties)
     }
 
     /// Aplica una edición del Inspector **registrándola** (5g): el
@@ -1389,6 +1682,7 @@ impl EditorApp {
         edit: InspectorEdit,
     ) -> Result<bool, crate::inspector::EditError> {
         let before = self.world.transform_of(entity);
+        let before_light = crate::inspector::light_properties_of(&self.world, entity);
         let changed = match edit {
             InspectorEdit::Position(axis, value) => {
                 self.apply_position_edit(entity, axis, value)?
@@ -1398,12 +1692,27 @@ impl EditorApp {
             }
             InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value)?,
             InspectorEdit::Reset => self.apply_reset_transform(entity)?,
+            InspectorEdit::LightColor(axis, value) => {
+                self.apply_light_color_edit(entity, axis, value)?
+            }
+            InspectorEdit::LightIntensity(value) => {
+                self.apply_light_intensity_edit(entity, value)?
+            }
+            InspectorEdit::LightShadow(casts_shadow) => {
+                self.apply_light_shadow_edit(entity, casts_shadow)?
+            }
         };
         if changed
             && self.inspector_before.is_none()
             && let Some(before) = before
         {
             self.record_transform_change(entity, before);
+        }
+        if changed
+            && self.inspector_light_before.is_none()
+            && let Some(before) = before_light
+        {
+            self.record_light_change(entity, before);
         }
         Ok(changed)
     }
@@ -1706,9 +2015,9 @@ impl EditorApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if let Some(light) = self.world.directional_light() {
-            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
-        }
+        // 4e etapa 2: todas las luces del mundo, con su sombra.
+        let lights = directional_lights_for_renderer(&self.world);
+        renderer.set_lights(&lights, 0.15);
         // D87: el contorno se compone en GPU dentro del render (escena +
         // picking + composición); sin selección recogible es el render
         // offscreen de siempre.
@@ -1926,6 +2235,7 @@ impl EditorApp {
         // es la función pura `history::shortcut_for`.
         if self.gizmo_drag.is_none()
             && self.inspector_before.is_none()
+            && self.inspector_light_before.is_none()
             && !self.nav.is_captured()
             && !ctx.egui_wants_keyboard_input()
         {
@@ -2389,6 +2699,9 @@ impl EditorApp {
         if self.inspector_end_pending {
             self.finish_inspector_interaction();
         }
+        if self.inspector_light_end_pending {
+            self.finish_light_interaction();
+        }
 
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -2436,7 +2749,11 @@ impl eframe::App for EditorApp {
 
 /// Arranca la ventana del editor. El título y los paneles salen de
 /// `gn-i18n`; el backend gráfico de la UI es wgpu/Vulkan (D80).
-pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
+pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
+    let EditorFlags {
+        exit_after_frames,
+        second_light,
+    } = flags;
     let i18n = I18n::spanish();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2458,7 +2775,7 @@ pub fn run(exit_after_frames: Option<u64>) -> Result<(), eframe::Error> {
             // etiquetas no seleccionables) sobre el estilo real de
             // la app, antes de crear la ventana de contenido.
             crate::theme::apply(&cc.egui_ctx);
-            match EditorApp::new(i18n, exit_after_frames) {
+            match EditorApp::new_with_options(i18n, exit_after_frames, second_light) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(err) => Err(Box::new(err)),
             }
@@ -2549,9 +2866,8 @@ mod tests {
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        if let Some(light) = app.world.directional_light() {
-            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
-        }
+        let lights = directional_lights_for_renderer(&app.world);
+        renderer.set_lights(&lights, 0.15);
         let image = renderer
             .render_offscreen(64, 64, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
@@ -2594,7 +2910,15 @@ mod tests {
         let render =
             |renderer: &mut Renderer, camera: &gn_core::Camera, draw_items: &[DrawItem]| {
                 if let Some(light) = light {
-                    renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
+                    renderer.set_lights(
+                        &[gn_rhi::DirectionalLightData {
+                            direction: light.direction,
+                            color: light.color,
+                            intensity: light.intensity,
+                            casts_shadow: light.casts_shadow,
+                        }],
+                        0.15,
+                    );
                 }
                 let started = std::time::Instant::now();
                 let image = renderer
@@ -2670,9 +2994,8 @@ mod tests {
         app.selection.select(Some(cube));
 
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        if let Some(light) = app.world.directional_light() {
-            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
-        }
+        let lights = directional_lights_for_renderer(&app.world);
+        renderer.set_lights(&lights, 0.15);
         let plain = renderer
             .render_offscreen(320, 240, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
@@ -3306,6 +3629,13 @@ mod tests {
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
+                InspectorEdit::LightColor(axis, value) => {
+                    app.apply_light_color_edit(entity, axis, value)
+                }
+                InspectorEdit::LightIntensity(value) => {
+                    app.apply_light_intensity_edit(entity, value)
+                }
+                InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
             };
             assert!(
                 result.is_ok(),
@@ -3428,6 +3758,13 @@ mod tests {
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
+                InspectorEdit::LightColor(axis, value) => {
+                    app.apply_light_color_edit(entity, axis, value)
+                }
+                InspectorEdit::LightIntensity(value) => {
+                    app.apply_light_intensity_edit(entity, value)
+                }
+                InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
             };
             let _ = result;
         }
@@ -4316,7 +4653,15 @@ mod tests {
         let light = app.world.directional_light();
         let renderer = app.renderer.as_mut().expect("renderer creado");
         if let Some(light) = light {
-            renderer.set_light(light.direction, light.color, light.intensity, 0.15, true);
+            renderer.set_lights(
+                &[gn_rhi::DirectionalLightData {
+                    direction: light.direction,
+                    color: light.color,
+                    intensity: light.intensity,
+                    casts_shadow: light.casts_shadow,
+                }],
+                0.15,
+            );
         }
         renderer
             .render_offscreen_with_outline(width, height, &app.camera, &app.draw_items, None)
@@ -4544,15 +4889,24 @@ mod tests {
             !texts.iter().any(|(text, _)| text.trim() == "Escala"),
             "el Inspector de la luz no debe pintar la fila de Escala (5e): {texts:?}"
         );
+        // 4e etapa 2: color e intensidad ya son campos editables (ya
+        // no etiquetas de solo lectura): se ven la etiqueta y los
+        // valores del campo, y la casilla de sombra.
         assert!(
-            texts.iter().any(|(text, _)| text.starts_with("Color:")),
-            "el Inspector debe mostrar el color de la luz: {texts:?}"
+            texts.iter().any(|(text, _)| text.trim() == "Color")
+                && texts.iter().any(|(text, _)| text.trim() == "1.0"),
+            "el Inspector debe mostrar el color editable de la luz: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "Intensidad")
+                && texts.iter().any(|(text, _)| text.trim() == "0.85"),
+            "el Inspector debe mostrar la intensidad editable de la luz: {texts:?}"
         );
         assert!(
             texts
                 .iter()
-                .any(|(text, _)| text.starts_with("Intensidad:")),
-            "el Inspector debe mostrar la intensidad de la luz: {texts:?}"
+                .any(|(text, _)| text.trim() == "Proyecta sombra"),
+            "el Inspector debe mostrar la casilla de sombra de la luz: {texts:?}"
         );
 
         // W/E/R con el puntero sobre el Viewport siguen cambiando la
@@ -7042,5 +7396,516 @@ mod tests {
             "fuera del campo, Ctrl+Z deshace el tecleo anterior"
         );
         gn_log::assert_clean("test ctrl_z_while_editing_a_text_field_does_not_touch_the_history");
+    }
+
+    // ── 4e etapa 2: varias luces en el editor ───────────────────────
+
+    /// 4e etapa 2: `--second-light` se parsea junto al flag de humo y
+    /// lo desconocido sigue siendo error.
+    #[test]
+    fn parse_editor_flags_accepts_second_light() {
+        assert_eq!(
+            parse_editor_flags(&["--second-light".into()]),
+            Ok(EditorFlags {
+                exit_after_frames: None,
+                second_light: true,
+            })
+        );
+        assert_eq!(
+            parse_editor_flags(&[
+                "--exit-after-frames".into(),
+                "5".into(),
+                "--second-light".into()
+            ]),
+            Ok(EditorFlags {
+                exit_after_frames: Some(5),
+                second_light: true,
+            })
+        );
+        assert_eq!(
+            parse_editor_flags(&[]),
+            Ok(EditorFlags {
+                exit_after_frames: None,
+                second_light: false,
+            })
+        );
+        assert!(
+            parse_editor_flags(&["--nope".into()])
+                .err()
+                .is_some_and(|err| err.contains("no reconocido"))
+        );
+    }
+
+    /// 4e etapa 2: con el flag la escena demo trae dos luces (la
+    /// contraluz también proyecta sombra); sin él, la de siempre.
+    #[test]
+    fn second_light_flag_adds_a_casting_contraluz() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let app = EditorApp::new_with_options(I18n::spanish(), None, true)
+            .expect("editor con segunda luz");
+        let lights = app.world.directional_lights();
+        assert_eq!(lights.len(), 2, "dos luces con el flag: {lights:?}");
+        assert!(
+            lights.iter().all(|luz| luz.casts_shadow),
+            "las dos proyectan"
+        );
+        let contraluz = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref()
+                    == Some(I18n::spanish().t(TextKey::DemoLightSecondary))
+            })
+            .expect("la contraluz tiene su entidad");
+        assert_eq!(
+            app.world
+                .directional_light_of(contraluz)
+                .expect("luz")
+                .intensity,
+            0.7
+        );
+
+        let app = EditorApp::new(I18n::spanish(), None).expect("editor por defecto");
+        assert_eq!(
+            app.world.directional_lights().len(),
+            1,
+            "sin flag la escena por defecto no cambia"
+        );
+        gn_log::assert_clean("test second_light_flag_adds_a_casting_contraluz");
+    }
+
+    /// 4e etapa 2 (ruta real de UI): teclear la intensidad y
+    /// confirmar es un comando; deshacer/rehacer devuelve el valor
+    /// exacto.
+    #[test]
+    fn typing_light_intensity_is_undoable() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        assert_eq!(
+            app.light_field_rects.len(),
+            4,
+            "color RGB + intensidad: {:?}",
+            app.light_field_rects
+        );
+        let center = app.light_field_rects[3].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for ch in ["0", ".", "5"] {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Text(ch.to_string())],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert_eq!(
+            props.intensity, 0.5,
+            "teclear 0.5 llega a la luz: {props:?}"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "el tecleo confirmado es un comando"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            crate::inspector::light_properties_of(&app.world, light)
+                .expect("luz")
+                .intensity,
+            0.85,
+            "deshacer devuelve la intensidad exacta"
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert_eq!(
+            crate::inspector::light_properties_of(&app.world, light)
+                .expect("luz")
+                .intensity,
+            0.5,
+            "rehacer devuelve 0.5 exacto"
+        );
+        gn_log::assert_clean("test typing_light_intensity_is_undoable");
+    }
+
+    /// 4e etapa 2 (ruta real de UI): una intensidad inválida tecleada
+    /// se rechaza sin tocar la luz y sin registrar nada.
+    #[test]
+    fn invalid_light_intensity_is_rejected_without_recording() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let center = app.light_field_rects[3].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for ch in ["-", "1"] {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Text(ch.to_string())],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert_eq!(props.intensity, 0.85, "el -1 no toca la luz: {props:?}");
+        assert_eq!(app.history.undo_len(), 0, "y no registra comando");
+        gn_log::assert_clean("test invalid_light_intensity_is_rejected_without_recording");
+    }
+
+    /// 4e etapa 2 (ruta real de UI): arrastrar un canal de color es
+    /// un comando; deshacer/rehacer restaura el color exacto.
+    #[test]
+    fn dragging_light_color_is_one_undo_step() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let before = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let center = app.light_field_rects[0].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        for step in 1..=4 {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(
+                    center + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![press(center + egui::vec2(40.0, 0.0), false)],
+            &mut time,
+        );
+        for _ in 0..2 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let after = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert!(
+            after.color[0] > before.color[0] + 0.3,
+            "arrastrar el canal R lo sube: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "el arrastre entero es un comando"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            crate::inspector::light_properties_of(&app.world, light),
+            Some(before),
+            "deshacer devuelve el color exacto"
+        );
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert_eq!(
+            crate::inspector::light_properties_of(&app.world, light),
+            Some(after),
+            "rehacer devuelve el color arrastrado exacto"
+        );
+        gn_log::assert_clean("test dragging_light_color_is_one_undo_step");
+    }
+
+    /// 4e etapa 2 (ruta real de UI): desmarcar «Proyecta sombra»
+    /// quita la sombra de la imagen y es deshacible; rehacer la
+    /// quita otra vez. La imagen se mide por la ruta del Viewport.
+    #[test]
+    fn toggling_shadow_casting_is_undoable_and_updates_the_image() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        let with_shadow = render_with_world_light(&mut app, 800, 600);
+        let _ = render_with_world_light(&mut app, 800, 600);
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let center = app
+            .light_shadow_rect
+            .expect("la casilla de sombra se pinta")
+            .center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        for _ in 0..2 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert!(!props.casts_shadow, "la casilla desmarcada llega al mundo");
+        assert_eq!(app.history.undo_len(), 1, "desmarcar es un comando");
+
+        let without_shadow = render_with_world_light(&mut app, 800, 600);
+        let differing = with_shadow
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(without_shadow.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 50,
+            "sin sombra la imagen cambia en la zona de la sombra ({differing} píxeles)"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert!(props.casts_shadow, "deshacer devuelve la marca de sombra");
+        let restored = render_with_world_light(&mut app, 800, 600);
+        let differing_back = with_shadow
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(restored.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differing_back, 0,
+            "rehacer la sombra devuelve la imagen exacta"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert!(!props.casts_shadow, "rehacer quita la sombra otra vez");
+        gn_log::assert_clean("test toggling_shadow_casting_is_undoable_and_updates_the_image");
+    }
+
+    /// 4e etapa 2 (ruta real de UI): la segunda luz se selecciona por
+    /// su marcador como la primera, y Escalar sigue deshabilitado
+    /// con ella (botón y tecla R).
+    #[test]
+    fn selecting_the_second_light_by_its_marker_disables_scale() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_options(I18n::spanish(), None, true)
+            .expect("editor con segunda luz");
+        let contraluz = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref()
+                    == Some(I18n::spanish().t(TextKey::DemoLightSecondary))
+            })
+            .expect("la contraluz existe");
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let view = app.gizmo_view(rect);
+        let markers = app.light_markers(&view);
+        assert_eq!(
+            markers.len(),
+            2,
+            "las dos luces tienen marcador: {markers:?}"
+        );
+        let center = markers
+            .iter()
+            .find(|(entity, _)| *entity == contraluz)
+            .map(|(_, marker)| egui::pos2(marker.center.x, marker.center.y))
+            .expect("marcador de la contraluz");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        frame(vec![press(center, true)], &mut app);
+        frame(vec![press(center, false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(contraluz),
+            "el click en su marcador selecciona la segunda luz"
+        );
+        // Un frame más: los rects de herramientas se pintan con la
+        // selección del principio del frame.
+        frame(Vec::new(), &mut app);
+        let scale_button = app
+            .tool_button_rects
+            .iter()
+            .find(|(tool, _, _)| *tool == crate::gizmo::GizmoTool::Scale)
+            .expect("botón Escalar pintado");
+        assert!(
+            !scale_button.2,
+            "Escalar sigue deshabilitado con cualquier luz"
+        );
+        frame(
+            vec![
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::Key {
+                    key: egui::Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            &mut app,
+        );
+        assert_eq!(
+            app.tool,
+            crate::gizmo::GizmoTool::Move,
+            "R no cambia a Escalar con la contraluz seleccionada"
+        );
+        gn_log::assert_clean("test selecting_the_second_light_by_its_marker_disables_scale");
     }
 }
