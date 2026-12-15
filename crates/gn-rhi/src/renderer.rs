@@ -1051,7 +1051,7 @@ impl Renderer {
     /// nunca hasta el cierre (el coste se paga una vez por máximo
     /// alcanzado en la vida del renderer).
     fn ensure_shadow_maps(&mut self, slots_needed: usize) -> Result<()> {
-        let needed = slots_needed.min(MAX_SHADOW_LIGHTS).max(1);
+        let needed = slots_needed.clamp(1, MAX_SHADOW_LIGHTS);
         let missing: Vec<usize> = (0..needed)
             .filter(|slot| self.shadow_images[*slot].len() < FRAMES_IN_FLIGHT)
             .collect();
@@ -4466,10 +4466,10 @@ mod offscreen_tests {
             "fijar las luces no crea mapas: nacen al primer render que los usa"
         );
 
-        let mut render = |renderer: &mut Renderer, camera: &Camera, items: &[DrawItem]| {
+        let render = |renderer: &mut Renderer, camera: &Camera, items: &[DrawItem]| {
             renderer
                 .render_offscreen(64, 64, camera, items)
-                .expect("render offscreen de la caché");
+                .expect("render offscreen de la caché")
         };
         // Frame 0 y frame 1 graban sus dos slots; el tercero (cámara
         // movida, misma escena) ya no repite ningún pase.
