@@ -612,7 +612,16 @@ fn collapsible_section<R>(
             egui::CornerRadius::same(2),
             icon_color,
         );
-        ui.label(egui::RichText::new(title).strong());
+        // Color explícito: el `.strong()` sin color resuelve al
+        // color fuerte de los visuales, que en este tema es el fg del
+        // widget activo (texto oscuro sobre el acento de selección,
+        // #121212) — invisible sobre el fondo del panel. Medido por
+        // contraste en el test de cabeceras (4e revisión punto 2).
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .color(crate::theme::TEXT_NORMAL),
+        );
         if let Some(label) = reset_label {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button(label).clicked() {
@@ -667,7 +676,19 @@ fn editor_text_width(ui: &egui::Ui, text: &str) -> f32 {
 /// el texto ya formateado como lo pinta el campo más el marco
 /// interior del `DragValue`.
 fn editor_value_width(ui: &egui::Ui, value: f32) -> f32 {
-    editor_text_width(ui, &crate::inspector::format_editor_value(value as f64)) + 24.0
+    editor_text_width(ui, &crate::inspector::format_editor_value(value as f64)) + 12.0
+}
+
+/// Disposición de una fila X/Y/Z del Inspector (4e revisión):
+/// en línea con su etiqueta, etiqueta arriba con los campos en
+/// línea, o todo apilado. Se decide por fila con el texto real de
+/// sus valores y se mantiene mientras dura la interacción con la
+/// fila (sin saltos al arrastrar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLayout {
+    Inline,
+    LabelAbove,
+    Stacked,
 }
 
 /// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
@@ -761,13 +782,13 @@ fn scalar_field(
 }
 
 /// Fila X/Y/Z del Inspector (5b, adaptada a paneles estrechos en
-/// 5f): con ancho de sobra, etiqueta a la izquierda y los tres campos
-/// en la misma línea repartiendo el ancho (como siempre); si no
-/// caben con un mínimo holgado por campo, la fila se apila (etiqueta
-/// en su línea y cada eje en la suya con el campo a todo el ancho
-/// útil), para que a 150 pt de panel nada desborde ni se solape.
-/// Devuelve el primer eje cuyo valor cambió en este frame y si
-/// algún campo de la fila empezó o terminó su interacción (5g).
+/// 5f y a valores largos en 4e revisión): elige disposición por el
+/// texto real de sus valores —en línea con la etiqueta si cabe
+/// todo, etiqueta arriba con los campos en línea si solo cabe eso,
+/// o apilada a todo el ancho útil— y la mantiene mientras dura la
+/// interacción (`previous`). Devuelve el primer eje cuyo valor
+/// cambió, si algún campo empezó o terminó su interacción (5g) y
+/// la disposición usada.
 fn vec3_edit_row(
     ui: &mut egui::Ui,
     i18n: I18n,
@@ -775,80 +796,116 @@ fn vec3_edit_row(
     axis_labels: [TextKey; 3],
     values: &mut [f32; 3],
     rects: &mut Vec<egui::Rect>,
-) -> (Option<(usize, f32)>, bool, bool) {
-    // Huecos cortos entre etiqueta, letras y campos en ambas
-    // disposiciones: a 300 pt quepa un valor como -63.435 en línea.
-    // En línea solo si, además del umbral mínimo de 44 pt por campo,
-    // el texto REAL de los tres valores cabe en el ancho por campo
-    // que deja el panel (4e revisión: con -157.426 el campo pedía
-    // más que su hueco y el tercero salía del panel). Si no cabe,
-    // se apila a todo el ancho útil, donde siempre cabe.
-    // -16: el área de scroll del panel reserva su scrollbar y el
-    // ancho disponible la sobreestima (medido: el último campo
-    // asomaba ~8 pt por la derecha del área interior).
+    previous: Option<RowLayout>,
+) -> (Option<(usize, f32)>, bool, bool, RowLayout) {
+    // Presupuesto por campo según el texto REAL de los valores de
+    // esta fila (4e revisión): en línea con la etiqueta si cabe
+    // todo; si no, etiqueta arriba y campos en línea; si tampoco,
+    // apilado a todo el ancho útil. -16: el área de scroll reserva
+    // su scrollbar y el ancho disponible la sobreestima (medido:
+    // el último campo asomaba ~8 pt por la derecha del interior).
+    // `previous` (solo mientras dura la interacción con esta fila)
+    // mantiene el modo elegido al empezar: arrastrar un campo no
+    // salta de disposición aunque su valor crezca.
     let available = (ui.available_width() - 16.0).max(0.0);
-    let horizontal_field = ((available - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
+    let label_width = editor_text_width(ui, i18n.t(label));
     let needed = values
         .iter()
         .map(|value| editor_value_width(ui, *value))
         .fold(0.0f32, f32::max);
-    if horizontal_field >= 44.0 && needed <= horizontal_field {
-        let mut changed = None;
-        let mut started = false;
-        let mut ended = false;
-        // horizontal_top: con el centrado vertical por defecto de
-        // egui, los tops de una misma fila salían a distinta altura
-        // en fracciones de punto (medido: 155.5/156.2/156.6).
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_sized([58.0, 0.0], egui::Label::new(i18n.t(label)));
-            for (axis, value) in values.iter_mut().enumerate() {
-                let outcome = vec3_field(
-                    ui,
-                    i18n,
-                    axis,
-                    axis_labels[axis],
-                    value,
-                    horizontal_field,
-                    rects,
-                );
-                started |= outcome.started;
-                ended |= outcome.ended;
-                if changed.is_none() {
-                    changed = outcome.edit;
-                }
-            }
-        });
-        (changed, started, ended)
+    // Huecos: letra de 10 pt por campo y separaciones de 2 pt.
+    let inline_field = ((available - label_width - 3.0 * 10.0 - 6.0 * 2.0) / 3.0).max(20.0);
+    let label_above_field = ((available - 3.0 * 10.0 - 5.0 * 2.0) / 3.0).max(20.0);
+    let candidate = if needed <= inline_field {
+        RowLayout::Inline
+    } else if needed <= label_above_field {
+        RowLayout::LabelAbove
     } else {
-        let mut changed = None;
-        let mut started = false;
-        let mut ended = false;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(i18n.t(label));
-            let stacked_field = (ui.available_width() - 10.0 - 4.0).max(20.0);
-            for (axis, value) in values.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let outcome = vec3_field(
-                        ui,
-                        i18n,
-                        axis,
-                        axis_labels[axis],
-                        value,
-                        stacked_field,
-                        rects,
-                    );
+        RowLayout::Stacked
+    };
+    let mode = previous.unwrap_or(candidate);
+    match mode {
+        RowLayout::Inline => {
+            let mut changed = None;
+            let mut started = false;
+            let mut ended = false;
+            // horizontal_top: con el centrado vertical por defecto de
+            // egui, los tops de una misma fila salían a distinta altura
+            // en fracciones de punto (medido: 155.5/156.2/156.6).
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_sized([label_width, 0.0], egui::Label::new(i18n.t(label)));
+                for (axis, value) in values.iter_mut().enumerate() {
+                    let outcome =
+                        vec3_field(ui, i18n, axis, axis_labels[axis], value, inline_field, rects);
                     started |= outcome.started;
                     ended |= outcome.ended;
                     if changed.is_none() {
                         changed = outcome.edit;
                     }
+                }
+            });
+            (changed, started, ended, mode)
+        }
+        RowLayout::LabelAbove => {
+            let mut changed = None;
+            let mut started = false;
+            let mut ended = false;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(i18n.t(label));
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (axis, value) in values.iter_mut().enumerate() {
+                        let outcome = vec3_field(
+                            ui,
+                            i18n,
+                            axis,
+                            axis_labels[axis],
+                            value,
+                            label_above_field,
+                            rects,
+                        );
+                        started |= outcome.started;
+                        ended |= outcome.ended;
+                        if changed.is_none() {
+                            changed = outcome.edit;
+                        }
+                    }
                 });
-            }
-        });
-        (changed, started, ended)
+            });
+            (changed, started, ended, mode)
+        }
+        RowLayout::Stacked => {
+            let mut changed = None;
+            let mut started = false;
+            let mut ended = false;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(i18n.t(label));
+                let stacked_field = (ui.available_width() - 10.0 - 4.0).max(20.0);
+                for (axis, value) in values.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let outcome = vec3_field(
+                            ui,
+                            i18n,
+                            axis,
+                            axis_labels[axis],
+                            value,
+                            stacked_field,
+                            rects,
+                        );
+                        started |= outcome.started;
+                        ended |= outcome.ended;
+                        if changed.is_none() {
+                            changed = outcome.edit;
+                        }
+                    });
+                }
+            });
+            (changed, started, ended, mode)
+        }
     }
 }
 
@@ -934,6 +991,11 @@ pub struct EditorApp {
     /// tecleo) y cierre al terminar, un comando por interacción.
     inspector_light_before: Option<(gn_scene::Entity, crate::inspector::LightProperties)>,
     inspector_light_end_pending: bool,
+    /// Disposición elegida por fila del Inspector (4e revisión):
+    /// mientras una fila está en interacción se reutiliza la suya
+    /// en vez de recalcularla con el valor que va cambiando.
+    row_layouts: std::collections::HashMap<TextKey, RowLayout>,
+    active_inspector_row: Option<TextKey>,
     /// Rectángulos de los campos de la luz en la última pasada
     /// (tests de UI de la etapa 2).
     #[allow(dead_code)]
@@ -1156,14 +1218,27 @@ impl EditorApp {
                 |ui| {
                     let mut edit = None;
                     if props.position {
-                        let (changed, started, ended) = vec3_edit_row(
+                        let previous = if self.active_inspector_row == Some(TextKey::Position) {
+                            self.row_layouts.get(&TextKey::Position).copied()
+                        } else {
+                            None
+                        };
+                        let (changed, started, ended, mode) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Position,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut position,
                             &mut field_rects,
+                            previous,
                         );
+                        self.row_layouts.insert(TextKey::Position, mode);
+                        if started {
+                            self.active_inspector_row = Some(TextKey::Position);
+                        }
+                        if ended && self.active_inspector_row == Some(TextKey::Position) {
+                            self.active_inspector_row = None;
+                        }
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
@@ -1171,14 +1246,27 @@ impl EditorApp {
                         }
                     }
                     if props.rotation {
-                        let (changed, started, ended) = vec3_edit_row(
+                        let previous = if self.active_inspector_row == Some(TextKey::Rotation) {
+                            self.row_layouts.get(&TextKey::Rotation).copied()
+                        } else {
+                            None
+                        };
+                        let (changed, started, ended, mode) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Rotation,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut rotation,
                             &mut field_rects,
+                            previous,
                         );
+                        self.row_layouts.insert(TextKey::Rotation, mode);
+                        if started {
+                            self.active_inspector_row = Some(TextKey::Rotation);
+                        }
+                        if ended && self.active_inspector_row == Some(TextKey::Rotation) {
+                            self.active_inspector_row = None;
+                        }
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
@@ -1186,14 +1274,27 @@ impl EditorApp {
                         }
                     }
                     if props.scale {
-                        let (changed, started, ended) = vec3_edit_row(
+                        let previous = if self.active_inspector_row == Some(TextKey::Scale) {
+                            self.row_layouts.get(&TextKey::Scale).copied()
+                        } else {
+                            None
+                        };
+                        let (changed, started, ended, mode) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Scale,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut scale,
                             &mut field_rects,
+                            previous,
                         );
+                        self.row_layouts.insert(TextKey::Scale, mode);
+                        if started {
+                            self.active_inspector_row = Some(TextKey::Scale);
+                        }
+                        if ended && self.active_inspector_row == Some(TextKey::Scale) {
+                            self.active_inspector_row = None;
+                        }
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
@@ -1270,14 +1371,27 @@ impl EditorApp {
                 None,
                 |ui| {
                     let mut edit = None;
-                    let (changed, started, ended) = vec3_edit_row(
+                    let previous = if self.active_inspector_row == Some(TextKey::LightColor) {
+                        self.row_layouts.get(&TextKey::LightColor).copied()
+                    } else {
+                        None
+                    };
+                    let (changed, started, ended, mode) = vec3_edit_row(
                         ui,
                         i18n,
                         TextKey::LightColor,
                         [TextKey::ColorRed, TextKey::ColorGreen, TextKey::ColorBlue],
                         &mut color,
                         &mut light_field_rects,
+                        previous,
                     );
+                    self.row_layouts.insert(TextKey::LightColor, mode);
+                    if started {
+                        self.active_inspector_row = Some(TextKey::LightColor);
+                    }
+                    if ended && self.active_inspector_row == Some(TextKey::LightColor) {
+                        self.active_inspector_row = None;
+                    }
                     light_started |= started;
                     light_ended |= ended;
                     if let Some((axis, value)) = changed {
@@ -1473,6 +1587,8 @@ impl EditorApp {
             inspector_end_pending: false,
             inspector_light_before: None,
             inspector_light_end_pending: false,
+            row_layouts: std::collections::HashMap::new(),
+            active_inspector_row: None,
             light_field_rects: Vec::new(),
             light_shadow_rect: None,
             viewport_rect: None,
@@ -6164,7 +6280,12 @@ mod tests {
             );
         }
         // Lo mismo con la luz seleccionada (solo Posición y Rotación:
-        // 6 campos apilados dentro del panel de 150 pt).
+        // 6 campos dentro del panel de 150 pt). Desde 4e revisión la
+        // disposición se decide POR FILA con su texto real: la
+        // Rotación de la demo lleva valores largos (-63.435,
+        // -126.87) y se apila a todo el ancho mientras Posición va
+        // en línea; la igualdad de anchos se exige dentro de cada
+        // fila, no entre filas con modos distintos.
         let light = find_demo(&app, "Luz direccional");
         app.selection.select(Some(light));
         for _ in 0..3 {
@@ -6187,14 +6308,18 @@ mod tests {
             6,
             "la luz muestra 6 campos (2 filas x 3 ejes): {light_rects:?}"
         );
-        let light_width0 = light_rects[0].width();
         let light_height0 = light_rects[0].height();
+        for row in 0..2 {
+            let row_width = light_rects[row * 3].width();
+            for (column, rect) in light_rects[row * 3..row * 3 + 3].iter().enumerate() {
+                assert!(
+                    (rect.width() - row_width).abs() <= 1.0,
+                    "luz fila {row} campo {column} ancho {} distinto del primero de su fila ({row_width})",
+                    rect.width()
+                );
+            }
+        }
         for (index, rect) in light_rects.iter().enumerate() {
-            assert!(
-                (rect.width() - light_width0).abs() <= 1.0,
-                "luz campo {index} ancho {} distinto del primero ({light_width0})",
-                rect.width()
-            );
             assert!(
                 (rect.height() - light_height0).abs() <= 1.0,
                 "luz campo {index} alto {} distinto del primero ({light_height0})",
@@ -8176,5 +8301,178 @@ mod tests {
             }
         }
         gn_log::assert_clean("test inspector_fields_fit_inside_the_panel_at_any_window_size");
+    }
+
+    /// 4e revisión punto 2: las palabras de las cabeceras de sección
+    /// deben VENDERSE contra el fondo del panel (contraste >= 4.5
+    /// como el resto del tema), no solo existir como formas de
+    /// egui. El color que egui aplica a un texto se resuelve como en
+    /// su Label: el del formato si lo trae, o el color fuerte de los
+    /// visuales en caso contrario. Con el tema de 5f, el color
+    /// fuerte salía del widget activo (texto oscuro de selección
+    /// sobre el acento) y quedaba idéntico al fondo del panel.
+    #[test]
+    fn section_header_titles_are_painted_with_visible_contrast() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for _ in 0..4 {
+            output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let visuals = ctx.style_of(egui::Theme::Dark).visuals.clone();
+        let mut checked = 0;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                let title = text.galley.text().trim();
+                if !matches!(title, "Transform" | "Malla" | "Luz direccional") {
+                    continue;
+                }
+                let section_color = text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color)
+                    .unwrap_or(egui::Color32::TRANSPARENT);
+                // Translúcido en el formato = egui resuelve al color
+                // fuerte de los visuales al pintar la etiqueta.
+                let resolved = if section_color == egui::Color32::TRANSPARENT {
+                    visuals.strong_text_color()
+                } else {
+                    section_color
+                };
+                let ratio = crate::theme::contrast_ratio(resolved, crate::theme::PANEL_BG);
+                assert!(
+                    ratio >= 4.5,
+                    "la cabecera «{title}» se pinta con contraste {ratio:.2} (< 4.5): color {resolved:?} sobre el fondo"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "deben verse Transform y Malla del Cubo (revisadas {checked})");
+        gn_log::assert_clean("test section_header_titles_are_painted_with_visible_contrast");
+    }
+
+    /// 4e revisión punto 1 (ruta real de UI): con valores normales,
+    /// las filas del Transform y la de Color van con sus tres campos
+    /// en UNA sola línea (misma min.y) a 1200x720 y en grande, y la
+    /// disposición no salta mientras se arrastra un campo aunque el
+    /// valor crezca mucho. Con las filas siempre apiladas de antes,
+    /// las tres min.y de cada fila serían distintas.
+    #[test]
+    fn inspector_rows_are_inline_with_normal_values_and_do_not_flip_while_dragging() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(cube));
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut frame_at = |events: Vec<egui::Event>, app: &mut EditorApp, w: f32, h: f32| {
+            let input = egui::RawInput {
+                events,
+                time: Some(app.frames as f64 * 0.016 + 1.0),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output
+        };
+        let same_line = |rects: &[egui::Rect]| -> bool {
+            rects.len() >= 3
+                && (rects[1].min.y - rects[0].min.y).abs() <= 1.0
+                && (rects[2].min.y - rects[0].min.y).abs() <= 1.0
+        };
+
+        for (w, h) in [(1200.0, 720.0), (1920.0, 1080.0)] {
+            for _ in 0..4 {
+                frame_at(Vec::new(), &mut app, w, h);
+            }
+            assert_eq!(app.inspector_field_rects.len(), 9, "{w}x{h}: 9 campos");
+            for row in 0..3 {
+                assert!(
+                    same_line(&app.inspector_field_rects[row * 3..row * 3 + 3]),
+                    "{w}x{h}: la fila {row} del Transform debe ir en una línea: {:?}",
+                    &app.inspector_field_rects[row * 3..row * 3 + 3]
+                );
+            }
+        }
+
+        // Arrastrar el X de Posición hasta que el valor sea grande:
+        // la fila no cambia de disposición en ningún frame del arrastre.
+        frame_at(Vec::new(), &mut app, 1200.0, 720.0);
+        for _ in 0..3 {
+            frame_at(Vec::new(), &mut app, 1200.0, 720.0);
+        }
+        let center = app.inspector_field_rects[0].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame_at(
+            vec![egui::Event::PointerMoved(center)],
+            &mut app,
+            1200.0,
+            720.0,
+        );
+        frame_at(vec![press(center, true)], &mut app, 1200.0, 720.0);
+        for step in 1..=20 {
+            frame_at(
+                vec![egui::Event::PointerMoved(
+                    center + egui::vec2(100.0 * step as f32, 0.0),
+                )],
+                &mut app,
+                1200.0,
+                720.0,
+            );
+            assert!(
+                same_line(&app.inspector_field_rects[0..3]),
+                "durante el arrastre (paso {step}) la fila no debe saltar de línea: {:?}",
+                &app.inspector_field_rects[0..3]
+            );
+        }
+        frame_at(
+            vec![press(center + egui::vec2(2000.0, 0.0), false)],
+            &mut app,
+            1200.0,
+            720.0,
+        );
+        frame_at(Vec::new(), &mut app, 1200.0, 720.0);
+        let panel = app.shown_panels.expect("paneles mostrados").components;
+        for rect in &app.inspector_field_rects {
+            assert!(
+                rect.min.x >= panel.min.x + 2.0 && rect.max.x <= panel.max.x - 2.0,
+                "tras soltar, el campo sigue dentro del panel: {rect:?}"
+            );
+        }
+
+        // La fila de Color de la luz, en línea con sus valores normales.
+        app.selection.select(Some(light));
+        for _ in 0..4 {
+            frame_at(Vec::new(), &mut app, 1200.0, 720.0);
+        }
+        assert!(
+            same_line(&app.light_field_rects[0..3]),
+            "la fila de Color debe ir en una línea a 1200x720: {:?}",
+            app.light_field_rects
+        );
+        gn_log::assert_clean("test inspector_rows_are_inline_with_normal_values_and_do_not_flip_while_dragging");
     }
 }
