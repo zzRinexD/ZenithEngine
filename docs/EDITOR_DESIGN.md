@@ -136,15 +136,27 @@ Estado real tras D102:
   dice qué propiedades del Transform tienen sentido según los
   componentes (la luz no se escala). El Inspector no pinta la fila de
   Escala de una luz y Restablecer solo toca lo mostrado.
-- **Varias luces en el motor (4e etapa 1, D105)**: el renderer ya
-  suma hasta 8 luces direccionales (`World::directional_lights` en
-  `gn-scene`, `Renderer::set_lights` en `gn-rhi`) y cada luz marcada
-  proyecta su propia sombra (tope 4; si ninguna, ninguna), con el
-  ambiente sumado una sola vez. En el editor esta etapa todavía se
-  alimenta por el atajo de una luz (la primera del mundo): que el
-  Viewport use todas, que cada luz se seleccione por su marcador y
-  que color, intensidad y la casilla de sombra sean editables en el
-  Inspector con undo es la etapa 2 de 4e, pendiente.
+- **Varias luces en el motor y en el editor (4e, D105)**: el
+  renderer suma hasta 8 luces direccionales (`World::directional_lights`
+  en `gn-scene`, `Renderer::set_lights` en `gn-rhi`) y cada luz
+  marcada proyecta su propia sombra (tope 4; si ninguna, ninguna),
+  con el ambiente sumado una sola vez. El Viewport del editor pasa
+  TODAS las luces del mundo a cada render (con su marca de sombra),
+  así que con dos luces con sombra se ven las dos sombras; cada luz
+  se selecciona por su marcador y con Mover/Rotar como la primera
+  (Escalar deshabilitado con cualquiera). En el Inspector, la
+  sección de luz tiene el color (R/G/B), la intensidad y la casilla
+  «Proyecta sombra» editables, con el mismo agrupamiento por
+  interacción y undo (comando `SetLightProperties` con foto antes/
+  después) que el Transform; los valores inválidos se rechazan sin
+  registrar. Para ver dos luces sin tocar la escena por defecto,
+  el arranque admite `--second-light` (contraluz con sombra a
+  `(-2.2, 1.6, 0)`); sin el flag la demo es la de siempre. Con la
+  caché de mapas (4c.6 parcial), mover una luz (su posición no
+  entra en la huella ni cambia la iluminación direccional) no
+  regraba mapas ni textura; rotarla, mover un caster, cambiar su
+  color/intensidad visibles o marcar/desmarcar su sombra sí
+  actualizan imagen y sombras en el acto, sin repintado continuo.
 - **Bajo demanda**: mover la luz solo cambia el overlay (sin
   re-renderizar la textura); rotarla sí cambia la textura (dirección,
   iluminación y sombra).
