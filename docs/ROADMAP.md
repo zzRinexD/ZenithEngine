@@ -209,13 +209,18 @@ decidir:
     aparte; el test de entrar/salir de un campo del Inspector sin
     teclear (redondeo a 3 decimales); mapeo de tonos si la
     sobreexposición molesta.
-16. Fase 5h (crear y eliminar entidades): **PENDIENTE (plan)** — crear Cubo,
-    Esfera, Cápsula, Plano y Luz direccional (aparecen en
-    `0, 0.5, 0`) y borrar la seleccionada, incluido un padre con
-    todos sus hijos. Se apoyará en el historial de la 5g: comandos
-    `CreateEntity`/`DeleteEntities` nuevos con ids estables y
-    remapeo al recrear al deshacer (D104); Esfera y Cápsula necesitan
-    además su malla en el renderer (pendiente desde 4a.5).
+16. Fase 5h (crear y eliminar entidades): **HECHA, pendiente de
+    validación en ventana** — menú contextual de la Jerarquía
+    (Cubo, Esfera, Cápsula, Plano y Luz direccional, esta
+    deshabilitada con 8) que crea en la raíz a (0, 0.5, 0) con
+    nombre único, selección y Mover; «Eliminar» borra la entidad y
+    toda su descendencia; todo deshacible/rehacible exacto por
+    instantáneas e ids estables (`CreateEntity`/`DeleteEntities`
+    sobre el historial de la 5g, registro único `StableRegistry`);
+    Esfera y Cápsula generadas en `gn-rhi` con normales suaves y
+    compartidas (crear/eliminar no duplica memoria GPU); flag
+    `--demo-hierarchy` con un Padre de dos hijos solo para esa
+    sesión. D106, sin tag todavía.
 17. Fase 5i (reordenar y reparentar): **PENDIENTE (plan)** — cambiar el orden
     entre hermanos y el padre desde la Jerarquía (arrastrando o con
     acciones), como comando más del historial (D104) con la

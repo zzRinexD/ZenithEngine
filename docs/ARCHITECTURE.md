@@ -62,7 +62,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `context` | Loader, instancia, validation layers + messenger, superficie, selección de GPU, dispositivo lógico y cola. `Drop`: superficie → device → messenger → instancia. |
 | `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`, `allocated_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
-| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). También genera mallas por código: `cube_vertices`/`cube_indices` y `plane_mesh` (plano XZ, CCW desde +Y, D64). |
+| `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). También genera mallas por código: `cube_vertices`/`cube_indices`, `plane_mesh` (plano XZ, CCW desde +Y, D64) y desde 5h `sphere_mesh`/`capsule_mesh` (normales suaves analíticas para los objetos creables del editor). |
 | `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
@@ -403,6 +403,17 @@ Tests en `tests/capture.rs`.
   contraluz con sombra a la demo sin cambiarla por defecto. Con la
   caché de mapas, mover una luz no regraba sombras (su posición no
   entra en la huella) y editarla sí actualiza los slots afectados.
+- Crear y eliminar (5h, D106): menú contextual de la Jerarquía
+  (click derecho en fila o espacio vacío) para crear Cubo, Esfera,
+  Cápsula, Plano y Luz direccional (deshabilitada con 8) en la raíz
+  a (0, 0.5, 0), y «Eliminar» sobre una fila, que borra la entidad
+  y toda su descendencia. Son comandos del historial con
+  instantánea completa e ids estables (`CreateEntity`/
+  `DeleteEntities`, registro único `StableRegistry`): deshacer un
+  borrado recrea el árbol exacto con sus claves, y crear/eliminar
+  muchas veces no deja memoria GPU sin liberar (mallas compartidas
+  por contenido). El flag `--demo-hierarchy` añade un Padre con
+  dos hijos solo a esa sesión.
   Las filas del Inspector deciden en línea o apilado por fila con
   el texto real de sus valores (sin saltos durante la interacción)
   y las cabeceras de sección llevan color explícito `TEXT_NORMAL`
