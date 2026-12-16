@@ -296,9 +296,17 @@ impl World {
         let Ok(handle) = self.he(e) else {
             return Vec::new();
         };
+        // Solo hijos vivos (5h): `despawn` no reescribe la lista del
+        // padre, así que un hijo destruido quedaría listado como
+        // fila fantasma en la Jerarquía si no se filtrara aquí.
         self.inner
             .get::<&Children>(handle)
-            .map(|c| c.0.clone())
+            .map(|c| {
+                c.0.iter()
+                    .copied()
+                    .filter(|child| self.contains(*child))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
