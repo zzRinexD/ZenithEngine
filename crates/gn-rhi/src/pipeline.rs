@@ -158,6 +158,127 @@ pub fn plane_mesh(
     Some((vertices, vec![0, 1, 2, 0, 2, 3]))
 }
 
+/// Esfera con normales suaves analíticas (5h): `sectors` meridianos
+/// y `rings` anillos de polo a polo, con la costura duplicada para
+/// la UV. Winding CCW desde fuera, como el cubo. Devuelve `None`
+/// con radio no finito o no positivo, menos de 3 sectores o 2
+/// anillos, o una malla desmedida.
+pub fn sphere_mesh(radius: f32, sectors: u32, rings: u32) -> Option<(Vec<Vertex>, Vec<u32>)> {
+    if !radius.is_finite() || radius <= 0.0 || sectors < 3 || rings < 2 {
+        return None;
+    }
+    let cols = (sectors + 1) as usize;
+    let rows = (rings + 1) as usize;
+    if cols.checked_mul(rows)? > 1_000_000 {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(cols * rows);
+    for i in 0..=rings {
+        let phi = std::f32::consts::PI * i as f32 / rings as f32;
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        for j in 0..=sectors {
+            let theta = std::f32::consts::TAU * j as f32 / sectors as f32;
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            vertices.push(Vertex {
+                position: [
+                    radius * sin_phi * cos_theta,
+                    radius * cos_phi,
+                    radius * sin_phi * sin_theta,
+                ],
+                normal: [sin_phi * cos_theta, cos_phi, sin_phi * sin_theta],
+                uv: [j as f32 / sectors as f32, i as f32 / rings as f32],
+            });
+        }
+    }
+    let mut indices = Vec::with_capacity(sectors as usize * rings as usize * 6);
+    for i in 0..rings as usize {
+        for j in 0..sectors as usize {
+            let a = (i * cols + j) as u32;
+            let b = a + 1;
+            let d = a + cols as u32;
+            let c = d + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    Some((vertices, indices))
+}
+
+/// Cápsula vertical (5h): cilindro de radio `radius` y semialtura
+/// `cylinder_half_height` cerrado por dos hemisferios; alto total
+/// `2 * (cylinder_half_height + radius)` y diámetro `2 * radius`.
+/// Normales suaves analíticas (radiales en el cilindro y en los
+/// hemisferios, continuas en la unión). `sectors` meridianos y
+/// `cap_rings` anillos por hemisferio. Devuelve `None` con tamaños
+/// no finitos o negativos, menos de 3 sectores o 1 anillo, o una
+/// malla desmedida.
+pub fn capsule_mesh(
+    radius: f32,
+    cylinder_half_height: f32,
+    sectors: u32,
+    cap_rings: u32,
+) -> Option<(Vec<Vertex>, Vec<u32>)> {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || !cylinder_half_height.is_finite()
+        || cylinder_half_height < 0.0
+        || sectors < 3
+        || cap_rings < 1
+    {
+        return None;
+    }
+    let cols = (sectors + 1) as usize;
+    // Perfil (y, radio del anillo, componente Y de la normal): polo
+    // superior, hemisferio, anillo inferior del cilindro y
+    // hemisferio inferior hasta el polo.
+    let mut profile: Vec<(f32, f32, f32)> = Vec::new();
+    for k in 0..=cap_rings {
+        let phi = std::f32::consts::FRAC_PI_2 * k as f32 / cap_rings as f32;
+        profile.push((
+            cylinder_half_height + radius * phi.cos(),
+            radius * phi.sin(),
+            phi.cos(),
+        ));
+    }
+    profile.push((-cylinder_half_height, radius, 0.0));
+    for k in 1..=cap_rings {
+        let phi =
+            std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * k as f32 / cap_rings as f32;
+        profile.push((
+            -cylinder_half_height + radius * phi.cos(),
+            radius * phi.sin(),
+            phi.cos(),
+        ));
+    }
+    let rows = profile.len();
+    if cols.checked_mul(rows)? > 1_000_000 {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(cols * rows);
+    for (row, (y, ring_radius, normal_y)) in profile.iter().enumerate() {
+        let radial = ring_radius / radius;
+        for j in 0..=sectors {
+            let theta = std::f32::consts::TAU * j as f32 / sectors as f32;
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            vertices.push(Vertex {
+                position: [ring_radius * cos_theta, *y, ring_radius * sin_theta],
+                normal: [radial * cos_theta, *normal_y, radial * sin_theta],
+                uv: [j as f32 / sectors as f32, row as f32 / (rows - 1) as f32],
+            });
+        }
+    }
+    let mut indices = Vec::with_capacity(sectors as usize * (rows - 1) * 6);
+    for i in 0..rows - 1 {
+        for j in 0..sectors as usize {
+            let a = (i * cols + j) as u32;
+            let b = a + 1;
+            let d = a + cols as u32;
+            let c = d + 1;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    Some((vertices, indices))
+}
+
 /// Pipeline + layout. El layout se destruye después del pipeline.
 pub struct CubePipeline {
     pub pipeline: vk::Pipeline,
@@ -467,5 +588,104 @@ mod plane_tests {
         assert!(plane_mesh(1.0, -1.0, 1.0, 1.0).is_none());
         assert!(plane_mesh(1.0, 1.0, f32::NAN, 1.0).is_none());
         assert!(plane_mesh(1.0, 1.0, 1.0, f32::INFINITY).is_none());
+    }
+
+    fn assert_mesh_well_formed(vertices: &[Vertex], indices: &[u32]) {
+        assert!(
+            vertices.iter().all(|v| v
+                .position
+                .iter()
+                .chain(v.normal.iter())
+                .chain(v.uv.iter())
+                .all(|x| x.is_finite())),
+            "todos los componentes finitos"
+        );
+        for v in vertices {
+            let len =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
+                    .sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "normal unitaria: {len}");
+        }
+        assert!(
+            indices.iter().all(|i| (*i as usize) < vertices.len()),
+            "índices en rango"
+        );
+        // Winding hacia fuera: la normal de cada triángulo no
+        // degenerado apunta hacia el mismo lado que sus normales.
+        for tri in indices.chunks(3) {
+            let p = |i: u32| vertices[i as usize].position;
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            if n.iter().map(|x| x * x).sum::<f32>() < 1e-12 {
+                continue; // degenerado en el polo
+            }
+            let va = vertices[tri[0] as usize].normal;
+            let dot = n[0] * va[0] + n[1] * va[1] + n[2] * va[2];
+            assert!(dot > 0.0, "triángulo {tri:?} hacia dentro (dot {dot})");
+        }
+    }
+
+    /// 5h: esfera de diámetro pedido, finita, unitaria y hacia fuera.
+    #[test]
+    fn sphere_mesh_is_well_formed_with_requested_diameter() {
+        let (vertices, indices) = sphere_mesh(0.5, 24, 16).unwrap();
+        assert_mesh_well_formed(&vertices, &indices);
+        for v in &vertices {
+            let r = (v.position[0] * v.position[0]
+                + v.position[1] * v.position[1]
+                + v.position[2] * v.position[2])
+                .sqrt();
+            assert!((r - 0.5).abs() < 1e-5, "radio 0.5 en {v:?}");
+        }
+        assert!(sphere_mesh(0.0, 24, 16).is_none());
+        assert!(sphere_mesh(-1.0, 24, 16).is_none());
+        assert!(sphere_mesh(f32::NAN, 24, 16).is_none());
+        assert!(sphere_mesh(0.5, 2, 16).is_none());
+        assert!(sphere_mesh(0.5, 24, 1).is_none());
+    }
+
+    /// 5h: cápsula de alto total y diámetro pedidos, bien formada.
+    #[test]
+    fn capsule_mesh_is_well_formed_with_requested_size() {
+        // Alto total 1 (semialtura de cilindro 0.25 + radio 0.25) y
+        // diámetro 0.5: el tamaño que pide el editor.
+        let (vertices, indices) = capsule_mesh(0.25, 0.25, 20, 8).unwrap();
+        assert_mesh_well_formed(&vertices, &indices);
+        for v in &vertices {
+            assert!(
+                v.position[0].abs() <= 0.25 + 1e-6,
+                "x dentro del diámetro: {v:?}"
+            );
+            assert!(
+                v.position[2].abs() <= 0.25 + 1e-6,
+                "z dentro del diámetro: {v:?}"
+            );
+            assert!(
+                v.position[1].abs() <= 0.5 + 1e-6,
+                "y dentro del alto: {v:?}"
+            );
+        }
+        let max_y = vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::MIN, f32::max);
+        let min_y = vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::MAX, f32::min);
+        assert!(
+            (max_y - 0.5).abs() < 1e-6 && (min_y + 0.5).abs() < 1e-6,
+            "alto total 1"
+        );
+        assert!(capsule_mesh(0.0, 0.25, 20, 8).is_none());
+        assert!(capsule_mesh(0.25, -1.0, 20, 8).is_none());
+        assert!(capsule_mesh(0.25, 0.25, 2, 8).is_none());
+        assert!(capsule_mesh(0.25, 0.25, 20, 0).is_none());
     }
 }
