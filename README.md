@@ -2,8 +2,8 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 4e** (varias luces direccionales con sombra por luz y editor multiluz; D105).
-> 61 tags locales y 419 tests en verde.
+> Estado: **último hito cerrado: 5h** (crear y eliminar entidades desde la Jerarquía, todo deshacible; D106).
+> 62 tags locales y 431 tests en verde.
 
 ## Nombres (D65)
 
@@ -92,6 +92,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **5f** — Nuevo aspecto del editor: tema visual centralizado con fuente Inter incrustada, etiquetas no seleccionables, distribución fija de paneles (3/16, 3/16 y 1/4) e Inspector responsivo (D103).
 - [x] **5g** — Deshacer y rehacer en el editor (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z): un comando por arrastre o edición, fotos exactas del Transform e identidad estable por entidad, listo para crear y eliminar (D104).
 - [x] **4e** — Varias luces direccionales (hasta 8 que se suman, una sombra propia por luz marcada con tope 4, mapas bajo demanda y caché de sombras) y editor multiluz con Inspector de luz editable y undo (D105).
+- [x] **5h** — Crear y eliminar entidades desde la Jerarquía (Cubo, Esfera, Cápsula, Plano y Luz direccional en la raíz a (0, 0.5, 0); borrado en cascada) con deshacer/rehacer exacto por instantáneas e ids estables (D106).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 
 ### Hitos posteriores

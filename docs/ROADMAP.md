@@ -209,18 +209,31 @@ decidir:
     aparte; el test de entrar/salir de un campo del Inspector sin
     teclear (redondeo a 3 decimales); mapeo de tonos si la
     sobreexposición molesta.
-16. Fase 5h (crear y eliminar entidades): **HECHA, pendiente de
-    validación en ventana** — menú contextual de la Jerarquía
-    (Cubo, Esfera, Cápsula, Plano y Luz direccional, esta
-    deshabilitada con 8) que crea en la raíz a (0, 0.5, 0) con
-    nombre único, selección y Mover; «Eliminar» borra la entidad y
-    toda su descendencia; todo deshacible/rehacible exacto por
-    instantáneas e ids estables (`CreateEntity`/`DeleteEntities`
-    sobre el historial de la 5g, registro único `StableRegistry`);
-    Esfera y Cápsula generadas en `gn-rhi` con normales suaves y
-    compartidas (crear/eliminar no duplica memoria GPU); flag
-    `--demo-hierarchy` con un Padre de dos hijos solo para esa
-    sesión. D106, sin tag todavía.
+16. Fase 5h (crear y eliminar entidades): **HECHA** — menú
+    contextual de la Jerarquía (Cubo, Esfera, Cápsula, Plano y Luz
+    direccional, esta deshabilitada con 8) que crea en la raíz a
+    (0, 0.5, 0) con nombre único, selección y Mover; «Eliminar»
+    borra la entidad y toda su descendencia; todo
+    deshacible/rehacible exacto por instantáneas e ids estables
+    (`CreateEntity`/`DeleteEntities` sobre el historial de la 5g,
+    registro único `StableRegistry`); Esfera y Cápsula generadas en
+    `gn-rhi` con normales suaves y compartidas (crear/eliminar no
+    duplica memoria GPU); flag `--demo-hierarchy` con un Padre de
+    dos hijos solo para esa sesión. Validada por el usuario en
+    ventana. D106, tag `5h`. Pendientes reales anotados tras el
+    cierre: la 5i (reordenar y reparentar) y la 5j (carpetas
+    visuales) de abajo; tecla Supr para borrar la selección (no
+    incluida en 5h); cerrar la 4c.6 (liberar los slots de sombra
+    al bajar el número de luces y medir con timestamps de GPU); el
+    muestreo PCF como parte cara con varias luces (bajar taps o
+    calidad es decisión del usuario, no se ha hecho); el flake de
+    `hundred_mesh_reloads` (causa no verificada); las 4 líneas
+    ERROR de sync validation de D77 no verificadas en 4e/5h;
+    `cargo fmt` de `cli.rs`, `capture.rs` y `gn-rhi/src/shadow.rs`
+    en commit aparte; el test de entrar/salir de un campo del
+    Inspector sin teclear (redondeo a 3 decimales); mapeo de tonos
+    si la sobreexposición molesta; y `HISTORY_LIMIT = 100` a
+    revisar si el borrado de árboles grandes lo exige.
 17. Fase 5i (reordenar y reparentar): **PENDIENTE (plan)** — cambiar el orden
     entre hermanos y el padre desde la Jerarquía (arrastrando o con
     acciones), como comando más del historial (D104) con la
