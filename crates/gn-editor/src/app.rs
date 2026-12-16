@@ -9423,4 +9423,353 @@ mod tests {
         );
         gn_log::assert_clean("test demo_hierarchy_flag_adds_a_parent_with_two_children");
     }
+
+    /// 5h cobertura (ruta real de UI): una entidad creada desde el
+    /// menú se selecciona clicando sobre ella en el Viewport y su
+    /// contorno se pinta; tras eliminarla el mismo click ya no la
+    /// selecciona (cae al Plano) y no queda contorno suyo; tras
+    /// deshacer vuelve a ser clicable con contorno, y tras rehacer
+    /// desaparece otra vez.
+    #[test]
+    fn created_entity_is_pickable_and_its_outline_follows_delete_and_undo() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        // Crear la esfera desde el menú y moverla fuera del cubo con
+        // el campo X del Inspector (arrastres hasta verla a x >= 2.5).
+        let empty_point = hierarchy_empty_point(&app);
+        let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Esfera");
+        let sphere = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Esfera"))
+            .expect("la esfera creada");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for _ in 0..6 {
+            let x = crate::inspector::position_of(&app.world, sphere).expect("posición")[0];
+            if x >= 2.5 {
+                break;
+            }
+            let center = app.inspector_field_rects[0].center();
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(center)],
+                &mut time,
+            );
+            panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+            for step in 1..=4 {
+                panels_frame(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::PointerMoved(
+                        center + egui::vec2(10.0 * step as f32, 0.0),
+                    )],
+                    &mut time,
+                );
+            }
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![press(center + egui::vec2(40.0, 0.0), false)],
+                &mut time,
+            );
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let sphere_x = crate::inspector::position_of(&app.world, sphere).expect("posición")[0];
+        assert!(
+            sphere_x >= 2.5,
+            "la esfera quedó fuera del cubo: x={sphere_x}"
+        );
+
+        // Contexto propio para el Viewport: compartir el de los
+        // paneles mezclaría dos relojes y egui aborta al retroceder.
+        let ctx_viewport = egui::Context::default();
+        let mut vtime = 0.0;
+        let mut vframe = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            vtime += 0.016;
+            viewport_frame(&ctx_viewport, app, events, vtime)
+        };
+        for _ in 0..4 {
+            vframe(Vec::new(), &mut app);
+        }
+        let click_point = |app: &EditorApp, entity: gn_scene::Entity| {
+            let rect = app.viewport_rect.expect("rect del Viewport");
+            let view = app.gizmo_view(rect);
+            let origin =
+                crate::inspector::global_position_of(&app.world, entity).expect("origen visible");
+            let point = view.project(origin).expect("delante de la cámara");
+            egui::pos2(point.x, point.y)
+        };
+        // Píxeles blancos de contorno en un render con la selección actual.
+        let outline_pixels = |app: &mut EditorApp| -> usize {
+            let renderer = app.renderer.as_mut().expect("renderer creado");
+            let lights = directional_lights_for_renderer(&app.world);
+            renderer.set_lights(&lights, 0.15);
+            let items = crate::selection::pick_items(&app.world);
+            let Some(spec) = crate::outline::outline_spec(&app.world, app.selection, &items) else {
+                return 0;
+            };
+            let image = renderer
+                .render_offscreen_with_outline(320, 240, &app.camera, &app.draw_items, Some(spec))
+                .expect("render con contorno");
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| **pixel == crate::outline::OUTLINE_RGBA)
+                .count()
+        };
+
+        // Click sobre la esfera: se selecciona a ella (no al cubo ni al plano).
+        app.selection.select(Some(cube));
+        let pos = click_point(&app, sphere);
+        vframe(vec![egui::Event::PointerMoved(pos)], &mut app);
+        vframe(vec![press(pos, true)], &mut app);
+        vframe(vec![press(pos, false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(sphere),
+            "la creada se selecciona clicando en ella"
+        );
+        assert!(
+            outline_pixels(&mut app) > 20,
+            "su contorno se pinta con ella seleccionada"
+        );
+
+        // Eliminarla desde su fila: sin selección y sin contorno; el
+        // click donde estaba cae al Plano, no a ella.
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let row = app
+            .hierarchy_layout
+            .iter()
+            .find(|row| row.entity == sphere)
+            .expect("fila de la esfera")
+            .rect
+            .center();
+        let out = open_context_menu(&ctx, &mut app, &mut time, row);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Eliminar");
+        assert!(!app.world.contains(sphere), "la esfera ya no existe");
+        assert_eq!(app.selection.selected(), None, "sin selección fantasma");
+        assert_eq!(outline_pixels(&mut app), 0, "sin contorno tras borrar");
+        for _ in 0..3 {
+            vframe(Vec::new(), &mut app);
+        }
+        vframe(vec![egui::Event::PointerMoved(pos)], &mut app);
+        vframe(vec![press(pos, true)], &mut app);
+        vframe(vec![press(pos, false)], &mut app);
+        // El rayo donde estaba la esfera sale del plano (x > 5): no
+        // recoge nada, y desde luego no a ella.
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "tras borrar, el click donde estaba no la selecciona a ella"
+        );
+
+        // Deshacer: vuelve clicable y con contorno. Rehacer: fuera otra vez.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        let sphere2 = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Esfera"))
+            .expect("la esfera recreada");
+        for _ in 0..3 {
+            vframe(Vec::new(), &mut app);
+        }
+        let pos2 = click_point(&app, sphere2);
+        vframe(vec![egui::Event::PointerMoved(pos2)], &mut app);
+        vframe(vec![press(pos2, true)], &mut app);
+        vframe(vec![press(pos2, false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            Some(sphere2),
+            "tras deshacer el borrado vuelve a ser clicable"
+        );
+        assert!(outline_pixels(&mut app) > 20, "y su contorno vuelve");
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        assert!(
+            !app.world.contains(sphere2),
+            "rehacer el borrado la quita otra vez"
+        );
+        for _ in 0..3 {
+            vframe(Vec::new(), &mut app);
+        }
+        vframe(vec![egui::Event::PointerMoved(pos2)], &mut app);
+        vframe(vec![press(pos2, true)], &mut app);
+        vframe(vec![press(pos2, false)], &mut app);
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "tras rehacer, el click donde estaba vuelve a no encontrarla"
+        );
+        gn_log::assert_clean(
+            "test created_entity_is_pickable_and_its_outline_follows_delete_and_undo",
+        );
+    }
+
+    /// 5h cobertura (ruta real de UI): con dos luces con sombra, la
+    /// esfera creada y apoyada sobre el Plano deja su sombra en la
+    /// imagen del Viewport; al eliminarla la imagen vuelve EXACTA a
+    /// la anterior a crearla (sin sombra vieja de la caché), al
+    /// deshacer la sombra vuelve igual y al rehacer desaparece.
+    #[test]
+    fn created_sphere_shadow_follows_create_delete_undo_and_redo() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                second_light: true,
+                ..Default::default()
+            },
+        )
+        .expect("editor con dos luces");
+        assert_eq!(app.world.directional_lights().len(), 2);
+        let before = render_with_world_light(&mut app, 800, 600);
+        let _ = render_with_world_light(&mut app, 800, 600);
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let empty_point = hierarchy_empty_point(&app);
+        let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Esfera");
+        let sphere = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Esfera"))
+            .expect("la esfera creada");
+        // Apoyarla sobre el plano y apartarla del cubo a x >= 2.5
+        // arrastrando el campo X (la crea en (0, 0.5, 0): ya apoyada).
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for _ in 0..6 {
+            let x = crate::inspector::position_of(&app.world, sphere).expect("posición")[0];
+            if x >= 2.5 {
+                break;
+            }
+            let center = app.inspector_field_rects[0].center();
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(center)],
+                &mut time,
+            );
+            panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+            for step in 1..=4 {
+                panels_frame(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::PointerMoved(
+                        center + egui::vec2(10.0 * step as f32, 0.0),
+                    )],
+                    &mut time,
+                );
+            }
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![press(center + egui::vec2(40.0, 0.0), false)],
+                &mut time,
+            );
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let with_sphere = render_with_world_light(&mut app, 800, 600);
+        let _ = render_with_world_light(&mut app, 800, 600);
+        let differing = before
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(with_sphere.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 100,
+            "la esfera y su sombra cambian la imagen ({differing} píxeles)"
+        );
+
+        // Eliminar (desde su fila): ni rastro de ella ni de su sombra.
+        let row = app
+            .hierarchy_layout
+            .iter()
+            .find(|row| row.entity == sphere)
+            .expect("fila de la esfera")
+            .rect
+            .center();
+        let out = open_context_menu(&ctx, &mut app, &mut time, row);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Eliminar");
+        let deleted = render_with_world_light(&mut app, 800, 600);
+        assert_eq!(
+            deleted.rgba, before.rgba,
+            "tras borrar, la imagen es la anterior exacta (sin sombra vieja)"
+        );
+
+        // Deshacer: la esfera y su sombra vuelven iguales.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        let restored = render_with_world_light(&mut app, 800, 600);
+        assert_eq!(
+            restored.rgba, with_sphere.rgba,
+            "deshacer el borrado devuelve la sombra exacta de las dos luces"
+        );
+
+        // Rehacer: desaparece también la sombra.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Y, false),
+            &mut time,
+        );
+        let gone = render_with_world_light(&mut app, 800, 600);
+        assert_eq!(
+            gone.rgba, before.rgba,
+            "rehacer el borrado quita esfera y sombra otra vez"
+        );
+        gn_log::assert_clean("test created_sphere_shadow_follows_create_delete_undo_and_redo");
+    }
 }
