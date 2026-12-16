@@ -37,7 +37,7 @@
 
 use std::{collections::HashMap, collections::VecDeque, fmt};
 
-use gn_scene::{Entity, Transform, World};
+use gn_scene::{Children, DirectionalLight, Entity, MeshRenderer, Name, Transform, World};
 
 use crate::inspector::{
     EditError, LightProperties, light_properties_of, set_light_properties, set_local_transform,
@@ -59,6 +59,133 @@ pub const HISTORY_LIMIT: usize = 100;
 /// de aplicar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StableEntityId(pub u64);
+
+/// Registro de identidades estables que el historial necesita para
+/// aplicar comandos (5h): resolver un id al handle vivo de ahora y
+/// (re)registrar/retirar mapeos al crear y destruir entidades. Lo
+/// implementa [`StableRegistry`]; el editor guarda uno solo.
+pub trait EntityRegistry {
+    /// Handle vivo de un id estable, o `None` si no está registrado.
+    fn resolve(&self, id: StableEntityId) -> Option<Entity>;
+    /// Apunta la clave estable al handle dado, retirando cualquier
+    /// mapeo anterior de esa entidad o de esa clave.
+    fn register(&mut self, entity: Entity, id: StableEntityId);
+    /// Retira el mapeo de una entidad (al destruirla).
+    fn unregister(&mut self, entity: Entity);
+}
+
+/// Registro estable del editor (5h): clave lógica <-> handle vivo
+/// en ambos sentidos, con contador de claves que nunca se reusa.
+/// Al recrear una entidad (deshacer un borrado) la misma clave se
+/// remapea al handle nuevo con `register`, y los comandos guardados
+/// con esa clave la siguen encontrando.
+#[derive(Debug)]
+pub struct StableRegistry {
+    by_stable: HashMap<StableEntityId, Entity>,
+    by_entity: HashMap<Entity, StableEntityId>,
+    next: u64,
+}
+
+impl Default for StableRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StableRegistry {
+    /// Registro vacío; la primera clave asignada es el 1.
+    pub fn new() -> Self {
+        Self {
+            by_stable: HashMap::new(),
+            by_entity: HashMap::new(),
+            next: 1,
+        }
+    }
+
+    /// Registra una entidad conocida con una clave nueva del
+    /// contador (al arrancar o al conocerla por primera vez).
+    pub fn register_new(&mut self, entity: Entity) -> StableEntityId {
+        let id = self.next_id();
+        self.register(entity, id);
+        id
+    }
+
+    /// Reserva la siguiente clave sin registrar nada aún (crear una
+    /// entidad nueva: la clave queda suya aunque el spawn falle).
+    pub fn next_id(&mut self) -> StableEntityId {
+        let id = StableEntityId(self.next);
+        self.next += 1;
+        id
+    }
+
+    /// Clave estable de una entidad viva: la suya si ya está
+    /// registrada; si no, se le asigna una nueva y se registra.
+    pub fn id_for(&mut self, entity: Entity) -> StableEntityId {
+        if let Some(id) = self.by_entity.get(&entity) {
+            return *id;
+        }
+        self.register_new(entity)
+    }
+
+    /// Entidades registradas ahora mismo.
+    pub fn len(&self) -> usize {
+        self.by_stable.len()
+    }
+
+    /// ¿Sin ninguna entidad registrada?
+    pub fn is_empty(&self) -> bool {
+        self.by_stable.is_empty()
+    }
+}
+
+impl EntityRegistry for StableRegistry {
+    fn resolve(&self, id: StableEntityId) -> Option<Entity> {
+        self.by_stable.get(&id).copied()
+    }
+
+    fn register(&mut self, entity: Entity, id: StableEntityId) {
+        if let Some(old_id) = self.by_entity.remove(&entity) {
+            self.by_stable.remove(&old_id);
+        }
+        if let Some(old_entity) = self.by_stable.remove(&id) {
+            self.by_entity.remove(&old_entity);
+        }
+        self.by_stable.insert(id, entity);
+        self.by_entity.insert(entity, id);
+    }
+
+    fn unregister(&mut self, entity: Entity) {
+        if let Some(id) = self.by_entity.remove(&entity) {
+            self.by_stable.remove(&id);
+        }
+    }
+}
+
+/// Instantánea completa de una entidad para crearla o recrearla
+/// (5h, D106): todo por ids estables, nunca handles vivos (salvo las
+/// referencias a recursos GPU, que son handles de contenido y se
+/// reutilizan tal cual). Con la lista de sus hermanos se restaura
+/// también su posición exacta entre ellos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntitySnapshot {
+    /// Clave estable de la entidad.
+    pub id: StableEntityId,
+    /// Nombre crudo (puede ser vacío).
+    pub name: String,
+    /// Transform local, si lo tiene.
+    pub transform: Option<Transform>,
+    /// Malla y material, si los tiene.
+    pub mesh: Option<MeshRenderer>,
+    /// Luz direccional, si la tiene.
+    pub light: Option<DirectionalLight>,
+    /// Padre por clave estable, si lo tiene.
+    pub parent: Option<StableEntityId>,
+    /// Hijos por clave estable, en su orden.
+    pub children: Vec<StableEntityId>,
+    /// Lista de hijos del padre (incluida esta entidad) en su orden
+    /// al fotografiar: permite recolocarla en su sitio exacto.
+    pub siblings: Vec<StableEntityId>,
+}
 
 /// Error al aplicar un comando del historial.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,13 +221,11 @@ impl fmt::Display for HistoryError {
 impl std::error::Error for HistoryError {}
 
 /// Un comando deshacible. Hay cambios de `Transform` local (gizmo e
-/// Inspector, 5g) y de propiedades de luz (color, intensidad y marca
-/// de sombra, 4e etapa 2), ambos con foto antes/después; las
-/// variantes estructurales de 5h/5i (`CreateEntity`,
-/// `DeleteEntities`, `ReparentEntity`) se añadirán aquí con
-/// instantáneas de componentes e ids estables, sin cambiar el
-/// historial (D104).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Inspector, 5g), de propiedades de luz (4e etapa 2) y estructurales
+/// de crear/eliminar con instantánea completa (5h, D106), todos con
+/// foto antes/después o instantánea; reparentar/reordenar (5i) se
+/// añadirá como variante más sin cambiar el historial (D104).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// El `Transform` **local** de una entidad pasó de `before` a
     /// `after` (fotografías exactas, cuaternión incluido). Deshacer
@@ -124,6 +249,20 @@ pub enum Command {
         before: LightProperties,
         /// Foto exacta después del cambio.
         after: LightProperties,
+    },
+    /// Se creó una entidad (5h): deshacer la destruye, rehacer la
+    /// recrea desde su instantánea con la misma clave estable.
+    CreateEntity {
+        /// Instantánea completa de la entidad creada.
+        entity: EntitySnapshot,
+    },
+    /// Se eliminaron entidades con TODOS sus descendientes (5h):
+    /// instantáneas en orden preorden (padres antes que hijos).
+    /// Deshacer las recrea exactas con sus claves estables; rehacer
+    /// vuelve a eliminarlas.
+    DeleteEntities {
+        /// Instantáneas en preorden de los árboles borrados.
+        entities: Vec<EntitySnapshot>,
     },
 }
 
@@ -159,11 +298,26 @@ impl Command {
         })
     }
 
+    /// Comando de creación desde una instantánea (5h).
+    pub fn create_entity(entity: EntitySnapshot) -> Self {
+        Self::CreateEntity { entity }
+    }
+
+    /// Comando de borrado desde instantáneas en preorden (5h):
+    /// `None` si la lista está vacía.
+    pub fn delete_entities(entities: Vec<EntitySnapshot>) -> Option<Self> {
+        (!entities.is_empty()).then_some(Self::DeleteEntities { entities })
+    }
+
     /// Entidad afectada, por su id estable.
     pub fn entity(&self) -> StableEntityId {
         match self {
             Command::SetTransform { entity, .. } | Command::SetLightProperties { entity, .. } => {
                 *entity
+            }
+            Command::CreateEntity { entity } => entity.id,
+            Command::DeleteEntities { entities } => {
+                entities.first().map_or(StableEntityId(0), |snapshot| snapshot.id)
             }
         }
     }
@@ -173,6 +327,8 @@ impl Command {
         match self {
             Command::SetTransform { before, after, .. } => before == after,
             Command::SetLightProperties { before, after, .. } => before == after,
+            Command::CreateEntity { .. } => false,
+            Command::DeleteEntities { entities } => entities.is_empty(),
         }
     }
 }
@@ -182,7 +338,7 @@ impl Command {
 /// la misma regla de textura que una edición normal (mover una luz
 /// no re-renderiza, rotarla sí, 5e; cualquier propiedad de luz sí
 /// cambia la imagen).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Applied {
     /// Se reaplicó una foto del `Transform` local.
     Transform(AppliedTransform),
@@ -194,6 +350,17 @@ pub enum Applied {
         from: LightProperties,
         /// Foto reaplicada (la que quedó en la luz).
         to: LightProperties,
+    },
+    /// Se creó (o recreó) una entidad.
+    Created {
+        /// Entidad recién nacida (handle vivo).
+        entity: Entity,
+    },
+    /// Se eliminaron entidades (handles ya muertos, en el orden de
+    /// la instantánea).
+    Deleted {
+        /// Entidades eliminadas en orden preorden.
+        entities: Vec<Entity>,
     },
 }
 
@@ -267,12 +434,12 @@ impl History {
     pub fn undo(
         &mut self,
         world: &mut World,
-        entities: &HashMap<StableEntityId, Entity>,
+        registry: &mut dyn EntityRegistry,
     ) -> Result<Option<Applied>, HistoryError> {
-        let Some(command) = self.undo_stack.back().copied() else {
+        let Some(command) = self.undo_stack.back().cloned() else {
             return Ok(None);
         };
-        let applied = apply_command(world, entities, &command, true)?;
+        let applied = apply_command(world, registry, &command, true)?;
         self.undo_stack.pop_back();
         self.redo_stack.push(command);
         Ok(Some(applied))
@@ -284,14 +451,14 @@ impl History {
     pub fn redo(
         &mut self,
         world: &mut World,
-        entities: &HashMap<StableEntityId, Entity>,
+        registry: &mut dyn EntityRegistry,
     ) -> Result<Option<Applied>, HistoryError> {
         let Some(command) = self.redo_stack.pop() else {
             return Ok(None);
         };
         // Se reaplica antes de mover el comando a la pila de
         // deshacer: si falla, vuelve a la de rehacer tal cual.
-        match apply_command(world, entities, &command, false) {
+        match apply_command(world, registry, &command, false) {
             Ok(applied) => {
                 self.undo_stack.push_back(command);
                 Ok(Some(applied))
@@ -302,38 +469,181 @@ impl History {
             }
         }
     }
+
+    /// Ejecuta un comando nuevo y lo registra (5h): aplica su estado
+    /// «después» y lo apila para deshacer, descartando el rehacer
+    /// como cualquier acción nueva. Un comando nulo no aplica ni
+    /// registra (`Ok(None)`).
+    pub fn execute(
+        &mut self,
+        world: &mut World,
+        registry: &mut dyn EntityRegistry,
+        command: Command,
+    ) -> Result<Option<Applied>, HistoryError> {
+        if command.is_noop() {
+            return Ok(None);
+        }
+        let applied = apply_command(world, registry, &command, false)?;
+        self.push(command);
+        Ok(Some(applied))
+    }
+}
+
+/// Recrea las entidades de `snapshots` (preorden: padres antes que
+/// hijos) con sus claves estables (5h). Los padres fuera de la lista
+/// se resuelven ANTES de crear nada; si falta alguno no se toca el
+/// mundo. Devuelve los handles recién nacidos en el orden entrante.
+fn restore_snapshots(
+    world: &mut World,
+    registry: &mut dyn EntityRegistry,
+    snapshots: &[EntitySnapshot],
+) -> Result<Vec<Entity>, HistoryError> {
+    let inside: Vec<StableEntityId> = snapshots.iter().map(|s| s.id).collect();
+    for snapshot in snapshots {
+        if let Some(parent) = snapshot.parent
+            && !inside.contains(&parent)
+            && registry.resolve(parent).is_none()
+        {
+            return Err(HistoryError::UnknownEntity(parent));
+        }
+    }
+    let mut created = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let entity = world.spawn();
+        let _ = world.insert(entity, Name(snapshot.name.clone()));
+        if let Some(transform) = snapshot.transform {
+            let _ = world.insert(entity, transform);
+        }
+        if let Some(mesh) = &snapshot.mesh {
+            let _ = world.insert(entity, mesh.clone());
+        }
+        if let Some(light) = snapshot.light {
+            let _ = world.insert(entity, light);
+        }
+        registry.register(entity, snapshot.id);
+        created.push(entity);
+        if let Some(parent_id) = snapshot.parent {
+            let parent = registry
+                .resolve(parent_id)
+                .ok_or(HistoryError::UnknownEntity(parent_id))?;
+            world
+                .set_parent(entity, parent)
+                .map_err(|_| HistoryError::StaleEntity(parent_id))?;
+        }
+    }
+    world.propagate();
+    // Orden exacto entre hermanos: la lista fotografiada de cada
+    // padre manda sobre el orden de llegada de `set_parent`.
+    for snapshot in snapshots {
+        if let Some(parent_id) = snapshot.parent {
+            let Some(parent) = registry.resolve(parent_id) else {
+                continue;
+            };
+            let children: Vec<Entity> = snapshot
+                .siblings
+                .iter()
+                .filter_map(|id| registry.resolve(*id))
+                .collect();
+            if !children.is_empty() {
+                let _ = world.insert(parent, Children(children));
+            }
+        }
+    }
+    world.propagate();
+    Ok(created)
+}
+
+/// Destruye las entidades de `snapshots` (preorden) y sus claves
+/// (5h): primero se resuelven todas (si falta alguna no se toca el
+/// mundo), luego se desregistran y se destruyen en orden inverso
+/// (hijos antes que padres, para que cada `despawn` sea de una sola
+/// entidad y los índices liberados se reusen en orden al recrear).
+fn destroy_snapshots(
+    world: &mut World,
+    registry: &mut dyn EntityRegistry,
+    snapshots: &[EntitySnapshot],
+) -> Result<Vec<Entity>, HistoryError> {
+    let mut resolved = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let entity = registry
+            .resolve(snapshot.id)
+            .ok_or(HistoryError::UnknownEntity(snapshot.id))?;
+        if !world.contains(entity) {
+            return Err(HistoryError::StaleEntity(snapshot.id));
+        }
+        resolved.push(entity);
+    }
+    for entity in resolved.iter().rev() {
+        registry.unregister(*entity);
+        world.despawn(*entity);
+    }
+    world.propagate();
+    Ok(resolved)
 }
 
 /// Reaplica la foto de `command` (`before` al deshacer, `after` al
-/// rehacer) resolviendo su id estable en `entities` en este momento.
+/// rehacer) resolviendo su id estable en `registry` en este momento.
+/// Crear/borrar van por `restore_snapshots`/`destroy_snapshots`.
 fn apply_command(
     world: &mut World,
-    entities: &HashMap<StableEntityId, Entity>,
+    registry: &mut dyn EntityRegistry,
     command: &Command,
     use_before: bool,
 ) -> Result<Applied, HistoryError> {
-    let id = command.entity();
-    let entity = entities
-        .get(&id)
-        .copied()
-        .ok_or(HistoryError::UnknownEntity(id))?;
     match command {
-        Command::SetTransform { before, after, .. } => {
+        Command::CreateEntity { entity: snapshot } => {
+            if use_before {
+                let destroyed =
+                    destroy_snapshots(world, registry, std::slice::from_ref(snapshot))?;
+                Ok(Applied::Deleted {
+                    entities: destroyed,
+                })
+            } else {
+                let created =
+                    restore_snapshots(world, registry, std::slice::from_ref(snapshot))?;
+                Ok(Applied::Created {
+                    entity: created[0],
+                })
+            }
+        }
+        Command::DeleteEntities { entities } => {
+            if use_before {
+                let created = restore_snapshots(world, registry, entities)?;
+                let entity = created
+                    .first()
+                    .copied()
+                    .ok_or(HistoryError::UnknownEntity(StableEntityId(0)))?;
+                Ok(Applied::Created { entity })
+            } else {
+                let destroyed = destroy_snapshots(world, registry, entities)?;
+                Ok(Applied::Deleted {
+                    entities: destroyed,
+                })
+            }
+        }
+        Command::SetTransform { before, after, entity: id } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
             let from = world
                 .transform_of(entity)
-                .ok_or(HistoryError::StaleEntity(id))?;
+                .ok_or(HistoryError::StaleEntity(*id))?;
             let to = if use_before { *before } else { *after };
             set_local_transform(world, entity, to).map_err(HistoryError::Edit)?;
             Ok(Applied::Transform(AppliedTransform { entity, from, to }))
         }
-        Command::SetLightProperties { before, after, .. } => {
-            let from = light_properties_of(world, entity).ok_or(HistoryError::StaleEntity(id))?;
+        Command::SetLightProperties { before, after, entity: id } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            let from = light_properties_of(world, entity).ok_or(HistoryError::StaleEntity(*id))?;
             let to = if use_before { *before } else { *after };
             set_light_properties(world, entity, to).map_err(HistoryError::Edit)?;
             Ok(Applied::LightProperties { entity, from, to })
         }
     }
 }
+
 
 /// Atajo de teclado del historial (5g): qué pide el usuario, sin
 /// aplicar nada. Ctrl+Z deshace; Ctrl+Y y Ctrl+Shift+Z rehacen
@@ -371,8 +681,9 @@ pub fn shortcut_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gn_core::store::{Handle, MaterialTag, MeshTag};
     use gn_math::{EulerRot, Quat, Vec3};
-    use gn_scene::{DirectionalLight, Transform};
+    use gn_scene::{DirectionalLight, MeshRenderer, Name, Transform};
 
     fn transform(x: f32, yaw_degrees: f32, scale: f32) -> Transform {
         Transform {
@@ -387,11 +698,12 @@ mod tests {
         world.propagate();
     }
 
-    fn registry(pairs: &[(u64, Entity)]) -> HashMap<StableEntityId, Entity> {
-        pairs
-            .iter()
-            .map(|(id, entity)| (StableEntityId(*id), *entity))
-            .collect()
+    fn registry(pairs: &[(u64, Entity)]) -> StableRegistry {
+        let mut registry = StableRegistry::new();
+        for (id, entity) in pairs {
+            registry.register(*entity, StableEntityId(*id));
+        }
+        registry
     }
 
     #[test]
@@ -401,7 +713,7 @@ mod tests {
         let before = transform(1.0, 30.0, 2.0);
         let after = transform(4.0, 75.0, 0.5);
         world_with(entity, &mut world, before);
-        let entities = registry(&[(7, entity)]);
+        let mut entities = registry(&[(7, entity)]);
 
         let mut history = History::new();
         assert!(!history.can_undo() && !history.can_redo());
@@ -412,7 +724,7 @@ mod tests {
         set_local_transform(&mut world, entity, after).unwrap();
 
         let Applied::Transform(applied) = history
-            .undo(&mut world, &entities)
+            .undo(&mut world, &mut entities)
             .unwrap()
             .expect("deshace")
         else {
@@ -428,7 +740,7 @@ mod tests {
         );
 
         let Applied::Transform(applied) = history
-            .redo(&mut world, &entities)
+            .redo(&mut world, &mut entities)
             .unwrap()
             .expect("rehace")
         else {
@@ -468,7 +780,7 @@ mod tests {
             intensity: 0.5,
             casts_shadow: false,
         };
-        let entities = registry(&[(9, entity)]);
+        let mut entities = registry(&[(9, entity)]);
 
         assert_eq!(
             Command::set_light_properties(StableEntityId(9), before, before),
@@ -482,7 +794,7 @@ mod tests {
         set_light_properties(&mut world, entity, after).unwrap();
 
         let applied = history
-            .undo(&mut world, &entities)
+            .undo(&mut world, &mut entities)
             .unwrap()
             .expect("deshace");
         assert_eq!(
@@ -494,7 +806,7 @@ mod tests {
             }
         );
         assert_eq!(light_properties_of(&world, entity), Some(before));
-        history.redo(&mut world, &entities).unwrap();
+        history.redo(&mut world, &mut entities).unwrap();
         assert_eq!(light_properties_of(&world, entity), Some(after));
     }
 
@@ -506,11 +818,11 @@ mod tests {
         let t1 = transform(1.0, 10.0, 1.0);
         let t2 = transform(2.0, 20.0, 1.0);
         world_with(entity, &mut world, t1);
-        let entities = registry(&[(1, entity)]);
+        let mut entities = registry(&[(1, entity)]);
 
         let mut history = History::new();
         assert!(history.push(Command::set_transform(StableEntityId(1), t0, t1).unwrap()));
-        history.undo(&mut world, &entities).unwrap();
+        history.undo(&mut world, &mut entities).unwrap();
         assert!(history.can_redo());
 
         // Un comando nulo (soltar donde se empezó) no se registra y
@@ -526,7 +838,7 @@ mod tests {
         set_local_transform(&mut world, entity, t2).unwrap();
         assert!(history.push(Command::set_transform(StableEntityId(1), t0, t2).unwrap()));
         assert!(!history.can_redo(), "la acción nueva descarta el rehacer");
-        assert_eq!(history.redo(&mut world, &entities).unwrap(), None);
+        assert_eq!(history.redo(&mut world, &mut entities).unwrap(), None);
         assert_eq!(world.transform_of(entity), Some(t2));
     }
 
@@ -552,7 +864,7 @@ mod tests {
     fn history_limit_drops_the_oldest_commands() {
         let mut world = World::new();
         let entity = world.spawn();
-        let entities = registry(&[(1, entity)]);
+        let mut entities = registry(&[(1, entity)]);
         let at = |step: usize| transform(step as f32, step as f32, 1.0);
         world_with(entity, &mut world, at(0));
 
@@ -575,7 +887,7 @@ mod tests {
         // transform anterior al comando conservado más antiguo (el
         // paso 5), no el inicial.
         for _ in 0..HISTORY_LIMIT {
-            history.undo(&mut world, &entities).unwrap();
+            history.undo(&mut world, &mut entities).unwrap();
         }
         assert!(!history.can_undo());
         assert_eq!(
@@ -591,11 +903,11 @@ mod tests {
         let entity = world.spawn();
         let snapshot = transform(1.0, 10.0, 1.0);
         world_with(entity, &mut world, snapshot);
-        let entities = registry(&[(1, entity)]);
+        let mut entities = registry(&[(1, entity)]);
 
         let mut history = History::new();
-        assert_eq!(history.undo(&mut world, &entities).unwrap(), None);
-        assert_eq!(history.redo(&mut world, &entities).unwrap(), None);
+        assert_eq!(history.undo(&mut world, &mut entities).unwrap(), None);
+        assert_eq!(history.redo(&mut world, &mut entities).unwrap(), None);
         assert_eq!(
             world.transform_of(entity),
             Some(snapshot),
@@ -643,7 +955,7 @@ mod tests {
         };
         world_with(cube, &mut world, cube_after);
         world_with(light, &mut world, light_after);
-        let entities = registry(&[(1, cube), (2, light)]);
+        let mut entities = registry(&[(1, cube), (2, light)]);
 
         let mut history = History::new();
         assert!(
@@ -658,8 +970,8 @@ mod tests {
 
         for cycle in 0..20 {
             // Deshacer en orden inverso al registro: luz, luego cubo.
-            history.undo(&mut world, &entities).unwrap();
-            history.undo(&mut world, &entities).unwrap();
+            history.undo(&mut world, &mut entities).unwrap();
+            history.undo(&mut world, &mut entities).unwrap();
             assert_eq!(
                 world.transform_of(cube),
                 Some(cube_before),
@@ -670,8 +982,8 @@ mod tests {
                 Some(light_before),
                 "ciclo {cycle}: la rotación de la luz vuelve exacta"
             );
-            history.redo(&mut world, &entities).unwrap();
-            history.redo(&mut world, &entities).unwrap();
+            history.redo(&mut world, &mut entities).unwrap();
+            history.redo(&mut world, &mut entities).unwrap();
             assert_eq!(
                 world.transform_of(cube),
                 Some(cube_after),
@@ -701,13 +1013,13 @@ mod tests {
         world.set_parent(child, parent).unwrap();
         world.propagate();
         let global_before = crate::inspector::global_position_of(&world, child).expect("global");
-        let entities = registry(&[(5, child)]);
+        let mut entities = registry(&[(5, child)]);
 
         let mut history = History::new();
         assert!(history.push(Command::set_transform(StableEntityId(5), before, after).unwrap()));
         set_local_transform(&mut world, child, after).unwrap();
 
-        history.undo(&mut world, &entities).unwrap();
+        history.undo(&mut world, &mut entities).unwrap();
         assert_eq!(
             world.transform_of(child),
             Some(before),
@@ -723,9 +1035,10 @@ mod tests {
     /// Fija el mecanismo anti-ids-muertos de 5g/D104: un comando
     /// anterior a un borrado se sigue aplicando sobre la entidad
     /// recreada porque resuelve su id estable contra el registro en
-    /// el momento de aplicar, no guarda el handle viejo. En 5h el
-    /// ciclo real lo harán `CreateEntity`/`DeleteEntities`; aquí se
-    /// simula a mano el spawn/despawn y el remapeo del registro.
+    /// el momento de aplicar, no guarda el handle viejo. El ciclo
+    /// real lo hacen `CreateEntity`/`DeleteEntities` (tests de arriba
+    /// y de la UI); aquí se simula a mano el spawn/despawn y el
+    /// remapeo del registro.
     #[test]
     fn command_resolves_through_the_stable_id_after_recreation() {
         let mut world = World::new();
@@ -751,25 +1064,180 @@ mod tests {
         // La recreación restaura la foto al borrar y el registro
         // remapea la misma clave estable al handle nuevo.
         world_with(recreated, &mut world, after);
-        entities.insert(StableEntityId(7), recreated);
+        entities.register(recreated, StableEntityId(7));
 
-        history.undo(&mut world, &entities).unwrap();
+        history.undo(&mut world, &mut entities).unwrap();
         assert_eq!(
             world.transform_of(recreated),
             Some(before),
             "el comando anterior encuentra a la entidad recreada por su id estable"
         );
-        history.redo(&mut world, &entities).unwrap();
+        history.redo(&mut world, &mut entities).unwrap();
         assert_eq!(world.transform_of(recreated), Some(after));
 
         // Y si la entidad no está en el registro, el comando no se
         // aplica a ciegas: error claro y el historial no se mueve.
-        let empty = HashMap::new();
+        let mut empty = StableRegistry::new();
         assert!(matches!(
-            history.undo(&mut world, &empty),
+            history.undo(&mut world, &mut empty),
             Err(HistoryError::UnknownEntity(StableEntityId(7)))
         ));
         assert!(history.can_undo(), "el fallo no consume el comando");
+    }
+
+    fn snap(
+        id: u64,
+        name: &str,
+        transform: Transform,
+        mesh: Option<MeshRenderer>,
+        light: Option<DirectionalLight>,
+        parent: Option<u64>,
+        children: &[u64],
+        siblings: &[u64],
+    ) -> EntitySnapshot {
+        EntitySnapshot {
+            id: StableEntityId(id),
+            name: name.to_string(),
+            transform: Some(transform),
+            mesh,
+            light,
+            parent: parent.map(StableEntityId),
+            children: children.iter().map(|c| StableEntityId(*c)).collect(),
+            siblings: siblings.iter().map(|s| StableEntityId(*s)).collect(),
+        }
+    }
+
+    fn mesh_renderer(index: u32) -> MeshRenderer {
+        MeshRenderer {
+            mesh: Handle::<MeshTag>::stale(index, 1),
+            material: Handle::<MaterialTag>::stale(index, 2),
+        }
+    }
+
+    /// 5h: ejecutar una creación, deshacerla y rehacerla recrea la
+    /// entidad con la misma clave estable y la foto exacta.
+    #[test]
+    fn create_execute_undo_redo_roundtrips_the_snapshot() {
+        let mut world = World::new();
+        let mut registry = StableRegistry::new();
+        let mut history = History::new();
+        let snapshot = snap(
+            5,
+            "Cubo",
+            transform(1.0, 30.0, 2.0),
+            Some(mesh_renderer(3)),
+            None,
+            None,
+            &[],
+            &[],
+        );
+        let applied = history
+            .execute(
+                &mut world,
+                &mut registry,
+                Command::create_entity(snapshot.clone()),
+            )
+            .unwrap()
+            .expect("crea");
+        let Applied::Created { entity } = applied else {
+            panic!("crear devuelve Applied::Created")
+        };
+        assert_eq!(world.transform_of(entity), snapshot.transform);
+        assert_eq!(world.name_of(entity).as_deref(), Some("Cubo"));
+        assert_eq!(world.mesh_renderer_of(entity), snapshot.mesh);
+        assert_eq!(registry.resolve(StableEntityId(5)), Some(entity));
+
+        history.undo(&mut world, &mut registry).unwrap();
+        assert!(world.entities().is_empty(), "deshacer la creación la borra");
+        assert_eq!(registry.resolve(StableEntityId(5)), None);
+
+        history.redo(&mut world, &mut registry).unwrap();
+        let recreated = registry.resolve(StableEntityId(5)).expect("recreada");
+        assert_eq!(world.transform_of(recreated), snapshot.transform);
+        assert_eq!(world.mesh_renderer_of(recreated), snapshot.mesh);
+    }
+
+    /// 5h: la secuencia mover → eliminar → deshacer eliminación →
+    /// deshacer movimiento funciona entera: al volver el árbol, el
+    /// comando de movimiento anterior encuentra a la hija recreada
+    /// por su clave estable y restaura su transform exacto.
+    #[test]
+    fn delete_subtree_then_undo_delete_then_undo_move_restores_everything() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let child = world.spawn();
+        let grandchild = world.spawn();
+        let t_parent = transform(1.0, 10.0, 1.0);
+        let t_child = transform(2.0, 20.0, 1.0);
+        let t_child_moved = transform(7.0, -40.0, 3.0);
+        let t_grandchild = transform(3.0, 30.0, 1.0);
+        let light = DirectionalLight {
+            color: [1.0, 0.85, 0.7],
+            intensity: 0.7,
+            casts_shadow: true,
+        };
+        world_with(parent, &mut world, t_parent);
+        world_with(child, &mut world, t_child_moved);
+        world_with(grandchild, &mut world, t_grandchild);
+        world.insert(parent, Name("Padre".into())).unwrap();
+        world.insert(child, Name("Hija".into())).unwrap();
+        world.insert(grandchild, Name("Nieta".into())).unwrap();
+        world.insert(parent, mesh_renderer(1)).unwrap();
+        world.insert(child, light).unwrap();
+        world.insert(grandchild, mesh_renderer(2)).unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.set_parent(grandchild, child).unwrap();
+        world.propagate();
+        let mut registry = registry(&[(1, parent), (2, child), (3, grandchild)]);
+
+        // El movimiento se registró antes del borrado (la foto del
+        // borrado ya lleva el transform movido).
+        let mut history = History::new();
+        assert!(history.push(
+            Command::set_transform(StableEntityId(2), t_child, t_child_moved).unwrap()
+        ));
+        let snapshots = vec![
+            snap(1, "Padre", t_parent, Some(mesh_renderer(1)), None, None, &[2], &[]),
+            snap(2, "Hija", t_child_moved, None, Some(light), Some(1), &[3], &[2]),
+            snap(3, "Nieta", t_grandchild, Some(mesh_renderer(2)), None, Some(2), &[], &[3]),
+        ];
+        history
+            .execute(
+                &mut world,
+                &mut registry,
+                Command::delete_entities(snapshots).expect("borra el árbol"),
+            )
+            .unwrap();
+        assert!(world.entities().is_empty(), "borrar quita el árbol entero");
+        assert!(registry.is_empty(), "y retira sus claves");
+
+        history.undo(&mut world, &mut registry).unwrap();
+        let p2 = registry.resolve(StableEntityId(1)).expect("padre recreado");
+        let c2 = registry.resolve(StableEntityId(2)).expect("hija recreada");
+        let g2 = registry.resolve(StableEntityId(3)).expect("nieta recreada");
+        assert_eq!(world.transform_of(p2), Some(t_parent));
+        assert_eq!(world.transform_of(c2), Some(t_child_moved), "vuelve con el movimiento puesto");
+        assert_eq!(world.transform_of(g2), Some(t_grandchild));
+        assert_eq!(world.name_of(c2).as_deref(), Some("Hija"));
+        assert_eq!(world.mesh_renderer_of(p2), Some(mesh_renderer(1)));
+        assert_eq!(world.mesh_renderer_of(g2), Some(mesh_renderer(2)));
+        assert_eq!(world.directional_light_of(c2), Some(light));
+        assert_eq!(world.parent_of(c2), Some(p2), "mismo padre");
+        assert_eq!(world.parent_of(g2), Some(c2));
+        assert_eq!(world.children(p2), vec![c2], "mismo orden entre hermanos");
+
+        history.undo(&mut world, &mut registry).unwrap();
+        assert_eq!(
+            world.transform_of(c2),
+            Some(t_child),
+            "deshacer el movimiento anterior funciona sobre la recreada"
+        );
+
+        history.redo(&mut world, &mut registry).unwrap();
+        assert_eq!(world.transform_of(c2), Some(t_child_moved));
+        history.redo(&mut world, &mut registry).unwrap();
+        assert!(world.entities().is_empty(), "rehacer el borrado lo elimina otra vez");
+        assert!(registry.is_empty());
     }
 
     #[test]
