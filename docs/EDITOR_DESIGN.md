@@ -116,6 +116,17 @@ Estado real tras D101:
   tras un ancestro plegado, se conserva y la fila visible de ese
   ancestro lo indica (flecha y punto naranjas, tooltip «Contiene la
   selección»); al desplegar, la fila aparece marcada.
+- **Crear y eliminar (5h, D106)**: click derecho sobre una fila o
+  sobre el espacio vacío abre un menú contextual con Cubo, Esfera,
+  Cápsula, Plano y Luz direccional (esta deshabilitada con 8
+  luces); sobre una fila suma «Eliminar». Todo lo creado nace en
+  la raíz en (0, 0.5, 0) sin rotación ni escala, con nombre único
+  («Cubo 2» si hace falta), queda seleccionado con Mover, y tanto
+  crear como eliminar (con toda la descendencia) son comandos del
+  historial que se deshacen/rehacen exactos por instantánea e id
+  estable. El flag de arranque `--demo-hierarchy` añade un Padre
+  con dos hijos solo para esa sesión (para probar el borrado en
+  cascada sin esperar al 5i).
 
 ## Luz en el mundo 3D (5e, hecho)
 
