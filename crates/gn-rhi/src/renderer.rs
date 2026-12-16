@@ -1041,6 +1041,12 @@ impl Renderer {
         self.shadow_passes.get()
     }
 
+    /// Bytes vivos del allocator GPU (5h): la línea base con la que
+    /// se compara que crear/eliminar no deja memoria sin liberar.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocator.allocated_bytes()
+    }
+
     /// Crea los mapas de los slots de sombra que falten para cubrir
     /// `slots_needed` (4e revisión, bajo demanda): con 1 luz con
     /// sombra no crea nada nuevo (128 MiB históricos: los 2 del

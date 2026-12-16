@@ -30,7 +30,10 @@ pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };
 pub use picking_pipeline::PickingPipeline;
-pub use pipeline::{CubePipeline, PushConstants, Vertex, cube_indices, cube_vertices, plane_mesh};
+pub use pipeline::{
+    CubePipeline, PushConstants, Vertex, capsule_mesh, cube_indices, cube_vertices, plane_mesh,
+    sphere_mesh,
+};
 pub use renderer::{
     CapturedImage, DirectionalLightData, DrawItem, FOV_Y, Material, MaterialHandle, Mesh,
     OutlineSpec, PickItem, RenderOutput, Renderer,
