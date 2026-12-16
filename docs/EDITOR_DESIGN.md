@@ -192,13 +192,23 @@ Estado real tras D103:
   (`crates/gn-editor/assets/fonts/` con su licencia OFL, excepción
   deliberada a no versionar binarios); test de cobertura de glifos
   sobre todas las claves de gn-i18n en ambas familias.
-- **Inspector responsivo**: filas X/Y/Z en línea con campos iguales
-  cuando el campo llega a 44 pt; si no, apiladas (etiqueta y cada eje
-  en su línea a todo el ancho útil), sin «-0.0» nunca
-  (`format_editor_value`). Jerarquía con truncado por elipsis medido
-  con las fuentes reales. Barra superior con el botón «Archivo» (sin
-  funciones todavía) y herramientas con iconos dibujados y tooltip de
-  atajo.
+- **Inspector responsivo**: cada fila (Posición, Rotación, Escala y
+  Color) decide su disposición con el texto real de sus valores en
+  ese momento: en línea con la etiqueta si cabe todo, etiqueta
+  arriba con los tres campos en línea si solo cabe así, o apilada
+  a todo el ancho útil; la decisión se mantiene mientras dura la
+  interacción con la fila (sin saltos al arrastrar) y ningún campo
+  desborda el panel a ningún tamaño permitido ni con valores largos
+  (test de rects a 1200x720, 1600x900, 1920x1080 y 2560x1440). Sin
+  «-0.0» nunca (`format_editor_value`). Los canales del color se
+  llaman R/G/B. Las cabeceras de sección (flecha + cuadradito de
+  color + palabra) llevan color de texto explícito `TEXT_NORMAL`:
+  el `strong` sin color resolvía al fg del widget activo (oscuro
+  de selección, `#121212`) y la palabra salía invisible sobre el
+  fondo (medido por contraste, D105). Jerarquía con truncado por
+  elipsis medido con las fuentes reales. Barra superior con el
+  botón «Archivo» (sin funciones todavía) y herramientas con iconos
+  dibujados y tooltip de atajo.
 
 ## Deshacer/rehacer (5g, hecho)
 

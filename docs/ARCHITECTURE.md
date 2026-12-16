@@ -403,6 +403,11 @@ Tests en `tests/capture.rs`.
   contraluz con sombra a la demo sin cambiarla por defecto. Con la
   caché de mapas, mover una luz no regraba sombras (su posición no
   entra en la huella) y editarla sí actualiza los slots afectados.
+  Las filas del Inspector deciden en línea o apilado por fila con
+  el texto real de sus valores (sin saltos durante la interacción)
+  y las cabeceras de sección llevan color explícito `TEXT_NORMAL`
+  (el `strong` sin color resolvía al fg del widget activo, oscuro
+  de selección, invisible sobre el panel; D105).
 - Pendiente tras la 5e (ver `docs/ROADMAP.md`): otros tipos de luz
   (puntual, foco), luz ambiental como componente propio (hoy es el
   parámetro `--ambient`), componente cámara (usará

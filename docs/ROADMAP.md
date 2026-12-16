@@ -183,23 +183,32 @@ decidir:
     campo sin teclear para el redondeo a 3 decimales sigue pendiente
     (apuntado ya tras la 5f); y el resto de pendientes anteriores
     sigue vigente.
-15. Hito 4e (varias luces direccionales): **ETAPA 1 HECHA**
-    (renderer y `gn-app`: hasta 8 luces que se suman con el ambiente
-    una sola vez y una sombra propia por luz marcada, tope 4 con la
-    misma calidad de 4096², sin tratamiento de sobreexposición,
-    `--extra-light` repetible para generar escenas y el golden
-    `two_lights_900x600.png` con dos luces con sombra, mapas de
-    sombra bajo demanda (128/256/512 MiB con 1/2/4 luces) y caché
-    de sombras 4c.6 parcial (mover solo la cámara no repite los
-    pases; coste separado de pase y de muestreo en D105); con una
-    luz el resultado es el de antes y ningún golden existente cambió).
-    La **etapa 2 (editor)** está **HECHA, pendiente de validación en
-    ventana** (el Viewport pasa todas las luces del mundo con su
-    marca de sombra, cada luz seleccionable por su marcador con
-    Escalar deshabilitado, Inspector de luz editable —color,
-    intensidad y casilla de sombra— con undo por interacción y
-    flag `--second-light` para ver dos luces sin cambiar la escena
-    por defecto, todo con la caché de sombras activa).
+15. Hito 4e (varias luces direccionales): **HECHO** (renderer y
+    `gn-app`: hasta 8 luces que se suman con el ambiente una sola
+    vez y una sombra propia por luz marcada, tope 4 con la misma
+    calidad de 4096², mapas bajo demanda 128/256/512 MiB con 1/2/4
+    luces y caché de sombras por huella (4c.6 parcial), sin
+    tratamiento de sobreexposición, `--extra-light` repetible y
+    golden `two_lights_900x600.png` con dos luces con sombra; editor
+    multiluz: todas las luces en el Viewport, selección por
+    marcador, Inspector de luz editable con undo y flag
+    `--second-light`, filas del Inspector en línea o apiladas por
+    fila con el texto real y cabeceras visibles; D105, tag `4e`;
+    con una luz ningún golden existente cambió). Validado por el
+    usuario a mano en ventana. Pendientes reales tras el cierre,
+    sin inventar fases: cerrar la 4c.6 (liberar los mapas de slots
+    al bajar el número de luces con sombra y medir el coste formal
+    con timestamps de GPU); el muestreo PCF es la parte cara con
+    varias luces (bajar taps o calidad es decisión del usuario, no
+    se ha hecho); luces puntuales y focos aparte; flake de
+    `hundred_mesh_reloads` en `gn-app` (una suite completa tardó
+    1912 s y falló saliendo a los 150 frames; reejecutado suelto
+    pasó 3 veces, causa no verificada); las 4 líneas ERROR de sync
+    validation de D77 no verificadas en 4e; `cargo fmt` de
+    `cli.rs`, `capture.rs` y `gn-rhi/src/shadow.rs` en commit
+    aparte; el test de entrar/salir de un campo del Inspector sin
+    teclear (redondeo a 3 decimales); mapeo de tonos si la
+    sobreexposición molesta.
 16. Fase 5h (crear y eliminar entidades): **PENDIENTE (plan)** — crear Cubo,
     Esfera, Cápsula, Plano y Luz direccional (aparecen en
     `0, 0.5, 0`) y borrar la seleccionada, incluido un padre con
