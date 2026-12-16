@@ -21,6 +21,7 @@ use winit::keyboard::KeyCode;
 
 use crate::{
     hierarchy,
+    history::EntityRegistry as _,
     nav::ViewportNav,
     scene,
     selection::{Selection, click_pixel, entity_at_color, pick_items},
@@ -34,6 +35,9 @@ pub struct EditorFlags {
     /// Añadir una segunda luz con sombra a la escena demo al arrancar
     /// (`--second-light`): la escena por defecto no cambia sin el flag.
     pub second_light: bool,
+    /// Añadir un padre con dos hijos a la demo al arrancar
+    /// (`--demo-hierarchy`, 5h): sin el flag, la demo es la de siempre.
+    pub demo_hierarchy: bool,
 }
 
 /// Argumentos de línea de comandos ya sin el nombre del programa.
@@ -63,9 +67,12 @@ pub fn parse_editor_flags(args: &[String]) -> Result<EditorFlags, String> {
         } else if arg == "--second-light" {
             flags.second_light = true;
             index += 1;
+        } else if arg == "--demo-hierarchy" {
+            flags.demo_hierarchy = true;
+            index += 1;
         } else {
             return Err(format!(
-                "argumento no reconocido: {arg} (uso: gn-editor [--exit-after-frames N] [--second-light])"
+                "argumento no reconocido: {arg} (uso: gn-editor [--exit-after-frames N] [--second-light] [--demo-hierarchy])"
             ));
         }
     }
@@ -123,6 +130,52 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
         mouse_moved
     } else {
         pointer_delta
+    }
+}
+
+/// Objeto creable desde el menú de la Jerarquía (5h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Cube,
+    Sphere,
+    Capsule,
+    Plane,
+    Light,
+}
+
+/// Contenido del menú contextual de la Jerarquía (5h): los cinco
+/// objetos creables (la luz deshabilitada al llegar a las 8) y, si
+/// el click fue sobre una fila, «Eliminar». Deja la acción elegida
+/// en los locales que pasa quien llama.
+#[allow(clippy::too_many_arguments)]
+fn hierarchy_create_menu(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    can_add_light: bool,
+    target: Option<gn_scene::Entity>,
+    pending_create: &mut Option<CreateKind>,
+    pending_delete: &mut Option<gn_scene::Entity>,
+) {
+    let mut item = |ui: &mut egui::Ui, kind: CreateKind, text_key: TextKey| {
+        if ui.button(i18n.t(text_key)).clicked() {
+            *pending_create = Some(kind);
+        }
+    };
+    item(ui, CreateKind::Cube, TextKey::DemoCube);
+    item(ui, CreateKind::Sphere, TextKey::DemoSphere);
+    item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
+    item(ui, CreateKind::Plane, TextKey::DemoPlane);
+    if ui
+        .add_enabled(can_add_light, egui::Button::new(i18n.t(TextKey::DemoLight)))
+        .clicked()
+    {
+        *pending_create = Some(CreateKind::Light);
+    }
+    if let Some(entity) = target {
+        ui.separator();
+        if ui.button(i18n.t(TextKey::DeleteEntity)).clicked() {
+            *pending_delete = Some(entity);
+        }
     }
 }
 
@@ -836,8 +889,15 @@ fn vec3_edit_row(
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.add_sized([label_width, 0.0], egui::Label::new(i18n.t(label)));
                 for (axis, value) in values.iter_mut().enumerate() {
-                    let outcome =
-                        vec3_field(ui, i18n, axis, axis_labels[axis], value, inline_field, rects);
+                    let outcome = vec3_field(
+                        ui,
+                        i18n,
+                        axis,
+                        axis_labels[axis],
+                        value,
+                        inline_field,
+                        rects,
+                    );
                     started |= outcome.started;
                     ended |= outcome.ended;
                     if changed.is_none() {
@@ -970,6 +1030,13 @@ pub struct EditorApp {
     /// resuelve al aplicar, para que recrear una entidad no deje
     /// comandos apuntando a un handle muerto.
     registry: crate::history::StableRegistry,
+    /// Malla del plano ya subida (5h): la reutiliza cada plano creado.
+    plane_mesh_handle: Handle<MeshTag>,
+    /// Esfera subida la primera vez que se crea una (5h): se comparte
+    /// entre todas las esferas y sobrevive a borrarlas.
+    sphere_mesh_handle: Option<Handle<MeshTag>>,
+    /// Cápsula subida la primera vez que se crea una (5h), igual.
+    capsule_mesh_handle: Option<Handle<MeshTag>>,
     /// Foto del `Transform` al empezar la interacción actual con un
     /// campo del Inspector (arrastre del campo o entrada en edición
     /// de texto, 5g): al terminar la interacción esa foto y la actual
@@ -1028,6 +1095,12 @@ impl EditorApp {
         let selected = self.selection.selected();
         let pointer_pos = ui.ctx().input(|input| input.pointer.interact_pos());
         self.hierarchy_layout.clear();
+        // 5h: menú contextual (crear siempre; eliminar solo sobre una
+        // fila). La luz se deshabilita al llegar a las 8 del renderer.
+        let i18n = self.i18n;
+        let can_add_light = self.world.directional_lights().len() < gn_rhi::MAX_DIRECTIONAL_LIGHTS;
+        let mut pending_create: Option<CreateKind> = None;
+        let mut pending_delete: Option<gn_scene::Entity> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1111,6 +1184,17 @@ impl EditorApp {
                     response
                         .clone()
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let row_entity = row.entity;
+                    response.clone().context_menu(|ui| {
+                        hierarchy_create_menu(
+                            ui,
+                            i18n,
+                            can_add_light,
+                            Some(row_entity),
+                            &mut pending_create,
+                            &mut pending_delete,
+                        );
+                    });
                     self.hierarchy_layout.push(HierarchyLayoutRow {
                         entity: row.entity,
                         rect,
@@ -1142,7 +1226,32 @@ impl EditorApp {
                         }
                     }
                 }
+                // Espacio vacío bajo las filas: el mismo menú de
+                // creación, sin «Eliminar». Un relleno clicable tras
+                // las filas (el fondo bajo el ScrollArea no recibe
+                // los clicks: queda tapado por el área de scroll).
+                let filler_height = ui.available_height().max(48.0);
+                let (_, filler_response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(1.0), filler_height),
+                    egui::Sense::click(),
+                );
+                filler_response.clone().context_menu(|ui| {
+                    hierarchy_create_menu(
+                        ui,
+                        i18n,
+                        can_add_light,
+                        None,
+                        &mut pending_create,
+                        &mut pending_delete,
+                    );
+                });
             });
+        if let Some(kind) = pending_create {
+            self.execute_create_kind(kind);
+        }
+        if let Some(entity) = pending_delete {
+            self.execute_delete_entity(entity);
+        }
     }
 
     /// Panel Componentes (Inspector 5b): nombre y secciones plegables
@@ -1469,6 +1578,25 @@ impl EditorApp {
         exit_after_frames: Option<u64>,
         second_light: bool,
     ) -> Result<Self, gn_rhi::RhiError> {
+        Self::new_with_flags(
+            i18n,
+            EditorFlags {
+                exit_after_frames,
+                second_light,
+                demo_hierarchy: false,
+            },
+        )
+    }
+
+    /// Constructor completo con flags (5h): `--second-light` y
+    /// `--demo-hierarchy` solo amplían la escena demo; sin ellos es
+    /// la escena de siempre.
+    fn new_with_flags(i18n: I18n, flags: EditorFlags) -> Result<Self, gn_rhi::RhiError> {
+        let EditorFlags {
+            exit_after_frames,
+            second_light,
+            demo_hierarchy,
+        } = flags;
         let context = Arc::new(Context::new_headless()?);
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)?;
         // 5c.1 (D100): con sombras, como en gn-app y con la misma
@@ -1493,7 +1621,8 @@ impl EditorApp {
         let cube_mesh: Handle<MeshTag> = renderer.cube_mesh();
         let material: Handle<MaterialTag> = renderer.default_material();
 
-        let (mut world, _demo) = scene::build_demo_scene(i18n, plane, cube_mesh, material);
+        let (mut world, _demo) =
+            scene::build_demo_scene(i18n, plane.clone(), cube_mesh.clone(), material.clone());
         if second_light {
             // 4e etapa 2: contraluz especular a la principal (misma
             // altura, lado opuesto) con sombra, para ver dos sombras
@@ -1527,6 +1656,69 @@ impl EditorApp {
                     },
                 )
                 .ok();
+            world.propagate();
+        }
+        if demo_hierarchy {
+            // 5h: padre con dos hijos para probar el borrado en
+            // cascada sin esperar al reparentado (5i). Hijos con
+            // escala 0.5: uno encima del padre y otro a su lado.
+            let padre = world.spawn();
+            world
+                .insert(
+                    padre,
+                    gn_scene::Name(i18n.t(TextKey::DemoParent).to_string()),
+                )
+                .ok();
+            world
+                .insert(
+                    padre,
+                    gn_scene::Transform {
+                        translation: gn_math::Vec3::new(-1.5, 0.5, 0.0),
+                        ..Default::default()
+                    },
+                )
+                .ok();
+            world
+                .insert(
+                    padre,
+                    gn_scene::MeshRenderer {
+                        mesh: cube_mesh.clone(),
+                        material: material.clone(),
+                    },
+                )
+                .ok();
+            for (suffix, translation) in [
+                ("", gn_math::Vec3::new(0.0, 1.0, 0.0)),
+                (" 2", gn_math::Vec3::new(1.0, 0.0, 0.0)),
+            ] {
+                let hijo = world.spawn();
+                world
+                    .insert(
+                        hijo,
+                        gn_scene::Name(format!("{}{suffix}", i18n.t(TextKey::DemoChild))),
+                    )
+                    .ok();
+                world
+                    .insert(
+                        hijo,
+                        gn_scene::Transform {
+                            translation,
+                            scale: gn_math::Vec3::splat(0.5),
+                            ..Default::default()
+                        },
+                    )
+                    .ok();
+                world
+                    .insert(
+                        hijo,
+                        gn_scene::MeshRenderer {
+                            mesh: cube_mesh.clone(),
+                            material: material.clone(),
+                        },
+                    )
+                    .ok();
+                world.set_parent(hijo, padre).ok();
+            }
             world.propagate();
         }
         // 5g: identidad estable de las entidades iniciales (D104):
@@ -1570,6 +1762,9 @@ impl EditorApp {
             gizmo_drag_before: None,
             history: crate::history::History::new(),
             registry,
+            plane_mesh_handle: plane,
+            sphere_mesh_handle: None,
+            capsule_mesh_handle: None,
             inspector_before: None,
             inspector_end_pending: false,
             inspector_light_before: None,
@@ -1852,6 +2047,267 @@ impl EditorApp {
             .ok_or(crate::inspector::EditError::StaleEntity)?;
         properties.casts_shadow = casts_shadow;
         self.apply_light_properties_edit(entity, properties)
+    }
+
+    /// Handle de GPU de la malla de un tipo creable (5h): el cubo y
+    /// el plano ya están subidos; esfera y cápsula se generan y
+    /// suben la primera vez y se comparten después (borrar una
+    /// entidad nunca libera la malla común mientras el editor la
+    /// guarda, y el renderer las tiene por contenido en su caché).
+    fn mesh_handle_for_kind(
+        &mut self,
+        kind: CreateKind,
+    ) -> Result<Handle<MeshTag>, gn_rhi::RhiError> {
+        match kind {
+            CreateKind::Cube => Ok(self
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.cube_mesh())
+                .ok_or_else(|| {
+                    gn_rhi::RhiError::MissingRequirement(
+                        "crear un Cubo sin renderer: el editor no tiene contexto gráfico".into(),
+                    )
+                })?),
+            CreateKind::Plane => Ok(self.plane_mesh_handle.clone()),
+            CreateKind::Sphere => {
+                if let Some(handle) = &self.sphere_mesh_handle {
+                    return Ok(handle.clone());
+                }
+                let (vertices, indices) = gn_rhi::sphere_mesh(0.5, 24, 16).ok_or_else(|| {
+                    gn_rhi::RhiError::MissingRequirement(
+                        "sphere_mesh: radio o segmentos inválidos".into(),
+                    )
+                })?;
+                let handle = self.upload_generated_mesh(&vertices, &indices)?;
+                self.sphere_mesh_handle = Some(handle.clone());
+                Ok(handle)
+            }
+            CreateKind::Capsule => {
+                if let Some(handle) = &self.capsule_mesh_handle {
+                    return Ok(handle.clone());
+                }
+                let (vertices, indices) =
+                    gn_rhi::capsule_mesh(0.25, 0.25, 24, 8).ok_or_else(|| {
+                        gn_rhi::RhiError::MissingRequirement(
+                            "capsule_mesh: radio, altura o segmentos inválidos".into(),
+                        )
+                    })?;
+                let handle = self.upload_generated_mesh(&vertices, &indices)?;
+                self.capsule_mesh_handle = Some(handle.clone());
+                Ok(handle)
+            }
+            CreateKind::Light => Err(gn_rhi::RhiError::MissingRequirement(
+                "una luz no tiene malla".into(),
+            )),
+        }
+    }
+
+    fn upload_generated_mesh(
+        &mut self,
+        vertices: &[gn_rhi::Vertex],
+        indices: &[u32],
+    ) -> Result<Handle<MeshTag>, gn_rhi::RhiError> {
+        let positions: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.position).collect();
+        let normals: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.normal).collect();
+        let uvs: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.uv).collect();
+        self.renderer
+            .as_mut()
+            .ok_or_else(|| {
+                gn_rhi::RhiError::MissingRequirement(
+                    "subir una malla sin renderer: el editor no tiene contexto gráfico".into(),
+                )
+            })?
+            .upload_mesh(&positions, &normals, &uvs, indices)
+            .map(|handle| handle.cast::<MeshTag>())
+    }
+
+    /// Nombre libre para una entidad nueva (5h): el base tal cual si
+    /// nadie lo usa en el mundo; si no, «base 2», «base 3», …
+    fn unique_entity_name(&self, base: &str) -> String {
+        let taken = |name: &str| {
+            self.world
+                .entities()
+                .iter()
+                .any(|entity| self.world.name_of(*entity).as_deref() == Some(name))
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        let mut suffix = 2u32;
+        while taken(&format!("{base} {suffix}")) {
+            suffix += 1;
+        }
+        format!("{base} {suffix}")
+    }
+
+    /// Crea una entidad en la raíz (5h), la selecciona con Mover y
+    /// registra la creación: todo nace en (0, 0.5, 0) con rotación
+    /// nula y escala 1, sea el tipo que sea.
+    fn execute_create_kind(&mut self, kind: CreateKind) -> Option<gn_scene::Entity> {
+        let (mesh, light, base_key) = match kind {
+            CreateKind::Cube => {
+                let handle = match self.mesh_handle_for_kind(kind) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        error!("jerarquía: no se pudo crear el Cubo: {err}");
+                        return None;
+                    }
+                };
+                let material = self.renderer.as_ref()?.default_material();
+                (
+                    Some(gn_scene::MeshRenderer {
+                        mesh: handle,
+                        material,
+                    }),
+                    None,
+                    TextKey::DemoCube,
+                )
+            }
+            CreateKind::Sphere | CreateKind::Capsule | CreateKind::Plane => {
+                let handle = match self.mesh_handle_for_kind(kind) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        error!("jerarquía: no se pudo crear el objeto: {err}");
+                        return None;
+                    }
+                };
+                let material = self.renderer.as_ref()?.default_material();
+                let key = match kind {
+                    CreateKind::Sphere => TextKey::DemoSphere,
+                    CreateKind::Capsule => TextKey::DemoCapsule,
+                    _ => TextKey::DemoPlane,
+                };
+                (
+                    Some(gn_scene::MeshRenderer {
+                        mesh: handle,
+                        material,
+                    }),
+                    None,
+                    key,
+                )
+            }
+            CreateKind::Light => (
+                None,
+                Some(gn_scene::DirectionalLight {
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 0.85,
+                    casts_shadow: true,
+                }),
+                TextKey::DemoLight,
+            ),
+        };
+        let name = self.unique_entity_name(self.i18n.t(base_key));
+        let snapshot = crate::history::EntitySnapshot {
+            id: self.registry.next_id(),
+            name: name.clone(),
+            transform: Some(gn_scene::Transform {
+                translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
+                ..Default::default()
+            }),
+            mesh,
+            light,
+            parent: None,
+            children: Vec::new(),
+            siblings: Vec::new(),
+        };
+        match self.history.execute(
+            &mut self.world,
+            &mut self.registry,
+            crate::history::Command::create_entity(snapshot),
+        ) {
+            Ok(Some(crate::history::Applied::Created { entity })) => {
+                self.refresh_after_transform_edit(true);
+                self.selection.select(Some(entity));
+                self.tool = crate::gizmo::GizmoTool::Move;
+                info!("jerarquía: creada {name} en la raíz y seleccionada");
+                Some(entity)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                error!("jerarquía: no se pudo crear {name}: {err}");
+                None
+            }
+        }
+    }
+
+    /// Instantánea de una entidad para el historial (5h): componentes
+    /// tal cual y familia por claves estables (padre, hijos en orden
+    /// y lista de hermanos para recolocarla exacta).
+    fn capture_snapshot(&mut self, entity: gn_scene::Entity) -> crate::history::EntitySnapshot {
+        let parent = self.world.parent_of(entity);
+        let parent_id = parent.map(|entity| self.stable_id_for(entity));
+        let siblings = parent.map_or_else(Vec::new, |parent| {
+            self.world
+                .children(parent)
+                .into_iter()
+                .map(|child| self.stable_id_for(child))
+                .collect()
+        });
+        let children: Vec<gn_scene::Entity> = self.world.children(entity);
+        crate::history::EntitySnapshot {
+            id: self.stable_id_for(entity),
+            name: self.world.name_of(entity).unwrap_or_default(),
+            transform: self.world.transform_of(entity),
+            mesh: self.world.mesh_renderer_of(entity),
+            light: self.world.directional_light_of(entity),
+            parent: parent_id,
+            children: children
+                .into_iter()
+                .map(|child| self.stable_id_for(child))
+                .collect(),
+            siblings,
+        }
+    }
+
+    /// Instantáneas del árbol en preorden (padre antes que hijos).
+    fn capture_subtree(
+        &mut self,
+        entity: gn_scene::Entity,
+        out: &mut Vec<crate::history::EntitySnapshot>,
+    ) {
+        out.push(self.capture_snapshot(entity));
+        for child in self.world.children(entity) {
+            self.capture_subtree(child, out);
+        }
+    }
+
+    /// Elimina una entidad y TODOS sus descendientes (5h) como un
+    /// comando: deshacer los devuelve exactos con sus claves. Si la
+    /// selección estaba dentro del árbol, se limpia al momento.
+    fn execute_delete_entity(&mut self, entity: gn_scene::Entity) {
+        if !self.world.contains(entity) {
+            return;
+        }
+        let selected = self.selection.selected();
+        let name = self.world.name_of(entity).unwrap_or_default();
+        let mut snapshots = Vec::new();
+        self.capture_subtree(entity, &mut snapshots);
+        let deleted_ids: Vec<crate::history::StableEntityId> =
+            snapshots.iter().map(|snapshot| snapshot.id).collect();
+        match self.history.execute(
+            &mut self.world,
+            &mut self.registry,
+            crate::history::Command::DeleteEntities {
+                entities: snapshots,
+            },
+        ) {
+            Ok(Some(crate::history::Applied::Deleted { .. })) => {
+                if selected.is_some_and(|selected| {
+                    deleted_ids
+                        .iter()
+                        .any(|id| self.registry.resolve(*id) == Some(selected))
+                        || !self.world.contains(selected)
+                }) {
+                    self.selection.select(None);
+                }
+                self.gizmo_drag = None;
+                self.gizmo_drag_before = None;
+                self.refresh_after_transform_edit(true);
+                info!("jerarquía: eliminada {name} y su descendencia");
+            }
+            Ok(_) => {}
+            Err(err) => error!("jerarquía: no se pudo eliminar {name}: {err}"),
+        }
     }
 
     /// Aplica una edición del Inspector **registrándola** (5g): el
@@ -2938,10 +3394,6 @@ impl eframe::App for EditorApp {
 /// Arranca la ventana del editor. El título y los paneles salen de
 /// `gn-i18n`; el backend gráfico de la UI es wgpu/Vulkan (D80).
 pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
-    let EditorFlags {
-        exit_after_frames,
-        second_light,
-    } = flags;
     let i18n = I18n::spanish();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2963,7 +3415,7 @@ pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
             // etiquetas no seleccionables) sobre el estilo real de
             // la app, antes de crear la ventana de contenido.
             crate::theme::apply(&cc.egui_ctx);
-            match EditorApp::new_with_options(i18n, exit_after_frames, second_light) {
+            match EditorApp::new_with_flags(i18n, flags) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(err) => Err(Box::new(err)),
             }
@@ -4838,19 +5290,9 @@ mod tests {
         width: u32,
         height: u32,
     ) -> gn_rhi::CapturedImage {
-        let light = app.world.directional_light();
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        if let Some(light) = light {
-            renderer.set_lights(
-                &[gn_rhi::DirectionalLightData {
-                    direction: light.direction,
-                    color: light.color,
-                    intensity: light.intensity,
-                    casts_shadow: light.casts_shadow,
-                }],
-                0.15,
-            );
-        }
+        let lights = directional_lights_for_renderer(&app.world);
+        renderer.set_lights(&lights, 0.15);
         renderer
             .render_offscreen_with_outline(width, height, &app.camera, &app.draw_items, None)
             .expect("render por la ruta del Viewport")
@@ -7606,6 +8048,7 @@ mod tests {
             Ok(EditorFlags {
                 exit_after_frames: None,
                 second_light: true,
+                demo_hierarchy: false,
             })
         );
         assert_eq!(
@@ -7617,6 +8060,7 @@ mod tests {
             Ok(EditorFlags {
                 exit_after_frames: Some(5),
                 second_light: true,
+                demo_hierarchy: false,
             })
         );
         assert_eq!(
@@ -7624,6 +8068,15 @@ mod tests {
             Ok(EditorFlags {
                 exit_after_frames: None,
                 second_light: false,
+                demo_hierarchy: false,
+            })
+        );
+        assert_eq!(
+            parse_editor_flags(&["--demo-hierarchy".into()]),
+            Ok(EditorFlags {
+                exit_after_frames: None,
+                second_light: false,
+                demo_hierarchy: true,
             })
         );
         assert!(
@@ -8339,7 +8792,10 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 2, "deben verse Transform y Malla del Cubo (revisadas {checked})");
+        assert!(
+            checked >= 2,
+            "deben verse Transform y Malla del Cubo (revisadas {checked})"
+        );
         gn_log::assert_clean("test section_header_titles_are_painted_with_visible_contrast");
     }
 
@@ -8456,6 +8912,515 @@ mod tests {
             "la fila de Color debe ir en una línea a 1200x720: {:?}",
             app.light_field_rects
         );
-        gn_log::assert_clean("test inspector_rows_are_inline_with_normal_values_and_do_not_flip_while_dragging");
+        gn_log::assert_clean(
+            "test inspector_rows_are_inline_with_normal_values_and_do_not_flip_while_dragging",
+        );
+    }
+
+    // ── 5h: crear y eliminar desde la Jerarquía ─────────────────────
+
+    /// Centro en pantalla de un texto pintado en la salida de egui.
+    /// La ÚLTIMA coincidencia: el popup del menú se pinta tras las
+    /// filas, y nombres como «Cubo» también aparecen como etiqueta
+    /// de fila.
+    fn text_center(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .rev()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) if shape.galley.text().trim() == text => {
+                    Some(shape.pos + shape.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .next()
+    }
+
+    /// Click derecho completo en `pos` sobre los paneles y un frame
+    /// de asentamiento: devuelve la salida con el menú ya pintado.
+    fn open_context_menu(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        time: &mut f64,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let modifiers = egui::Modifiers::default();
+        panels_frame(ctx, app, vec![egui::Event::PointerMoved(pos)], time);
+        panels_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers,
+            }],
+            time,
+        );
+        panels_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            time,
+        );
+        panels_frame(ctx, app, Vec::new(), time)
+    }
+
+    /// Pulsa y suelta sobre el ítem de menú con ese texto.
+    fn click_menu_item(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        time: &mut f64,
+        menu_output: &egui::FullOutput,
+        text: &str,
+    ) {
+        let center = text_center(menu_output, text)
+            .unwrap_or_else(|| panic!("el menú debe mostrar «{text}»"));
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(ctx, app, vec![egui::Event::PointerMoved(center)], time);
+        panels_frame(ctx, app, vec![press(center, true)], time);
+        panels_frame(ctx, app, vec![press(center, false)], time);
+        panels_frame(ctx, app, Vec::new(), time);
+    }
+
+    /// Punto del espacio vacío de la Jerarquía (bajo las filas).
+    fn hierarchy_empty_point(app: &EditorApp) -> egui::Pos2 {
+        let rect = app.shown_panels.expect("paneles mostrados").hierarchy;
+        egui::pos2(rect.center().x, rect.bottom() - 24.0)
+    }
+
+    /// 5h (ruta real de UI): cada tipo creable desde el menú aparece
+    /// en (0, 0.5, 0) sin rotación ni escala, seleccionado con
+    /// Mover y con su fila en la Jerarquía; deshacer lo quita y
+    /// rehacer lo devuelve con la foto exacta.
+    #[test]
+    fn creating_each_kind_from_the_hierarchy_menu() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        for (text, expected_name) in [
+            ("Cubo", "Cubo 2"),
+            ("Esfera", "Esfera"),
+            ("Cápsula", "Cápsula"),
+            ("Plano", "Plano 2"),
+        ] {
+            let empty_point = hierarchy_empty_point(&app);
+            let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+            click_menu_item(&ctx, &mut app, &mut time, &out, text);
+            let entity = app
+                .world
+                .entities()
+                .into_iter()
+                .find(|entity| app.world.name_of(*entity).as_deref() == Some(expected_name))
+                .unwrap_or_else(|| panic!("debe existir «{expected_name}»"));
+            let transform = app.world.transform_of(entity).expect("transform");
+            assert_eq!(
+                transform.translation,
+                gn_math::Vec3::new(0.0, 0.5, 0.0),
+                "{text}: nace en (0, 0.5, 0)"
+            );
+            assert_eq!(transform.rotation, gn_math::Quat::IDENTITY);
+            assert_eq!(transform.scale, gn_math::Vec3::ONE);
+            assert!(
+                app.world.mesh_renderer_of(entity).is_some(),
+                "{text}: con malla"
+            );
+            assert_eq!(
+                app.selection.selected(),
+                Some(entity),
+                "{text}: queda seleccionado"
+            );
+            assert_eq!(app.tool, crate::gizmo::GizmoTool::Move, "{text}: con Mover");
+            assert!(
+                app.hierarchy_layout.iter().any(|row| row.entity == entity),
+                "{text}: su fila aparece en la Jerarquía"
+            );
+            panels_frame(
+                &ctx,
+                &mut app,
+                history_key_events(egui::Key::Z, false),
+                &mut time,
+            );
+            assert!(
+                !app.world.contains(entity),
+                "{text}: deshacer la creación lo quita"
+            );
+            panels_frame(
+                &ctx,
+                &mut app,
+                history_key_events(egui::Key::Y, false),
+                &mut time,
+            );
+            assert!(
+                app.world
+                    .entities()
+                    .iter()
+                    .any(|e| app.world.name_of(*e).as_deref() == Some(expected_name)),
+                "{text}: rehacer lo devuelve"
+            );
+            panels_frame(
+                &ctx,
+                &mut app,
+                history_key_events(egui::Key::Z, false),
+                &mut time,
+            );
+        }
+        gn_log::assert_clean("test creating_each_kind_from_the_hierarchy_menu");
+    }
+
+    /// 5h (ruta real de UI): con 8 luces el ítem «Luz direccional»
+    /// del menú está deshabilitado (click sin efecto); al borrar una
+    /// vuelve a crear; sin ninguna luz la imagen va sin iluminar.
+    #[test]
+    fn light_menu_item_disables_at_eight_lights_and_scene_goes_unlit_without_any() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        for _ in 0..7 {
+            let empty_point = hierarchy_empty_point(&app);
+            let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+            click_menu_item(&ctx, &mut app, &mut time, &out, "Luz direccional");
+        }
+        assert_eq!(
+            app.world.directional_lights().len(),
+            8,
+            "ocho luces creadas"
+        );
+        let empty_point = hierarchy_empty_point(&app);
+        let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Luz direccional");
+        assert_eq!(
+            app.world.directional_lights().len(),
+            8,
+            "con 8 el ítem está deshabilitado: no crea la novena"
+        );
+
+        let lit = render_with_world_light(&mut app, 800, 600);
+        for entity in app.world.entities() {
+            if app.world.directional_light_of(entity).is_some() {
+                let copied = entity;
+                app.execute_delete_entity(copied);
+            }
+        }
+        assert!(app.world.directional_lights().is_empty(), "sin ninguna luz");
+        let unlit = render_with_world_light(&mut app, 800, 600);
+        let differing = lit
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(unlit.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 1000,
+            "sin luces la escena se ve sin iluminar ({differing} píxeles distintos)"
+        );
+        gn_log::assert_clean(
+            "test light_menu_item_disables_at_eight_lights_and_scene_goes_unlit_without_any",
+        );
+    }
+
+    /// 5h (ruta real de UI): secuencia mover → eliminar el padre →
+    /// deshacer el borrado → deshacer el movimiento, con la hija
+    /// recreada bajo su misma clave estable y su transform exacto.
+    #[test]
+    fn move_delete_undo_delete_undo_move_sequence() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("editor con demo jerárquica");
+        let find_named = |app: &EditorApp, name: &str| {
+            app.world
+                .entities()
+                .into_iter()
+                .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
+        };
+        let padre = find_named(&app, "Padre").expect("padre demo");
+        let hijo = find_named(&app, "Hijo").expect("hijo demo");
+        let hijo_id = app.stable_id_for(hijo);
+        let hijo_original = app.world.transform_of(hijo).expect("local del hijo");
+        app.selection.select(Some(hijo));
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        // Mover: arrastrar el campo X de Posición del hijo.
+        let center = app.inspector_field_rects[0].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        for step in 1..=4 {
+            panels_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(
+                    center + egui::vec2(10.0 * step as f32, 0.0),
+                )],
+                &mut time,
+            );
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![press(center + egui::vec2(40.0, 0.0), false)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        let hijo_moved = app.world.transform_of(hijo).expect("hijo movido");
+        assert_ne!(hijo_moved, hijo_original, "el arrastre movió al hijo");
+
+        // Eliminar el padre desde su fila (menú contextual).
+        let padre_row = app
+            .hierarchy_layout
+            .iter()
+            .find(|row| row.entity == padre)
+            .expect("fila del padre")
+            .rect
+            .center();
+        let out = open_context_menu(&ctx, &mut app, &mut time, padre_row);
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Eliminar");
+        assert!(find_named(&app, "Padre").is_none(), "el padre ya no está");
+        assert!(
+            find_named(&app, "Hijo").is_none(),
+            "el hijo cayó con el padre"
+        );
+        assert_eq!(
+            app.selection.selected(),
+            None,
+            "la selección no queda en el vacío"
+        );
+        assert_eq!(
+            app.registry.resolve(hijo_id),
+            None,
+            "su clave está retirada"
+        );
+
+        // Deshacer el borrado: la hija vuelve movida y bajo el padre,
+        // respondiendo a su clave estable de antes del borrado.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        let padre2 = find_named(&app, "Padre").expect("padre recreado");
+        let hijo2 = find_named(&app, "Hijo").expect("hijo recreado");
+        assert_eq!(
+            app.registry.resolve(hijo_id),
+            Some(hijo2),
+            "misma clave estable"
+        );
+        assert_eq!(
+            app.world.transform_of(hijo2),
+            Some(hijo_moved),
+            "vuelve movida"
+        );
+        assert_eq!(app.world.parent_of(hijo2), Some(padre2), "mismo padre");
+        assert_eq!(app.world.children(padre2).len(), 2, "los dos hijos");
+
+        // Deshacer el movimiento: la local vuelve exacta a la original.
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert_eq!(
+            app.world.transform_of(hijo2),
+            Some(hijo_original),
+            "deshacer el movimiento funciona sobre la recreada"
+        );
+        gn_log::assert_clean("test move_delete_undo_delete_undo_move_sequence");
+    }
+
+    /// 5h (ruta real de UI): la imagen del Viewport cambia al crear
+    /// y vuelve a ser la misma, píxel a píxel, al deshacer.
+    #[test]
+    fn viewport_image_changes_on_create_and_returns_on_undo() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let before = render_with_world_light(&mut app, 800, 600);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let empty_point = hierarchy_empty_point(&app);
+        let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
+        // El Plano (2x2 a media altura del cubo) sí se ve: la esfera
+        // nace inscrita en el cubo demo y quedaría oculta dentro.
+        click_menu_item(&ctx, &mut app, &mut time, &out, "Plano");
+        let created = render_with_world_light(&mut app, 800, 600);
+        let differing = before
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(created.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            differing > 50,
+            "crear cambia la imagen ({differing} píxeles)"
+        );
+
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        let restored = render_with_world_light(&mut app, 800, 600);
+        assert_eq!(
+            restored.rgba, before.rgba,
+            "deshacer la creación devuelve la imagen exacta"
+        );
+        gn_log::assert_clean("test viewport_image_changes_on_create_and_returns_on_undo");
+    }
+
+    /// 5h: 100 ciclos crear/eliminar vuelven a la línea base de
+    /// entidades, registro, ítems de dibujo y bytes del allocator
+    /// (la malla de esfera se sube una vez y se comparte; borrar no
+    /// la libera mientras el editor la guarda).
+    #[test]
+    fn create_delete_cycles_return_memory_to_baseline() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        // Calentamiento: sube la esfera una vez (la línea base ya la
+        // incluye, igual que las recargas de gn-app miden tras cargar).
+        let warmup = app
+            .execute_create_kind(CreateKind::Sphere)
+            .expect("esfera de calentamiento");
+        app.execute_delete_entity(warmup);
+        let sphere_key = app.sphere_mesh_handle.as_ref().map(|handle| handle.key());
+        let baseline = (
+            app.world.len(),
+            app.registry.len(),
+            app.draw_items.len(),
+            app.renderer.as_ref().expect("renderer").allocated_bytes(),
+            app.renderer
+                .as_ref()
+                .expect("renderer")
+                .allocated_shadow_maps(),
+        );
+        for _ in 0..100 {
+            let entity = app
+                .execute_create_kind(CreateKind::Sphere)
+                .expect("cada ciclo crea");
+            app.execute_delete_entity(entity);
+        }
+        assert_eq!(app.world.len(), baseline.0, "entidades a la línea base");
+        assert_eq!(app.registry.len(), baseline.1, "registro a la línea base");
+        assert_eq!(app.draw_items.len(), baseline.2, "ítems a la línea base");
+        assert_eq!(
+            app.renderer.as_ref().expect("renderer").allocated_bytes(),
+            baseline.3,
+            "bytes del allocator a la línea base"
+        );
+        assert_eq!(
+            app.renderer
+                .as_ref()
+                .expect("renderer")
+                .allocated_shadow_maps(),
+            baseline.4,
+            "mapas de sombra a la línea base"
+        );
+        assert_eq!(
+            app.sphere_mesh_handle.as_ref().map(|handle| handle.key()),
+            sphere_key,
+            "la misma malla de esfera compartida tras 100 ciclos"
+        );
+        gn_log::assert_clean("test create_delete_cycles_return_memory_to_baseline");
+    }
+
+    /// 5h: `--demo-hierarchy` añade Padre con dos hijos; sin el flag
+    /// la demo no los trae (la escena por defecto no cambia).
+    #[test]
+    fn demo_hierarchy_flag_adds_a_parent_with_two_children() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("editor con demo jerárquica");
+        let padre = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Padre"))
+            .expect("el padre demo");
+        let children = app.world.children(padre);
+        assert_eq!(children.len(), 2, "dos hijos: {children:?}");
+        let names: Vec<String> = children
+            .iter()
+            .map(|child| app.world.name_of(*child).unwrap_or_default())
+            .collect();
+        assert_eq!(names, vec!["Hijo".to_string(), "Hijo 2".to_string()]);
+
+        let app = EditorApp::new(I18n::spanish(), None).expect("editor por defecto");
+        assert!(
+            app.world
+                .entities()
+                .iter()
+                .all(|entity| app.world.name_of(*entity).as_deref() != Some("Padre")),
+            "sin flag no hay padre demo"
+        );
+        gn_log::assert_clean("test demo_hierarchy_flag_adds_a_parent_with_two_children");
     }
 }

@@ -44,10 +44,20 @@ pub enum TextKey {
     DemoPlane,
     /// Nombre de la entidad cubo de la escena de demostración.
     DemoCube,
+    /// Nombre de la esfera creable desde la Jerarquía (5h).
+    DemoSphere,
+    /// Nombre de la cápsula creable desde la Jerarquía (5h).
+    DemoCapsule,
     /// Nombre de la entidad luz de la escena de demostración.
     DemoLight,
     /// Nombre de la segunda luz (contraluz) con `--second-light` (4e etapa 2).
     DemoLightSecondary,
+    /// Padre de la demo jerárquica (`--demo-hierarchy`, 5h).
+    DemoParent,
+    /// Hijos del padre de la demo jerárquica (5h).
+    DemoChild,
+    /// Ítem «Eliminar» del menú contextual de la Jerarquía (5h).
+    DeleteEntity,
     /// Casilla de sombra del Inspector de la luz (4e etapa 2).
     ShadowCasting,
     /// Etiqueta de la posición editable en el Inspector (etapa 3).
@@ -171,8 +181,13 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::NoSelection => "Nada seleccionado",
         TextKey::DemoPlane => "Plano",
         TextKey::DemoCube => "Cubo",
+        TextKey::DemoSphere => "Esfera",
+        TextKey::DemoCapsule => "Cápsula",
         TextKey::DemoLight => "Luz direccional",
         TextKey::DemoLightSecondary => "Contraluz",
+        TextKey::DemoParent => "Padre",
+        TextKey::DemoChild => "Hijo",
+        TextKey::DeleteEntity => "Eliminar",
         TextKey::ShadowCasting => "Proyecta sombra",
         TextKey::Position => "Posición",
         TextKey::AxisX => "X",
