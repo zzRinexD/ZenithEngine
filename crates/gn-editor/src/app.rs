@@ -8,7 +8,7 @@
 //! mientras dura la navegación con el botón derecho se pide repintado
 //! continuo (equivalente editor a `HeldAction::CameraNav`, D67).
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use eframe::egui;
 use gn_core::store::{Handle, MaterialTag, MeshTag};
@@ -965,16 +965,11 @@ pub struct EditorApp {
     /// Historial de deshacer/rehacer (5g, D104). La selección no
     /// forma parte de él: deshacer nunca toca la selección.
     history: crate::history::History,
-    /// Registro de identidad estable (5g, D104): clave lógica ->
-    /// handle vivo. Los comandos guardan la clave; el handle se
-    /// resuelve al aplicar, para que recrear una entidad (5h) no
-    /// deje comandos apuntando a un handle muerto.
-    stable_ids: HashMap<crate::history::StableEntityId, gn_scene::Entity>,
-    /// Registro inverso (handle vivo -> clave lógica) para encontrar
-    /// la clave de una entidad al registrar un cambio sobre ella.
-    entity_stable_ids: HashMap<gn_scene::Entity, crate::history::StableEntityId>,
-    /// Siguiente clave estable libre: crece siempre, nunca se reusa.
-    next_stable_id: u64,
+    /// Registro de identidad estable (5g/5h, D104/D106): clave lógica
+    /// <-> handle vivo. Los comandos guardan la clave; el handle se
+    /// resuelve al aplicar, para que recrear una entidad no deje
+    /// comandos apuntando a un handle muerto.
+    registry: crate::history::StableRegistry,
     /// Foto del `Transform` al empezar la interacción actual con un
     /// campo del Inspector (arrastre del campo o entrada en edición
     /// de texto, 5g): al terminar la interacción esa foto y la actual
@@ -1537,16 +1532,10 @@ impl EditorApp {
         // 5g: identidad estable de las entidades iniciales (D104):
         // claves 1.. en el orden de `entities()`; las que nazcan
         // después reciben la suya al registrarse (`stable_id_for`).
-        let mut stable_ids: HashMap<crate::history::StableEntityId, gn_scene::Entity> =
-            HashMap::new();
-        let mut entity_stable_ids: HashMap<gn_scene::Entity, crate::history::StableEntityId> =
-            HashMap::new();
-        for (index, entity) in world.entities().iter().enumerate() {
-            let id = crate::history::StableEntityId(index as u64 + 1);
-            stable_ids.insert(id, *entity);
-            entity_stable_ids.insert(*entity, id);
+        let mut registry = crate::history::StableRegistry::new();
+        for entity in world.entities() {
+            registry.register_new(entity);
         }
-        let next_stable_id = stable_ids.len() as u64 + 1;
         let draw_items = world
             .instances()
             .into_iter()
@@ -1580,9 +1569,7 @@ impl EditorApp {
             gizmo_drag: None,
             gizmo_drag_before: None,
             history: crate::history::History::new(),
-            stable_ids,
-            entity_stable_ids,
-            next_stable_id,
+            registry,
             inspector_before: None,
             inspector_end_pending: false,
             inspector_light_before: None,
@@ -1646,13 +1633,7 @@ impl EditorApp {
     /// no conoce (p. ej. creada por código fuera del flujo normal),
     /// se le asigna una clave nueva y se registra en los dos sentidos.
     fn stable_id_for(&mut self, entity: gn_scene::Entity) -> crate::history::StableEntityId {
-        if let Some(id) = self.entity_stable_ids.get(&entity) {
-            return *id;
-        }
-        let id = crate::history::StableEntityId(self.next_stable_id);
-        self.next_stable_id += 1;
-        self.register_stable_id(entity, id);
-        id
+        self.registry.id_for(entity)
     }
 
     /// Registra `id -> entity` en ambos sentidos, retirando antes
@@ -1663,14 +1644,7 @@ impl EditorApp {
     /// anteriores la seguirán encontrando (D104).
     #[allow(dead_code)]
     fn register_stable_id(&mut self, entity: gn_scene::Entity, id: crate::history::StableEntityId) {
-        if let Some(old_id) = self.entity_stable_ids.remove(&entity) {
-            self.stable_ids.remove(&old_id);
-        }
-        if let Some(old_entity) = self.stable_ids.remove(&id) {
-            self.entity_stable_ids.remove(&old_entity);
-        }
-        self.stable_ids.insert(id, entity);
-        self.entity_stable_ids.insert(entity, id);
+        crate::history::EntityRegistry::register(&mut self.registry, entity, id);
     }
 
     /// Retira una entidad del registro estable (5g, D104): lo usará
@@ -1679,9 +1653,7 @@ impl EditorApp {
     /// los vuelve a conectar; mientras tanto no resuelven a nadie.
     #[allow(dead_code)]
     fn unregister_stable_id(&mut self, entity: gn_scene::Entity) {
-        if let Some(id) = self.entity_stable_ids.remove(&entity) {
-            self.stable_ids.remove(&id);
-        }
+        crate::history::EntityRegistry::unregister(&mut self.registry, entity);
     }
 
     /// Registra en el historial el cambio de `Transform` de una
@@ -1741,8 +1713,8 @@ impl EditorApp {
     fn apply_history_shortcut(&mut self, shortcut: crate::history::HistoryShortcut) -> bool {
         use crate::history::HistoryShortcut;
         let result = match shortcut {
-            HistoryShortcut::Undo => self.history.undo(&mut self.world, &self.stable_ids),
-            HistoryShortcut::Redo => self.history.redo(&mut self.world, &self.stable_ids),
+            HistoryShortcut::Undo => self.history.undo(&mut self.world, &mut self.registry),
+            HistoryShortcut::Redo => self.history.redo(&mut self.world, &mut self.registry),
         };
         match result {
             Ok(Some(applied)) => {
@@ -1761,6 +1733,17 @@ impl EditorApp {
                         // (iluminación y, si proyecta, su sombra).
                         self.refresh_after_transform_edit(true);
                         entity
+                    }
+                    crate::history::Applied::Created { entity } => {
+                        self.refresh_after_transform_edit(true);
+                        entity
+                    }
+                    crate::history::Applied::Deleted { entities } => {
+                        self.refresh_after_transform_edit(true);
+                        entities
+                            .first()
+                            .copied()
+                            .expect("un borrado aplicado nunca lleva la lista vacía")
                     }
                 };
                 info!(
