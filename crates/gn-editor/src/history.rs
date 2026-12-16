@@ -1085,6 +1085,7 @@ mod tests {
         assert!(history.can_undo(), "el fallo no consume el comando");
     }
 
+    #[allow(clippy::too_many_arguments)] // foto completa campo a campo
     fn snap(
         id: u64,
         name: &str,
