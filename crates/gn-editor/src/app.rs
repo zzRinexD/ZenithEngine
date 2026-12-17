@@ -195,6 +195,8 @@ enum InspectorEdit {
     LightIntensity(f32),
     /// Casilla «Proyecta sombra» de la luz (4e etapa 2).
     LightShadow(bool),
+    /// Limpiar la matriz padre-inversa de la entidad seleccionada.
+    ClearParentInverse,
 }
 
 /// Altura de una fila de la Jerarquía en puntos (5d): cómoda para
@@ -1215,7 +1217,7 @@ pub struct EditorApp {
     /// directos: en Local se les compensa y el comando debe devolverlos.
     gizmo_drag_before: Option<(
         gn_scene::Transform,
-        Vec<(gn_scene::Entity, gn_scene::Transform)>,
+        Vec<(gn_scene::Entity, gn_scene::Transform, Option<gn_math::Mat4>)>,
     )>,
     /// Globales de los hijos al empezar el arrastre del gizmo: la
     /// compensación se ancla ahí para que el error de descomposición
@@ -1239,13 +1241,13 @@ pub struct EditorApp {
     /// Foto del `Transform` al empezar la interacción actual con un
     /// campo del Inspector (arrastre del campo o entrada en edición
     /// de texto, 5g): al terminar la interacción esa foto y la actual
-    /// forman un solo comando. Lleva también el local de los hijos
-    /// directos: en Local se les compensa para que no se muevan y el
-    /// comando debe devolverlos. `None` fuera de una interacción.
+    /// forman un solo comando. Lleva también el local y la matriz
+    /// padre-inversa de los hijos directos: en Local se les compensa y
+    /// el comando debe devolverlos. `None` fuera de una interacción.
     inspector_before: Option<(
         gn_scene::Entity,
         gn_scene::Transform,
-        Vec<(gn_scene::Entity, gn_scene::Transform)>,
+        Vec<(gn_scene::Entity, gn_scene::Transform, Option<gn_math::Mat4>)>,
     )>,
     /// Globales de los hijos al empezar la interacción del Inspector: se
     /// ancla la compensación ahí (mismo motivo que en el gizmo).
@@ -1946,6 +1948,15 @@ impl EditorApp {
                             .small(),
                         );
                     }
+                    // La corrección de emparentado (cizalladura) se puede
+                    // limpiar: se dobla en el local con la mejor aproximación.
+                    if self.world.parent_inverse_of(entity).is_some()
+                        && ui
+                            .small_button(i18n.t(TextKey::ClearParentInverse))
+                            .clicked()
+                    {
+                        edit = Some(InspectorEdit::ClearParentInverse);
+                    }
                     edit
                 },
             );
@@ -1963,7 +1974,11 @@ impl EditorApp {
                     .world
                     .children(entity)
                     .into_iter()
-                    .filter_map(|child| self.world.transform_of(child).map(|local| (child, local)))
+                    .filter_map(|child| {
+                        self.world
+                            .transform_of(child)
+                            .map(|local| (child, local, self.world.parent_inverse_of(child)))
+                    })
                     .collect();
                 // Ancla de la compensación en Local: globales de los hijos
                 // tal como están al empezar (no se re-capturan cada frame).
@@ -2516,16 +2531,33 @@ impl EditorApp {
         &mut self,
         entity: gn_scene::Entity,
         before: gn_scene::Transform,
-        children_before: Vec<(gn_scene::Entity, gn_scene::Transform)>,
+        children_before: Vec<(gn_scene::Entity, gn_scene::Transform, Option<gn_math::Mat4>)>,
     ) {
-        let changed_children: Vec<(gn_scene::Entity, gn_scene::Transform, gn_scene::Transform)> =
-            children_before
-                .iter()
-                .filter_map(|(child, child_before)| {
-                    let child_after = self.world.transform_of(*child)?;
-                    (*child_before != child_after).then_some((*child, *child_before, child_after))
-                })
-                .collect();
+        // Si al final la corrección de cizalladura ya no hace falta, se
+        // dobla en el local y se retira: números limpios tras el gesto.
+        for (child, ..) in &children_before {
+            self.normalize_parent_inverse(*child);
+        }
+        let changed_children: Vec<(
+            gn_scene::Entity,
+            gn_scene::Transform,
+            gn_scene::Transform,
+            Option<gn_math::Mat4>,
+            Option<gn_math::Mat4>,
+        )> = children_before
+            .iter()
+            .filter_map(|(child, child_before, inverse_before)| {
+                let child_after = self.world.transform_of(*child)?;
+                let inverse_after = self.world.parent_inverse_of(*child);
+                (*child_before != child_after || *inverse_before != inverse_after).then_some((
+                    *child,
+                    *child_before,
+                    child_after,
+                    *inverse_before,
+                    inverse_after,
+                ))
+            })
+            .collect();
         if changed_children.is_empty() {
             self.record_transform_change(entity, before);
             return;
@@ -2536,9 +2568,17 @@ impl EditorApp {
         let entity_id = self.stable_id_for(entity);
         let children: Vec<_> = changed_children
             .into_iter()
-            .map(|(child, child_before, child_after)| {
-                (self.stable_id_for(child), child_before, child_after)
-            })
+            .map(
+                |(child, child_before, child_after, inverse_before, inverse_after)| {
+                    crate::history::ChildTransformPhoto {
+                        id: self.stable_id_for(child),
+                        before: child_before,
+                        after: child_after,
+                        before_parent_inverse: inverse_before,
+                        after_parent_inverse: inverse_after,
+                    }
+                },
+            )
             .collect();
         if let Some(command) = crate::history::Command::set_transform_keeping_children(
             entity_id, before, after, children,
@@ -2549,6 +2589,34 @@ impl EditorApp {
                 self.world.name_of(entity).unwrap_or_default(),
                 self.history.undo_len()
             );
+        }
+    }
+
+    /// Si la matriz padre-inversa de `child` ya cabe en un Transform TRS
+    /// exacto, la dobla en el local y la retira (tras el gesto, el
+    /// Inspector vuelve a tener números representables).
+    fn normalize_parent_inverse(&mut self, child: gn_scene::Entity) {
+        if self.world.parent_inverse_of(child).is_none() {
+            return;
+        }
+        let Some(global) = self.world.global_transform_of(child) else {
+            return;
+        };
+        let parent_global = self
+            .world
+            .parent_of(child)
+            .and_then(|parent| self.world.global_transform_of(parent))
+            .unwrap_or(gn_math::Mat4::IDENTITY);
+        let desired = parent_global.inverse() * global;
+        let (scale, rotation, translation) = desired.to_scale_rotation_translation();
+        let after = gn_scene::Transform {
+            translation,
+            rotation,
+            scale,
+        };
+        if after.matrix().abs_diff_eq(desired, 1e-4) {
+            let _ = crate::inspector::set_local_transform(&mut self.world, child, after);
+            let _ = self.world.set_parent_inverse(child, None);
         }
     }
 
@@ -2620,6 +2688,10 @@ impl EditorApp {
                         entity
                     }
                     crate::history::Applied::TransformKeepingChildren { entity } => {
+                        self.refresh_after_transform_edit(true);
+                        entity
+                    }
+                    crate::history::Applied::ParentInverseChanged { entity } => {
                         self.refresh_after_transform_edit(true);
                         entity
                     }
@@ -2982,10 +3054,19 @@ impl EditorApp {
             })
             .unwrap_or(0);
         let before_transform = self.world.transform_of(entity).unwrap_or_default();
+        let before_parent_inverse = self.world.parent_inverse_of(entity);
         let after_transform = self
             .world
             .local_transform_for_new_parent(entity, new_parent)
             .unwrap_or(before_transform);
+        // Cambiar de padre retira la matriz padre-inversa (regla del motor):
+        // la nueva foto local ya la lleva doblada. Reordenar sin cambiar de
+        // padre la conserva.
+        let after_parent_inverse = if new_parent == before_parent {
+            before_parent_inverse
+        } else {
+            None
+        };
         // El índice es sobre la lista de destino SIN la entidad: si se
         // mueve dentro del mismo padre y estaba antes del hueco, la
         // lista encoge uno.
@@ -3004,6 +3085,8 @@ impl EditorApp {
             after_index,
             before_transform,
             after_transform,
+            before_parent_inverse,
+            after_parent_inverse,
         ) else {
             return;
         };
@@ -3096,6 +3179,7 @@ impl EditorApp {
             InspectorEdit::LightShadow(casts_shadow) => {
                 self.apply_light_shadow_edit(entity, casts_shadow)?
             }
+            InspectorEdit::ClearParentInverse => self.apply_clear_parent_inverse(entity)?,
         };
         if changed
             && self.inspector_before.is_none()
@@ -3140,12 +3224,11 @@ impl EditorApp {
                 .collect();
         }
         let before = self.world.transform_of(entity);
-        let anchors = self.inspector_children_global.clone();
         crate::inspector::set_local_transform_keeping_globals(
             &mut self.world,
             entity,
             target,
-            &anchors,
+            &mut self.inspector_children_global,
         )?;
         Ok(self.world.transform_of(entity) != before)
     }
@@ -3222,29 +3305,22 @@ impl EditorApp {
                 })
                 .collect();
         }
-        let children = self.gizmo_children_global.clone();
         let changed = apply(self)?;
-        if let Some(parent_global) = self.world.global_transform_of(entity) {
-            let to_local = parent_global.inverse();
-            for (child, global_before) in children {
-                let (scale, rotation, translation) =
-                    (to_local * global_before).to_scale_rotation_translation();
-                let _ = crate::inspector::set_local_transform(
-                    &mut self.world,
-                    child,
-                    gn_scene::Transform {
-                        translation,
-                        rotation,
-                        scale,
-                    },
-                );
-            }
-            // La aplicación del gizmo ya refrescó con el estado intermedio
-            // (padre movido, hijos aún no compensados): sin este segundo
-            // refresco el hijo se dibujaría un frame desplazado y volvería
-            // (el parpadeo reportado).
-            self.refresh_after_transform_edit(true);
-        }
+        let current = self
+            .world
+            .transform_of(entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        crate::inspector::set_local_transform_keeping_globals(
+            &mut self.world,
+            entity,
+            current,
+            &mut self.gizmo_children_global,
+        )?;
+        // La aplicación del gizmo ya refrescó con el estado intermedio
+        // (padre movido, hijos aún no compensados): sin este segundo
+        // refresco el hijo se dibujaría un frame desplazado y volvería
+        // (el parpadeo reportado).
+        self.refresh_after_transform_edit(true);
         Ok(changed)
     }
 
@@ -3473,6 +3549,61 @@ impl EditorApp {
             self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
+    }
+
+    /// Limpia la matriz padre-inversa de `entity` dobándola en su local con
+    /// la mejor aproximación TRS, como UN comando del historial.
+    fn apply_clear_parent_inverse(
+        &mut self,
+        entity: gn_scene::Entity,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let Some(before_inverse) = self.world.parent_inverse_of(entity) else {
+            return Ok(false);
+        };
+        let before = self
+            .world
+            .transform_of(entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        let global = self
+            .world
+            .global_transform_of(entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        let parent_global = self
+            .world
+            .parent_of(entity)
+            .and_then(|parent| self.world.global_transform_of(parent))
+            .unwrap_or(gn_math::Mat4::IDENTITY);
+        let (scale, rotation, translation) =
+            (parent_global.inverse() * global).to_scale_rotation_translation();
+        let after = gn_scene::Transform {
+            translation,
+            rotation,
+            scale,
+        };
+        let id = self.registry.id_for(entity);
+        let Some(command) = crate::history::Command::set_parent_inverse(
+            id,
+            Some(before_inverse),
+            None,
+            before,
+            after,
+        ) else {
+            return Ok(false);
+        };
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
+            Ok(Some(_)) => {
+                self.refresh_after_transform_edit(true);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                error!("inspector: no se pudo limpiar la matriz inversa: {err}");
+                Ok(false)
+            }
+        }
     }
 
     /// Edición de un campo del Transform en el espacio Global: convierte
@@ -4031,7 +4162,11 @@ impl EditorApp {
                 .world
                 .children(entity)
                 .into_iter()
-                .filter_map(|child| self.world.transform_of(child).map(|local| (child, local)))
+                .filter_map(|child| {
+                    self.world
+                        .transform_of(child)
+                        .map(|local| (child, local, self.world.parent_inverse_of(child)))
+                })
                 .collect();
             // Ancla de la compensación en Local: las globales de los hijos
             // tal como están AHORA (antes de mover nada este arrastre).
@@ -5430,6 +5565,7 @@ mod tests {
                     app.apply_light_intensity_edit(entity, value)
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
+                InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
             };
             assert!(
                 result.is_ok(),
@@ -5560,6 +5696,7 @@ mod tests {
                     app.apply_light_intensity_edit(entity, value)
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
+                InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
             };
             let _ = result;
         }
@@ -10356,11 +10493,11 @@ mod tests {
         gn_log::assert_clean("test local_gizmo_moves_do_not_drift_children");
     }
 
-    /// Con el anclaje, el error de descomposición (cizalladura por escala no
-    /// uniforme) queda acotado en vez de acumularse: tras 20 pasos de escala
-    /// no crece mucho más que el de un paso.
+    /// Cuando conservar el global no es representable (hijo girado bajo un
+    /// padre que se escala de forma no uniforme), no se compensa: el hijo
+    /// acompaña rígidamente sin retorcerse y su local no se toca.
     #[test]
-    fn anchored_local_compensation_does_not_accumulate() {
+    fn unrepresentable_local_compensation_leaves_the_child_untouched() {
         gn_log::init();
         gn_log::reset_validation_errors();
         let mut app = EditorApp::new_with_flags(
@@ -10373,33 +10510,79 @@ mod tests {
         .expect("no se pudo crear el editor sin ventana");
         let parent = find_demo(&app, "Padre");
         let child = find_demo(&app, "Hijo");
-        let start = app.world.global_transform_of(child).expect("global");
+        // Un hijo girado: con el padre escalado de forma no uniforme, el
+        // local compensado pediría cizalladura.
+        let mut rotated = app.world.transform_of(child).expect("hijo");
+        rotated.rotation = gn_math::Quat::from_rotation_y(0.7);
+        app.world.insert(child, rotated).unwrap();
+        app.world.propagate();
+        let child_local = app.world.transform_of(child).expect("hijo");
+        let global_before = app.world.global_transform_of(child).expect("global");
         app.transform_space = TransformSpace::Local;
-        let mut first_error = 0.0f32;
-        let mut last_error = 0.0f32;
-        for step in 1..=20 {
+        for _ in 0..10 {
             let scale = crate::inspector::scale_of(&app.world, parent).expect("escala");
-            let target = gn_math::Vec3::new(scale[0] * 1.02, scale[1], scale[2]);
+            let target = gn_math::Vec3::new(scale[0] * 1.1, scale[1], scale[2]);
             app.apply_gizmo_target(parent, |app| {
                 app.apply_scale_components_edit(parent, target.to_array())
             })
             .expect("se aplica");
+            assert_eq!(
+                app.world.transform_of(child),
+                Some(child_local),
+                "el hijo no se retuerce: su local no se toca"
+            );
             let now = app.world.global_transform_of(child).expect("global");
-            let error = (now - start)
-                .to_cols_array()
-                .iter()
-                .fold(0.0f32, |max, e| max.max(e.abs()));
-            if step == 1 {
-                first_error = error;
-            }
-            last_error = error;
+            assert!(
+                now.abs_diff_eq(global_before, 1e-4),
+                "el hijo conserva su matriz global exacta: {now:?} vs {global_before:?}"
+            );
         }
-        // Acotado: no crece como 20x el de un solo paso.
+        // Reemparentar retira la corrección (regla del motor): el local se
+        // recalcula doblándola y el hijo no salta.
+        let cube = find_cube(&app);
+        let global_before = app.world.global_transform_of(child).expect("global");
+        app.execute_reparent(child, Some(cube), 0);
         assert!(
-            last_error < first_error * 4.0 + 0.05,
-            "el error no debe acumularse: primer paso {first_error}, último {last_error}"
+            app.world.parent_inverse_of(child).is_none(),
+            "reemparentar limpia la matriz padre-inversa"
         );
-        gn_log::assert_clean("test anchored_local_compensation_does_not_accumulate");
+        let now = app.world.global_transform_of(child).expect("global");
+        assert!(
+            now.abs_diff_eq(global_before, 5e-2),
+            "el hijo no salta al reemparentar: {now:?} vs {global_before:?}"
+        );
+        gn_log::assert_clean("test unrepresentable_local_compensation_leaves_the_child_untouched");
+    }
+
+    /// Escalar al padre en Local por la ruta del Inspector no cambia el
+    /// global del hijo de la demo (sin girar).
+    #[test]
+    fn scaling_a_parent_in_local_keeps_the_demo_child_global() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        app.transform_space = TransformSpace::Local;
+        let before = app.world.global_transform_of(child).expect("global");
+        for step in 1..=5 {
+            let scale = crate::inspector::scale_of(&app.world, parent).expect("escala");
+            app.apply_scale_edit(parent, 0, scale[0] * 1.2)
+                .expect("se aplica");
+            let now = app.world.global_transform_of(child).expect("global");
+            assert!(
+                now.abs_diff_eq(before, 1e-3),
+                "paso {step}: el hijo no debe escalar: {now:?} vs {before:?}"
+            );
+        }
+        gn_log::assert_clean("test scaling_a_parent_in_local_keeps_the_demo_child_global");
     }
 
     /// Lo mismo por la ruta del Inspector: muchos pasos de la Y no acumulan

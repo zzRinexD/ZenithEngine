@@ -573,8 +573,12 @@ pub fn set_local_transform_keeping_children(
     if before == transform {
         return Ok(None);
     }
-    // Globales de los hijos ANTES de mover al padre.
-    let children_global: Vec<(Entity, Mat4)> = world
+    let children_before: Vec<(Entity, Transform)> = world
+        .children(entity)
+        .into_iter()
+        .filter_map(|child| world.transform_of(child).map(|local| (child, local)))
+        .collect();
+    let mut children_global: Vec<(Entity, Mat4)> = world
         .children(entity)
         .into_iter()
         .filter_map(|child| {
@@ -583,8 +587,15 @@ pub fn set_local_transform_keeping_children(
                 .map(|global| (child, global))
         })
         .collect();
-    let children = set_local_transform_keeping_globals(world, entity, transform, &children_global)?;
+    set_local_transform_keeping_globals(world, entity, transform, &mut children_global)?;
     let after = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
+    let children = children_before
+        .into_iter()
+        .filter_map(|(child, child_before)| {
+            let child_after = world.transform_of(child)?;
+            (child_before != child_after).then_some((child, child_before, child_after))
+        })
+        .collect();
     Ok(Some(KeepingChildrenEdit {
         entity,
         before,
@@ -603,30 +614,44 @@ pub fn set_local_transform_keeping_globals(
     world: &mut World,
     entity: Entity,
     transform: Transform,
-    children_global: &[(Entity, Mat4)],
-) -> Result<Vec<(Entity, Transform, Transform)>, EditError> {
+    children_global: &mut [(Entity, Mat4)],
+) -> Result<(), EditError> {
     set_local_transform(world, entity, transform)?;
     let Some(parent_global) = world.global_transform_of(entity) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let to_local = parent_global.inverse();
-    let mut children = Vec::with_capacity(children_global.len());
-    for (child, global_before) in children_global {
-        let Some(child_before) = world.transform_of(*child) else {
+    for (child, global_before) in children_global.iter_mut() {
+        let Some(child_local) = world.transform_of(*child) else {
             continue;
         };
-        let (scale, rotation, translation) =
-            (to_local * global_before).to_scale_rotation_translation();
+        let desired_local = to_local * *global_before;
+        let (scale, rotation, translation) = desired_local.to_scale_rotation_translation();
         let child_after = Transform {
             translation,
             rotation,
             scale,
         };
-        if set_local_transform(world, *child, child_after).is_ok() {
-            children.push((*child, child_before, child_after));
+        // Si el TRS reconstruye la matriz exacta, se compensa el local
+        // (números limpios en el Inspector). Si haría falta cizalladura
+        // (padre con escala no uniforme, hijo girado...) se deja el local
+        // intacto y se guarda la matriz padre-inversa: el hijo conserva su
+        // global EXACTA sin deformarse. Con la matriz ya puesta se sigue
+        // por ella hasta que se limpie al terminar la interacción.
+        let has_inverse = world.parent_inverse_of(*child).is_some();
+        if !has_inverse && child_after.matrix().abs_diff_eq(desired_local, 1e-4) {
+            let _ = set_local_transform(world, *child, child_after);
+        } else {
+            let inverse = to_local * *global_before * child_local.matrix().inverse();
+            if inverse.is_finite() {
+                let _ = world.set_parent_inverse(*child, Some(inverse));
+            } else if let Some(current) = world.global_transform_of(*child) {
+                // Sin solución numérica: se re-ancla donde está para no saltar.
+                *global_before = current;
+            }
         }
     }
-    Ok(children)
+    Ok(())
 }
 
 /// Aplica `edit` al `Transform` local y propaga; `Ok(false)` si la

@@ -112,6 +112,8 @@ pub enum TextKey {
     TransformSpaceGlobal,
     /// Transformación global del padre (solo lectura).
     Parental,
+    /// Botón para limpiar la matriz padre-inversa de una entidad.
+    ClearParentInverse,
     /// Título del selector de color flotante de la luz.
     ColorPicker,
     /// Formato HEX del campo de color.
@@ -122,7 +124,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 37] = [
+    pub const ALL: [TextKey; 38] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -157,6 +159,7 @@ impl TextKey {
         TextKey::TransformSpaceLocal,
         TextKey::TransformSpaceGlobal,
         TextKey::Parental,
+        TextKey::ClearParentInverse,
         TextKey::ColorPicker,
         TextKey::Hex,
         TextKey::Copy,
@@ -237,6 +240,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::TransformSpaceLocal => "Local",
         TextKey::TransformSpaceGlobal => "Global",
         TextKey::Parental => "Parental",
+        TextKey::ClearParentInverse => "Limpiar matriz inversa",
         TextKey::ColorPicker => "Selector de color",
         TextKey::Hex => "HEX",
         TextKey::Copy => "Copiar",
