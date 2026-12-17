@@ -3407,7 +3407,9 @@ impl EditorApp {
             .unwrap_or_else(|| ui.available_rect_before_wrap().size());
         let layout = crate::layout::panel_layout(window_size);
 
-        // Fondos por región (la separación visual entre paneles).
+        // Fondos y bordes por región: cada panel es una tarjeta
+        // redondeada con su marco (#EDEDED, revisión de interfaz).
+        let corner = egui::CornerRadius::same(crate::theme::PANEL_RADIUS);
         for (rect, color) in [
             (layout.menu, crate::theme::MENU_BG),
             (layout.hierarchy, crate::theme::PANEL_BG),
@@ -3415,8 +3417,13 @@ impl EditorApp {
             (layout.explorer, crate::theme::PANEL_BG),
             (layout.viewport, crate::theme::VIEWPORT_FRAME_BG),
         ] {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::ZERO, color);
+            ui.painter().rect(
+                rect,
+                corner,
+                color,
+                egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
+                egui::StrokeKind::Inside,
+            );
         }
         // Barra de menú: botón Archivo sin funciones todavía,
         // centrado en vertical en la barra (30 pt al mínimo).
@@ -6698,6 +6705,7 @@ mod tests {
         crate::theme::apply(&ctx);
         let mut time = 0.0;
         for (w, h) in [(1200.0, 720.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+            let mut output = None;
             for _ in 0..2 {
                 time += 0.016;
                 let input = egui::RawInput {
@@ -6709,9 +6717,28 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
-                output.textures_delta.clear();
+                let mut frame = ctx.run_ui(input, |ui| app.editor_panels(ui));
+                frame.textures_delta.clear();
+                output = Some(frame);
             }
+            let output = output.expect("alguna pasada de paneles");
+            // Los cinco paneles (menú + 4 regiones) llevan su marco
+            // redondeado en el color del tema.
+            let bordered = output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::epaint::Shape::Rect(rect)
+                            if rect.stroke.color == crate::theme::PANEL_BORDER
+                    )
+                })
+                .count();
+            assert!(
+                bordered >= 5,
+                "{w}x{h}: los 5 paneles deben llevar su marco: {bordered} bordes"
+            );
             let expected = crate::layout::panel_layout(egui::vec2(w, h));
             let actual = app
                 .shown_panels
@@ -6892,9 +6919,10 @@ mod tests {
         let wide_rects = &app.inspector_field_rects;
         assert_eq!(wide_rects.len(), 9, "a 300 pt hay 9 campos: {wide_rects:?}");
         let wide_components = app.shown_panels.expect("paneles mostrados").components;
+        let expected_wide = 300.0 - crate::layout::PANEL_GAP;
         assert!(
-            (wide_components.width() - 300.0).abs() <= 1.0,
-            "a 1600 el panel Componentes mide 300 pt: {}",
+            (wide_components.width() - expected_wide).abs() <= 1.0,
+            "a 1600 el panel Componentes mide {expected_wide} pt (300 menos el hueco): {}",
             wide_components.width()
         );
         for row in 0..3 {

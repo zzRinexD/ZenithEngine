@@ -1,17 +1,19 @@
 //! Distribución fija de paneles del editor (5f etapa 2, ajustada en
-//! la validación en ventana): a partir del tamaño de la ventana en
-//! puntos de egui, calcula el rectángulo de cada panel. Proporciones
-//! respecto a la ventana en ese momento, como constantes con nombre
-//! para cambiarlas en un número: la barra de menú ocupa
-//! `MENU_HEIGHT_FRACTION` del alto (mínimo `MENU_MIN_HEIGHT`) a todo
-//! el ancho; Jerarquía y Componentes, `SIDE_WIDTH_FRACTION` del ancho
-//! cada uno a los lados; el Explorador, solo bajo el Viewport,
-//! `EXPLORER_HEIGHT_FRACTION` del alto; el Viewport, el resto. Sin
-//! huecos ni solapes y sin bordes arrastrables: al cambiar el tamaño
-//! de la ventana, todo se recalcula solo. Con el mínimo de ventana
-//! 1200x720 los laterales miden 225 pt. Función pura: la ventana real
-//! la consume en `app::editor_panels` y los tests la verifican contra
-//! los rectángulos reales que egui asigna.
+//! la validación en ventana y separada en tarjetas en la revisión de
+//! interfaz): a partir del tamaño de la ventana en puntos de egui,
+//! calcula el rectángulo de cada panel. Proporciones respecto a la
+//! ventana en ese momento, como constantes con nombre para cambiarlas
+//! en un número: la barra de menú ocupa `MENU_HEIGHT_FRACTION` del alto
+//! (mínimo `MENU_MIN_HEIGHT`) a todo el ancho; Jerarquía y Componentes,
+//! `SIDE_WIDTH_FRACTION` del ancho cada uno a los lados; el Explorador,
+//! solo bajo el Viewport, `EXPLORER_HEIGHT_FRACTION` del alto; el
+//! Viewport, el resto. Cada panel se separa de sus vecinos
+//! `PANEL_GAP` puntos (mitad en cada lado) para que sus bordes
+//! redondeados no se toquen: sin solapes y sin bordes arrastrables; al
+//! cambiar el tamaño de la ventana, todo se recalcula solo. Con el
+//! mínimo de ventana 1200x720 los laterales miden 225 pt. Función pura:
+//! la ventana real la consume en `app::editor_panels` y los tests la
+//! verifican contra los rectángulos reales que egui asigna.
 
 use eframe::egui;
 
@@ -36,6 +38,9 @@ pub const EXPLORER_HEIGHT_FRACTION: f32 = 1.0 / 4.0;
 pub const MENU_HEIGHT_FRACTION: f32 = 1.0 / 24.0;
 /// Alto mínimo de la barra de menú, en puntos de egui.
 pub const MENU_MIN_HEIGHT: f32 = 30.0;
+/// Separación entre paneles vecinos, en puntos de egui (la mitad se
+/// recorta de cada lado): deja aire para los bordes redondeados.
+pub const PANEL_GAP: f32 = 4.0;
 
 /// Alto de la barra de menú: `MENU_HEIGHT_FRACTION` del alto de la
 /// ventana, con un mínimo de `MENU_MIN_HEIGHT` (y sin pasar nunca del
@@ -66,12 +71,16 @@ pub fn panel_layout(window_size: egui::Vec2) -> PanelLayout {
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
         egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
     };
+    // Mitad del hueco por lado: las tarjetas no se tocan y sus
+    // esquinas redondeadas quedan limpias.
+    let gap = PANEL_GAP / 2.0;
+    let inset = |rect: egui::Rect| rect.shrink(gap);
     PanelLayout {
-        menu: rect(0.0, 0.0, width, menu_h),
-        hierarchy: rect(0.0, menu_h, side_w, height),
-        components: rect(width - side_w, menu_h, width, height),
-        explorer: rect(side_w, height - explorer_h, width - side_w, height),
-        viewport: rect(side_w, menu_h, width - side_w, height - explorer_h),
+        menu: inset(rect(0.0, 0.0, width, menu_h)),
+        hierarchy: inset(rect(0.0, menu_h, side_w, height)),
+        components: inset(rect(width - side_w, menu_h, width, height)),
+        explorer: inset(rect(side_w, height - explorer_h, width - side_w, height)),
+        viewport: inset(rect(side_w, menu_h, width - side_w, height - explorer_h)),
     }
 }
 
@@ -103,51 +112,58 @@ mod tests {
             (1100.0, 600.0),
         ] {
             let layout = panel_layout(egui::vec2(w, h));
-            close(layout.menu.height(), (h / 24.0).max(30.0), "alto de menú");
+            let gap = PANEL_GAP;
+            close(
+                layout.menu.height(),
+                (h / 24.0).max(30.0) - gap,
+                "alto de menú",
+            );
             assert!(
-                layout.menu.height() >= 30.0 - TOL,
-                "el menú nunca baja de 30 pt en {w}x{h}"
+                layout.menu.height() >= 30.0 - gap - TOL,
+                "el menú nunca baja de 30 pt (menos el hueco) en {w}x{h}"
             );
             close(
                 layout.hierarchy.width(),
-                w * 3.0 / 16.0,
+                w * 3.0 / 16.0 - gap,
                 "ancho de Jerarquía (3/16)",
             );
             close(
                 layout.components.width(),
-                w * 3.0 / 16.0,
+                w * 3.0 / 16.0 - gap,
                 "ancho de Componentes (3/16)",
             );
             close(
                 layout.explorer.height(),
-                h / 4.0,
+                h / 4.0 - gap,
                 "alto del Explorador (1/4)",
             );
             close(
                 layout.viewport.width(),
-                w * 5.0 / 8.0,
+                w * 5.0 / 8.0 - gap,
                 "ancho del Viewport (el resto: 5/8)",
             );
+            let raw_menu = (h / 24.0).max(30.0);
+            let raw_explorer = (h / 4.0).min(h - raw_menu);
             close(
                 layout.viewport.height(),
-                h - layout.menu.height() - layout.explorer.height(),
+                h - raw_menu - raw_explorer - gap,
                 "alto del Viewport (lo que queda)",
             );
             close(
                 layout.menu.width(),
-                w,
+                w - gap,
                 "la barra de menú cubre todo el ancho",
             );
             close(
                 layout.explorer.width(),
-                w * 5.0 / 8.0,
+                w * 5.0 / 8.0 - gap,
                 "el Explorador va solo bajo el Viewport",
             );
         }
     }
 
     #[test]
-    fn panels_cover_the_window_without_gaps_or_overlaps() {
+    fn panels_are_separated_by_a_uniform_gap_without_overlaps() {
         for (w, h) in [(1200.0, 720.0), (1600.0, 900.0), (1234.0, 789.0)] {
             let layout = panel_layout(egui::vec2(w, h));
             let rects = [
@@ -157,13 +173,6 @@ mod tests {
                 layout.explorer,
                 layout.viewport,
             ];
-            // La suma de áreas cubre la ventana entera.
-            let area: f32 = rects.iter().map(|rect| rect.width() * rect.height()).sum();
-            assert!(
-                (area - w * h).abs() <= 2.0,
-                "{w}x{h}: suma de áreas {area} vs ventana {}",
-                w * h
-            );
             // Ningún par se solapa (intersección sin área).
             for (i, a) in rects.iter().enumerate() {
                 for b in rects.iter().skip(i + 1) {
@@ -174,31 +183,63 @@ mod tests {
                     );
                 }
             }
-            // Esquinas de la ventana cubiertas por el panel correcto.
-            assert_eq!(layout.menu.left(), 0.0);
-            assert_eq!(layout.menu.top(), 0.0);
-            assert_eq!(layout.hierarchy.bottom(), h);
-            assert_eq!(layout.components.right(), w);
-            assert_eq!(layout.explorer.bottom(), h);
+            // Expandidos media separación por lado, los paneles cubren la
+            // ventana entera: el hueco entre ellos es uniforme.
+            let area: f32 = rects
+                .iter()
+                .map(|rect| (rect.width() + PANEL_GAP) * (rect.height() + PANEL_GAP))
+                .sum();
+            assert!(
+                (area - w * h).abs() <= 2.0 * (w + h),
+                "{w}x{h}: suma de áreas expandidas {area} vs ventana {}",
+                w * h
+            );
+            // Bordes exteriores a media separación del borde de la ventana.
             close(
-                layout.viewport.top(),
-                layout.menu.bottom(),
-                "Viewport bajo el menú",
+                layout.menu.left(),
+                PANEL_GAP / 2.0,
+                "margen izquierdo del menú",
             );
             close(
-                layout.viewport.bottom(),
-                layout.explorer.top(),
-                "Viewport sobre el Explorador",
+                layout.menu.top(),
+                PANEL_GAP / 2.0,
+                "margen superior del menú",
             );
             close(
-                layout.viewport.left(),
-                layout.hierarchy.right(),
-                "Viewport tras la Jerarquía",
+                layout.hierarchy.bottom(),
+                h - PANEL_GAP / 2.0,
+                "margen inferior de Jerarquía",
             );
             close(
-                layout.viewport.right(),
-                layout.components.left(),
-                "Viewport antes de Componentes",
+                layout.components.right(),
+                w - PANEL_GAP / 2.0,
+                "margen derecho de Componentes",
+            );
+            close(
+                layout.explorer.bottom(),
+                h - PANEL_GAP / 2.0,
+                "margen inferior del Explorador",
+            );
+            // Entre vecinos: una separación entera.
+            close(
+                layout.viewport.top() - layout.menu.bottom(),
+                PANEL_GAP,
+                "hueco menú/Viewport",
+            );
+            close(
+                layout.viewport.left() - layout.hierarchy.right(),
+                PANEL_GAP,
+                "hueco Jerarquía/Viewport",
+            );
+            close(
+                layout.components.left() - layout.viewport.right(),
+                PANEL_GAP,
+                "hueco Viewport/Componentes",
+            );
+            close(
+                layout.explorer.top() - layout.viewport.bottom(),
+                PANEL_GAP,
+                "hueco Viewport/Explorador",
             );
         }
     }
