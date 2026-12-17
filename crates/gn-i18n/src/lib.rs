@@ -106,6 +106,12 @@ pub enum TextKey {
     FileMenu,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
     WorldRoot,
+    /// Espacio local del Transform en el Inspector.
+    TransformSpaceLocal,
+    /// Espacio global del Transform en el Inspector.
+    TransformSpaceGlobal,
+    /// Transformación global del padre (solo lectura).
+    Parental,
     /// Título del selector de color flotante de la luz.
     ColorPicker,
     /// Formato HEX del campo de color.
@@ -116,7 +122,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 34] = [
+    pub const ALL: [TextKey; 37] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -148,6 +154,9 @@ impl TextKey {
         TextKey::ToolScaleUnavailable,
         TextKey::FileMenu,
         TextKey::WorldRoot,
+        TextKey::TransformSpaceLocal,
+        TextKey::TransformSpaceGlobal,
+        TextKey::Parental,
         TextKey::ColorPicker,
         TextKey::Hex,
         TextKey::Copy,
@@ -225,6 +234,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ToolScaleUnavailable => "Escalar no aplica a este tipo de entidad",
         TextKey::FileMenu => "Archivo",
         TextKey::WorldRoot => "Mundo",
+        TextKey::TransformSpaceLocal => "Local",
+        TextKey::TransformSpaceGlobal => "Global",
+        TextKey::Parental => "Parental",
         TextKey::ColorPicker => "Selector de color",
         TextKey::Hex => "HEX",
         TextKey::Copy => "Copiar",

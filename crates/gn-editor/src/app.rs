@@ -185,6 +185,9 @@ enum InspectorEdit {
     Position(usize, f32),
     Rotation(usize, f32),
     Scale(usize, f32),
+    /// Transform local completo: edición en el espacio Global, ya
+    /// convertida desde el valor global pedido.
+    Transform(gn_scene::Transform),
     Reset,
     /// Color completo de la luz desde el selector flotante.
     LightColorAll([f32; 3]),
@@ -870,6 +873,17 @@ enum RowLayout {
     Stacked,
 }
 
+/// Espacio de edición del Transform (Inspector) y de los gizmos
+/// (Viewport): local («solo él») o global («con sus hijos»). El
+/// conmutador es compartido y arranca en Global, como el gizmo de
+/// siempre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TransformSpace {
+    Local,
+    #[default]
+    Global,
+}
+
 /// Disposición decidida para un grupo de filas X/Y/Z de una misma
 /// sección: un único modo, un ancho de etiqueta y un ancho de
 /// campo compartidos, para que las columnas X/Y/Z queden alineadas
@@ -1195,10 +1209,18 @@ pub struct EditorApp {
     /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
     /// intervalo es una sola operación lógica (futura unidad de undo, D97).
     gizmo_drag: Option<crate::gizmo::GizmoDrag>,
-    /// Foto exacta del `Transform` local al agarrar el gizmo (5g): al
-    /// soltar se contrasta con la actual y el arrastre entero se
-    /// registra como un solo comando (o ninguno si no cambió nada).
-    gizmo_drag_before: Option<gn_scene::Transform>,
+    /// Foto exacta al agarrar el gizmo (5g): al soltar se contrasta con la
+    /// actual y el arrastre entero se registra como un solo comando (o
+    /// ninguno si no cambió nada). Lleva también el local de los hijos
+    /// directos: en Local se les compensa y el comando debe devolverlos.
+    gizmo_drag_before: Option<(
+        gn_scene::Transform,
+        Vec<(gn_scene::Entity, gn_scene::Transform)>,
+    )>,
+    /// Globales de los hijos al empezar el arrastre del gizmo: la
+    /// compensación se ancla ahí para que el error de descomposición
+    /// (cizalladura) no se acumule frame a frame.
+    gizmo_children_global: Vec<(gn_scene::Entity, gn_math::Mat4)>,
     /// Historial de deshacer/rehacer (5g, D104). La selección no
     /// forma parte de él: deshacer nunca toca la selección.
     history: crate::history::History,
@@ -1217,8 +1239,17 @@ pub struct EditorApp {
     /// Foto del `Transform` al empezar la interacción actual con un
     /// campo del Inspector (arrastre del campo o entrada en edición
     /// de texto, 5g): al terminar la interacción esa foto y la actual
-    /// forman un solo comando. `None` fuera de una interacción.
-    inspector_before: Option<(gn_scene::Entity, gn_scene::Transform)>,
+    /// forman un solo comando. Lleva también el local de los hijos
+    /// directos: en Local se les compensa para que no se muevan y el
+    /// comando debe devolverlos. `None` fuera de una interacción.
+    inspector_before: Option<(
+        gn_scene::Entity,
+        gn_scene::Transform,
+        Vec<(gn_scene::Entity, gn_scene::Transform)>,
+    )>,
+    /// Globales de los hijos al empezar la interacción del Inspector: se
+    /// ancla la compensación ahí (mismo motivo que en el gizmo).
+    inspector_children_global: Vec<(gn_scene::Entity, gn_math::Mat4)>,
     /// La interacción del Inspector terminó en la pasada de paneles
     /// en curso (soltar el campo o perder el foco): el anfitrión lo
     /// cierra registrando el comando tras aplicar la edición del
@@ -1234,6 +1265,16 @@ pub struct EditorApp {
     /// Inspector: una sola para Posición, Rotación y Escala,
     /// congelada mientras se interactúa con cualquiera de ellas.
     transform_row_layout: Option<RowLayout>,
+    /// Espacio con el que se editan los campos del Transform: local
+    /// (respecto al padre) o global (respecto al mundo).
+    transform_space: TransformSpace,
+    /// Rects del conmutador Local/Global en la última pasada (tests de UI).
+    #[allow(dead_code)]
+    space_toggle_rects: Vec<(TransformSpace, egui::Rect)>,
+    /// Rects de las pestañas Global/Local del Viewport en la última
+    /// pasada (tests de UI), por espacio.
+    #[allow(dead_code)]
+    space_tabs_rects: Vec<(TransformSpace, egui::Rect)>,
     /// Disposición de la fila de color de la luz (está sola en su
     /// sección): misma regla de congelado durante su interacción.
     light_row_layout: Option<RowLayout>,
@@ -1704,10 +1745,28 @@ impl EditorApp {
         ui.add_space(4.0);
 
         if let Some(transform) = self.world.transform_of(entity) {
-            let mut position = transform.translation.to_array();
-            let mut rotation =
-                crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default();
-            let mut scale = transform.scale.to_array();
+            // Los campos editan el espacio elegido: local («solo él») o global,
+            // que es la transformación del mundo descompuesta. El conmutador
+            // solo existe si hay hijos a los que arrastrar; una hoja (tenga o
+            // no padre) se edita siempre en Global: su Local solo tiene
+            // sentido como opción de un padre.
+            let has_children = !self.world.children(entity).is_empty();
+            let global_space = !has_children || self.transform_space == TransformSpace::Global;
+            let global = global_space
+                .then(|| crate::inspector::global_components_of(&self.world, entity))
+                .flatten();
+            let mut position = global
+                .map(|global| global.translation.to_array())
+                .unwrap_or(transform.translation.to_array());
+            let mut rotation = match global {
+                Some(global) => crate::inspector::quat_to_degrees(global.rotation),
+                None => {
+                    crate::inspector::rotation_degrees_of(&self.world, entity).unwrap_or_default()
+                }
+            };
+            let mut scale = global
+                .map(|global| global.scale.to_array())
+                .unwrap_or(transform.scale.to_array());
             // 5e: solo se pintan las filas con sentido para esta
             // entidad (la luz no tiene fila de Escala). Sin
             // propiedades (no debería pasar con Transform presente)
@@ -1734,6 +1793,27 @@ impl EditorApp {
                 Some(i18n.t(TextKey::Reset)),
                 |ui| {
                     let mut edit = None;
+                    // El conmutador solo tiene sentido si la entidad puede
+                    // arrastrar hijos: sin hijos, campos normales.
+                    self.space_toggle_rects.clear();
+                    if has_children {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let mut toggles = Vec::new();
+                            for (space, key) in [
+                                (TransformSpace::Local, TextKey::TransformSpaceLocal),
+                                (TransformSpace::Global, TextKey::TransformSpaceGlobal),
+                            ] {
+                                let response =
+                                    ui.selectable_label(self.transform_space == space, i18n.t(key));
+                                toggles.push((space, response.rect));
+                                if response.clicked() {
+                                    self.transform_space = space;
+                                }
+                            }
+                            self.space_toggle_rects = toggles;
+                        });
+                    }
                     // Revisión de interfaz: las tres filas X/Y/Z del Transform comparten UNA
                     // sola disposición (modo, ancho de etiqueta y de campo)
                     // para que las columnas queden alineadas entre filas; se
@@ -1777,7 +1857,11 @@ impl EditorApp {
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
-                            edit = Some(InspectorEdit::Position(axis, value));
+                            edit = if global_space {
+                                self.global_edit(TextKey::Position, axis, value)
+                            } else {
+                                Some(InspectorEdit::Position(axis, value))
+                            };
                         }
                     }
                     if props.rotation {
@@ -1799,7 +1883,11 @@ impl EditorApp {
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
-                            edit = Some(InspectorEdit::Rotation(axis, value));
+                            edit = if global_space {
+                                self.global_edit(TextKey::Rotation, axis, value)
+                            } else {
+                                Some(InspectorEdit::Rotation(axis, value))
+                            };
                         }
                     }
                     if props.scale {
@@ -1821,8 +1909,42 @@ impl EditorApp {
                         field_started |= started;
                         field_ended |= ended;
                         if let Some((axis, value)) = changed {
-                            edit = Some(InspectorEdit::Scale(axis, value));
+                            edit = if global_space {
+                                self.global_edit(TextKey::Scale, axis, value)
+                            } else {
+                                Some(InspectorEdit::Scale(axis, value))
+                            };
                         }
+                    }
+                    // Parental (solo lectura): la transformación global del
+                    // padre, con el mismo formato que los campos.
+                    if let Some(parent) = self.world.parent_of(entity)
+                        && let Some(parent_global) =
+                            crate::inspector::global_components_of(&self.world, parent)
+                    {
+                        ui.separator();
+                        let numbers = |values: [f32; 3]| {
+                            values
+                                .iter()
+                                .map(|value| crate::inspector::format_editor_value(*value as f64))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        ui.label(
+                            egui::RichText::new(i18n.t(TextKey::Parental))
+                                .color(crate::theme::TEXT_MUTED)
+                                .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "({}) · ({})° · ({})",
+                                numbers(parent_global.translation.to_array()),
+                                numbers(crate::inspector::quat_to_degrees(parent_global.rotation)),
+                                numbers(parent_global.scale.to_array()),
+                            ))
+                            .color(crate::theme::TEXT_MUTED)
+                            .small(),
+                        );
                     }
                     edit
                 },
@@ -1837,7 +1959,25 @@ impl EditorApp {
                 && self.inspector_before.is_none()
                 && let Some(current) = self.world.transform_of(entity)
             {
-                self.inspector_before = Some((entity, current));
+                let children = self
+                    .world
+                    .children(entity)
+                    .into_iter()
+                    .filter_map(|child| self.world.transform_of(child).map(|local| (child, local)))
+                    .collect();
+                // Ancla de la compensación en Local: globales de los hijos
+                // tal como están al empezar (no se re-capturan cada frame).
+                self.inspector_children_global = self
+                    .world
+                    .children(entity)
+                    .into_iter()
+                    .filter_map(|child| {
+                        self.world
+                            .global_transform_of(child)
+                            .map(|global| (child, global))
+                    })
+                    .collect();
+                self.inspector_before = Some((entity, current, children));
             }
             if field_ended && self.inspector_before.is_some() {
                 self.inspector_end_pending = true;
@@ -2239,16 +2379,21 @@ impl EditorApp {
             gizmo_hover: None,
             gizmo_drag: None,
             gizmo_drag_before: None,
+            gizmo_children_global: Vec::new(),
             history: crate::history::History::new(),
             registry,
             plane_mesh_handle: plane,
             sphere_mesh_handle: None,
             capsule_mesh_handle: None,
             inspector_before: None,
+            inspector_children_global: Vec::new(),
             inspector_end_pending: false,
             inspector_light_before: None,
             inspector_light_end_pending: false,
             transform_row_layout: None,
+            transform_space: TransformSpace::Global,
+            space_toggle_rects: Vec::new(),
+            space_tabs_rects: Vec::new(),
             light_row_layout: None,
             color_picker: crate::color_picker::ColorPickerState::default(),
             active_inspector_row: None,
@@ -2358,8 +2503,52 @@ impl EditorApp {
     /// un comando (o ninguno, si no cambió nada). Idempotente.
     fn finish_inspector_interaction(&mut self) {
         self.inspector_end_pending = false;
-        if let Some((entity, before)) = self.inspector_before.take() {
+        if let Some((entity, before, children_before)) = self.inspector_before.take() {
+            self.record_transform_change_with_children(entity, before, children_before);
+        }
+        self.inspector_children_global.clear();
+    }
+
+    /// Registra el cambio de la interacción del Inspector: si en Local
+    /// se compensaron hijos, el comando lleva al padre y a los hijos en
+    /// una sola foto (un Ctrl+Z lo devuelve todo).
+    fn record_transform_change_with_children(
+        &mut self,
+        entity: gn_scene::Entity,
+        before: gn_scene::Transform,
+        children_before: Vec<(gn_scene::Entity, gn_scene::Transform)>,
+    ) {
+        let changed_children: Vec<(gn_scene::Entity, gn_scene::Transform, gn_scene::Transform)> =
+            children_before
+                .iter()
+                .filter_map(|(child, child_before)| {
+                    let child_after = self.world.transform_of(*child)?;
+                    (*child_before != child_after).then_some((*child, *child_before, child_after))
+                })
+                .collect();
+        if changed_children.is_empty() {
             self.record_transform_change(entity, before);
+            return;
+        }
+        let Some(after) = self.world.transform_of(entity) else {
+            return;
+        };
+        let entity_id = self.stable_id_for(entity);
+        let children: Vec<_> = changed_children
+            .into_iter()
+            .map(|(child, child_before, child_after)| {
+                (self.stable_id_for(child), child_before, child_after)
+            })
+            .collect();
+        if let Some(command) = crate::history::Command::set_transform_keeping_children(
+            entity_id, before, after, children,
+        ) && self.history.push(command)
+        {
+            info!(
+                "historial: cambio con hijos registrado en {} ({} para deshacer)",
+                self.world.name_of(entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
         }
     }
 
@@ -2428,6 +2617,10 @@ impl EditorApp {
                     crate::history::Applied::Renamed { entity } => {
                         // El nombre no cambia la imagen de la escena.
                         self.refresh_after_transform_edit(false);
+                        entity
+                    }
+                    crate::history::Applied::TransformKeepingChildren { entity } => {
+                        self.refresh_after_transform_edit(true);
                         entity
                     }
                 };
@@ -2892,6 +3085,7 @@ impl EditorApp {
                 self.apply_rotation_edit(entity, axis, value)?
             }
             InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value)?,
+            InspectorEdit::Transform(transform) => self.apply_transform_edit(entity, transform)?,
             InspectorEdit::Reset => self.apply_reset_transform(entity)?,
             InspectorEdit::LightColorAll(color) => {
                 self.apply_light_color_all_edit(entity, color)?
@@ -2918,6 +3112,44 @@ impl EditorApp {
         Ok(changed)
     }
 
+    /// ¿La edición local debe conservar la global de los hijos? Solo en el
+    /// espacio Local y con hijos: «mover solo él».
+    fn local_edit_keeps_children(&self, entity: gn_scene::Entity) -> bool {
+        self.transform_space == TransformSpace::Local && !self.world.children(entity).is_empty()
+    }
+
+    /// Aplica una edición local conservando la GLOBAL anclada de los hijos
+    /// («solo él»). Devuelve si el padre cambió.
+    fn apply_local_keeping_children(
+        &mut self,
+        entity: gn_scene::Entity,
+        target: gn_scene::Transform,
+    ) -> Result<bool, crate::inspector::EditError> {
+        // Ancla: si no hay una interacción en curso que la haya fijado, se
+        // toma la primera vez y se reutiliza (no se acumula el error).
+        if self.inspector_children_global.is_empty() && !self.world.children(entity).is_empty() {
+            self.inspector_children_global = self
+                .world
+                .children(entity)
+                .into_iter()
+                .filter_map(|child| {
+                    self.world
+                        .global_transform_of(child)
+                        .map(|global| (child, global))
+                })
+                .collect();
+        }
+        let before = self.world.transform_of(entity);
+        let anchors = self.inspector_children_global.clone();
+        crate::inspector::set_local_transform_keeping_globals(
+            &mut self.world,
+            entity,
+            target,
+            &anchors,
+        )?;
+        Ok(self.world.transform_of(entity) != before)
+    }
+
     /// Aplica una edición de posición del Inspector (etapa 3).
     fn apply_position_edit(
         &mut self,
@@ -2925,7 +3157,21 @@ impl EditorApp {
         axis: usize,
         value: f32,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = crate::inspector::set_position(&mut self.world, entity, axis, value)?;
+        let changed = if self.local_edit_keeps_children(entity) {
+            let mut target = self
+                .world
+                .transform_of(entity)
+                .ok_or(crate::inspector::EditError::StaleEntity)?;
+            match axis {
+                0 => target.translation.x = value,
+                1 => target.translation.y = value,
+                2 => target.translation.z = value,
+                _ => return Err(crate::inspector::EditError::InvalidAxis(axis)),
+            }
+            self.apply_local_keeping_children(entity, target)?
+        } else {
+            crate::inspector::set_position(&mut self.world, entity, axis, value)?
+        };
         if changed {
             let affected = self.draws_in_texture(entity);
             self.refresh_after_transform_edit(affected);
@@ -2944,6 +3190,60 @@ impl EditorApp {
         if changed {
             let affected = self.draws_in_texture(entity);
             self.refresh_after_transform_edit(affected);
+        }
+        Ok(changed)
+    }
+
+    /// Aplica el objetivo del gizmo conservando la global de los hijos
+    /// directos cuando el espacio es Local («solo él»): captura sus
+    /// globales, mueve al padre y reescribe el local de los hijos.
+    fn apply_gizmo_target(
+        &mut self,
+        entity: gn_scene::Entity,
+        apply: impl FnOnce(&mut Self) -> Result<bool, crate::inspector::EditError>,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let keep = self.transform_space == TransformSpace::Local
+            && !self.world.children(entity).is_empty();
+        if !keep {
+            return apply(self);
+        }
+        // Ancla: la primera llamada del arrastre la fija con las globales de
+        // ese momento; las siguientes reutilizan la misma para no acumular
+        // el error de descomposición.
+        if self.gizmo_children_global.is_empty() {
+            self.gizmo_children_global = self
+                .world
+                .children(entity)
+                .into_iter()
+                .filter_map(|child| {
+                    self.world
+                        .global_transform_of(child)
+                        .map(|global| (child, global))
+                })
+                .collect();
+        }
+        let children = self.gizmo_children_global.clone();
+        let changed = apply(self)?;
+        if let Some(parent_global) = self.world.global_transform_of(entity) {
+            let to_local = parent_global.inverse();
+            for (child, global_before) in children {
+                let (scale, rotation, translation) =
+                    (to_local * global_before).to_scale_rotation_translation();
+                let _ = crate::inspector::set_local_transform(
+                    &mut self.world,
+                    child,
+                    gn_scene::Transform {
+                        translation,
+                        rotation,
+                        scale,
+                    },
+                );
+            }
+            // La aplicación del gizmo ya refrescó con el estado intermedio
+            // (padre movido, hijos aún no compensados): sin este segundo
+            // refresco el hijo se dibujaría un frame desplazado y volvería
+            // (el parpadeo reportado).
+            self.refresh_after_transform_edit(true);
         }
         Ok(changed)
     }
@@ -3102,8 +3402,25 @@ impl EditorApp {
         axis: usize,
         degrees: f32,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed =
-            crate::inspector::set_rotation_degrees(&mut self.world, entity, axis, degrees)?;
+        let changed = if self.local_edit_keeps_children(entity) {
+            if axis > 2 {
+                return Err(crate::inspector::EditError::InvalidAxis(axis));
+            }
+            let mut target = self
+                .world
+                .transform_of(entity)
+                .ok_or(crate::inspector::EditError::StaleEntity)?;
+            let mut angles = crate::inspector::quat_to_degrees(target.rotation);
+            angles[axis] = if axis == 0 {
+                degrees.clamp(-90.0, 90.0)
+            } else {
+                degrees
+            };
+            target.rotation = crate::inspector::quat_from_degrees(angles);
+            self.apply_local_keeping_children(entity, target)?
+        } else {
+            crate::inspector::set_rotation_degrees(&mut self.world, entity, axis, degrees)?
+        };
         if changed {
             let affected = self.rotation_affects_texture(entity);
             self.refresh_after_transform_edit(affected);
@@ -3118,12 +3435,70 @@ impl EditorApp {
         axis: usize,
         value: f32,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = crate::inspector::set_scale(&mut self.world, entity, axis, value)?;
+        let changed = if self.local_edit_keeps_children(entity) {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(crate::inspector::EditError::InvalidValue(value));
+            }
+            let mut target = self
+                .world
+                .transform_of(entity)
+                .ok_or(crate::inspector::EditError::StaleEntity)?;
+            match axis {
+                0 => target.scale.x = value,
+                1 => target.scale.y = value,
+                2 => target.scale.z = value,
+                _ => return Err(crate::inspector::EditError::InvalidAxis(axis)),
+            }
+            self.apply_local_keeping_children(entity, target)?
+        } else {
+            crate::inspector::set_scale(&mut self.world, entity, axis, value)?
+        };
         if changed {
             let affected = self.draws_in_texture(entity);
             self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
+    }
+
+    /// Aplica un Transform local completo (edición en el espacio
+    /// Global del Inspector: el valor global pedido ya se convirtió).
+    fn apply_transform_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        transform: gn_scene::Transform,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = crate::inspector::set_local_transform(&mut self.world, entity, transform)?;
+        if changed {
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected);
+        }
+        Ok(changed)
+    }
+
+    /// Edición de un campo del Transform en el espacio Global: convierte
+    /// el valor global pedido al Transform local equivalente (la
+    /// selección actual es la entidad editada).
+    fn global_edit(&self, row: TextKey, axis: usize, value: f32) -> Option<InspectorEdit> {
+        let entity = self.selection.selected()?;
+        let result = match row {
+            TextKey::Position => {
+                crate::inspector::local_for_global_position(&self.world, entity, axis, value)
+            }
+            TextKey::Rotation => {
+                crate::inspector::local_for_global_rotation(&self.world, entity, axis, value)
+            }
+            TextKey::Scale => {
+                crate::inspector::local_for_global_scale(&self.world, entity, axis, value)
+            }
+            _ => return None,
+        };
+        match result {
+            Ok(local) => Some(InspectorEdit::Transform(local)),
+            Err(err) => {
+                error!("inspector: no se pudo editar en Global: {err}");
+                None
+            }
+        }
     }
 
     /// Restablece el Transform del Inspector (5b): solo lo mostrado
@@ -3277,6 +3652,12 @@ impl EditorApp {
             rect.min + egui::vec2(8.0, 8.0),
             egui::vec2(30.0, 3.0 * 26.0 + 2.0 * 4.0),
         );
+        // Pestañas Global/Local justo debajo de las herramientas, asomando
+        // 12 pt por el borde izquierdo del Viewport.
+        let tabs_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() - 12.0, tools_rect.bottom() + 8.0),
+            egui::vec2(56.0, 2.0 * 20.0 + 4.0),
+        );
 
         let (
             keys,
@@ -3284,6 +3665,7 @@ impl EditorApp {
             pressed_history_keys,
             ctrl_down,
             right_down,
+            right_pressed,
             delta,
             pointer_pos,
             primary_pressed,
@@ -3335,6 +3717,7 @@ impl EditorApp {
                 pressed_history_keys,
                 input.modifiers.ctrl,
                 input.pointer.secondary_down(),
+                input.pointer.button_pressed(egui::PointerButton::Secondary),
                 delta,
                 input.pointer.latest_pos(),
                 input.pointer.button_pressed(egui::PointerButton::Primary),
@@ -3343,9 +3726,11 @@ impl EditorApp {
             )
         });
         let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
-        // El cluster de herramientas va DENTRO del Viewport: su click es
-        // del botón, no del picking ni del gizmo de debajo.
-        let pointer_over_tools = pointer_pos.is_some_and(|pos| tools_rect.contains(pos));
+        // El cluster de herramientas y las pestañas van DENTRO del
+        // Viewport: su click es del botón, no del picking ni del gizmo
+        // de debajo.
+        let pointer_over_tools =
+            pointer_pos.is_some_and(|pos| tools_rect.contains(pos) || tabs_rect.contains(pos));
         // Un popup o menú por encima del Viewport (p. ej. el selector de
         // color de la luz) se queda con el click: no se selecciona ni se
         // agarra el gizmo de lo que hay debajo, aunque el popup lo tape.
@@ -3456,6 +3841,7 @@ impl EditorApp {
                 &crate::nav::NavEvent {
                     keys,
                     right_down,
+                    right_pressed,
                     pointer_over_viewport,
                     pointer_delta: delta,
                 },
@@ -3474,6 +3860,13 @@ impl EditorApp {
         // esto el ratón salía del panel y el giro moría en los bordes.
         let want_grab = self.nav.is_captured();
         if want_grab != self.cursor_grabbed {
+            debug!(
+                "viewport: grab {} -> {} (derecho={right_down} pulsado={right_pressed} capturado={} sobre_viewport={pointer_over_viewport} foco_ventana={} pos={pointer_pos:?})",
+                self.cursor_grabbed,
+                want_grab,
+                self.nav.is_captured(),
+                ctx.input(|input| input.focused)
+            );
             self.cursor_grabbed = want_grab;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
                 egui::CursorGrab::Locked
@@ -3633,7 +4026,29 @@ impl EditorApp {
             self.gizmo_drag = Some(drag);
             // 5g: la foto exacta al agarrar; al soltar, este arrastre
             // entero será un comando (o ninguno si vuelve al origen).
-            self.gizmo_drag_before = self.world.transform_of(entity);
+            // Con hijos, también sus locales (en Local se compensan).
+            let children = self
+                .world
+                .children(entity)
+                .into_iter()
+                .filter_map(|child| self.world.transform_of(child).map(|local| (child, local)))
+                .collect();
+            // Ancla de la compensación en Local: las globales de los hijos
+            // tal como están AHORA (antes de mover nada este arrastre).
+            self.gizmo_children_global = self
+                .world
+                .children(entity)
+                .into_iter()
+                .filter_map(|child| {
+                    self.world
+                        .global_transform_of(child)
+                        .map(|global| (child, global))
+                })
+                .collect();
+            self.gizmo_drag_before = self
+                .world
+                .transform_of(entity)
+                .map(|before| (before, children));
             started_drag = true;
             ctx.request_repaint();
         }
@@ -3641,15 +4056,27 @@ impl EditorApp {
             if let Some(pos) = pointer_pos {
                 let point = gn_math::Vec2::new(pos.x, pos.y);
                 let result = match drag {
-                    crate::gizmo::GizmoDrag::Move(move_drag) => move_drag
-                        .target(&view, point, ctrl_down)
-                        .map(|target| self.apply_global_position_edit(move_drag.entity, target)),
+                    crate::gizmo::GizmoDrag::Move(move_drag) => {
+                        move_drag.target(&view, point, ctrl_down).map(|target| {
+                            self.apply_gizmo_target(move_drag.entity, |app| {
+                                app.apply_global_position_edit(move_drag.entity, target)
+                            })
+                        })
+                    }
                     crate::gizmo::GizmoDrag::Rotate(rotate_drag) => rotate_drag
                         .target_quat(&view, point, ctrl_down)
-                        .map(|quat| self.apply_global_rotation_edit(rotate_drag.entity, quat)),
+                        .map(|quat| {
+                            self.apply_gizmo_target(rotate_drag.entity, |app| {
+                                app.apply_global_rotation_edit(rotate_drag.entity, quat)
+                            })
+                        }),
                     crate::gizmo::GizmoDrag::Scale(scale_drag) => scale_drag
                         .target_scales(&view, point, ctrl_down)
-                        .map(|scales| self.apply_scale_components_edit(scale_drag.entity, scales)),
+                        .map(|scales| {
+                            self.apply_gizmo_target(scale_drag.entity, |app| {
+                                app.apply_scale_components_edit(scale_drag.entity, scales)
+                            })
+                        }),
                 };
                 match result {
                     Some(Ok(changed)) if changed => ctx.request_repaint(),
@@ -3694,9 +4121,14 @@ impl EditorApp {
                     }
                 }
                 // 5g: el arrastre completo es UNA operación (D104).
-                if let Some(before) = self.gizmo_drag_before.take() {
-                    self.record_transform_change(drag.entity(), before);
+                if let Some((before, children_before)) = self.gizmo_drag_before.take() {
+                    self.record_transform_change_with_children(
+                        drag.entity(),
+                        before,
+                        children_before,
+                    );
                 }
+                self.gizmo_children_global.clear();
             }
         }
 
@@ -3887,6 +4319,82 @@ impl EditorApp {
             },
         );
         self.tool_button_rects = tool_rects;
+
+        // Pestañas Global/Local del gizmo, solo con un padre seleccionado:
+        // debajo de las herramientas y asomando por el borde izquierdo,
+        // como pestañas del Viewport. S cambia a Global y D a Local; nunca
+        // durante la captura de cámara (ahí S/D mueven la cámara) ni con
+        // un campo de texto con el foco.
+        let has_children = self
+            .selection
+            .selected()
+            .is_some_and(|entity| !self.world.children(entity).is_empty());
+        self.space_tabs_rects.clear();
+        if has_children {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(tabs_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (space, key) in [
+                        (TransformSpace::Global, TextKey::TransformSpaceGlobal),
+                        (TransformSpace::Local, TextKey::TransformSpaceLocal),
+                    ] {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(56.0, 20.0), egui::Sense::click());
+                        let active = self.transform_space == space;
+                        let bg = if active {
+                            crate::theme::ACCENT
+                        } else if response.hovered() {
+                            crate::theme::HOVER_BG
+                        } else {
+                            crate::theme::FIELD_BG
+                        };
+                        ui.painter()
+                            .rect_filled(rect, egui::CornerRadius::same(4), bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            egui::Stroke::new(
+                                1.0,
+                                if active {
+                                    crate::theme::ACCENT
+                                } else {
+                                    crate::theme::BORDER
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            self.i18n.t(key),
+                            egui::FontId::proportional(12.0),
+                            if active {
+                                crate::theme::SELECTION_TEXT
+                            } else {
+                                crate::theme::TEXT_NORMAL
+                            },
+                        );
+                        self.space_tabs_rects.push((space, rect));
+                        if response.clicked() {
+                            self.transform_space = space;
+                        }
+                    }
+                },
+            );
+            if pointer_over_viewport && !self.nav.is_captured() && !ctx.egui_wants_keyboard_input()
+            {
+                for key in &pressed_keys {
+                    match key {
+                        egui::Key::S => self.transform_space = TransformSpace::Global,
+                        egui::Key::D => self.transform_space = TransformSpace::Local,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4913,6 +5421,7 @@ mod tests {
                     app.apply_rotation_edit(entity, axis, value)
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
+                InspectorEdit::Transform(transform) => app.apply_transform_edit(entity, transform),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
                 InspectorEdit::LightColorAll(color) => {
                     app.apply_light_color_all_edit(entity, color)
@@ -5042,6 +5551,7 @@ mod tests {
                     app.apply_rotation_edit(entity, axis, value)
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
+                InspectorEdit::Transform(transform) => app.apply_transform_edit(entity, transform),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
                 InspectorEdit::LightColorAll(color) => {
                     app.apply_light_color_all_edit(entity, color)
@@ -9426,6 +9936,600 @@ mod tests {
         gn_log::assert_clean(
             "test renaming_a_hierarchy_row_works_by_double_click_and_f2_and_is_undoable",
         );
+    }
+
+    /// Conmutador Local/Global: en Global los campos muestran la
+    /// transformación del mundo y editarlos reescribe el local para
+    /// llegar al global pedido, como UN comando deshacible.
+    #[test]
+    fn editing_in_global_space_reaches_the_global_value() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let child = find_demo(&app, "Hijo");
+        let parent = find_demo(&app, "Padre");
+        // «Hijo» necesita un hijo para que se ofrezca el conmutador.
+        let grandchild = find_demo(&app, "Hijo 2");
+        app.world.set_parent(grandchild, child).unwrap();
+        app.world.propagate();
+        let local_before = app.world.transform_of(child).expect("local del hijo");
+        let parent_before = app.world.transform_of(parent).expect("transform del padre");
+        let global_before =
+            crate::inspector::global_components_of(&app.world, child).expect("global");
+        assert!(
+            (global_before.translation - local_before.translation).length() > 0.5,
+            "el padre desplaza al hijo: local {local_before:?} vs global {global_before:?}"
+        );
+        app.selection.select(Some(child));
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        fn click(
+            frame: &mut impl FnMut(Vec<egui::Event>, &mut EditorApp),
+            press: &impl Fn(egui::Pos2, bool) -> egui::Event,
+            app: &mut EditorApp,
+            pos: egui::Pos2,
+        ) {
+            frame(vec![egui::Event::PointerMoved(pos)], app);
+            frame(vec![press(pos, true)], app);
+            frame(vec![press(pos, false)], app);
+            frame(Vec::new(), app);
+        }
+        // Global por defecto, como el gizmo.
+        assert_eq!(app.transform_space, TransformSpace::Global);
+
+        // Editar la X de Posición (ya global) a 9.
+        let field = app.inspector_field_rects[0].center();
+        click(&mut frame, &press, &mut app, field);
+        frame(vec![egui::Event::Text("9".into())], &mut app);
+        frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        for _ in 0..3 {
+            frame(Vec::new(), &mut app);
+        }
+        let global_after =
+            crate::inspector::global_components_of(&app.world, child).expect("global");
+        assert!(
+            (global_after.translation.x - 9.0).abs() < 1e-3,
+            "el campo global llega a 9: {global_after:?}"
+        );
+        assert_ne!(
+            app.world.transform_of(child),
+            Some(local_before),
+            "el local se reescribió para llegar al global"
+        );
+        assert_eq!(
+            app.world.transform_of(parent),
+            Some(parent_before),
+            "el padre no se toca"
+        );
+        assert_eq!(app.history.undo_len(), 1, "la edición es un comando");
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(local_before),
+            "deshacer devuelve el local exacto"
+        );
+        gn_log::assert_clean("test editing_in_global_space_reaches_the_global_value");
+    }
+
+    /// El espacio Local mueve SOLO la entidad (los hijos conservan su
+    /// global) y el Global la mueve con sus hijos; sin hijos no hay
+    /// conmutador. Todo en UN comando deshacible.
+    #[test]
+    fn local_space_moves_only_the_entity_and_global_moves_children() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        let cube = find_cube(&app);
+        app.selection.select(Some(parent));
+        let parent_before = app.world.transform_of(parent).expect("padre");
+        let child_local_before = app.world.transform_of(child).expect("hijo");
+        let child_global_before =
+            crate::inspector::global_position_of(&app.world, child).expect("global del hijo");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        fn click(
+            frame: &mut impl FnMut(Vec<egui::Event>, &mut EditorApp),
+            press: &impl Fn(egui::Pos2, bool) -> egui::Event,
+            app: &mut EditorApp,
+            pos: egui::Pos2,
+        ) {
+            frame(vec![egui::Event::PointerMoved(pos)], app);
+            frame(vec![press(pos, true)], app);
+            frame(vec![press(pos, false)], app);
+            frame(Vec::new(), app);
+        }
+        let type_value = |frame: &mut dyn FnMut(Vec<egui::Event>, &mut EditorApp),
+                          app: &mut EditorApp,
+                          text: &str| {
+            frame(vec![egui::Event::Text(text.to_string())], app);
+            frame(
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                app,
+            );
+            for _ in 0..3 {
+                frame(Vec::new(), app);
+            }
+        };
+
+        // Local: editar la Y del padre no mueve al hijo (el espacio
+        // arranca en Global, como el gizmo).
+        let local_toggle = app
+            .space_toggle_rects
+            .iter()
+            .find(|(space, _)| *space == TransformSpace::Local)
+            .expect("conmutador Local")
+            .1
+            .center();
+        click(&mut frame, &press, &mut app, local_toggle);
+        assert_eq!(app.transform_space, TransformSpace::Local);
+        let field = app.inspector_field_rects[1].center();
+        click(&mut frame, &press, &mut app, field);
+        type_value(&mut frame, &mut app, "7");
+
+        let parent_after = app.world.transform_of(parent).expect("padre");
+        assert!(
+            (parent_after.translation.y - 7.0).abs() < 1e-3,
+            "el padre llega a 7: {parent_after:?}"
+        );
+        let child_global_after =
+            crate::inspector::global_position_of(&app.world, child).expect("global del hijo");
+        assert!(
+            (child_global_after - child_global_before).length() < 1e-3,
+            "en Local el hijo no se mueve: {child_global_before:?} -> {child_global_after:?}"
+        );
+        assert_ne!(
+            app.world.transform_of(child),
+            Some(child_local_before),
+            "su local se compensó para quedarse quieto"
+        );
+        assert_eq!(app.history.undo_len(), 1, "un solo comando");
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(app.world.transform_of(parent), Some(parent_before));
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_local_before),
+            "Ctrl+Z devuelve padre e hijo exactos"
+        );
+
+        // Global: el hijo acompaña al padre.
+        let global_toggle = app
+            .space_toggle_rects
+            .iter()
+            .find(|(space, _)| *space == TransformSpace::Global)
+            .expect("conmutador Global")
+            .1
+            .center();
+        click(&mut frame, &press, &mut app, global_toggle);
+        assert_eq!(app.transform_space, TransformSpace::Global);
+        let field = app.inspector_field_rects[1].center();
+        click(&mut frame, &press, &mut app, field);
+        type_value(&mut frame, &mut app, "3");
+        let child_global_moved =
+            crate::inspector::global_position_of(&app.world, child).expect("global del hijo");
+        assert!(
+            (child_global_moved.y - (child_global_before.y + 2.5)).abs() < 1e-3,
+            "en Global el hijo acompaña: {child_global_before:?} -> {child_global_moved:?}"
+        );
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_local_before),
+            "su local no cambia: se mueve con el padre"
+        );
+
+        // Sin hijos no se ofrece el conmutador.
+        app.selection.select(Some(cube));
+        frame(Vec::new(), &mut app);
+        assert!(
+            app.space_toggle_rects.is_empty(),
+            "sin hijos no hay Local/Global: {:?}",
+            app.space_toggle_rects
+        );
+        gn_log::assert_clean("test local_space_moves_only_the_entity_and_global_moves_children");
+    }
+
+    /// Una hoja, aunque tenga padre, se edita en Global y no muestra el
+    /// conmutador: el Local es una opción de un padre.
+    #[test]
+    fn childless_entities_edit_in_global_space() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        assert!(app.world.children(child).is_empty(), "Hijo es hoja");
+        let parent_global =
+            crate::inspector::global_position_of(&app.world, parent).expect("global del padre");
+        app.selection.select(Some(child));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        assert!(
+            app.space_toggle_rects.is_empty(),
+            "una hoja no muestra Local/Global: {:?}",
+            app.space_toggle_rects
+        );
+        let center = app.inspector_field_rects[0].center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        frame(vec![press(center, true)], &mut app);
+        frame(vec![press(center, false)], &mut app);
+        frame(Vec::new(), &mut app);
+        frame(vec![egui::Event::Text("5".into())], &mut app);
+        frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            &mut app,
+        );
+        for _ in 0..3 {
+            frame(Vec::new(), &mut app);
+        }
+        let global =
+            crate::inspector::global_position_of(&app.world, child).expect("global del hijo");
+        assert!(
+            (global.x - 5.0).abs() < 1e-3,
+            "la X editada es la GLOBAL del hijo: {global:?} (el padre está en {parent_global:?})"
+        );
+        gn_log::assert_clean("test childless_entities_edit_in_global_space");
+    }
+
+    /// En Local el objetivo del gizmo mueve al padre y conserva la global
+    /// de los hijos; en Global los hijos le siguen.
+    #[test]
+    fn gizmo_target_in_local_space_keeps_children_in_place() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        let child_global =
+            crate::inspector::global_position_of(&app.world, child).expect("global del hijo");
+        let child_local = app.world.transform_of(child).expect("local del hijo");
+
+        app.transform_space = TransformSpace::Local;
+        let target = crate::inspector::global_position_of(&app.world, parent).expect("padre")
+            + gn_math::Vec3::Y * 2.0;
+        app.apply_gizmo_target(parent, |app| app.apply_global_position_edit(parent, target))
+            .expect("se aplica");
+        let moved = crate::inspector::global_position_of(&app.world, child).expect("global");
+        assert!(
+            (moved - child_global).length() < 1e-3,
+            "en Local el hijo no se mueve: {child_global:?} -> {moved:?}"
+        );
+        assert_ne!(
+            app.world.transform_of(child),
+            Some(child_local),
+            "su local se compensa"
+        );
+
+        app.transform_space = TransformSpace::Global;
+        let child_local = app.world.transform_of(child).expect("local del hijo");
+        let target = crate::inspector::global_position_of(&app.world, parent).expect("padre")
+            + gn_math::Vec3::Y * 2.0;
+        app.apply_gizmo_target(parent, |app| app.apply_global_position_edit(parent, target))
+            .expect("se aplica");
+        let moved = crate::inspector::global_position_of(&app.world, child).expect("global");
+        assert!(
+            (moved.y - (child_global.y + 2.0)).abs() < 1e-3,
+            "en Global el hijo acompaña: {child_global:?} -> {moved:?}"
+        );
+        assert_eq!(
+            app.world.transform_of(child),
+            Some(child_local),
+            "su local no cambia: se mueve con el padre"
+        );
+        gn_log::assert_clean("test gizmo_target_in_local_space_keeps_children_in_place");
+    }
+
+    /// En Local, muchos pasos pequeños del padre no deben acumular desvío
+    /// en el hijo: se queda siempre en su posición. Vale para mover,
+    /// rotar y escalar.
+    #[test]
+    fn local_gizmo_moves_do_not_drift_children() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        let start = crate::inspector::global_position_of(&app.world, child).expect("global");
+        app.transform_space = TransformSpace::Local;
+        for step in 1..=20 {
+            let target = crate::inspector::global_position_of(&app.world, parent).expect("padre")
+                + gn_math::Vec3::new(0.05, 0.0, 0.0);
+            app.apply_gizmo_target(parent, |app| app.apply_global_position_edit(parent, target))
+                .expect("se aplica");
+            let now = crate::inspector::global_position_of(&app.world, child).expect("global");
+            assert!(
+                (now - start).length() < 1e-3,
+                "paso {step}: el hijo se desvía {:?} (ahora {now:?}, inicio {start:?})",
+                now - start
+            );
+            let child_global = app.world.global_transform_of(child).expect("global");
+            assert!(
+                app.draw_items
+                    .iter()
+                    .any(|item| item.model.abs_diff_eq(child_global, 1e-4)),
+                "paso {step}: el dibujo del hijo debe usar su global compensada, no la del padre movido"
+            );
+        }
+        gn_log::assert_clean("test local_gizmo_moves_do_not_drift_children");
+    }
+
+    /// Con el anclaje, el error de descomposición (cizalladura por escala no
+    /// uniforme) queda acotado en vez de acumularse: tras 20 pasos de escala
+    /// no crece mucho más que el de un paso.
+    #[test]
+    fn anchored_local_compensation_does_not_accumulate() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        let start = app.world.global_transform_of(child).expect("global");
+        app.transform_space = TransformSpace::Local;
+        let mut first_error = 0.0f32;
+        let mut last_error = 0.0f32;
+        for step in 1..=20 {
+            let scale = crate::inspector::scale_of(&app.world, parent).expect("escala");
+            let target = gn_math::Vec3::new(scale[0] * 1.02, scale[1], scale[2]);
+            app.apply_gizmo_target(parent, |app| {
+                app.apply_scale_components_edit(parent, target.to_array())
+            })
+            .expect("se aplica");
+            let now = app.world.global_transform_of(child).expect("global");
+            let error = (now - start)
+                .to_cols_array()
+                .iter()
+                .fold(0.0f32, |max, e| max.max(e.abs()));
+            if step == 1 {
+                first_error = error;
+            }
+            last_error = error;
+        }
+        // Acotado: no crece como 20x el de un solo paso.
+        assert!(
+            last_error < first_error * 4.0 + 0.05,
+            "el error no debe acumularse: primer paso {first_error}, último {last_error}"
+        );
+        gn_log::assert_clean("test anchored_local_compensation_does_not_accumulate");
+    }
+
+    /// Lo mismo por la ruta del Inspector: muchos pasos de la Y no acumulan
+    /// desvío en el hijo.
+    #[test]
+    fn local_inspector_moves_do_not_drift_children() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let child = find_demo(&app, "Hijo");
+        let start = crate::inspector::global_position_of(&app.world, child).expect("global");
+        app.transform_space = TransformSpace::Local;
+        for step in 1..=20 {
+            let y = app.world.transform_of(parent).expect("padre").translation.y + 0.05;
+            app.apply_position_edit(parent, 1, y).expect("se aplica");
+            let now = crate::inspector::global_position_of(&app.world, child).expect("global");
+            assert!(
+                (now - start).length() < 1e-3,
+                "paso {step}: el hijo se desvía {:?} (ahora {now:?}, inicio {start:?})",
+                now - start
+            );
+        }
+        gn_log::assert_clean("test local_inspector_moves_do_not_drift_children");
+    }
+
+    /// Las pestañas Global/Local del Viewport solo salen con un padre
+    /// seleccionado; S pasa a Global y D a Local, y con la cámara capturada
+    /// no cambian nada.
+    #[test]
+    fn space_tabs_appear_for_parents_and_switch_with_s_and_d() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let parent = find_demo(&app, "Padre");
+        let cube = find_cube(&app);
+        app.selection.select(Some(parent));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        assert_eq!(app.space_tabs_rects.len(), 2, "dos pestañas con un padre");
+        // A la izquierda, debajo de las herramientas y asomando del borde.
+        let viewport = app.viewport_rect.expect("rect del Viewport");
+        let tools_bottom = app
+            .tool_button_rects
+            .iter()
+            .map(|(_, rect, _)| rect.bottom())
+            .fold(0.0, f32::max);
+        for (space, tab) in &app.space_tabs_rects {
+            assert!(
+                tab.top() >= tools_bottom,
+                "{space:?} va debajo de las herramientas: {tab:?} (hasta {tools_bottom})"
+            );
+            assert!(
+                tab.left() < viewport.left(),
+                "{space:?} asoma por el borde izquierdo: {tab:?} vs {viewport:?}"
+            );
+        }
+        assert_eq!(
+            app.transform_space,
+            TransformSpace::Global,
+            "Global por defecto"
+        );
+        let modifiers = egui::Modifiers::default();
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let rect = app.viewport_rect.expect("rect del Viewport");
+        let center = rect.center();
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        frame(vec![key(egui::Key::D)], &mut app);
+        assert_eq!(app.transform_space, TransformSpace::Local, "D pasa a Local");
+        frame(vec![key(egui::Key::S)], &mut app);
+        assert_eq!(
+            app.transform_space,
+            TransformSpace::Global,
+            "S pasa a Global"
+        );
+
+        // Con la cámara capturada (botón derecho) S/D no cambian el espacio.
+        let press_right = |pressed: bool| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![press_right(true)], &mut app);
+        assert!(app.nav.is_captured(), "el derecho captura en el Viewport");
+        frame(vec![key(egui::Key::D)], &mut app);
+        assert_eq!(
+            app.transform_space,
+            TransformSpace::Global,
+            "durante la captura D no cambia el espacio"
+        );
+        frame(vec![press_right(false)], &mut app);
+
+        // Sin hijos (el Cubo) no hay pestañas.
+        app.selection.select(Some(cube));
+        frame(Vec::new(), &mut app);
+        assert!(
+            app.space_tabs_rects.is_empty(),
+            "sin hijos no hay pestañas: {:?}",
+            app.space_tabs_rects
+        );
+        gn_log::assert_clean("test space_tabs_appear_for_parents_and_switch_with_s_and_d");
     }
 
     /// La Jerarquía cuelga de una raíz virtual «Mundo» (texto de
