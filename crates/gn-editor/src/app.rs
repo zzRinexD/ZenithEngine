@@ -3010,6 +3010,25 @@ impl EditorApp {
                 }
             }
         }
+        // Supr borra la entidad seleccionada: la misma ruta que
+        // «Eliminar» del menú contextual de la Jerarquía (en cascada y
+        // deshacible). Nunca mientras se teclea en un campo, se edita el
+        // Inspector, se arrastra el gizmo, se navega capturando la cámara
+        // o el selector de color está abierto.
+        if self.gizmo_drag.is_none()
+            && self.inspector_before.is_none()
+            && self.inspector_light_before.is_none()
+            && !self.nav.is_captured()
+            && !self.color_picker.open
+            && !ctx.egui_wants_keyboard_input()
+            && pressed_history_keys
+                .iter()
+                .any(|(key, _)| *key == egui::Key::Delete)
+            && let Some(entity) = self.selection.selected()
+        {
+            self.execute_delete_entity(entity);
+            ctx.request_repaint();
+        }
         // Con un arrastre del gizmo en curso la cámara no se alimenta: el
         // click derecho no debe interferir con el arrastre (5c).
         let changed = if self.gizmo_drag.is_some() {
@@ -3527,8 +3546,10 @@ pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
             // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho
             // y 1/3 del alto para el Explorador; el mínimo 1200x720
             // garantiza laterales de 300 pt o mas cuando se recalcula.
-            // Inicial 1280x800 pt.
+            // Arranca maximizado (revisión de interfaz); el tamaño
+            // inicial queda como respaldo si el sistema no lo maximiza.
             .with_inner_size(INITIAL_WINDOW_SIZE)
+            .with_maximized(true)
             .with_min_inner_size([1200.0, 720.0])
             .with_title(i18n.t(TextKey::AppTitle)),
         renderer: eframe::Renderer::Wgpu,
@@ -8538,6 +8559,93 @@ mod tests {
             "rehacer devuelve el color elegido exacto"
         );
         gn_log::assert_clean("test picking_light_color_in_the_popup_is_one_undo_step");
+    }
+
+    /// Supr borra la entidad seleccionada por la misma ruta que el menú
+    /// contextual (en cascada y deshacible); con un campo de texto con
+    /// foco, Supr edita el texto y no borra nada.
+    #[test]
+    fn delete_key_removes_the_selection_and_respects_text_focus() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let modifiers = egui::Modifiers::default();
+        let delete_key = |pressed: bool| egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![delete_key(true), delete_key(false)],
+            &mut time,
+        );
+        assert!(
+            app.world.name_of(cube).is_none(),
+            "Supr borra el Cubo seleccionado"
+        );
+        assert_eq!(app.selection.selected(), None, "la selección queda vacía");
+        assert_eq!(app.history.undo_len(), 1, "el borrado es un comando");
+        // Ctrl+Z lo restaura (la entidad se recrea con el mismo nombre).
+        panels_frame(
+            &ctx,
+            &mut app,
+            history_key_events(egui::Key::Z, false),
+            &mut time,
+        );
+        assert!(
+            app.world
+                .entities()
+                .into_iter()
+                .any(|entity| app.world.name_of(entity).as_deref() == Some("Cubo")),
+            "deshacer devuelve el Cubo"
+        );
+
+        // Con un campo de texto con foco, Supr no borra la luz.
+        let light = find_demo(&app, "Luz direccional");
+        app.selection.select(Some(light));
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let center = app.light_field_rects[0].center();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(center, false)], &mut time);
+        panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![delete_key(true), delete_key(false)],
+            &mut time,
+        );
+        assert!(
+            app.world.directional_light_of(light).is_some(),
+            "con el campo en edición, Supr no borra la luz"
+        );
+        gn_log::assert_clean("test delete_key_removes_the_selection_and_respects_text_focus");
     }
 
     /// 4e etapa 2 (ruta real de UI): desmarcar «Proyecta sombra»
