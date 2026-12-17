@@ -37,6 +37,7 @@
 
 use std::{collections::HashMap, collections::VecDeque, fmt};
 
+use gn_math::Mat4;
 use gn_scene::{Children, DirectionalLight, Entity, MeshRenderer, Name, Transform, World};
 
 use crate::inspector::{
@@ -220,6 +221,22 @@ impl fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
+/// Foto de un hijo compensado, por id estable: su Transform local y su
+/// matriz padre-inversa opcional antes y después.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChildTransformPhoto {
+    /// Hijo afectado, por su id estable.
+    pub id: StableEntityId,
+    /// Local antes.
+    pub before: Transform,
+    /// Local después.
+    pub after: Transform,
+    /// Matriz padre-inversa antes (si la tenía).
+    pub before_parent_inverse: Option<Mat4>,
+    /// Matriz padre-inversa después.
+    pub after_parent_inverse: Option<Mat4>,
+}
+
 /// Un comando deshacible. Hay cambios de `Transform` local (gizmo e
 /// Inspector, 5g), de propiedades de luz (4e etapa 2) y estructurales
 /// de crear/eliminar con instantánea completa (5h, D106), todos con
@@ -284,6 +301,10 @@ pub enum Command {
         before_transform: Transform,
         /// `Transform` local después.
         after_transform: Transform,
+        /// Matriz padre-inversa antes (corrección de cizalladura).
+        before_parent_inverse: Option<Mat4>,
+        /// Matriz padre-inversa después (al reemparentar se retira).
+        after_parent_inverse: Option<Mat4>,
     },
     /// Renombrar una entidad desde la Jerarquía (doble click o F2):
     /// el nombre pasó de `before` a `after`.
@@ -305,8 +326,22 @@ pub enum Command {
         before: Transform,
         /// Local del padre después.
         after: Transform,
-        /// (hijo, local antes, local después) de cada hijo compensado.
-        children: Vec<(StableEntityId, Transform, Transform)>,
+        /// Fotos de cada hijo compensado (local y padre-inversa).
+        children: Vec<ChildTransformPhoto>,
+    },
+    /// Se cambió la matriz padre-inversa de una entidad (limpiarla desde
+    /// el Inspector), junto a la foto de su Transform local.
+    SetParentInverse {
+        /// Entidad afectada, por su id estable.
+        entity: StableEntityId,
+        /// Matriz padre-inversa antes.
+        before_inverse: Option<Mat4>,
+        /// Matriz padre-inversa después.
+        after_inverse: Option<Mat4>,
+        /// Local antes.
+        before: Transform,
+        /// Local después.
+        after: Transform,
     },
 }
 
@@ -355,6 +390,7 @@ impl Command {
 
     /// Comando de reemparentar/reordenar (5i), o `None` si no cambia
     /// ni el padre ni el índice entre hermanos.
+    #[allow(clippy::too_many_arguments)]
     pub fn reparent(
         entity: StableEntityId,
         before_parent: Option<StableEntityId>,
@@ -363,6 +399,8 @@ impl Command {
         after_index: usize,
         before_transform: Transform,
         after_transform: Transform,
+        before_parent_inverse: Option<Mat4>,
+        after_parent_inverse: Option<Mat4>,
     ) -> Option<Self> {
         (before_parent != after_parent || before_index != after_index).then_some(Self::Reparent {
             entity,
@@ -372,6 +410,26 @@ impl Command {
             after_index,
             before_transform,
             after_transform,
+            before_parent_inverse,
+            after_parent_inverse,
+        })
+    }
+
+    /// Comando de cambio de la matriz padre-inversa (limpiarla), o
+    /// `None` si no cambia nada.
+    pub fn set_parent_inverse(
+        entity: StableEntityId,
+        before_inverse: Option<Mat4>,
+        after_inverse: Option<Mat4>,
+        before: Transform,
+        after: Transform,
+    ) -> Option<Self> {
+        (before_inverse != after_inverse || before != after).then_some(Self::SetParentInverse {
+            entity,
+            before_inverse,
+            after_inverse,
+            before,
+            after,
         })
     }
 
@@ -390,9 +448,9 @@ impl Command {
         entity: StableEntityId,
         before: Transform,
         after: Transform,
-        children: Vec<(StableEntityId, Transform, Transform)>,
+        children: Vec<ChildTransformPhoto>,
     ) -> Option<Self> {
-        (before != after).then_some(Self::SetTransformKeepingChildren {
+        (before != after || !children.is_empty()).then_some(Self::SetTransformKeepingChildren {
             entity,
             before,
             after,
@@ -413,6 +471,7 @@ impl Command {
                 .map_or(StableEntityId(0), |snapshot| snapshot.id),
             Command::Reparent { entity, .. } => *entity,
             Command::Rename { entity, .. } => *entity,
+            Command::SetParentInverse { entity, .. } => *entity,
         }
     }
 
@@ -432,6 +491,13 @@ impl Command {
                 ..
             } => before_parent == after_parent && before_index == after_index,
             Command::Rename { before, after, .. } => before == after,
+            Command::SetParentInverse {
+                before_inverse,
+                after_inverse,
+                before,
+                after,
+                ..
+            } => before_inverse == after_inverse && before == after,
         }
     }
 }
@@ -478,6 +544,11 @@ pub enum Applied {
     /// Se movió una entidad conservando la global de sus hijos.
     TransformKeepingChildren {
         /// Entidad editada (handle vivo).
+        entity: Entity,
+    },
+    /// Se cambió la matriz padre-inversa de una entidad.
+    ParentInverseChanged {
+        /// Entidad tocada (handle vivo).
         entity: Entity,
     },
 }
@@ -771,14 +842,26 @@ fn apply_command(
             after_index,
             before_transform,
             after_transform,
+            before_parent_inverse,
+            after_parent_inverse,
         } => {
             let entity = registry
                 .resolve(*id)
                 .ok_or(HistoryError::UnknownEntity(*id))?;
-            let (parent_id, index, transform) = if use_before {
-                (before_parent, *before_index, *before_transform)
+            let (parent_id, index, transform, parent_inverse) = if use_before {
+                (
+                    before_parent,
+                    *before_index,
+                    *before_transform,
+                    *before_parent_inverse,
+                )
             } else {
-                (after_parent, *after_index, *after_transform)
+                (
+                    after_parent,
+                    *after_index,
+                    *after_transform,
+                    *after_parent_inverse,
+                )
             };
             let parent = match parent_id {
                 Some(parent_id) => {
@@ -798,6 +881,9 @@ fn apply_command(
                     .map_err(|_| HistoryError::StaleEntity(*id))?,
             }
             set_local_transform(world, entity, transform).map_err(HistoryError::Edit)?;
+            world
+                .set_parent_inverse(entity, parent_inverse)
+                .map_err(|_| HistoryError::StaleEntity(*id))?;
             Ok(Applied::Reparented { entity })
         }
         Command::Rename {
@@ -829,22 +915,54 @@ fn apply_command(
                 .ok_or(HistoryError::UnknownEntity(*id))?;
             set_local_transform(world, entity, if use_before { *before } else { *after })
                 .map_err(HistoryError::Edit)?;
-            for (child_id, child_before, child_after) in children {
+            for photo in children {
                 let child = registry
-                    .resolve(*child_id)
-                    .ok_or(HistoryError::UnknownEntity(*child_id))?;
+                    .resolve(photo.id)
+                    .ok_or(HistoryError::UnknownEntity(photo.id))?;
                 set_local_transform(
                     world,
                     child,
                     if use_before {
-                        *child_before
+                        photo.before
                     } else {
-                        *child_after
+                        photo.after
                     },
                 )
                 .map_err(HistoryError::Edit)?;
+                let inverse = if use_before {
+                    photo.before_parent_inverse
+                } else {
+                    photo.after_parent_inverse
+                };
+                world
+                    .set_parent_inverse(child, inverse)
+                    .map_err(|_| HistoryError::StaleEntity(photo.id))?;
             }
             Ok(Applied::TransformKeepingChildren { entity })
+        }
+        Command::SetParentInverse {
+            entity: id,
+            before_inverse,
+            after_inverse,
+            before,
+            after,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            set_local_transform(world, entity, if use_before { *before } else { *after })
+                .map_err(HistoryError::Edit)?;
+            world
+                .set_parent_inverse(
+                    entity,
+                    if use_before {
+                        *before_inverse
+                    } else {
+                        *after_inverse
+                    },
+                )
+                .map_err(|_| HistoryError::StaleEntity(*id))?;
+            Ok(Applied::ParentInverseChanged { entity })
         }
     }
 }
@@ -989,6 +1107,8 @@ mod tests {
             0,
             before_transform,
             after_transform,
+            None,
+            None,
         )
         .expect("cambia de padre");
         let mut history = History::new();
@@ -1024,6 +1144,8 @@ mod tests {
                 1,
                 before_transform,
                 after_transform,
+                None,
+                None,
             )
             .is_none()
         );

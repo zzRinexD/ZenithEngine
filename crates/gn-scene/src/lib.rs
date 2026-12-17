@@ -56,6 +56,13 @@ pub struct GlobalTransform(pub Mat4);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Parent(pub Entity);
 
+/// Corrección opcional de emparentado (matriz padre-inversa): la global
+/// se compone como `global del padre · parent_inverse · local`. La pone
+/// el editor solo cuando conservar la matriz global de un hijo no cabe
+/// en un Transform TRS (cizalladura) y se retira al reemparentar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParentInverse(pub Mat4);
+
 /// Lista de hijos.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Children(pub Vec<Entity>);
@@ -370,6 +377,31 @@ impl World {
         Ok(())
     }
 
+    /// Matriz padre-inversa de la entidad, si la tiene (corrección de
+    /// emparentado del editor).
+    pub fn parent_inverse_of(&self, e: Entity) -> Option<Mat4> {
+        let handle = self.to_hecs.get(&e.index).copied()?;
+        self.inner
+            .get::<&ParentInverse>(handle)
+            .ok()
+            .map(|inverse| inverse.0)
+    }
+
+    /// Pone o quita (`None`) la matriz padre-inversa y propaga.
+    pub fn set_parent_inverse(
+        &mut self,
+        e: Entity,
+        inverse: Option<Mat4>,
+    ) -> Result<(), SceneError> {
+        self.he(e)?;
+        match inverse {
+            Some(matrix) => self.insert(e, ParentInverse(matrix))?,
+            None => self.remove_component::<ParentInverse>(e),
+        }
+        self.propagate();
+        Ok(())
+    }
+
     /// Fija el padre de `child` insertándolo en `index` entre los hijos
     /// del padre (0 = primero; se recorta al final). Mismas reglas que
     /// [`World::set_parent`]: rechaza ciclos y auto-parentesco. Sirve
@@ -460,15 +492,23 @@ impl World {
         for _ in 0..passes {
             let mut updates: Vec<(HecsEntity, Mat4)> = Vec::new();
             let mut changed = false;
-            for (handle, (local, parent, global)) in self
+            for (handle, (local, parent, parent_inverse, global)) in self
                 .inner
-                .query::<(&Transform, Option<&Parent>, &GlobalTransform)>()
+                .query::<(
+                    &Transform,
+                    Option<&Parent>,
+                    Option<&ParentInverse>,
+                    &GlobalTransform,
+                )>()
                 .iter()
             {
                 let parent_matrix = parent
                     .and_then(|p| self.global_of(p.0))
                     .unwrap_or(Mat4::IDENTITY);
-                let new_global = parent_matrix * local.matrix();
+                let inverse_matrix = parent_inverse
+                    .map(|inverse| inverse.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                let new_global = parent_matrix * inverse_matrix * local.matrix();
                 if !new_global.abs_diff_eq(global.0, 1e-6) {
                     changed = true;
                 }
@@ -746,6 +786,63 @@ mod tests {
             world.set_parent_at(parent, parent, 0),
             Err(SceneError::Cycle)
         );
+    }
+
+    #[test]
+    fn parent_inverse_corrects_the_global_matrix() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(2.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+        let normal = world.global_of(child).unwrap();
+        assert!((normal.transform_point3(Vec3::ZERO).x - 3.0).abs() < 1e-6);
+
+        // Una inversa que anula al padre deja la global en el local puro.
+        world
+            .set_parent_inverse(
+                child,
+                Some(Mat4::from_translation(Vec3::new(-2.0, 0.0, 0.0))),
+            )
+            .unwrap();
+        let corrected = world.global_of(child).unwrap();
+        assert!(
+            (corrected.transform_point3(Vec3::ZERO).x - 1.0).abs() < 1e-6,
+            "la padre-inversa corrige la global: {corrected:?}"
+        );
+        assert_eq!(world.parent_inverse_of(child).is_some(), true);
+
+        // Quitarla vuelve a la composición normal.
+        world.set_parent_inverse(child, None).unwrap();
+        assert!(
+            (world
+                .global_of(child)
+                .unwrap()
+                .transform_point3(Vec3::ZERO)
+                .x
+                - 3.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(world.parent_inverse_of(child).is_none());
     }
 
     #[test]
