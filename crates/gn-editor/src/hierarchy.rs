@@ -64,11 +64,25 @@ pub struct HierarchyRow {
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyState {
     collapsed: HashSet<Entity>,
+    /// «Mundo» plegado: oculta todas las filas de la escena.
+    world_collapsed: bool,
 }
 
 impl HierarchyState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// ¿Está plegada la raíz «Mundo»?
+    pub fn is_world_collapsed(&self) -> bool {
+        self.world_collapsed
+    }
+
+    /// Pliega o despliega la raíz «Mundo». Devuelve el nuevo estado
+    /// (`true` = plegada).
+    pub fn toggle_world(&mut self) -> bool {
+        self.world_collapsed = !self.world_collapsed;
+        self.world_collapsed
     }
 
     pub fn is_collapsed(&self, entity: Entity) -> bool {
@@ -84,6 +98,12 @@ impl HierarchyState {
             self.collapsed.insert(entity);
             true
         }
+    }
+
+    /// Despliega la entidad si estaba plegada (p. ej. el destino de un
+    /// reemparentado, para que la entidad movida se vea).
+    pub fn expand(&mut self, entity: Entity) {
+        self.collapsed.remove(&entity);
     }
 
     /// Ancestro plegado más cercano de `entity` (sin contarse a sí

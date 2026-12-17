@@ -370,6 +370,60 @@ impl World {
         Ok(())
     }
 
+    /// Fija el padre de `child` insertándolo en `index` entre los hijos
+    /// del padre (0 = primero; se recorta al final). Mismas reglas que
+    /// [`World::set_parent`]: rechaza ciclos y auto-parentesco. Sirve
+    /// para reordenar hermanos (mismo padre, otro índice) y para
+    /// emparentar en una posición concreta. El índice se interpreta
+    /// sobre la lista de hermanos **sin** `child`.
+    pub fn set_parent_at(
+        &mut self,
+        child: Entity,
+        parent: Entity,
+        index: usize,
+    ) -> Result<(), SceneError> {
+        if child == parent {
+            return Err(SceneError::Cycle);
+        }
+        // Si `child` ya es ancestro de `parent`, emparentar crearía un ciclo.
+        if self.is_descendant(parent, child) {
+            return Err(SceneError::Cycle);
+        }
+        self.he(child)?;
+        self.he(parent)?;
+        self.remove_parent(child)?;
+        self.insert(child, Parent(parent))?;
+        let mut siblings = self.children_of(parent);
+        siblings.retain(|c| *c != child);
+        let index = index.min(siblings.len());
+        siblings.insert(index, child);
+        self.insert(parent, Children(siblings))?;
+        Ok(())
+    }
+
+    /// `Transform` local que conserva la matriz global actual de
+    /// `entity` si pasa a colgar de `new_parent` (`None` = raíz): al
+    /// reemparentar, el objeto no salta en la escena. Descompone la
+    /// matriz resultante; con cizalladura (escala no uniforme del
+    /// padre) es la mejor aproximación, como en el gizmo.
+    pub fn local_transform_for_new_parent(
+        &self,
+        entity: Entity,
+        new_parent: Option<Entity>,
+    ) -> Option<Transform> {
+        let global = self.global_of(entity)?;
+        let parent_global = new_parent
+            .and_then(|parent| self.global_of(parent))
+            .unwrap_or(Mat4::IDENTITY);
+        let local = parent_global.inverse() * global;
+        let (scale, rotation, translation) = local.to_scale_rotation_translation();
+        Some(Transform {
+            translation,
+            rotation,
+            scale,
+        })
+    }
+
     fn remove_one(&mut self, e: Entity) {
         if let Some(handle) = self.to_hecs.remove(&e.index) {
             self.to_id.remove(&handle);
@@ -663,6 +717,77 @@ mod tests {
         world.set_parent(b, a).unwrap();
         // a -> b crearía ciclo (b ya es descendiente de a... b es hijo de a).
         assert_eq!(world.set_parent(a, b), Err(SceneError::Cycle));
+    }
+
+    #[test]
+    fn set_parent_at_inserts_in_order_and_moves_between_parents() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let a = world.spawn();
+        let b = world.spawn();
+        let c = world.spawn();
+        world.set_parent(a, parent).unwrap();
+        world.set_parent(b, parent).unwrap();
+        assert_eq!(world.children(parent), vec![a, b]);
+        // c entra en medio.
+        world.set_parent_at(c, parent, 1).unwrap();
+        assert_eq!(world.children(parent), vec![a, c, b]);
+        // Reordenar b a la cabeza.
+        world.set_parent_at(b, parent, 0).unwrap();
+        assert_eq!(world.children(parent), vec![b, a, c]);
+        // Mover c a otro padre en el índice 0.
+        let other = world.spawn();
+        world.set_parent_at(c, other, 0).unwrap();
+        assert_eq!(world.children(other), vec![c]);
+        assert_eq!(world.children(parent), vec![b, a]);
+        // Las mismas reglas de ciclo que set_parent.
+        assert_eq!(world.set_parent_at(parent, b, 0), Err(SceneError::Cycle));
+        assert_eq!(
+            world.set_parent_at(parent, parent, 0),
+            Err(SceneError::Cycle)
+        );
+    }
+
+    #[test]
+    fn local_transform_for_new_parent_keeps_the_global_matrix() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(12.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let global_before = world.global_of(child).unwrap();
+        let local = world
+            .local_transform_for_new_parent(child, Some(parent))
+            .unwrap();
+        assert!(
+            (local.translation.x - 2.0).abs() < 1e-5,
+            "local respecto al padre: {local:?}"
+        );
+        world.set_parent(child, parent).unwrap();
+        world.insert(child, local).unwrap();
+        world.propagate();
+        let global_after = world.global_of(child).unwrap();
+        assert!(
+            global_after.abs_diff_eq(global_before, 1e-5),
+            "la matriz global no cambia al reemparentar: {global_before:?} -> {global_after:?}"
+        );
     }
 
     #[test]

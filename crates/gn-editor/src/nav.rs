@@ -26,6 +26,9 @@ pub struct NavEvent {
 pub struct ViewportNav {
     input: InputState,
     captured: bool,
+    /// Tras perder el foco de la ventana: no recapturar hasta ver el
+    /// botón derecho suelto (su suelta pudo ocurrir en otra ventana).
+    awaiting_press: bool,
 }
 
 impl ViewportNav {
@@ -40,6 +43,17 @@ impl ViewportNav {
         self.captured
     }
 
+    /// Suelta la captura y olvida las teclas sostenidas: al perder el
+    /// foco de la ventana (Alt+Tab, clic en otra app) el botón derecho o
+    /// las teclas pueden soltarse fuera y sus eventos de suelta nunca
+    /// llegarían. Hasta que el botón derecho se vuelva a ver suelto no
+    /// se recaptura (evita engancharse al volver con el estado viejo).
+    pub fn release_all(&mut self) {
+        self.captured = false;
+        self.awaiting_press = true;
+        self.input.clear();
+    }
+
     /// Aplica el evento a la cámara. Devuelve `true` si la cámara pudo
     /// moverse (capturada y con teclas o delta): el llamador debe marcar el
     /// viewport como sucio y pedir repintado.
@@ -47,11 +61,12 @@ impl ViewportNav {
         for key in &event.keys {
             self.input.process_key(*key);
         }
-        if event.right_down && event.pointer_over_viewport {
+        if event.right_down && event.pointer_over_viewport && !self.awaiting_press {
             self.captured = true;
         }
         if !event.right_down {
             self.captured = false;
+            self.awaiting_press = false;
         }
 
         let axes = movement_axes(&self.input.keys, self.captured);
@@ -181,5 +196,27 @@ mod tests {
         ev.keys.push(key(KeyCode::KeyW, false));
         assert!(!nav.apply(&mut camera, &ev, 0.1));
         assert_eq!(camera.position, after_press);
+    }
+
+    #[test]
+    fn release_all_suelta_la_captura_y_exige_ver_el_boton_suelto() {
+        let mut nav = ViewportNav::new();
+        let mut camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let mut ev = event(true, true);
+        ev.keys.push(key(KeyCode::KeyW, true));
+        nav.apply(&mut camera, &ev, 0.016);
+        assert!(nav.is_captured());
+
+        // Alt+Tab: se suelta todo y se olvidan las teclas sostenidas.
+        nav.release_all();
+        assert!(!nav.is_captured());
+        // El botón derecho aún se ve apretado (su suelta ocurrió fuera):
+        // no se recaptura.
+        nav.apply(&mut camera, &event(true, true), 0.016);
+        assert!(!nav.is_captured(), "no recaptura sin ver el botón suelto");
+        // Vista la suelta, una nueva pulsación captura otra vez.
+        nav.apply(&mut camera, &event(false, true), 0.016);
+        nav.apply(&mut camera, &event(true, true), 0.016);
+        assert!(nav.is_captured());
     }
 }

@@ -204,6 +204,18 @@ const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 /// Indentación por nivel de profundidad en la Jerarquía (5d).
 const HIERARCHY_INDENT: f32 = 16.0;
 
+/// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
+#[derive(Debug, Clone)]
+struct Renaming {
+    entity: gn_scene::Entity,
+    /// Texto en curso del campo.
+    buffer: String,
+    /// Nombre al empezar: cancelar lo deja intacto y el comando lo usa.
+    before: String,
+    /// Pedir foco y seleccionar todo en el primer frame del campo.
+    focus: bool,
+}
+
 /// Última geometría pintada de la Jerarquía: rects de cada fila visible
 /// tal como quedaron en pantalla, para que los tests de UI apunten a
 /// filas y flechas reales sin buscar textos en la salida de egui.
@@ -217,6 +229,127 @@ struct HierarchyLayoutRow {
     selected: bool,
     /// La fila está plegada y la selección vive dentro de ella.
     selected_hidden: bool,
+}
+
+/// Zona de soltado de una fila de la Jerarquía al arrastrar otra (5i):
+/// antes de la fila, dentro (Como hijo) o después.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropZone {
+    Before,
+    Into,
+    After,
+}
+
+/// Pista visual del soltado (5i): marco alrededor de la fila al
+/// emparentar dentro, línea horizontal al insertar antes/después. En
+/// gris si el destino es inválido (ciclo o la propia fila).
+fn paint_drop_indicator(painter: &egui::Painter, rect: egui::Rect, zone: DropZone, invalid: bool) {
+    let color = if invalid {
+        crate::theme::TEXT_MUTED
+    } else {
+        crate::theme::ACCENT
+    };
+    match zone {
+        DropZone::Into => {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(2.0, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        DropZone::Before | DropZone::After => {
+            let y = if zone == DropZone::Before {
+                rect.top()
+            } else {
+                rect.bottom()
+            };
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                egui::Stroke::new(2.0, color),
+            );
+        }
+    }
+}
+
+/// Pinta el contenido visual de una fila de la Jerarquía (5d) en
+/// `rect`: fondo de selección o hover, flecha, icono y nombre
+/// recortado. Se usa para la fila real y para la copia flotante que
+/// sigue al cursor mientras se arrastra. Devuelve los rects de la
+/// flecha (si la fila tiene hijos) y del icono.
+fn paint_hierarchy_row(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    row: &crate::hierarchy::HierarchyRow,
+    label: Option<&str>,
+    is_selected: bool,
+    hovered: bool,
+    collapsed: bool,
+    selected_hidden: bool,
+) -> (Option<egui::Rect>, egui::Rect) {
+    if is_selected {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(3),
+            ui.visuals().selection.bg_fill,
+        );
+    } else if hovered {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(3),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let indent = row.depth as f32 * HIERARCHY_INDENT;
+    let arrow_rect = row.has_children.then(|| {
+        egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 9.0),
+            egui::vec2(18.0, 18.0),
+        )
+    });
+    if let Some(arrow) = arrow_rect {
+        draw_hierarchy_arrow(
+            painter,
+            arrow,
+            collapsed,
+            if selected_hidden {
+                crate::theme::SELECTION_HIDDEN
+            } else {
+                crate::theme::TEXT_NORMAL
+            },
+        );
+    }
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x + indent + 21.0, rect.center().y - 8.0),
+        egui::vec2(16.0, 16.0),
+    );
+    draw_hierarchy_icon(painter, icon_rect, row.kind);
+    let text_color = if is_selected {
+        crate::theme::SELECTION_TEXT
+    } else {
+        crate::theme::TEXT_NORMAL
+    };
+    let row_font = egui::FontId::proportional(14.0);
+    let text_x = icon_rect.max.x + 6.0;
+    if let Some(label) = label {
+        let display = fit_row_label(ui, label, &row_font, rect.max.x - text_x - 6.0);
+        painter.text(
+            egui::pos2(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display.as_str(),
+            row_font,
+            text_color,
+        );
+    }
+    if selected_hidden {
+        painter.circle_filled(
+            egui::pos2(rect.max.x - 12.0, rect.center().y),
+            3.5,
+            crate::theme::SELECTION_HIDDEN,
+        );
+    }
+    (arrow_rect, icon_rect)
 }
 
 /// Flecha de plegar/desplegar de una fila con hijos (5d): triángulo
@@ -1035,6 +1168,11 @@ pub struct EditorApp {
     /// Geometría de la última pasada de la Jerarquía (tests de UI).
     #[allow(dead_code)]
     hierarchy_layout: Vec<HierarchyLayoutRow>,
+    /// Rect de la fila virtual «Mundo» en la última pasada (tests de UI).
+    #[allow(dead_code)]
+    world_row_rect: Option<egui::Rect>,
+    /// Renombrado en curso en la Jerarquía (doble click o F2), si lo hay.
+    renaming: Option<Renaming>,
     /// Rectángulos que egui asignó a cada panel en la última pasada
     /// (5f etapa 2, tests de UI de la distribución).
     #[allow(dead_code)]
@@ -1125,6 +1263,58 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
+    /// Empieza a renombrar `entity` en la Jerarquía (doble click o F2):
+    /// la fila pasa a un campo de texto con el nombre actual y todo
+    /// seleccionado. Si había otro renombrado en curso, se confirma.
+    fn start_rename(&mut self, entity: gn_scene::Entity) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|renaming| renaming.entity == entity)
+        {
+            return;
+        }
+        self.finish_rename(true);
+        let name = self.world.name_of(entity).unwrap_or_default();
+        self.renaming = Some(Renaming {
+            entity,
+            buffer: name.clone(),
+            before: name,
+            focus: true,
+        });
+    }
+
+    /// Cierra el renombrado en curso: con `commit` guarda el texto
+    /// recortado si cambió de verdad (vacío o igual no hace nada) como
+    /// UN comando del historial; sin él lo descarta.
+    fn finish_rename(&mut self, commit: bool) {
+        let Some(renaming) = self.renaming.take() else {
+            return;
+        };
+        if !commit {
+            return;
+        }
+        let name = renaming.buffer.trim().to_string();
+        if name.is_empty() || name == renaming.before {
+            return;
+        }
+        let entity = renaming.entity;
+        let entity_id = self.registry.id_for(entity);
+        let Some(command) =
+            crate::history::Command::rename(entity_id, renaming.before.clone(), name.clone())
+        else {
+            return;
+        };
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
+            Ok(Some(_)) => info!("jerarquía: renombrada a {name}"),
+            Ok(None) => {}
+            Err(err) => error!("jerarquía: no se pudo renombrar: {err}"),
+        }
+    }
+
     /// Panel Jerarquía (5d): una fila por entidad visible, clicable.
     /// Click en la fila selecciona esa entidad en la selección única
     /// (la misma que usa el Viewport: contorno, gizmo e Inspector) y
@@ -1137,7 +1327,15 @@ impl EditorApp {
     fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
         panel_title(ui, self.i18n.t(TextKey::Hierarchy));
         let unnamed = self.i18n.t(TextKey::UnnamedEntity);
-        let rows = hierarchy::visible_rows(&self.world, &self.hierarchy_state);
+        // Todo cuelga de la raíz virtual «Mundo»: un nivel más de
+        // sangría y nada si el Mundo está plegado.
+        let mut rows = hierarchy::visible_rows(&self.world, &self.hierarchy_state);
+        if self.hierarchy_state.is_world_collapsed() {
+            rows.clear();
+        }
+        for row in &mut rows {
+            row.depth += 1;
+        }
         let selected = self.selection.selected();
         let pointer_pos = ui.ctx().input(|input| input.pointer.interact_pos());
         self.hierarchy_layout.clear();
@@ -1147,6 +1345,58 @@ impl EditorApp {
         let can_add_light = self.world.directional_lights().len() < gn_rhi::MAX_DIRECTIONAL_LIGHTS;
         let mut pending_create: Option<CreateKind> = None;
         let mut pending_delete: Option<gn_scene::Entity> = None;
+        // 5i: arrastre/soltado resuelto tras la pasada (muta el mundo).
+        let mut pending_reparent: Option<(gn_scene::Entity, Option<gn_scene::Entity>, usize)> =
+            None;
+
+        // Raíz «Mundo» (fila virtual, nombre por gn-i18n): todo objeto
+        // cuelga de ella y nunca queda fuera. No es una entidad: no se
+        // selecciona ni se renombra; su flecha pliega la escena entera y
+        // soltar sobre ella mueve a la raíz.
+        let world_collapsed = self.hierarchy_state.is_world_collapsed();
+        let (world_rect, world_response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), HIERARCHY_ROW_HEIGHT),
+            egui::Sense::click(),
+        );
+        self.world_row_rect = Some(world_rect);
+        if world_response.hovered() {
+            ui.painter().rect_filled(
+                world_rect,
+                egui::CornerRadius::same(3),
+                ui.visuals().widgets.hovered.weak_bg_fill,
+            );
+        }
+        let world_arrow = egui::Rect::from_min_size(
+            egui::pos2(world_rect.min.x + 1.0, world_rect.center().y - 9.0),
+            egui::vec2(18.0, 18.0),
+        );
+        draw_hierarchy_arrow(
+            ui.painter(),
+            world_arrow,
+            world_collapsed,
+            crate::theme::TEXT_NORMAL,
+        );
+        ui.painter().text(
+            egui::pos2(world_rect.min.x + 24.0, world_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            i18n.t(TextKey::WorldRoot),
+            egui::FontId::proportional(14.0),
+            crate::theme::TEXT_NORMAL,
+        );
+        if world_response.clicked() {
+            self.hierarchy_state.toggle_world();
+            ui.ctx().request_repaint();
+        }
+        if world_response
+            .dnd_hover_payload::<gn_scene::Entity>()
+            .is_some()
+        {
+            paint_drop_indicator(ui.painter(), world_rect, DropZone::Into, false);
+            if let Some(dropped) = world_response.dnd_release_payload::<gn_scene::Entity>() {
+                pending_reparent = Some((*dropped, None, 0));
+            }
+        }
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1154,78 +1404,171 @@ impl EditorApp {
                     let width = ui.available_width().max(1.0);
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(width, HIERARCHY_ROW_HEIGHT),
-                        egui::Sense::click(),
+                        egui::Sense::click_and_drag(),
                     );
+                    // 5i: la fila se arrastra con su Entity como payload;
+                    // soltarla sobre otra emparenta o reordena según la
+                    // zona (tercio superior = antes, centro = dentro,
+                    // tercio inferior = después).
+                    response.dnd_set_drag_payload(row.entity);
+                    if let Some(dragged) = response.dnd_hover_payload::<gn_scene::Entity>() {
+                        let pointer_y = pointer_pos.map(|pos| pos.y).unwrap_or(rect.center().y);
+                        let third = rect.height() / 3.0;
+                        let zone = if pointer_y < rect.top() + third {
+                            DropZone::Before
+                        } else if pointer_y > rect.bottom() - third {
+                            DropZone::After
+                        } else {
+                            DropZone::Into
+                        };
+                        let target_parent = match zone {
+                            DropZone::Into => Some(row.entity),
+                            DropZone::Before | DropZone::After => self.world.parent_of(row.entity),
+                        };
+                        let invalid = target_parent.is_some_and(|parent| {
+                            parent == *dragged
+                                || crate::hierarchy::is_ancestor_of(&self.world, *dragged, parent)
+                        });
+                        paint_drop_indicator(ui.painter(), rect, zone, invalid);
+                        if invalid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        // El payload se consume SIEMPRE al soltar (aunque el
+                        // destino sea inválido): si no, quedaría vivo y el
+                        // siguiente arrastre lo reutilizaría.
+                        if let Some(dropped) = response.dnd_release_payload::<gn_scene::Entity>()
+                            && !invalid
+                        {
+                            let index = match (zone, target_parent) {
+                                (DropZone::Into, Some(parent)) => self.world.children(parent).len(),
+                                (DropZone::Into, None) => 0,
+                                (DropZone::Before | DropZone::After, Some(parent)) => {
+                                    let siblings = self.world.children(parent);
+                                    let target_index = siblings
+                                        .iter()
+                                        .position(|child| *child == row.entity)
+                                        .unwrap_or(0);
+                                    target_index + usize::from(zone == DropZone::After)
+                                }
+                                // Reordenar raíces no está soportado (el
+                                // orden de raíces es el de los índices):
+                                // soltar ahí mueve a la raíz.
+                                (DropZone::Before | DropZone::After, None) => 0,
+                            };
+                            pending_reparent = Some((*dropped, target_parent, index));
+                        }
+                    }
                     let is_selected = selected == Some(row.entity);
                     let selected_hidden = selected.is_some_and(|entity| {
                         self.hierarchy_state.is_collapsed(row.entity)
                             && hierarchy::is_ancestor_of(&self.world, row.entity, entity)
                     });
-                    if is_selected {
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(3),
-                            ui.visuals().selection.bg_fill,
-                        );
-                    } else if response.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(3),
-                            ui.visuals().widgets.hovered.weak_bg_fill,
-                        );
-                    }
-                    let indent = row.depth as f32 * HIERARCHY_INDENT;
-                    let arrow_rect = row.has_children.then(|| {
-                        egui::Rect::from_min_size(
-                            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 9.0),
-                            egui::vec2(18.0, 18.0),
-                        )
-                    });
-                    if let Some(arrow) = arrow_rect {
-                        draw_hierarchy_arrow(
-                            ui.painter(),
-                            arrow,
-                            self.hierarchy_state.is_collapsed(row.entity),
-                            if selected_hidden {
-                                crate::theme::SELECTION_HIDDEN
-                            } else {
-                                crate::theme::TEXT_NORMAL
-                            },
-                        );
-                    }
-                    let icon_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.min.x + indent + 21.0, rect.center().y - 8.0),
-                        egui::vec2(16.0, 16.0),
-                    );
-                    draw_hierarchy_icon(ui.painter(), icon_rect, row.kind);
                     let label = hierarchy::display_label(&self.world, row.entity, unnamed);
-                    let text_color = if is_selected {
-                        crate::theme::SELECTION_TEXT
-                    } else {
-                        crate::theme::TEXT_NORMAL
-                    };
-                    let row_font = egui::FontId::proportional(14.0);
-                    let text_x = icon_rect.max.x + 6.0;
-                    let display = fit_row_label(ui, &label, &row_font, rect.max.x - text_x - 6.0);
-                    ui.painter().text(
-                        egui::pos2(text_x, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        display.as_str(),
-                        row_font,
-                        text_color,
+                    let collapsed = self.hierarchy_state.is_collapsed(row.entity);
+                    let renaming_here = self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|renaming| renaming.entity == row.entity);
+                    let (arrow_rect, icon_rect) = paint_hierarchy_row(
+                        ui,
+                        ui.painter(),
+                        rect,
+                        row,
+                        if renaming_here {
+                            None
+                        } else {
+                            Some(label.as_str())
+                        },
+                        is_selected,
+                        response.hovered(),
+                        collapsed,
+                        selected_hidden,
                     );
+                    // Renombrado en curso: un campo de texto ocupa el hueco
+                    // del nombre, con todo seleccionado al entrar. Enter o
+                    // perder el foco confirman; Escape cancela.
+                    if renaming_here {
+                        let renaming = self.renaming.as_mut().expect("renombrando esta fila");
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(icon_rect.max.x + 6.0, rect.top() + 2.0),
+                            egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+                        );
+                        let field = ui.put(
+                            text_rect,
+                            egui::TextEdit::singleline(&mut renaming.buffer)
+                                .id(ui.scope_id().with(("rename_field", row.entity))),
+                        );
+                        if renaming.focus {
+                            field.request_focus();
+                            if let Some(mut edit_state) =
+                                egui::text_edit::TextEditState::load(ui.ctx(), field.id)
+                            {
+                                edit_state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(renaming.buffer.chars().count()),
+                                    ),
+                                ));
+                                edit_state.store(ui.ctx(), field.id);
+                            }
+                            renaming.focus = false;
+                        }
+                        let (escape, enter) = ui.input(|input| {
+                            (
+                                input.key_pressed(egui::Key::Escape),
+                                input.key_pressed(egui::Key::Enter),
+                            )
+                        });
+                        let lost = field.lost_focus();
+                        if escape {
+                            self.finish_rename(false);
+                        } else if enter || lost {
+                            self.finish_rename(true);
+                        }
+                    }
                     // La selección vive dentro de esta fila plegada: un
                     // punto naranja la avisa sin invadir el resaltado de
                     // la fila (que no es la seleccionada).
                     if selected_hidden {
-                        ui.painter().circle_filled(
-                            egui::pos2(rect.max.x - 12.0, rect.center().y),
-                            3.5,
-                            crate::theme::SELECTION_HIDDEN,
-                        );
                         response
                             .clone()
                             .on_hover_text(self.i18n.t(TextKey::HierarchySelectedHidden));
+                    }
+                    // Copia flotante que sigue al cursor por encima de todo
+                    // mientras se arrastra (el hueco de la fila se conserva:
+                    // los destinos no se mueven bajo el puntero).
+                    if response.dragged()
+                        && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                    {
+                        let ghost_rect = egui::Rect::from_center_size(pointer, rect.size());
+                        let layer = egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            ui.scope_id().with(("hierarchy_ghost", row.entity)),
+                        );
+                        let ghost = ui.ctx().layer_painter(layer);
+                        ghost.rect_filled(
+                            ghost_rect,
+                            egui::CornerRadius::same(3),
+                            crate::theme::HOVER_BG,
+                        );
+                        let _ = paint_hierarchy_row(
+                            ui,
+                            &ghost,
+                            ghost_rect,
+                            row,
+                            Some(label.as_str()),
+                            false,
+                            true,
+                            collapsed,
+                            false,
+                        );
+                        ghost.rect_stroke(
+                            ghost_rect,
+                            egui::CornerRadius::same(3),
+                            egui::Stroke::new(1.0, crate::theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
                     response
                         .clone()
@@ -1271,16 +1614,37 @@ impl EditorApp {
                             info!("selección: {label} (Jerarquía)");
                         }
                     }
+                    // Doble click en la fila: renombrar (la primera
+                    // pulsación ya seleccionó la entidad).
+                    if response.double_clicked() {
+                        self.start_rename(row.entity);
+                    }
                 }
                 // Espacio vacío bajo las filas: el mismo menú de
                 // creación, sin «Eliminar». Un relleno clicable tras
                 // las filas (el fondo bajo el ScrollArea no recibe
                 // los clicks: queda tapado por el área de scroll).
                 let filler_height = ui.available_height().max(48.0);
-                let (_, filler_response) = ui.allocate_exact_size(
+                let (filler_rect, filler_response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width().max(1.0), filler_height),
                     egui::Sense::click(),
                 );
+                // 5i: soltar en el vacío devuelve la entidad arrastrada a la raíz.
+                if filler_response
+                    .dnd_hover_payload::<gn_scene::Entity>()
+                    .is_some()
+                {
+                    ui.painter().rect_stroke(
+                        filler_rect.shrink(1.0),
+                        egui::CornerRadius::same(3),
+                        egui::Stroke::new(1.0, crate::theme::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(dropped) = filler_response.dnd_release_payload::<gn_scene::Entity>()
+                    {
+                        pending_reparent = Some((*dropped, None, 0));
+                    }
+                }
                 filler_response.clone().context_menu(|ui| {
                     hierarchy_create_menu(
                         ui,
@@ -1297,6 +1661,9 @@ impl EditorApp {
         }
         if let Some(entity) = pending_delete {
             self.execute_delete_entity(entity);
+        }
+        if let Some((entity, parent, index)) = pending_reparent {
+            self.execute_reparent(entity, parent, index);
         }
     }
 
@@ -1862,6 +2229,8 @@ impl EditorApp {
             selection: Selection::new(),
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
             hierarchy_layout: Vec::new(),
+            world_row_rect: None,
+            renaming: None,
             shown_panels: None,
             inspector_field_rects: Vec::new(),
             tool_button_rects: Vec::new(),
@@ -2051,6 +2420,15 @@ impl EditorApp {
                             .first()
                             .copied()
                             .expect("un borrado aplicado nunca lleva la lista vacía")
+                    }
+                    crate::history::Applied::Reparented { entity } => {
+                        self.refresh_after_transform_edit(true);
+                        entity
+                    }
+                    crate::history::Applied::Renamed { entity } => {
+                        // El nombre no cambia la imagen de la escena.
+                        self.refresh_after_transform_edit(false);
+                        entity
                     }
                 };
                 info!(
@@ -2382,6 +2760,77 @@ impl EditorApp {
     /// Elimina una entidad y TODOS sus descendientes (5h) como un
     /// comando: deshacer los devuelve exactos con sus claves. Si la
     /// selección estaba dentro del árbol, se limpia al momento.
+    /// Mueve `entity` bajo `new_parent` (`None` = raíz) en el índice
+    /// `index`, conservando su matriz global y registrándolo como UN
+    /// comando del historial (5i). Un destino que crearía un ciclo se
+    /// rechaza (el arrastre ya lo marca inválido).
+    fn execute_reparent(
+        &mut self,
+        entity: gn_scene::Entity,
+        new_parent: Option<gn_scene::Entity>,
+        index: usize,
+    ) {
+        if !self.world.contains(entity) {
+            return;
+        }
+        if new_parent.is_some_and(|parent| {
+            parent == entity || crate::hierarchy::is_ancestor_of(&self.world, entity, parent)
+        }) {
+            return;
+        }
+        let before_parent = self.world.parent_of(entity);
+        let before_index = before_parent
+            .map(|parent| {
+                self.world
+                    .children(parent)
+                    .iter()
+                    .position(|child| *child == entity)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let before_transform = self.world.transform_of(entity).unwrap_or_default();
+        let after_transform = self
+            .world
+            .local_transform_for_new_parent(entity, new_parent)
+            .unwrap_or(before_transform);
+        // El índice es sobre la lista de destino SIN la entidad: si se
+        // mueve dentro del mismo padre y estaba antes del hueco, la
+        // lista encoge uno.
+        let mut after_index = index;
+        if before_parent == new_parent && before_index < after_index {
+            after_index -= 1;
+        }
+        let entity_id = self.registry.id_for(entity);
+        let before_parent_id = before_parent.map(|parent| self.registry.id_for(parent));
+        let after_parent_id = new_parent.map(|parent| self.registry.id_for(parent));
+        let Some(command) = crate::history::Command::reparent(
+            entity_id,
+            before_parent_id,
+            after_parent_id,
+            before_index,
+            after_index,
+            before_transform,
+            after_transform,
+        ) else {
+            return;
+        };
+        let name = self.world.name_of(entity).unwrap_or_default();
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
+            Ok(Some(_)) => {
+                if let Some(parent) = new_parent {
+                    self.hierarchy_state.expand(parent);
+                }
+                self.refresh_after_transform_edit(true);
+                info!("jerarquía: movida {name} en el árbol");
+            }
+            Ok(None) => {}
+            Err(err) => error!("jerarquía: no se pudo mover {name}: {err}"),
+        }
+    }
+
     fn execute_delete_entity(&mut self, entity: gn_scene::Entity) {
         if !self.world.contains(entity) {
             return;
@@ -2818,75 +3267,16 @@ impl EditorApp {
         // con una luz seleccionada, Escalar se deshabilita (una luz no
         // tiene tamaño) con su aviso por gn-i18n; R hace lo mismo abajo.
         let scale_allowed = self.scale_tool_allowed();
-        let mut tool_rects: Vec<(crate::gizmo::GizmoTool, egui::Rect, bool)> = Vec::new();
-        ui.horizontal(|ui| {
-            for (tool, key, shortcut) in [
-                (crate::gizmo::GizmoTool::Move, TextKey::ToolMove, "W"),
-                (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate, "E"),
-                (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale, "R"),
-            ] {
-                let enabled = tool != crate::gizmo::GizmoTool::Scale || scale_allowed;
-                let active = self.tool == tool;
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(30.0, 26.0), egui::Sense::click());
-                let bg = if !enabled {
-                    crate::theme::FIELD_BG
-                } else if active {
-                    crate::theme::ACCENT
-                } else if response.hovered() {
-                    crate::theme::HOVER_BG
-                } else {
-                    crate::theme::FIELD_BG
-                };
-                ui.painter()
-                    .rect_filled(rect, egui::CornerRadius::same(5), bg);
-                ui.painter().rect_stroke(
-                    rect,
-                    egui::CornerRadius::same(5),
-                    egui::Stroke::new(
-                        1.0,
-                        if active {
-                            crate::theme::ACCENT
-                        } else {
-                            crate::theme::BORDER
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_color = if !enabled {
-                    crate::theme::BORDER
-                } else if active {
-                    crate::theme::SELECTION_TEXT
-                } else if response.hovered() {
-                    crate::theme::TEXT_NORMAL
-                } else {
-                    crate::theme::TEXT_MUTED
-                };
-                draw_tool_icon(ui.painter(), rect, tool, icon_color);
-                if enabled {
-                    response
-                        .clone()
-                        .on_hover_text(format!("{} ({})", self.i18n.t(key), shortcut));
-                    response
-                        .clone()
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                } else {
-                    response
-                        .clone()
-                        .on_hover_text(self.i18n.t(TextKey::ToolScaleUnavailable));
-                }
-                tool_rects.push((tool, rect, enabled));
-                if enabled && response.clicked() {
-                    // Sin quedarse el foco: si no, egui bloquearía
-                    // W/E/R en el Viewport (misma guarda que en 5d).
-                    response.surrender_focus();
-                    self.tool = tool;
-                }
-            }
-        });
-        self.tool_button_rects = tool_rects;
+        // Revisión de interfaz: los botones de herramienta viven DENTRO
+        // del Viewport (esquina superior izquierda, en vertical) y se
+        // pintan al final; el Viewport usa todo el alto de antes de la
+        // fila de herramientas.
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = Some(rect);
+        let tools_rect = egui::Rect::from_min_size(
+            rect.min + egui::vec2(8.0, 8.0),
+            egui::vec2(30.0, 3.0 * 26.0 + 2.0 * 4.0),
+        );
 
         let (
             keys,
@@ -2953,6 +3343,9 @@ impl EditorApp {
             )
         });
         let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
+        // El cluster de herramientas va DENTRO del Viewport: su click es
+        // del botón, no del picking ni del gizmo de debajo.
+        let pointer_over_tools = pointer_pos.is_some_and(|pos| tools_rect.contains(pos));
         // Un popup o menú por encima del Viewport (p. ej. el selector de
         // color de la luz) se queda con el click: no se selecciona ni se
         // agarra el gizmo de lo que hay debajo, aunque el popup lo tape.
@@ -3010,6 +3403,23 @@ impl EditorApp {
                 }
             }
         }
+        // F2 renombra la entidad seleccionada (el doble click en la fila
+        // es la otra vía). Mismas guardas que Supr.
+        if self.gizmo_drag.is_none()
+            && self.inspector_before.is_none()
+            && self.inspector_light_before.is_none()
+            && !self.nav.is_captured()
+            && !self.color_picker.open
+            && self.renaming.is_none()
+            && !ctx.egui_wants_keyboard_input()
+            && pressed_history_keys
+                .iter()
+                .any(|(key, _)| *key == egui::Key::F2)
+            && let Some(entity) = self.selection.selected()
+        {
+            self.start_rename(entity);
+            ctx.request_repaint();
+        }
         // Supr borra la entidad seleccionada: la misma ruta que
         // «Eliminar» del menú contextual de la Jerarquía (en cascada y
         // deshacible). Nunca mientras se teclea en un campo, se edita el
@@ -3028,6 +3438,13 @@ impl EditorApp {
         {
             self.execute_delete_entity(entity);
             ctx.request_repaint();
+        }
+        // Sin foco de ventana no se mantiene ninguna captura: al perderlo
+        // (Alt+Tab, clic en otra app) se sueltan botón y teclas, porque sus
+        // eventos de suelta no llegan a esta ventana. El cursor lo libera
+        // abajo el mismo bloque que gestiona CursorGrab.
+        if !ctx.input(|input| input.focused) {
+            self.nav.release_all();
         }
         // Con un arrastre del gizmo en curso la cámara no se alimenta: el
         // click derecho no debe interferir con el arrastre (5c).
@@ -3092,7 +3509,7 @@ impl EditorApp {
         let rings = self.gizmo_rings(&view);
         let scale_segments = self.gizmo_scale_segments(&view);
         if self.gizmo_drag.is_none() {
-            let hover = if pointer_over_viewport {
+            let hover = if pointer_over_viewport && !pointer_over_tools {
                 pointer_pos.and_then(|pos| {
                     let point = gn_math::Vec2::new(pos.x, pos.y);
                     match self.tool {
@@ -3141,6 +3558,7 @@ impl EditorApp {
             && self.gizmo_drag.is_none()
             && !self.nav.is_captured()
             && pointer_over_viewport
+            && !pointer_over_tools
             && !pointer_on_other_layer
             && let (Some(hover), Some(pos), Some(entity)) =
                 (self.gizmo_hover, pointer_pos, self.selection.selected())
@@ -3288,7 +3706,7 @@ impl EditorApp {
         // consumido y la selección no cambia (5c); el botón derecho sigue
         // siendo solo cámara.
         let click_pos = if primary_pressed {
-            self.click_press = if started_drag || pointer_on_other_layer {
+            self.click_press = if started_drag || pointer_on_other_layer || pointer_over_tools {
                 None
             } else {
                 pointer_pos
@@ -3390,6 +3808,85 @@ impl EditorApp {
                 active_axis,
             );
         }
+
+        // Botones de herramienta dentro del Viewport (esquina superior
+        // izquierda, en vertical): al final, por encima de la imagen y del
+        // overlay del gizmo. W/E/R siguen cambiando la herramienta.
+        let mut tool_rects: Vec<(crate::gizmo::GizmoTool, egui::Rect, bool)> = Vec::new();
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(tools_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (tool, key, shortcut) in [
+                    (crate::gizmo::GizmoTool::Move, TextKey::ToolMove, "W"),
+                    (crate::gizmo::GizmoTool::Rotate, TextKey::ToolRotate, "E"),
+                    (crate::gizmo::GizmoTool::Scale, TextKey::ToolScale, "R"),
+                ] {
+                    let enabled = tool != crate::gizmo::GizmoTool::Scale || scale_allowed;
+                    let active = self.tool == tool;
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 26.0), egui::Sense::click());
+                    let bg = if !enabled {
+                        crate::theme::FIELD_BG
+                    } else if active {
+                        crate::theme::ACCENT
+                    } else if response.hovered() {
+                        crate::theme::HOVER_BG
+                    } else {
+                        crate::theme::FIELD_BG
+                    };
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(5), bg);
+                    ui.painter().rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(5),
+                        egui::Stroke::new(
+                            1.0,
+                            if active {
+                                crate::theme::ACCENT
+                            } else {
+                                crate::theme::BORDER
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_color = if !enabled {
+                        crate::theme::BORDER
+                    } else if active {
+                        crate::theme::SELECTION_TEXT
+                    } else if response.hovered() {
+                        crate::theme::TEXT_NORMAL
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    };
+                    draw_tool_icon(ui.painter(), rect, tool, icon_color);
+                    if enabled {
+                        response.clone().on_hover_text(format!(
+                            "{} ({})",
+                            self.i18n.t(key),
+                            shortcut
+                        ));
+                        response
+                            .clone()
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    } else {
+                        response
+                            .clone()
+                            .on_hover_text(self.i18n.t(TextKey::ToolScaleUnavailable));
+                    }
+                    tool_rects.push((tool, rect, enabled));
+                    if enabled && response.clicked() {
+                        // Sin quedarse el foco: si no, egui bloquearía
+                        // W/E/R en el Viewport (misma guarda que en 5d).
+                        response.surrender_focus();
+                        self.tool = tool;
+                    }
+                }
+            },
+        );
+        self.tool_button_rects = tool_rects;
     }
 }
 
@@ -4972,6 +5469,24 @@ mod tests {
         }
         let rects = app.tool_button_rects.clone();
         assert_eq!(rects.len(), 3, "los tres botones de herramienta se pintan");
+        // Revisión de interfaz: viven DENTRO del Viewport, apilados en
+        // vertical en la esquina superior izquierda.
+        let viewport = app.viewport_rect.expect("rect del Viewport");
+        for (tool, rect, _) in &rects {
+            assert!(
+                viewport.contains(rect.center()),
+                "{tool:?} debe estar dentro del Viewport: {rect:?} vs {viewport:?}"
+            );
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                (pair[0].1.min.x - pair[1].1.min.x).abs() <= 1.0
+                    && pair[1].1.min.y > pair[0].1.max.y,
+                "los botones van en vertical: {:?} y {:?}",
+                pair[0].1,
+                pair[1].1
+            );
+        }
         let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -4988,6 +5503,10 @@ mod tests {
             assert_eq!(
                 app.tool, *tool,
                 "el click en el botón de {tool:?} debe activarlo"
+            );
+            assert!(
+                app.gizmo_drag.is_none(),
+                "el click en el botón de {tool:?} no arranca un arrastre del gizmo"
             );
         }
         gn_log::assert_clean("test gizmo_tool_buttons_switch_the_active_tool_on_click");
@@ -5911,7 +6430,9 @@ mod tests {
         assert!(!layout_row(&app, plane).selected);
         assert!(!layout_row(&app, light).selected);
 
-        let corner = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
+        // El click en vacío va a la esquina superior derecha: la izquierda
+        // es ahora el cluster de herramientas dentro del Viewport.
+        let corner = egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0);
         frame(vec![egui::Event::PointerMoved(corner)], &mut app, true);
         frame(vec![press(corner, true)], &mut app, true);
         frame(vec![press(corner, false)], &mut app, true);
@@ -6260,7 +6781,9 @@ mod tests {
         // click ahí selecciona la luz (el marcador se pinta encima),
         // no el cubo que el picking recogería.
         assert!(app.apply_global_position_edit(light, cube_origin).unwrap());
-        let corner = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
+        // El click en vacío va a la esquina superior derecha: la izquierda
+        // es ahora el cluster de herramientas dentro del Viewport.
+        let corner = egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0);
         click(corner, &mut frame, &mut app);
         assert_eq!(
             app.selection.selected(),
@@ -7029,7 +7552,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .filter(|text| text.starts_with("Entidad"))
+            .filter(|text| text.starts_with("Entid") && text.ends_with('…'))
             .collect();
         assert_eq!(
             truncated.len(),
@@ -7037,7 +7560,7 @@ mod tests {
             "el nombre largo debe pintarse una vez, recortado: {truncated:?}"
         );
         assert!(
-            truncated[0].starts_with("Entidad") && truncated[0].ends_with('…'),
+            truncated[0].chars().count() > 1 && truncated[0].ends_with('…'),
             "recortado con elipsis dentro del panel: {:?}",
             truncated[0]
         );
@@ -7075,7 +7598,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .filter(|text| text.starts_with("Entidad"))
+            .filter(|text| text.starts_with("Entid") && text.ends_with('…'))
             .collect();
         assert_eq!(
             truncated225.len(),
@@ -8646,6 +9169,412 @@ mod tests {
             "con el campo en edición, Supr no borra la luz"
         );
         gn_log::assert_clean("test delete_key_removes_the_selection_and_respects_text_focus");
+    }
+
+    /// 5i (ruta real de UI): arrastrar una fila sobre otra la emparenta y
+    /// conserva su posición global; es UN comando y Ctrl+Z lo deshace.
+    /// Soltar un ancestro dentro de su descendiente no hace nada, y
+    /// soltar en el tercio superior de una fila reordena entre hermanos.
+    #[test]
+    fn dragging_a_hierarchy_row_reparents_reorders_and_undo_restores() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let padre = find_demo(&app, "Padre");
+        let hijo = find_demo(&app, "Hijo");
+        let hijo2 = find_demo(&app, "Hijo 2");
+        let cubo = find_cube(&app);
+        assert_eq!(app.world.parent_of(hijo), Some(padre));
+        let global_before = crate::inspector::global_position_of(&app.world, hijo).expect("global");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        fn drag(
+            frame: &mut impl FnMut(Vec<egui::Event>, &mut EditorApp),
+            press: &impl Fn(egui::Pos2, bool) -> egui::Event,
+            app: &mut EditorApp,
+            from: egui::Rect,
+            to: egui::Pos2,
+        ) {
+            let start = from.center();
+            frame(vec![egui::Event::PointerMoved(start)], app);
+            frame(vec![press(start, true)], app);
+            for step in 1..=6 {
+                let pos = start + (to - start) * (step as f32 / 6.0);
+                frame(vec![egui::Event::PointerMoved(pos)], app);
+            }
+            frame(vec![egui::Event::PointerMoved(to)], app);
+            frame(vec![press(to, false)], app);
+            frame(Vec::new(), app);
+        }
+
+        // Reordenar primero: Hijo 2 al tercio superior de Hijo
+        // ([Hijo, Hijo 2] -> [Hijo 2, Hijo]).
+        let hijo2_rect = layout_row(&app, hijo2).rect;
+        let hijo_rect = layout_row(&app, hijo).rect;
+        let top_third = egui::pos2(hijo_rect.center().x, hijo_rect.top() + 2.0);
+        drag(&mut frame, &press, &mut app, hijo2_rect, top_third);
+        assert_eq!(
+            app.world.children(padre),
+            vec![hijo2, hijo],
+            "Hijo 2 pasa delante de Hijo"
+        );
+        assert_eq!(app.history.undo_len(), 1, "reordenar también es un comando");
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        // Un frame más: la Jerarquía se pinta antes de que el undo se
+        // aplique al final del frame, así que sus rects van un frame por detrás.
+        frame(Vec::new(), &mut app);
+        assert_eq!(
+            app.world.children(padre),
+            vec![hijo, hijo2],
+            "Ctrl+Z restaura el orden"
+        );
+
+        // Hijo dentro de Cubo: cambia de padre y no salta en el mundo.
+        let cubo_rect = layout_row(&app, cubo).rect;
+        let hijo_rect = layout_row(&app, hijo).rect;
+        drag(&mut frame, &press, &mut app, hijo_rect, cubo_rect.center());
+        assert_eq!(
+            app.world.parent_of(hijo),
+            Some(cubo),
+            "Hijo pasa a colgar de Cubo"
+        );
+        let global_after = crate::inspector::global_position_of(&app.world, hijo).expect("global");
+        assert!(
+            (global_after - global_before).length() < 0.01,
+            "la posición global no cambia: {global_before:?} -> {global_after:?}"
+        );
+        assert_eq!(app.history.undo_len(), 1, "el arrastre es un comando");
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        frame(Vec::new(), &mut app);
+        assert_eq!(app.world.parent_of(hijo), Some(padre), "Ctrl+Z lo devuelve");
+
+        // Ciclo: Padre dentro de Hijo no hace nada (Hijo es su descendiente).
+        let padre_rect = layout_row(&app, padre).rect;
+        let hijo_target = layout_row(&app, hijo).rect.center();
+        drag(&mut frame, &press, &mut app, padre_rect, hijo_target);
+        assert_eq!(
+            app.world.parent_of(padre),
+            None,
+            "un ancestro no puede meterse en su descendiente"
+        );
+        assert_eq!(app.history.undo_len(), 0, "y no registra comando");
+        gn_log::assert_clean("test dragging_a_hierarchy_row_reparents_reorders_and_undo_restores");
+    }
+
+    /// 5i: mientras se arrastra una fila, se pinta una copia flotante de
+    /// ella siguiendo al cursor, y el hueco original no se mueve (los
+    /// destinos no cambian bajo el puntero).
+    #[test]
+    fn dragging_a_row_paints_a_floating_copy_at_the_cursor() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let hijo = find_demo(&app, "Hijo");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut step = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            panels_frame(&ctx, app, events, &mut time)
+        };
+        for _ in 0..4 {
+            let _ = step(Vec::new(), &mut app);
+        }
+        let hijo_rect = layout_row(&app, hijo).rect;
+        let start = hijo_rect.center();
+        let target = start + egui::vec2(0.0, 40.0);
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let _ = step(vec![egui::Event::PointerMoved(start)], &mut app);
+        let _ = step(vec![press(start, true)], &mut app);
+        let _ = step(vec![egui::Event::PointerMoved(target)], &mut app);
+        let output = step(vec![egui::Event::PointerMoved(target)], &mut app);
+        assert_eq!(
+            layout_row(&app, hijo).rect,
+            hijo_rect,
+            "el hueco original no se mueve mientras se arrastra"
+        );
+        let positions: Vec<egui::Pos2> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().trim() == "Hijo" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            positions.len() >= 2,
+            "deben pintarse la fila y su copia flotante: {positions:?}"
+        );
+        let ghost_rect = egui::Rect::from_center_size(target, hijo_rect.size());
+        assert!(
+            positions
+                .iter()
+                .any(|pos| ghost_rect.contains(*pos) && (*pos - target).length() < 120.0),
+            "la copia flotante sigue al cursor: {positions:?} (fantasma {ghost_rect:?})"
+        );
+        let _ = step(vec![press(target, false)], &mut app);
+        gn_log::assert_clean("test dragging_a_row_paints_a_floating_copy_at_the_cursor");
+    }
+
+    /// Doble click y F2 entran a renombrar; Enter confirma como UN comando
+    /// deshacible y Escape cancela sin tocar nada.
+    #[test]
+    fn renaming_a_hierarchy_row_works_by_double_click_and_f2_and_is_undoable() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let center = layout_row(&app, cube).rect.center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let key = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        // Doble click: dos pulsaciones seguidas en el mismo punto.
+        frame(vec![egui::Event::PointerMoved(center)], &mut app);
+        for _ in 0..2 {
+            frame(vec![press(center, true)], &mut app);
+            frame(vec![press(center, false)], &mut app);
+        }
+        assert!(
+            app.renaming.as_ref().is_some_and(|r| r.entity == cube),
+            "el doble click entra a renombrar"
+        );
+        // Un frame para que el campo reciba el foco: teclear reemplaza la selección.
+        frame(Vec::new(), &mut app);
+        frame(vec![egui::Event::Text("Renombrado".into())], &mut app);
+        frame(vec![key(egui::Key::Enter, true)], &mut app);
+        assert_eq!(app.world.name_of(cube).as_deref(), Some("Renombrado"));
+        assert!(app.renaming.is_none(), "Enter cierra el modo");
+        assert_eq!(app.history.undo_len(), 1, "renombrar es un comando");
+        frame(history_key_events(egui::Key::Z, false), &mut app);
+        assert_eq!(
+            app.world.name_of(cube).as_deref(),
+            Some("Cubo"),
+            "deshacer devuelve el nombre"
+        );
+
+        // F2 con selección entra a renombrar; Escape cancela sin comando.
+        app.selection.select(Some(cube));
+        frame(Vec::new(), &mut app);
+        frame(vec![key(egui::Key::F2, true)], &mut app);
+        assert!(app.renaming.is_some(), "F2 entra a renombrar");
+        frame(Vec::new(), &mut app);
+        frame(vec![egui::Event::Text("Otra".into())], &mut app);
+        frame(vec![key(egui::Key::Escape, true)], &mut app);
+        assert!(app.renaming.is_none(), "Escape cierra el modo");
+        assert_eq!(app.world.name_of(cube).as_deref(), Some("Cubo"));
+        assert_eq!(app.history.undo_len(), 0, "cancelar no registra comando");
+        gn_log::assert_clean(
+            "test renaming_a_hierarchy_row_works_by_double_click_and_f2_and_is_undoable",
+        );
+    }
+
+    /// La Jerarquía cuelga de una raíz virtual «Mundo» (texto de
+    /// gn-i18n): las entidades van un nivel más adentro, plegarla las
+    /// oculta y soltar sobre ella devuelve la entidad a la raíz.
+    #[test]
+    fn the_hierarchy_hangs_from_a_virtual_world_root() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new_with_flags(
+            I18n::spanish(),
+            EditorFlags {
+                demo_hierarchy: true,
+                ..Default::default()
+            },
+        )
+        .expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let child = find_demo(&app, "Hijo");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            let _ = panels_frame(&ctx, app, events, &mut time);
+        };
+        for _ in 0..4 {
+            frame(Vec::new(), &mut app);
+        }
+        let world_rect = app.world_row_rect.expect("fila Mundo");
+        let cube_row = layout_row(&app, cube);
+        assert!(
+            world_rect.bottom() <= cube_row.rect.top() + 0.5,
+            "Mundo va encima de todas las filas: {world_rect:?} vs {cube_row:?}"
+        );
+        assert!(
+            (cube_row.icon_rect.left() - (world_rect.left() + HIERARCHY_INDENT + 21.0)).abs()
+                <= 1.0,
+            "las entidades cuelgan de Mundo (un nivel de sangría): {:?} vs {world_rect:?}",
+            cube_row.icon_rect
+        );
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>, &mut EditorApp),
+                     app: &mut EditorApp,
+                     pos: egui::Pos2| {
+            frame(vec![egui::Event::PointerMoved(pos)], app);
+            frame(vec![press(pos, true)], app);
+            frame(vec![press(pos, false)], app);
+            frame(Vec::new(), app);
+        };
+        // Plegar Mundo: no queda ninguna fila de escena.
+        let world_center = world_rect.center();
+        click(&mut frame, &mut app, world_center);
+        assert!(
+            app.hierarchy_layout.is_empty(),
+            "Mundo plegado oculta la escena: {:?}",
+            app.hierarchy_layout
+        );
+        // Desplegar otra vez.
+        click(&mut frame, &mut app, world_center);
+        assert!(!app.hierarchy_layout.is_empty(), "Mundo desplegado");
+
+        // Soltar Hijo sobre Mundo lo devuelve a la raíz.
+        let from = layout_row(&app, child).rect.center();
+        let to = app.world_row_rect.expect("fila Mundo").center();
+        frame(vec![egui::Event::PointerMoved(from)], &mut app);
+        frame(vec![press(from, true)], &mut app);
+        for step in 1..=6 {
+            let pos = from + (to - from) * (step as f32 / 6.0);
+            frame(vec![egui::Event::PointerMoved(pos)], &mut app);
+        }
+        frame(vec![egui::Event::PointerMoved(to)], &mut app);
+        frame(vec![press(to, false)], &mut app);
+        frame(Vec::new(), &mut app);
+        assert_eq!(
+            app.world.parent_of(child),
+            None,
+            "soltar sobre Mundo deja la entidad en la raíz"
+        );
+        gn_log::assert_clean("test the_hierarchy_hangs_from_a_virtual_world_root");
+    }
+
+    /// Perder el foco de la ventana suelta la captura del cursor: no se
+    /// queda pegado tras Alt+Tab y no se recaptura hasta soltar el botón.
+    #[test]
+    fn losing_window_focus_releases_the_cursor_capture() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, focused: bool, app: &mut EditorApp| {
+            time += 0.016;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                focused,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            frame(Vec::new(), true, &mut app);
+        }
+        let center = app.viewport_rect.expect("rect del Viewport").center();
+        let modifiers = egui::Modifiers::default();
+        let right = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![egui::Event::PointerMoved(center)], true, &mut app);
+        frame(vec![right(center, true)], true, &mut app);
+        assert!(app.nav.is_captured(), "el botón derecho captura");
+        assert!(app.cursor_grabbed, "y se pide el cursor capturado");
+
+        // Alt+Tab: la ventana pierde el foco sin evento de suelta del botón.
+        frame(Vec::new(), false, &mut app);
+        assert!(!app.nav.is_captured(), "sin foco se suelta la captura");
+        assert!(!app.cursor_grabbed, "y se libera el cursor");
+
+        // Al volver, egui aún cree el botón apretado: no se recaptura.
+        frame(Vec::new(), true, &mut app);
+        assert!(
+            !app.nav.is_captured(),
+            "no se recaptura con el estado viejo"
+        );
+
+        // Vista la suelta y con una nueva pulsación, vuelve a capturar.
+        frame(vec![right(center, false)], true, &mut app);
+        frame(vec![right(center, true)], true, &mut app);
+        assert!(app.nav.is_captured());
+        // Suelta final: la app queda en reposo.
+        frame(vec![right(center, false)], true, &mut app);
+        gn_log::assert_clean("test losing_window_focus_releases_the_cursor_capture");
     }
 
     /// 4e etapa 2 (ruta real de UI): desmarcar «Proyecta sombra»
