@@ -46,6 +46,13 @@ pub const SELECTION_TEXT: egui::Color32 = BASE_BG;
 pub const TEXTURE_TINT: egui::Color32 = egui::Color32::WHITE;
 /// Separadores y bordes sutiles.
 pub const BORDER: egui::Color32 = egui::Color32::from_rgb(46, 46, 46);
+/// Borde de los paneles del editor (#262626, ajustado en ventana tras
+/// probar #EDEDED: era demasiado fuerte): enmarca cada tarjeta del
+/// layout.
+pub const PANEL_BORDER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
+/// Radio de las esquinas de los paneles: punto medio entre recto y
+/// demasiado redondeado.
+pub const PANEL_RADIUS: u8 = 6;
 /// Amarillo del sol: marcador de la luz (5e) e icono de luz de la
 /// Jerarquía (5d), un solo tono en los dos sitios.
 pub const SUN_YELLOW: egui::Color32 = egui::Color32::from_rgb(250, 210, 90);
