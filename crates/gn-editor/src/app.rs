@@ -186,8 +186,8 @@ enum InspectorEdit {
     Rotation(usize, f32),
     Scale(usize, f32),
     Reset,
-    /// Canal de color de la luz (4e etapa 2).
-    LightColor(usize, f32),
+    /// Color completo de la luz desde el selector flotante.
+    LightColorAll([f32; 3]),
     /// Intensidad de la luz (4e etapa 2).
     LightIntensity(f32),
     /// Casilla «Proyecta sombra» de la luz (4e etapa 2).
@@ -725,23 +725,92 @@ fn editor_text_width(ui: &egui::Ui, text: &str) -> f32 {
     })
 }
 
-/// Ancho que necesita el campo de un valor para mostrarlo entero:
-/// el texto ya formateado como lo pinta el campo más el marco
-/// interior del `DragValue`.
-fn editor_value_width(ui: &egui::Ui, value: f32) -> f32 {
-    editor_text_width(ui, &crate::inspector::format_editor_value(value as f64)) + 12.0
-}
-
-/// Disposición de una fila X/Y/Z del Inspector (4e revisión):
-/// en línea con su etiqueta, etiqueta arriba con los campos en
-/// línea, o todo apilado. Se decide por fila con el texto real de
-/// sus valores y se mantiene mientras dura la interacción con la
-/// fila (sin saltos al arrastrar).
+/// Disposición de una fila X/Y/Z del Inspector (4e revisión): en
+/// línea con su etiqueta, etiqueta arriba con los campos en línea, o
+/// todo apilado. Se decide por el ancho disponible (los valores no
+/// influyen) y se mantiene mientras dura la interacción (sin saltos
+/// al arrastrar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowLayout {
     Inline,
     LabelAbove,
     Stacked,
+}
+
+/// Disposición decidida para un grupo de filas X/Y/Z de una misma
+/// sección: un único modo, un ancho de etiqueta y un ancho de
+/// campo compartidos, para que las columnas X/Y/Z queden alineadas
+/// entre filas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowGroupLayout {
+    mode: RowLayout,
+    label_width: f32,
+    field_width: f32,
+}
+
+/// Ancho mínimo de un campo X/Y/Z para que la fila siga siendo
+/// usable: por debajo de esto se pasa a etiqueta arriba o se apila.
+/// 56 pt da cabida a un valor con signo y decimales (p. ej.
+/// «-126.87»): un umbral menor dejaba al DragValue crecer por
+/// encima de su ancho asignado y desalineaba la fila. Es fijo a
+/// propósito y no depende de los valores de la entidad: el
+/// Transform de una luz (sin Escala) y el de una malla deben verse
+/// exactamente iguales al mismo tamaño de ventana.
+const MIN_FIELD_WIDTH: f32 = 56.0;
+
+/// Decisión pura de la disposición de un grupo de filas: con el
+/// ancho disponible y la etiqueta ya medidos, elige el modo más
+/// holgado que deje campos usables y el ancho de campo que le
+/// corresponde. `previous` congela el modo mientras dura la
+/// interacción. Los valores no entran en la decisión: un número
+/// largo se recorta dentro de su campo antes que cambiar la
+/// disposición de la sección.
+fn decide_row_layout(
+    available: f32,
+    label_width: f32,
+    previous: Option<RowLayout>,
+) -> (RowLayout, f32) {
+    // Huecos: letra de 10 pt por campo y separaciones de 2 pt.
+    let inline_field = ((available - label_width - 3.0 * 10.0 - 6.0 * 2.0) / 3.0).max(20.0);
+    let label_above_field = ((available - 3.0 * 10.0 - 5.0 * 2.0) / 3.0).max(20.0);
+    let stacked_field = (available - 10.0 - 4.0).max(20.0);
+    let candidate = if inline_field >= MIN_FIELD_WIDTH {
+        RowLayout::Inline
+    } else if label_above_field >= MIN_FIELD_WIDTH {
+        RowLayout::LabelAbove
+    } else {
+        RowLayout::Stacked
+    };
+    let mode = previous.unwrap_or(candidate);
+    let field_width = match mode {
+        RowLayout::Inline => inline_field,
+        RowLayout::LabelAbove => label_above_field,
+        RowLayout::Stacked => stacked_field,
+    };
+    (mode, field_width)
+}
+
+/// Mide la etiqueta más ancha del grupo y decide su disposición
+/// compartida. -16: el área de scroll reserva su scrollbar y el ancho
+/// disponible la sobreestima (medido: el último campo asomaba ~8 pt
+/// por la derecha del interior).
+fn row_group_layout(
+    ui: &egui::Ui,
+    i18n: I18n,
+    labels: &[TextKey],
+    previous: Option<RowLayout>,
+) -> RowGroupLayout {
+    let available = (ui.available_width() - 16.0).max(0.0);
+    let label_width = labels
+        .iter()
+        .map(|&label| editor_text_width(ui, i18n.t(label)))
+        .fold(0.0f32, f32::max);
+    let (mode, field_width) = decide_row_layout(available, label_width, previous);
+    RowGroupLayout {
+        mode,
+        label_width,
+        field_width,
+    }
 }
 
 /// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
@@ -835,13 +904,10 @@ fn scalar_field(
 }
 
 /// Fila X/Y/Z del Inspector (5b, adaptada a paneles estrechos en
-/// 5f y a valores largos en 4e revisión): elige disposición por el
-/// texto real de sus valores —en línea con la etiqueta si cabe
-/// todo, etiqueta arriba con los campos en línea si solo cabe eso,
-/// o apilada a todo el ancho útil— y la mantiene mientras dura la
-/// interacción (`previous`). Devuelve el primer eje cuyo valor
-/// cambió, si algún campo empezó o terminó su interacción (5g) y
-/// la disposición usada.
+/// 5f, a valores largos en 4e revisión y a columnas compartidas en
+/// la revisión de interfaz): dibuja la fila con la disposición ya decidida para su grupo
+/// (`layout`, ver `row_group_layout`) y devuelve el primer eje cuyo
+/// valor cambió y si algún campo empezó o terminó su interacción (5g).
 fn vec3_edit_row(
     ui: &mut egui::Ui,
     i18n: I18n,
@@ -849,35 +915,9 @@ fn vec3_edit_row(
     axis_labels: [TextKey; 3],
     values: &mut [f32; 3],
     rects: &mut Vec<egui::Rect>,
-    previous: Option<RowLayout>,
-) -> (Option<(usize, f32)>, bool, bool, RowLayout) {
-    // Presupuesto por campo según el texto REAL de los valores de
-    // esta fila (4e revisión): en línea con la etiqueta si cabe
-    // todo; si no, etiqueta arriba y campos en línea; si tampoco,
-    // apilado a todo el ancho útil. -16: el área de scroll reserva
-    // su scrollbar y el ancho disponible la sobreestima (medido:
-    // el último campo asomaba ~8 pt por la derecha del interior).
-    // `previous` (solo mientras dura la interacción con esta fila)
-    // mantiene el modo elegido al empezar: arrastrar un campo no
-    // salta de disposición aunque su valor crezca.
-    let available = (ui.available_width() - 16.0).max(0.0);
-    let label_width = editor_text_width(ui, i18n.t(label));
-    let needed = values
-        .iter()
-        .map(|value| editor_value_width(ui, *value))
-        .fold(0.0f32, f32::max);
-    // Huecos: letra de 10 pt por campo y separaciones de 2 pt.
-    let inline_field = ((available - label_width - 3.0 * 10.0 - 6.0 * 2.0) / 3.0).max(20.0);
-    let label_above_field = ((available - 3.0 * 10.0 - 5.0 * 2.0) / 3.0).max(20.0);
-    let candidate = if needed <= inline_field {
-        RowLayout::Inline
-    } else if needed <= label_above_field {
-        RowLayout::LabelAbove
-    } else {
-        RowLayout::Stacked
-    };
-    let mode = previous.unwrap_or(candidate);
-    match mode {
+    layout: RowGroupLayout,
+) -> (Option<(usize, f32)>, bool, bool) {
+    match layout.mode {
         RowLayout::Inline => {
             let mut changed = None;
             let mut started = false;
@@ -887,7 +927,7 @@ fn vec3_edit_row(
             // en fracciones de punto (medido: 155.5/156.2/156.6).
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.add_sized([label_width, 0.0], egui::Label::new(i18n.t(label)));
+                ui.add_sized([layout.label_width, 0.0], egui::Label::new(i18n.t(label)));
                 for (axis, value) in values.iter_mut().enumerate() {
                     let outcome = vec3_field(
                         ui,
@@ -895,7 +935,7 @@ fn vec3_edit_row(
                         axis,
                         axis_labels[axis],
                         value,
-                        inline_field,
+                        layout.field_width,
                         rects,
                     );
                     started |= outcome.started;
@@ -905,7 +945,7 @@ fn vec3_edit_row(
                     }
                 }
             });
-            (changed, started, ended, mode)
+            (changed, started, ended)
         }
         RowLayout::LabelAbove => {
             let mut changed = None;
@@ -923,7 +963,7 @@ fn vec3_edit_row(
                             axis,
                             axis_labels[axis],
                             value,
-                            label_above_field,
+                            layout.field_width,
                             rects,
                         );
                         started |= outcome.started;
@@ -934,7 +974,7 @@ fn vec3_edit_row(
                     }
                 });
             });
-            (changed, started, ended, mode)
+            (changed, started, ended)
         }
         RowLayout::Stacked => {
             let mut changed = None;
@@ -943,7 +983,6 @@ fn vec3_edit_row(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.label(i18n.t(label));
-                let stacked_field = (ui.available_width() - 10.0 - 4.0).max(20.0);
                 for (axis, value) in values.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -953,7 +992,7 @@ fn vec3_edit_row(
                             axis,
                             axis_labels[axis],
                             value,
-                            stacked_field,
+                            layout.field_width,
                             rects,
                         );
                         started |= outcome.started;
@@ -964,7 +1003,7 @@ fn vec3_edit_row(
                     });
                 }
             });
-            (changed, started, ended, mode)
+            (changed, started, ended)
         }
     }
 }
@@ -1053,10 +1092,17 @@ pub struct EditorApp {
     /// tecleo) y cierre al terminar, un comando por interacción.
     inspector_light_before: Option<(gn_scene::Entity, crate::inspector::LightProperties)>,
     inspector_light_end_pending: bool,
-    /// Disposición elegida por fila del Inspector (4e revisión):
-    /// mientras una fila está en interacción se reutiliza la suya
-    /// en vez de recalcularla con el valor que va cambiando.
-    row_layouts: std::collections::HashMap<TextKey, RowLayout>,
+    /// Disposición compartida de las filas X/Y/Z del Transform en el
+    /// Inspector: una sola para Posición, Rotación y Escala,
+    /// congelada mientras se interactúa con cualquiera de ellas.
+    transform_row_layout: Option<RowLayout>,
+    /// Disposición de la fila de color de la luz (está sola en su
+    /// sección): misma regla de congelado durante su interacción.
+    light_row_layout: Option<RowLayout>,
+    /// Estado del selector de color flotante de la luz (swatch +
+    /// popup HEX/HSV): abierto o no, texto HEX en curso y rects para
+    /// los tests de UI.
+    color_picker: crate::color_picker::ColorPickerState,
     active_inspector_row: Option<TextKey>,
     /// Rectángulos de los campos de la luz en la última pasada
     /// (tests de UI de la etapa 2).
@@ -1321,22 +1367,40 @@ impl EditorApp {
                 Some(i18n.t(TextKey::Reset)),
                 |ui| {
                     let mut edit = None;
+                    // Revisión de interfaz: las tres filas X/Y/Z del Transform comparten UNA
+                    // sola disposición (modo, ancho de etiqueta y de campo)
+                    // para que las columnas queden alineadas entre filas; se
+                    // congela mientras se interactúa con cualquiera de ellas.
+                    let mut group_labels = Vec::new();
                     if props.position {
-                        let previous = if self.active_inspector_row == Some(TextKey::Position) {
-                            self.row_layouts.get(&TextKey::Position).copied()
-                        } else {
-                            None
-                        };
-                        let (changed, started, ended, mode) = vec3_edit_row(
+                        group_labels.push(TextKey::Position);
+                    }
+                    if props.rotation {
+                        group_labels.push(TextKey::Rotation);
+                    }
+                    if props.scale {
+                        group_labels.push(TextKey::Scale);
+                    }
+                    let previous = if matches!(
+                        self.active_inspector_row,
+                        Some(TextKey::Position | TextKey::Rotation | TextKey::Scale)
+                    ) {
+                        self.transform_row_layout
+                    } else {
+                        None
+                    };
+                    let layout = row_group_layout(ui, i18n, &group_labels, previous);
+                    self.transform_row_layout = Some(layout.mode);
+                    if props.position {
+                        let (changed, started, ended) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Position,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut position,
                             &mut field_rects,
-                            previous,
+                            layout,
                         );
-                        self.row_layouts.insert(TextKey::Position, mode);
                         if started {
                             self.active_inspector_row = Some(TextKey::Position);
                         }
@@ -1350,21 +1414,15 @@ impl EditorApp {
                         }
                     }
                     if props.rotation {
-                        let previous = if self.active_inspector_row == Some(TextKey::Rotation) {
-                            self.row_layouts.get(&TextKey::Rotation).copied()
-                        } else {
-                            None
-                        };
-                        let (changed, started, ended, mode) = vec3_edit_row(
+                        let (changed, started, ended) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Rotation,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut rotation,
                             &mut field_rects,
-                            previous,
+                            layout,
                         );
-                        self.row_layouts.insert(TextKey::Rotation, mode);
                         if started {
                             self.active_inspector_row = Some(TextKey::Rotation);
                         }
@@ -1378,21 +1436,15 @@ impl EditorApp {
                         }
                     }
                     if props.scale {
-                        let previous = if self.active_inspector_row == Some(TextKey::Scale) {
-                            self.row_layouts.get(&TextKey::Scale).copied()
-                        } else {
-                            None
-                        };
-                        let (changed, started, ended, mode) = vec3_edit_row(
+                        let (changed, started, ended) = vec3_edit_row(
                             ui,
                             i18n,
                             TextKey::Scale,
                             [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
                             &mut scale,
                             &mut field_rects,
-                            previous,
+                            layout,
                         );
-                        self.row_layouts.insert(TextKey::Scale, mode);
                         if started {
                             self.active_inspector_row = Some(TextKey::Scale);
                         }
@@ -1475,21 +1527,64 @@ impl EditorApp {
                 None,
                 |ui| {
                     let mut edit = None;
-                    let previous = if self.active_inspector_row == Some(TextKey::LightColor) {
-                        self.row_layouts.get(&TextKey::LightColor).copied()
+                    let previous = if matches!(
+                        self.active_inspector_row,
+                        Some(TextKey::LightColor | TextKey::LightIntensity)
+                    ) {
+                        self.light_row_layout
                     } else {
                         None
                     };
-                    let (changed, started, ended, mode) = vec3_edit_row(
+                    // Una sola rejilla para Color e Intensidad: columna de
+                    // etiqueta común (la más ancha de las dos) y el mismo
+                    // ancho de campo para R/G/B e Intensidad.
+                    let layout = row_group_layout(
                         ui,
                         i18n,
-                        TextKey::LightColor,
-                        [TextKey::ColorRed, TextKey::ColorGreen, TextKey::ColorBlue],
-                        &mut color,
-                        &mut light_field_rects,
+                        &[TextKey::LightColor, TextKey::LightIntensity],
                         previous,
                     );
-                    self.row_layouts.insert(TextKey::LightColor, mode);
+                    self.light_row_layout = Some(layout.mode);
+                    // Color con selector flotante (swatch + popup HEX/HSV):
+                    // la fila conserva la columna de etiqueta del grupo y el
+                    // hueco de la letra del eje, como la fila de Intensidad.
+                    let (changed, started, ended) = match layout.mode {
+                        RowLayout::Inline => {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.add_sized(
+                                    [layout.label_width, 0.0],
+                                    egui::Label::new(i18n.t(TextKey::LightColor)),
+                                );
+                                ui.add_space(12.0);
+                                crate::color_picker::show_light_color(
+                                    ui,
+                                    i18n,
+                                    &mut color,
+                                    &mut self.color_picker,
+                                )
+                            })
+                            .inner
+                        }
+                        RowLayout::LabelAbove | RowLayout::Stacked => {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.label(i18n.t(TextKey::LightColor));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.add_space(12.0);
+                                    crate::color_picker::show_light_color(
+                                        ui,
+                                        i18n,
+                                        &mut color,
+                                        &mut self.color_picker,
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner
+                        }
+                    };
                     if started {
                         self.active_inspector_row = Some(TextKey::LightColor);
                     }
@@ -1498,46 +1593,61 @@ impl EditorApp {
                     }
                     light_started |= started;
                     light_ended |= ended;
-                    if let Some((axis, value)) = changed {
-                        edit = Some(InspectorEdit::LightColor(axis, value));
+                    if changed {
+                        edit = Some(InspectorEdit::LightColorAll(color));
                     }
-                    // Intensidad: etiqueta fija + campo único; el
-                    // ancho sigue la misma regla que las filas X/Y/Z y
-                    // se ensancha al texto real si cabe tras la
-                    // etiqueta (un valor como 12345.678 no debe pedir
-                    // más que el panel: el rect del campo se acota al
-                    // hueco tras la etiqueta).
-                    let available = ui.available_width();
-                    let horizontal_field =
-                        ((available - 58.0 - 3.0 * 10.0 - 6.0 * 4.0) / 3.0).max(20.0);
-                    let after_label = (available - 58.0 - 4.0 - 16.0).max(20.0);
-                    // Sin hueco para campos en línea, la etiqueta se
-                    // queda a la izquierda y el campo ocupa lo que
-                    // sobra tras ella (nunca el ancho entero: eso
-                    // desbordaba el panel por la etiqueta).
-                    let mut field_width = if horizontal_field >= 44.0 {
-                        horizontal_field
-                    } else {
-                        after_label
-                    };
-                    let needed = editor_value_width(ui, intensity);
-                    if needed > field_width && needed <= after_label {
-                        field_width = needed;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.add_sized(
-                            [58.0, 0.0],
-                            egui::Label::new(i18n.t(TextKey::LightIntensity)),
-                        );
-                        let (changed, started, ended) =
-                            scalar_field(ui, &mut intensity, field_width, &mut light_field_rects);
-                        light_started |= started;
-                        light_ended |= ended;
-                        if changed {
-                            edit = Some(InspectorEdit::LightIntensity(intensity));
+                    // Intensidad con la misma estructura que la fila Color:
+                    // misma columna de etiqueta, mismo ancho de campo y el
+                    // campo en la primera columna (bajo R, tras el hueco de
+                    // la letra del eje).
+                    let (changed, started, ended) = match layout.mode {
+                        RowLayout::Inline => {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.add_sized(
+                                    [layout.label_width, 0.0],
+                                    egui::Label::new(i18n.t(TextKey::LightIntensity)),
+                                );
+                                ui.add_space(12.0);
+                                scalar_field(
+                                    ui,
+                                    &mut intensity,
+                                    layout.field_width,
+                                    &mut light_field_rects,
+                                )
+                            })
+                            .inner
                         }
-                    });
+                        RowLayout::LabelAbove | RowLayout::Stacked => {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.label(i18n.t(TextKey::LightIntensity));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.add_space(12.0);
+                                    scalar_field(
+                                        ui,
+                                        &mut intensity,
+                                        layout.field_width,
+                                        &mut light_field_rects,
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner
+                        }
+                    };
+                    if started {
+                        self.active_inspector_row = Some(TextKey::LightIntensity);
+                    }
+                    if ended && self.active_inspector_row == Some(TextKey::LightIntensity) {
+                        self.active_inspector_row = None;
+                    }
+                    light_started |= started;
+                    light_ended |= ended;
+                    if changed {
+                        edit = Some(InspectorEdit::LightIntensity(intensity));
+                    }
                     let checkbox = ui.checkbox(&mut casts_shadow, i18n.t(TextKey::ShadowCasting));
                     shadow_rect = Some(checkbox.rect);
                     if checkbox.clicked() {
@@ -1769,7 +1879,9 @@ impl EditorApp {
             inspector_end_pending: false,
             inspector_light_before: None,
             inspector_light_end_pending: false,
-            row_layouts: std::collections::HashMap::new(),
+            transform_row_layout: None,
+            light_row_layout: None,
+            color_picker: crate::color_picker::ColorPickerState::default(),
             active_inspector_row: None,
             light_field_rects: Vec::new(),
             light_shadow_rect: None,
@@ -2012,18 +2124,14 @@ impl EditorApp {
         Ok(changed)
     }
 
-    fn apply_light_color_edit(
+    fn apply_light_color_all_edit(
         &mut self,
         entity: gn_scene::Entity,
-        axis: usize,
-        value: f32,
+        color: [f32; 3],
     ) -> Result<bool, crate::inspector::EditError> {
-        if axis > 2 {
-            return Err(crate::inspector::EditError::InvalidAxis(axis));
-        }
         let mut properties = crate::inspector::light_properties_of(&self.world, entity)
             .ok_or(crate::inspector::EditError::StaleEntity)?;
-        properties.color[axis] = value;
+        properties.color = color;
         self.apply_light_properties_edit(entity, properties)
     }
 
@@ -2336,8 +2444,8 @@ impl EditorApp {
             }
             InspectorEdit::Scale(axis, value) => self.apply_scale_edit(entity, axis, value)?,
             InspectorEdit::Reset => self.apply_reset_transform(entity)?,
-            InspectorEdit::LightColor(axis, value) => {
-                self.apply_light_color_edit(entity, axis, value)?
+            InspectorEdit::LightColorAll(color) => {
+                self.apply_light_color_all_edit(entity, color)?
             }
             InspectorEdit::LightIntensity(value) => {
                 self.apply_light_intensity_edit(entity, value)?
@@ -2845,6 +2953,12 @@ impl EditorApp {
             )
         });
         let pointer_over_viewport = pointer_pos.is_some_and(|pos| rect.contains(pos));
+        // Un popup o menú por encima del Viewport (p. ej. el selector de
+        // color de la luz) se queda con el click: no se selecciona ni se
+        // agarra el gizmo de lo que hay debajo, aunque el popup lo tape.
+        let pointer_on_other_layer = pointer_pos
+            .and_then(|pos| ctx.layer_id_at(pos))
+            .is_some_and(|layer| layer != ui.layer_id());
         // 5c: W/E/R cambian la herramienta solo con el puntero sobre el
         // Viewport, sin captura de cámara ni arrastre del gizmo en curso,
         // y nunca mientras un campo de texto tiene el foco (p. ej. el
@@ -2853,6 +2967,7 @@ impl EditorApp {
         // (Escalar no aplica); la herramienta anterior se conserva y
         // Escalar vuelve a estar disponible al seleccionar una malla.
         if pointer_over_viewport
+            && !pointer_on_other_layer
             && self.gizmo_drag.is_none()
             && !self.nav.is_captured()
             && !ctx.egui_wants_keyboard_input()
@@ -3007,6 +3122,7 @@ impl EditorApp {
             && self.gizmo_drag.is_none()
             && !self.nav.is_captured()
             && pointer_over_viewport
+            && !pointer_on_other_layer
             && let (Some(hover), Some(pos), Some(entity)) =
                 (self.gizmo_hover, pointer_pos, self.selection.selected())
             && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
@@ -3153,7 +3269,11 @@ impl EditorApp {
         // consumido y la selección no cambia (5c); el botón derecho sigue
         // siendo solo cámara.
         let click_pos = if primary_pressed {
-            self.click_press = if started_drag { None } else { pointer_pos };
+            self.click_press = if started_drag || pointer_on_other_layer {
+                None
+            } else {
+                pointer_pos
+            };
             None
         } else if primary_released {
             let start = self.click_press.take();
@@ -4269,8 +4389,8 @@ mod tests {
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
-                InspectorEdit::LightColor(axis, value) => {
-                    app.apply_light_color_edit(entity, axis, value)
+                InspectorEdit::LightColorAll(color) => {
+                    app.apply_light_color_all_edit(entity, color)
                 }
                 InspectorEdit::LightIntensity(value) => {
                     app.apply_light_intensity_edit(entity, value)
@@ -4398,8 +4518,8 @@ mod tests {
                 }
                 InspectorEdit::Scale(axis, value) => app.apply_scale_edit(entity, axis, value),
                 InspectorEdit::Reset => app.apply_reset_transform(entity),
-                InspectorEdit::LightColor(axis, value) => {
-                    app.apply_light_color_edit(entity, axis, value)
+                InspectorEdit::LightColorAll(color) => {
+                    app.apply_light_color_all_edit(entity, color)
                 }
                 InspectorEdit::LightIntensity(value) => {
                     app.apply_light_intensity_edit(entity, value)
@@ -5519,13 +5639,12 @@ mod tests {
             !texts.iter().any(|(text, _)| text.trim() == "Escala"),
             "el Inspector de la luz no debe pintar la fila de Escala (5e): {texts:?}"
         );
-        // 4e etapa 2: color e intensidad ya son campos editables (ya
-        // no etiquetas de solo lectura): se ven la etiqueta y los
-        // valores del campo, y la casilla de sombra.
+        // 4e etapa 2 / revisión de interfaz: color e intensidad son
+        // editables: se ven sus etiquetas y la casilla de sombra (el
+        // color se elige en el selector flotante, sin textos de canal).
         assert!(
-            texts.iter().any(|(text, _)| text.trim() == "Color")
-                && texts.iter().any(|(text, _)| text.trim() == "1.0"),
-            "el Inspector debe mostrar el color editable de la luz: {texts:?}"
+            texts.iter().any(|(text, _)| text.trim() == "Color"),
+            "el Inspector debe mostrar la fila de color de la luz: {texts:?}"
         );
         assert!(
             texts.iter().any(|(text, _)| text.trim() == "Intensidad")
@@ -6705,12 +6824,9 @@ mod tests {
             );
         }
         // Lo mismo con la luz seleccionada (solo Posición y Rotación:
-        // 6 campos dentro del panel de 150 pt). Desde 4e revisión la
-        // disposición se decide POR FILA con su texto real: la
-        // Rotación de la demo lleva valores largos (-63.435,
-        // -126.87) y se apila a todo el ancho mientras Posición va
-        // en línea; la igualdad de anchos se exige dentro de cada
-        // fila, no entre filas con modos distintos.
+        // 6 campos dentro del panel de 150 pt). La disposición es
+        // compartida y depende solo del ancho (no de los valores): las
+        // filas de un grupo usan el mismo modo y el mismo ancho de campo.
         let light = find_demo(&app, "Luz direccional");
         app.selection.select(Some(light));
         for _ in 0..3 {
@@ -6739,7 +6855,7 @@ mod tests {
             for (column, rect) in light_rects[row * 3..row * 3 + 3].iter().enumerate() {
                 assert!(
                     (rect.width() - row_width).abs() <= 1.0,
-                    "luz fila {row} campo {column} ancho {} distinto del primero de su fila ({row_width})",
+                    "luz fila {row} campo {column} ancho {} distinto del primero de su fila ({row_width}): {light_rects:?}",
                     rect.width()
                 );
             }
@@ -8145,11 +8261,11 @@ mod tests {
         }
         assert_eq!(
             app.light_field_rects.len(),
-            4,
-            "color RGB + intensidad: {:?}",
+            1,
+            "solo la intensidad es campo numérico: {:?}",
             app.light_field_rects
         );
-        let center = app.light_field_rects[3].center();
+        let center = app.light_field_rects[0].center();
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
@@ -8245,7 +8361,7 @@ mod tests {
         for _ in 0..4 {
             panels_frame(&ctx, &mut app, Vec::new(), &mut time);
         }
-        let center = app.light_field_rects[3].center();
+        let center = app.light_field_rects[0].center();
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
@@ -8291,10 +8407,12 @@ mod tests {
         gn_log::assert_clean("test invalid_light_intensity_is_rejected_without_recording");
     }
 
-    /// 4e etapa 2 (ruta real de UI): arrastrar un canal de color es
-    /// un comando; deshacer/rehacer restaura el color exacto.
+    /// Revisión de interfaz (ruta real de UI): elegir color en el
+    /// selector flotante (abrir el popup con el swatch, click en un
+    /// preset y cerrarlo) es UN comando de historial; deshacer y
+    /// rehacer restauran el color exacto.
     #[test]
-    fn dragging_light_color_is_one_undo_step() {
+    fn picking_light_color_in_the_popup_is_one_undo_step() {
         gn_log::init();
         gn_log::reset_validation_errors();
         let mut app =
@@ -8308,7 +8426,6 @@ mod tests {
         for _ in 0..4 {
             panels_frame(&ctx, &mut app, Vec::new(), &mut time);
         }
-        let center = app.light_field_rects[0].center();
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
@@ -8316,42 +8433,59 @@ mod tests {
             pressed,
             modifiers,
         };
-        panels_frame(
-            &ctx,
-            &mut app,
-            vec![egui::Event::PointerMoved(center)],
-            &mut time,
+        let click = |app: &mut EditorApp, time: &mut f64, pos: egui::Pos2| {
+            panels_frame(&ctx, app, vec![egui::Event::PointerMoved(pos)], time);
+            panels_frame(&ctx, app, vec![press(pos, true)], time);
+            panels_frame(&ctx, app, vec![press(pos, false)], time);
+            panels_frame(&ctx, app, Vec::new(), time);
+        };
+
+        // Abrir el selector con el swatch.
+        let swatch = app
+            .color_picker
+            .swatch_rect
+            .expect("swatch del color")
+            .center();
+        click(&mut app, &mut time, swatch);
+        assert!(app.color_picker.open, "el popup del color debe abrirse");
+
+        // El cuadrado saturación/valor también edita: click a un cuarto
+        // desde la izquierda y arriba del centro da un color distinto.
+        let sv_rect = app.color_picker.sv_rect.expect("cuadrado SV");
+        let sv_point =
+            sv_rect.left_top() + egui::vec2(sv_rect.width() * 0.25, sv_rect.height() * 0.25);
+        click(&mut app, &mut time, sv_point);
+        let after_sv = crate::inspector::light_properties_of(&app.world, light).expect("luz");
+        assert_ne!(
+            after_sv.color, before.color,
+            "el cuadrado SV debe cambiar el color: {before:?} -> {after_sv:?}"
         );
-        panels_frame(&ctx, &mut app, vec![press(center, true)], &mut time);
-        for step in 1..=4 {
-            panels_frame(
-                &ctx,
-                &mut app,
-                vec![egui::Event::PointerMoved(
-                    center + egui::vec2(10.0 * step as f32, 0.0),
-                )],
-                &mut time,
-            );
-        }
-        panels_frame(
-            &ctx,
-            &mut app,
-            vec![press(center + egui::vec2(40.0, 0.0), false)],
-            &mut time,
-        );
-        for _ in 0..2 {
-            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
-        }
+
+        // Un preset (el rojo, índice 4) tiñe la luz del mundo.
+        let preset = app.color_picker.preset_rects[4].center();
+        click(&mut app, &mut time, preset);
         let after = crate::inspector::light_properties_of(&app.world, light).expect("luz");
         assert!(
-            after.color[0] > before.color[0] + 0.3,
-            "arrastrar el canal R lo sube: {before:?} -> {after:?}"
+            after.color[0] > 0.5 && after.color[1] < 0.1 && after.color[2] < 0.1,
+            "el preset rojo tiñe la luz: {before:?} -> {after:?}"
         );
+
+        // Cerrar con la ✕ del popup: ahí se registra el comando único.
+        let close = app
+            .color_picker
+            .close_rect
+            .expect("la ✕ del selector se pinta")
+            .center();
+        click(&mut app, &mut time, close);
+        assert!(!app.color_picker.open, "la ✕ cierra el selector");
         assert_eq!(
-            app.history.undo_len(),
-            1,
-            "el arrastre entero es un comando"
+            app.selection.selected(),
+            Some(light),
+            "cerrar el popup no cambia la selección"
         );
+        assert_eq!(app.history.undo_len(), 1, "la sesión entera es un comando");
+        assert!(!app.color_picker.open, "la ✕ cierra el selector");
+        assert_eq!(app.history.undo_len(), 1, "la sesión entera es un comando");
 
         panels_frame(
             &ctx,
@@ -8373,9 +8507,9 @@ mod tests {
         assert_eq!(
             crate::inspector::light_properties_of(&app.world, light),
             Some(after),
-            "rehacer devuelve el color arrastrado exacto"
+            "rehacer devuelve el color elegido exacto"
         );
-        gn_log::assert_clean("test dragging_light_color_is_one_undo_step");
+        gn_log::assert_clean("test picking_light_color_in_the_popup_is_one_undo_step");
     }
 
     /// 4e etapa 2 (ruta real de UI): desmarcar «Proyecta sombra»
@@ -8681,8 +8815,8 @@ mod tests {
             }
             assert_eq!(
                 app.light_field_rects.len(),
-                4,
-                "{w}x{h}: color RGB + intensidad de la luz: {:?}",
+                1,
+                "{w}x{h}: solo la intensidad es campo numérico de la luz: {:?}",
                 app.light_field_rects
             );
             for (index, rect) in app.light_field_rects.iter().enumerate() {
@@ -8702,6 +8836,7 @@ mod tests {
                 .collect();
             for title in [
                 "Transform",
+                "Luz",
                 "Luz direccional",
                 "Color",
                 "Intensidad",
@@ -8728,13 +8863,17 @@ mod tests {
                     "{w}x{h}: la palabra «{title}» debe caer dentro del panel {panel:?}"
                 );
             }
-            // Los canales del color se llaman R/G/B, no X/Y/Z.
-            for channel in ["R", "G", "B"] {
-                assert!(
-                    texts.iter().any(|t| t.trim() == channel),
-                    "{w}x{h}: el canal {channel} del color debe verse: {texts:?}"
-                );
-            }
+            // El color se elige en el selector flotante: su swatch debe
+            // quedar dentro del panel.
+            let swatch = app
+                .color_picker
+                .swatch_rect
+                .expect("el swatch del color se pinta");
+            assert!(
+                inside_panel(&app, swatch),
+                "{w}x{h}: el swatch del color fuera del panel: {swatch:?} (panel {:?})",
+                app.shown_panels.expect("paneles").components
+            );
         }
         gn_log::assert_clean("test inspector_fields_fit_inside_the_panel_at_any_window_size");
     }
@@ -8842,12 +8981,24 @@ mod tests {
                 frame_at(Vec::new(), &mut app, w, h);
             }
             assert_eq!(app.inspector_field_rects.len(), 9, "{w}x{h}: 9 campos");
+            let inline = app.transform_row_layout == Some(RowLayout::Inline);
             for row in 0..3 {
-                assert!(
-                    same_line(&app.inspector_field_rects[row * 3..row * 3 + 3]),
-                    "{w}x{h}: la fila {row} del Transform debe ir en una línea: {:?}",
-                    &app.inspector_field_rects[row * 3..row * 3 + 3]
-                );
+                let row_rects = &app.inspector_field_rects[row * 3..row * 3 + 3];
+                if inline {
+                    assert!(
+                        same_line(row_rects),
+                        "{w}x{h}: la fila {row} en modo en línea debe ir en una línea: {row_rects:?}"
+                    );
+                }
+                for axis in 0..3 {
+                    let first = app.inspector_field_rects[axis];
+                    assert!(
+                        (row_rects[axis].min.x - first.min.x).abs() <= 1.0
+                            && (row_rects[axis].width() - first.width()).abs() <= 1.0,
+                        "{w}x{h}: la fila {row} del eje {axis} no comparte columna: {:?} vs {first:?}",
+                        row_rects[axis]
+                    );
+                }
             }
         }
 
@@ -8858,6 +9009,7 @@ mod tests {
             frame_at(Vec::new(), &mut app, 1200.0, 720.0);
         }
         let center = app.inspector_field_rects[0].center();
+        let drag_mode = app.transform_row_layout;
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
@@ -8881,10 +9033,20 @@ mod tests {
                 1200.0,
                 720.0,
             );
-            assert!(
-                same_line(&app.inspector_field_rects[0..3]),
-                "durante el arrastre (paso {step}) la fila no debe saltar de línea: {:?}",
-                &app.inspector_field_rects[0..3]
+            for axis in 0..3 {
+                let first = app.inspector_field_rects[axis];
+                for row in 1..3 {
+                    let rect = app.inspector_field_rects[row * 3 + axis];
+                    assert!(
+                        (rect.min.x - first.min.x).abs() <= 1.0
+                            && (rect.width() - first.width()).abs() <= 1.0,
+                        "durante el arrastre (paso {step}) la columna {axis} se desalineó: {rect:?} vs {first:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                app.transform_row_layout, drag_mode,
+                "durante el arrastre (paso {step}) el modo compartido del Transform no debe cambiar"
             );
         }
         frame_at(
@@ -8902,19 +9064,163 @@ mod tests {
             );
         }
 
-        // La fila de Color de la luz, en línea con sus valores normales.
+        // La fila de Color de la luz: el swatch y el campo de intensidad
+        // comparten la primera columna (en línea a 1920x1080).
         app.selection.select(Some(light));
         for _ in 0..4 {
-            frame_at(Vec::new(), &mut app, 1200.0, 720.0);
+            frame_at(Vec::new(), &mut app, 1920.0, 1080.0);
         }
+        let swatch = app
+            .color_picker
+            .swatch_rect
+            .expect("el swatch del color se pinta");
         assert!(
-            same_line(&app.light_field_rects[0..3]),
-            "la fila de Color debe ir en una línea a 1200x720: {:?}",
+            (swatch.min.x - app.light_field_rects[0].min.x).abs() <= 1.0,
+            "swatch e intensidad deben compartir columna a 1920x1080: {swatch:?} vs {:?}",
             app.light_field_rects
         );
         gn_log::assert_clean(
             "test inspector_rows_are_inline_with_normal_values_and_do_not_flip_while_dragging",
         );
+    }
+
+    /// Revisión de interfaz: la disposición depende solo del ancho
+    /// disponible (y de la etiqueta), nunca de los valores: un número
+    /// largo no cambia el modo de la sección. Durante la interacción el
+    /// modo se congela.
+    #[test]
+    fn decide_row_layout_ignores_values_and_is_sticky() {
+        // Con etiqueta de 60 pt y MIN_FIELD_WIDTH = 56:
+        //   300 disponibles -> en línea: (300-60-30-12)/3 = 66
+        //   240 disponibles -> etiqueta arriba: en línea 46 < 56,
+        //                       etiqueta arriba (240-40)/3 = 66.7
+        //   140 disponibles -> apilado: etiqueta arriba 33.3 < 56
+        let inline_width = (300.0 - 60.0 - 30.0 - 12.0) / 3.0;
+        let label_above_width = (240.0 - 30.0 - 10.0) / 3.0;
+        let (mode, field) = decide_row_layout(300.0, 60.0, None);
+        assert_eq!(mode, RowLayout::Inline);
+        assert!(
+            (field - inline_width).abs() < 1e-4,
+            "{field} vs {inline_width}"
+        );
+        let (mode, field) = decide_row_layout(240.0, 60.0, None);
+        assert_eq!(mode, RowLayout::LabelAbove);
+        assert!(
+            (field - label_above_width).abs() < 1e-4,
+            "{field} vs {label_above_width}"
+        );
+        let (mode, field) = decide_row_layout(140.0, 60.0, None);
+        assert_eq!(mode, RowLayout::Stacked);
+        assert!((field - (140.0 - 10.0 - 4.0)).abs() < 1e-4);
+        // Congelado: aunque el ancho pida apilar, se mantiene el modo
+        // que había al empezar la interacción.
+        let (mode, field) = decide_row_layout(140.0, 60.0, Some(RowLayout::Inline));
+        assert_eq!(mode, RowLayout::Inline);
+        assert!((field - 20.0).abs() < 1e-4);
+    }
+
+    /// Revisión de interfaz: las filas X/Y/Z del Transform comparten una
+    /// sola disposición y columnas (la X de Posición, Rotación y Escala en
+    /// la misma x y con el mismo ancho, ídem Y y Z) a cualquier ancho de
+    /// ventana; y el Transform de una luz, que solo omite Escala, cae en
+    /// los MISMOS rectángulos que el de una malla al mismo tamaño, sin
+    /// depender de sus valores.
+    #[test]
+    fn transform_rows_share_columns_at_any_width() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let light = find_demo(&app, "Luz direccional");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let frame_at = |app: &mut EditorApp, w: f32, h: f32| {
+            let input = egui::RawInput {
+                time: Some(app.frames as f64 * 0.016 + 1.0),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        };
+        for (w, h) in [(1200.0, 720.0), (1920.0, 1080.0)] {
+            app.selection.select(Some(cube));
+            for _ in 0..6 {
+                frame_at(&mut app, w, h);
+            }
+            let cube_rects = app.inspector_field_rects.clone();
+            assert_eq!(cube_rects.len(), 9, "{w}x{h}: 9 campos del Cubo");
+            for axis in 0..3 {
+                let first = cube_rects[axis];
+                for row in 1..3 {
+                    let rect = cube_rects[row * 3 + axis];
+                    assert!(
+                        (rect.min.x - first.min.x).abs() <= 1.0,
+                        "{w}x{h}: el eje {axis} de la fila {row} no comparte x con la fila 0: {rect:?} vs {first:?}"
+                    );
+                    assert!(
+                        (rect.width() - first.width()).abs() <= 1.0,
+                        "{w}x{h}: el eje {axis} de la fila {row} no comparte ancho con la fila 0: {rect:?} vs {first:?}"
+                    );
+                }
+            }
+            let mode = app.transform_row_layout.expect("modo compartido guardado");
+            if w >= 1920.0 {
+                assert_eq!(mode, RowLayout::Inline, "{w}x{h}: cabe en línea");
+            } else {
+                // Estrecho: etiqueta arriba o apilado, pero nunca en línea
+                // (y siempre el mismo modo para las tres filas, que es lo
+                // que comprueban las alineaciones de arriba).
+                assert_ne!(mode, RowLayout::Inline, "{w}x{h}: no cabe en línea");
+            }
+
+            // La luz: mismo Transform sin la fila Escala, en los mismos
+            // rectángulos que el Cubo (tamaños y posiciones idénticos).
+            app.selection.select(Some(light));
+            for _ in 0..6 {
+                frame_at(&mut app, w, h);
+            }
+            let light_rects = app.inspector_field_rects.clone();
+            assert_eq!(
+                light_rects.len(),
+                6,
+                "{w}x{h}: Posición y Rotación de la luz, sin Escala"
+            );
+            // La sección de Luz: el swatch del color y el campo de
+            // intensidad comparten la primera columna.
+            let swatch = app
+                .color_picker
+                .swatch_rect
+                .expect("el swatch del color se pinta");
+            let intensity_rect = app.light_field_rects[0];
+            assert!(
+                (swatch.min.x - intensity_rect.min.x).abs() <= 1.0,
+                "{w}x{h}: el swatch y la intensidad no comparten columna: {swatch:?} vs {intensity_rect:?}"
+            );
+            for axis in 0..3 {
+                for (row, cube_rect, light_rect) in [
+                    (0, cube_rects[axis], light_rects[axis]),
+                    (1, cube_rects[3 + axis], light_rects[3 + axis]),
+                ] {
+                    for (what, cube_value, light_value) in [
+                        ("x", cube_rect.min.x, light_rect.min.x),
+                        ("y", cube_rect.min.y, light_rect.min.y),
+                        ("ancho", cube_rect.width(), light_rect.width()),
+                        ("alto", cube_rect.height(), light_rect.height()),
+                    ] {
+                        assert!(
+                            (cube_value - light_value).abs() <= 1.0,
+                            "{w}x{h}: la fila {row} del eje {axis} de la luz no comparte {what} con la malla: {cube_value} vs {light_value}"
+                        );
+                    }
+                }
+            }
+        }
+        gn_log::assert_clean("test transform_rows_share_columns_at_any_width");
     }
 
     // ── 5h: crear y eliminar desde la Jerarquía ─────────────────────

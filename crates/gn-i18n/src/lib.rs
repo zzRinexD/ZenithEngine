@@ -104,11 +104,17 @@ pub enum TextKey {
     ToolScaleUnavailable,
     /// Botón de la barra de menú superior (5f etapa 2: sin funciones todavía).
     FileMenu,
+    /// Título del selector de color flotante de la luz.
+    ColorPicker,
+    /// Formato HEX del campo de color.
+    Hex,
+    /// Botón de copiar el HEX al portapapeles.
+    Copy,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 30] = [
+    pub const ALL: [TextKey; 33] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -139,6 +145,9 @@ impl TextKey {
         TextKey::HierarchySelectedHidden,
         TextKey::ToolScaleUnavailable,
         TextKey::FileMenu,
+        TextKey::ColorPicker,
+        TextKey::Hex,
+        TextKey::Copy,
     ];
 }
 
@@ -198,7 +207,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentTransform => "Transform",
         TextKey::ComponentMesh => "Malla",
         TextKey::ComponentMaterial => "Material",
-        TextKey::ComponentLight => "Luz direccional",
+        TextKey::ComponentLight => "Luz",
         TextKey::LightColor => "Color",
         TextKey::LightIntensity => "Intensidad",
         TextKey::ColorRed => "R",
@@ -212,6 +221,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::HierarchySelectedHidden => "Contiene la selección",
         TextKey::ToolScaleUnavailable => "Escalar no aplica a este tipo de entidad",
         TextKey::FileMenu => "Archivo",
+        TextKey::ColorPicker => "Selector de color",
+        TextKey::Hex => "HEX",
+        TextKey::Copy => "Copiar",
     }
 }
 
