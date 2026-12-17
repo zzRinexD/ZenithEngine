@@ -264,6 +264,37 @@ pub enum Command {
         /// Instantáneas en preorden de los árboles borrados.
         entities: Vec<EntitySnapshot>,
     },
+    /// Reemparentar/reordenar (5i): padre, índice entre hermanos y
+    /// `Transform` local pasaron de sus fotos «antes» a las
+    /// «después». Las fotos del Transform son exactas y se calcularon
+    /// para conservar la matriz global, así que deshacer devuelve el
+    /// objeto a su sitio visual.
+    Reparent {
+        /// Entidad movida, por su id estable.
+        entity: StableEntityId,
+        /// Padre antes (`None` = raíz).
+        before_parent: Option<StableEntityId>,
+        /// Padre después (`None` = raíz).
+        after_parent: Option<StableEntityId>,
+        /// Índice entre hermanos antes.
+        before_index: usize,
+        /// Índice entre hermanos después.
+        after_index: usize,
+        /// `Transform` local antes.
+        before_transform: Transform,
+        /// `Transform` local después.
+        after_transform: Transform,
+    },
+    /// Renombrar una entidad desde la Jerarquía (doble click o F2):
+    /// el nombre pasó de `before` a `after`.
+    Rename {
+        /// Entidad renombrada, por su id estable.
+        entity: StableEntityId,
+        /// Nombre antes.
+        before: String,
+        /// Nombre después.
+        after: String,
+    },
 }
 
 impl Command {
@@ -309,6 +340,37 @@ impl Command {
         (!entities.is_empty()).then_some(Self::DeleteEntities { entities })
     }
 
+    /// Comando de reemparentar/reordenar (5i), o `None` si no cambia
+    /// ni el padre ni el índice entre hermanos.
+    pub fn reparent(
+        entity: StableEntityId,
+        before_parent: Option<StableEntityId>,
+        after_parent: Option<StableEntityId>,
+        before_index: usize,
+        after_index: usize,
+        before_transform: Transform,
+        after_transform: Transform,
+    ) -> Option<Self> {
+        (before_parent != after_parent || before_index != after_index).then_some(Self::Reparent {
+            entity,
+            before_parent,
+            after_parent,
+            before_index,
+            after_index,
+            before_transform,
+            after_transform,
+        })
+    }
+
+    /// Comando de renombrado, o `None` si el nombre no cambia.
+    pub fn rename(entity: StableEntityId, before: String, after: String) -> Option<Self> {
+        (before != after).then_some(Self::Rename {
+            entity,
+            before,
+            after,
+        })
+    }
+
     /// Entidad afectada, por su id estable.
     pub fn entity(&self) -> StableEntityId {
         match self {
@@ -316,9 +378,11 @@ impl Command {
                 *entity
             }
             Command::CreateEntity { entity } => entity.id,
-            Command::DeleteEntities { entities } => {
-                entities.first().map_or(StableEntityId(0), |snapshot| snapshot.id)
-            }
+            Command::DeleteEntities { entities } => entities
+                .first()
+                .map_or(StableEntityId(0), |snapshot| snapshot.id),
+            Command::Reparent { entity, .. } => *entity,
+            Command::Rename { entity, .. } => *entity,
         }
     }
 
@@ -329,6 +393,14 @@ impl Command {
             Command::SetLightProperties { before, after, .. } => before == after,
             Command::CreateEntity { .. } => false,
             Command::DeleteEntities { entities } => entities.is_empty(),
+            Command::Reparent {
+                before_parent,
+                after_parent,
+                before_index,
+                after_index,
+                ..
+            } => before_parent == after_parent && before_index == after_index,
+            Command::Rename { before, after, .. } => before == after,
         }
     }
 }
@@ -361,6 +433,16 @@ pub enum Applied {
     Deleted {
         /// Entidades eliminadas en orden preorden.
         entities: Vec<Entity>,
+    },
+    /// Se reemparentó o reordenó una entidad (5i).
+    Reparented {
+        /// Entidad movida (handle vivo resuelto en el momento).
+        entity: Entity,
+    },
+    /// Se renombró una entidad (doble click o F2).
+    Renamed {
+        /// Entidad renombrada (handle vivo resuelto en el momento).
+        entity: Entity,
     },
 }
 
@@ -593,17 +675,13 @@ fn apply_command(
     match command {
         Command::CreateEntity { entity: snapshot } => {
             if use_before {
-                let destroyed =
-                    destroy_snapshots(world, registry, std::slice::from_ref(snapshot))?;
+                let destroyed = destroy_snapshots(world, registry, std::slice::from_ref(snapshot))?;
                 Ok(Applied::Deleted {
                     entities: destroyed,
                 })
             } else {
-                let created =
-                    restore_snapshots(world, registry, std::slice::from_ref(snapshot))?;
-                Ok(Applied::Created {
-                    entity: created[0],
-                })
+                let created = restore_snapshots(world, registry, std::slice::from_ref(snapshot))?;
+                Ok(Applied::Created { entity: created[0] })
             }
         }
         Command::DeleteEntities { entities } => {
@@ -621,7 +699,11 @@ fn apply_command(
                 })
             }
         }
-        Command::SetTransform { before, after, entity: id } => {
+        Command::SetTransform {
+            before,
+            after,
+            entity: id,
+        } => {
             let entity = registry
                 .resolve(*id)
                 .ok_or(HistoryError::UnknownEntity(*id))?;
@@ -632,7 +714,11 @@ fn apply_command(
             set_local_transform(world, entity, to).map_err(HistoryError::Edit)?;
             Ok(Applied::Transform(AppliedTransform { entity, from, to }))
         }
-        Command::SetLightProperties { before, after, entity: id } => {
+        Command::SetLightProperties {
+            before,
+            after,
+            entity: id,
+        } => {
             let entity = registry
                 .resolve(*id)
                 .ok_or(HistoryError::UnknownEntity(*id))?;
@@ -641,9 +727,63 @@ fn apply_command(
             set_light_properties(world, entity, to).map_err(HistoryError::Edit)?;
             Ok(Applied::LightProperties { entity, from, to })
         }
+        Command::Reparent {
+            entity: id,
+            before_parent,
+            after_parent,
+            before_index,
+            after_index,
+            before_transform,
+            after_transform,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            let (parent_id, index, transform) = if use_before {
+                (before_parent, *before_index, *before_transform)
+            } else {
+                (after_parent, *after_index, *after_transform)
+            };
+            let parent = match parent_id {
+                Some(parent_id) => {
+                    let parent = registry
+                        .resolve(*parent_id)
+                        .ok_or(HistoryError::UnknownEntity(*parent_id))?;
+                    Some(parent)
+                }
+                None => None,
+            };
+            match parent {
+                Some(parent) => world
+                    .set_parent_at(entity, parent, index)
+                    .map_err(|_| HistoryError::StaleEntity(*id))?,
+                None => world
+                    .remove_parent(entity)
+                    .map_err(|_| HistoryError::StaleEntity(*id))?,
+            }
+            set_local_transform(world, entity, transform).map_err(HistoryError::Edit)?;
+            Ok(Applied::Reparented { entity })
+        }
+        Command::Rename {
+            entity: id,
+            before,
+            after,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            let name = if use_before {
+                before.clone()
+            } else {
+                after.clone()
+            };
+            world
+                .insert(entity, Name(name))
+                .map_err(|_| HistoryError::StaleEntity(*id))?;
+            Ok(Applied::Renamed { entity })
+        }
     }
 }
-
 
 /// Atajo de teclado del historial (5g): qué pide el usuario, sin
 /// aplicar nada. Ctrl+Z deshace; Ctrl+Y y Ctrl+Shift+Z rehacen
@@ -749,6 +889,80 @@ mod tests {
         assert_eq!(applied.from, before);
         assert_eq!(world.transform_of(entity), Some(after));
         assert!(history.can_undo() && !history.can_redo());
+    }
+
+    /// 5i: reemparentar es un comando; deshacer devuelve padre, índice
+    /// y Transform exactos, y rehacer lo vuelve a mover.
+    #[test]
+    fn reparent_undo_restores_parent_index_and_transform() {
+        let mut world = World::new();
+        let parent_a = world.spawn();
+        let parent_b = world.spawn();
+        let child = world.spawn();
+        for (entity, x) in [(parent_a, 5.0), (parent_b, -5.0), (child, 6.0)] {
+            world_with(
+                entity,
+                &mut world,
+                Transform {
+                    translation: Vec3::new(x, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
+        }
+        world.set_parent(child, parent_a).unwrap();
+        world.propagate();
+        let mut entities = registry(&[(1, parent_a), (2, parent_b), (3, child)]);
+
+        let before_transform = world.transform_of(child).unwrap();
+        let after_transform = world
+            .local_transform_for_new_parent(child, Some(parent_b))
+            .unwrap();
+        let command = Command::reparent(
+            StableEntityId(3),
+            Some(StableEntityId(1)),
+            Some(StableEntityId(2)),
+            0,
+            0,
+            before_transform,
+            after_transform,
+        )
+        .expect("cambia de padre");
+        let mut history = History::new();
+        history
+            .execute(&mut world, &mut entities, command)
+            .unwrap()
+            .expect("aplica");
+        assert_eq!(world.parent_of(child), Some(parent_b));
+        assert_eq!(world.children(parent_b), vec![child]);
+
+        history
+            .undo(&mut world, &mut entities)
+            .unwrap()
+            .expect("deshace");
+        assert_eq!(world.parent_of(child), Some(parent_a));
+        assert_eq!(world.children(parent_a), vec![child]);
+        assert_eq!(world.transform_of(child), Some(before_transform));
+
+        history
+            .redo(&mut world, &mut entities)
+            .unwrap()
+            .expect("rehace");
+        assert_eq!(world.parent_of(child), Some(parent_b));
+        assert_eq!(world.transform_of(child), Some(after_transform));
+
+        // Un comando que no cambia ni padre ni índice no se registra.
+        assert!(
+            Command::reparent(
+                StableEntityId(3),
+                Some(StableEntityId(2)),
+                Some(StableEntityId(2)),
+                1,
+                1,
+                before_transform,
+                after_transform,
+            )
+            .is_none()
+        );
     }
 
     /// 4e etapa 2: las propiedades de la luz se deshacen/rehacen con
@@ -1194,13 +1408,41 @@ mod tests {
         // El movimiento se registró antes del borrado (la foto del
         // borrado ya lleva el transform movido).
         let mut history = History::new();
-        assert!(history.push(
-            Command::set_transform(StableEntityId(2), t_child, t_child_moved).unwrap()
-        ));
+        assert!(
+            history
+                .push(Command::set_transform(StableEntityId(2), t_child, t_child_moved).unwrap())
+        );
         let snapshots = vec![
-            snap(1, "Padre", t_parent, Some(mesh_renderer(1)), None, None, &[2], &[]),
-            snap(2, "Hija", t_child_moved, None, Some(light), Some(1), &[3], &[2]),
-            snap(3, "Nieta", t_grandchild, Some(mesh_renderer(2)), None, Some(2), &[], &[3]),
+            snap(
+                1,
+                "Padre",
+                t_parent,
+                Some(mesh_renderer(1)),
+                None,
+                None,
+                &[2],
+                &[],
+            ),
+            snap(
+                2,
+                "Hija",
+                t_child_moved,
+                None,
+                Some(light),
+                Some(1),
+                &[3],
+                &[2],
+            ),
+            snap(
+                3,
+                "Nieta",
+                t_grandchild,
+                Some(mesh_renderer(2)),
+                None,
+                Some(2),
+                &[],
+                &[3],
+            ),
         ];
         history
             .execute(
@@ -1217,7 +1459,11 @@ mod tests {
         let c2 = registry.resolve(StableEntityId(2)).expect("hija recreada");
         let g2 = registry.resolve(StableEntityId(3)).expect("nieta recreada");
         assert_eq!(world.transform_of(p2), Some(t_parent));
-        assert_eq!(world.transform_of(c2), Some(t_child_moved), "vuelve con el movimiento puesto");
+        assert_eq!(
+            world.transform_of(c2),
+            Some(t_child_moved),
+            "vuelve con el movimiento puesto"
+        );
         assert_eq!(world.transform_of(g2), Some(t_grandchild));
         assert_eq!(world.name_of(c2).as_deref(), Some("Hija"));
         assert_eq!(world.mesh_renderer_of(p2), Some(mesh_renderer(1)));
@@ -1237,7 +1483,10 @@ mod tests {
         history.redo(&mut world, &mut registry).unwrap();
         assert_eq!(world.transform_of(c2), Some(t_child_moved));
         history.redo(&mut world, &mut registry).unwrap();
-        assert!(world.entities().is_empty(), "rehacer el borrado lo elimina otra vez");
+        assert!(
+            world.entities().is_empty(),
+            "rehacer el borrado lo elimina otra vez"
+        );
         assert!(registry.is_empty());
     }
 
