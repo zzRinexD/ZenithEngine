@@ -295,6 +295,19 @@ pub enum Command {
         /// Nombre después.
         after: String,
     },
+    /// Se movió una entidad conservando la global de sus hijos
+    /// directos («Local» del Inspector con hijos): el padre y cada
+    /// hijo compensado, con fotos exactas. Deshacer lo devuelve todo.
+    SetTransformKeepingChildren {
+        /// Entidad editada, por su id estable.
+        entity: StableEntityId,
+        /// Local del padre antes.
+        before: Transform,
+        /// Local del padre después.
+        after: Transform,
+        /// (hijo, local antes, local después) de cada hijo compensado.
+        children: Vec<(StableEntityId, Transform, Transform)>,
+    },
 }
 
 impl Command {
@@ -371,12 +384,29 @@ impl Command {
         })
     }
 
+    /// Comando de una edición local que conservó la global de los hijos,
+    /// o `None` si el padre no cambió.
+    pub fn set_transform_keeping_children(
+        entity: StableEntityId,
+        before: Transform,
+        after: Transform,
+        children: Vec<(StableEntityId, Transform, Transform)>,
+    ) -> Option<Self> {
+        (before != after).then_some(Self::SetTransformKeepingChildren {
+            entity,
+            before,
+            after,
+            children,
+        })
+    }
+
     /// Entidad afectada, por su id estable.
     pub fn entity(&self) -> StableEntityId {
         match self {
             Command::SetTransform { entity, .. } | Command::SetLightProperties { entity, .. } => {
                 *entity
             }
+            Command::SetTransformKeepingChildren { entity, .. } => *entity,
             Command::CreateEntity { entity } => entity.id,
             Command::DeleteEntities { entities } => entities
                 .first()
@@ -390,6 +420,7 @@ impl Command {
     pub fn is_noop(&self) -> bool {
         match self {
             Command::SetTransform { before, after, .. } => before == after,
+            Command::SetTransformKeepingChildren { before, after, .. } => before == after,
             Command::SetLightProperties { before, after, .. } => before == after,
             Command::CreateEntity { .. } => false,
             Command::DeleteEntities { entities } => entities.is_empty(),
@@ -442,6 +473,11 @@ pub enum Applied {
     /// Se renombró una entidad (doble click o F2).
     Renamed {
         /// Entidad renombrada (handle vivo resuelto en el momento).
+        entity: Entity,
+    },
+    /// Se movió una entidad conservando la global de sus hijos.
+    TransformKeepingChildren {
+        /// Entidad editada (handle vivo).
         entity: Entity,
     },
 }
@@ -781,6 +817,34 @@ fn apply_command(
                 .insert(entity, Name(name))
                 .map_err(|_| HistoryError::StaleEntity(*id))?;
             Ok(Applied::Renamed { entity })
+        }
+        Command::SetTransformKeepingChildren {
+            entity: id,
+            before,
+            after,
+            children,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            set_local_transform(world, entity, if use_before { *before } else { *after })
+                .map_err(HistoryError::Edit)?;
+            for (child_id, child_before, child_after) in children {
+                let child = registry
+                    .resolve(*child_id)
+                    .ok_or(HistoryError::UnknownEntity(*child_id))?;
+                set_local_transform(
+                    world,
+                    child,
+                    if use_before {
+                        *child_before
+                    } else {
+                        *child_after
+                    },
+                )
+                .map_err(HistoryError::Edit)?;
+            }
+            Ok(Applied::TransformKeepingChildren { entity })
         }
     }
 }

@@ -207,6 +207,116 @@ pub fn rotation_degrees_of(world: &World, entity: Entity) -> Option<[f32; 3]> {
     Some(quat_to_degrees(transform.rotation))
 }
 
+/// Componentes del Transform **global** de `entity` descompuestos de
+/// su matriz global (posición, rotación y escala), si existe. Es lo
+/// que el Inspector muestra en el espacio Global.
+pub fn global_components_of(world: &World, entity: Entity) -> Option<Transform> {
+    let (scale, rotation, translation) = world
+        .global_transform_of(entity)?
+        .to_scale_rotation_translation();
+    Some(Transform {
+        translation,
+        rotation,
+        scale,
+    })
+}
+
+/// Transform local que deja la matriz GLOBAL de `entity` en `desired`
+/// colgando de su padre actual: `local = inversa(global del padre) ·
+/// desired`, descompuesto. Con cizalladura (escala no uniforme del
+/// padre) la descomposición es la mejor aproximación, como en el
+/// gizmo. No toca el mundo.
+fn local_for_global(world: &World, entity: Entity, desired: Mat4) -> Result<Transform, EditError> {
+    let parent_global = match world.parent_of(entity) {
+        Some(parent) => world
+            .global_transform_of(parent)
+            .ok_or(EditError::StaleEntity)?,
+        None => Mat4::IDENTITY,
+    };
+    let local = parent_global.inverse() * desired;
+    if !local.is_finite() {
+        return Err(EditError::InvalidValue(0.0));
+    }
+    let (scale, rotation, translation) = local.to_scale_rotation_translation();
+    Ok(Transform {
+        translation,
+        rotation,
+        scale,
+    })
+}
+
+/// Transform local que deja el eje `axis` de la posición GLOBAL de
+/// `entity` a `value`, conservando el resto de su Transformación
+/// global (rotación y escala). Es la edición del Inspector en el
+/// espacio Global.
+pub fn local_for_global_position(
+    world: &World,
+    entity: Entity,
+    axis: usize,
+    value: f32,
+) -> Result<Transform, EditError> {
+    if !value.is_finite() {
+        return Err(EditError::InvalidValue(value));
+    }
+    if axis > 2 {
+        return Err(EditError::InvalidAxis(axis));
+    }
+    let mut global = global_components_of(world, entity).ok_or(EditError::StaleEntity)?;
+    match axis {
+        0 => global.translation.x = value,
+        1 => global.translation.y = value,
+        _ => global.translation.z = value,
+    }
+    local_for_global(world, entity, global.matrix())
+}
+
+/// Igual con la rotación GLOBAL en grados (orden YXZ); el pitch se
+/// limita a [-90, 90] como en el campo local.
+pub fn local_for_global_rotation(
+    world: &World,
+    entity: Entity,
+    axis: usize,
+    degrees: f32,
+) -> Result<Transform, EditError> {
+    if !degrees.is_finite() {
+        return Err(EditError::InvalidValue(degrees));
+    }
+    if axis > 2 {
+        return Err(EditError::InvalidAxis(axis));
+    }
+    let mut global = global_components_of(world, entity).ok_or(EditError::StaleEntity)?;
+    let mut angles = quat_to_degrees(global.rotation);
+    angles[axis] = if axis == 0 {
+        degrees.clamp(-90.0, 90.0)
+    } else {
+        degrees
+    };
+    global.rotation = quat_from_degrees(angles);
+    local_for_global(world, entity, global.matrix())
+}
+
+/// Igual con la escala GLOBAL por eje (finita y > 0).
+pub fn local_for_global_scale(
+    world: &World,
+    entity: Entity,
+    axis: usize,
+    value: f32,
+) -> Result<Transform, EditError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(EditError::InvalidValue(value));
+    }
+    if axis > 2 {
+        return Err(EditError::InvalidAxis(axis));
+    }
+    let mut global = global_components_of(world, entity).ok_or(EditError::StaleEntity)?;
+    match axis {
+        0 => global.scale.x = value,
+        1 => global.scale.y = value,
+        _ => global.scale.z = value,
+    }
+    local_for_global(world, entity, global.matrix())
+}
+
 /// Pone el eje `axis` (0=X/pitch, 1=Y/yaw, 2=Z/roll) de la rotación a
 /// `degrees` grados. La conversión parte de los ángulos actuales derivados
 /// del cuaternión y solo sustituye ese eje, así que editar un eje no mueve
@@ -234,7 +344,7 @@ pub fn set_rotation_degrees(
     } else {
         degrees
     };
-    transform.rotation = degrees_to_quat(angles);
+    transform.rotation = quat_from_degrees(angles);
     commit_transform(world, entity, transform)
 }
 
@@ -414,18 +524,109 @@ pub fn reset_transform(world: &mut World, entity: Entity) -> Result<bool, EditEr
     })
 }
 
-fn quat_to_degrees(rotation: Quat) -> [f32; 3] {
+/// Grados por eje `[X, Y, Z]` (orden YXZ) de un cuaternión: el mismo
+/// formato que muestran los campos de rotación del Inspector.
+pub fn quat_to_degrees(rotation: Quat) -> [f32; 3] {
     let (yaw, pitch, roll) = rotation.to_euler(EulerRot::YXZ);
     [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()]
 }
 
-fn degrees_to_quat(angles: [f32; 3]) -> Quat {
+/// Cuaternión (orden YXZ) de unos ángulos en grados `[X, Y, Z]`: el
+/// inverso del formato que muestran los campos de rotación.
+pub fn quat_from_degrees(angles: [f32; 3]) -> Quat {
     Quat::from_euler(
         EulerRot::YXZ,
         angles[1].to_radians(),
         angles[0].to_radians(),
         angles[2].to_radians(),
     )
+}
+
+/// Foto de una edición local que conserva la global de los hijos
+/// directos (modo «Local» del Inspector cuando la entidad tiene
+/// hijos): el padre y cada hijo compensado con su transform local
+/// antes/después.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeepingChildrenEdit {
+    /// Entidad editada.
+    pub entity: Entity,
+    /// Local del padre antes.
+    pub before: Transform,
+    /// Local del padre después.
+    pub after: Transform,
+    /// (hijo, local antes, local después) de cada hijo compensado.
+    pub children: Vec<(Entity, Transform, Transform)>,
+}
+
+/// Pone el `Transform` local de `entity` a `transform` y compensa a sus
+/// hijos directos para que conserven su matriz global (edición «solo
+/// él» del Inspector). Devuelve la foto completa para el historial, o
+/// `None` si no cambió nada. Valida como `set_local_transform`; si un
+/// hijo no se pudiera compensar (escala degenerada), se queda como
+/// estaba y no entra en la foto.
+pub fn set_local_transform_keeping_children(
+    world: &mut World,
+    entity: Entity,
+    transform: Transform,
+) -> Result<Option<KeepingChildrenEdit>, EditError> {
+    let before = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
+    if before == transform {
+        return Ok(None);
+    }
+    // Globales de los hijos ANTES de mover al padre.
+    let children_global: Vec<(Entity, Mat4)> = world
+        .children(entity)
+        .into_iter()
+        .filter_map(|child| {
+            world
+                .global_transform_of(child)
+                .map(|global| (child, global))
+        })
+        .collect();
+    let children = set_local_transform_keeping_globals(world, entity, transform, &children_global)?;
+    let after = world.transform_of(entity).ok_or(EditError::StaleEntity)?;
+    Ok(Some(KeepingChildrenEdit {
+        entity,
+        before,
+        after,
+        children,
+    }))
+}
+
+/// Pone el `Transform` local de `entity` a `transform` y recoloca a sus
+/// hijos directos para conservar las matrices globales dadas
+/// (`children_global`, capturadas al EMPEZAR la interacción: anclar ahí
+/// evita que el error de descomposición se acumule frame a frame cuando
+/// hay cizalladura). Devuelve las fotos (hijo, local antes, local
+/// después) aplicadas.
+pub fn set_local_transform_keeping_globals(
+    world: &mut World,
+    entity: Entity,
+    transform: Transform,
+    children_global: &[(Entity, Mat4)],
+) -> Result<Vec<(Entity, Transform, Transform)>, EditError> {
+    set_local_transform(world, entity, transform)?;
+    let Some(parent_global) = world.global_transform_of(entity) else {
+        return Ok(Vec::new());
+    };
+    let to_local = parent_global.inverse();
+    let mut children = Vec::with_capacity(children_global.len());
+    for (child, global_before) in children_global {
+        let Some(child_before) = world.transform_of(*child) else {
+            continue;
+        };
+        let (scale, rotation, translation) =
+            (to_local * global_before).to_scale_rotation_translation();
+        let child_after = Transform {
+            translation,
+            rotation,
+            scale,
+        };
+        if set_local_transform(world, *child, child_after).is_ok() {
+            children.push((*child, child_before, child_after));
+        }
+    }
+    Ok(children)
 }
 
 /// Aplica `edit` al `Transform` local y propaga; `Ok(false)` si la
@@ -551,7 +752,7 @@ mod tests {
             .insert(
                 entity,
                 Transform {
-                    rotation: degrees_to_quat([10.0, 20.0, 30.0]),
+                    rotation: quat_from_degrees([10.0, 20.0, 30.0]),
                     ..world.transform_of(entity).unwrap()
                 },
             )
@@ -608,6 +809,105 @@ mod tests {
         assert!(
             shown.iter().all(|angle| angle.is_finite()),
             "en bloqueo de cardán los ángulos siguen siendo finitos: {shown:?}"
+        );
+    }
+
+    /// Padre con traslación, rotación y escala, y un hijo colgando de él:
+    /// la base para comprobar las ediciones en el espacio Global.
+    fn world_with_parent() -> (World, Entity, Entity) {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::splat(2.0),
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+        (world, parent, child)
+    }
+
+    #[test]
+    fn global_edits_rewrite_the_local_transform_to_reach_the_target() {
+        let (mut world, _parent, child) = world_with_parent();
+        let global_before = global_components_of(&world, child).unwrap();
+
+        // Posición global exacta en Y, conservando X y Z.
+        let local = local_for_global_position(&world, child, 1, 7.5).unwrap();
+        set_local_transform(&mut world, child, local).unwrap();
+        let global_after = global_components_of(&world, child).unwrap();
+        assert!(
+            (global_after.translation.y - 7.5).abs() < 1e-4,
+            "{global_after:?}"
+        );
+        assert!((global_after.translation.x - global_before.translation.x).abs() < 1e-3);
+
+        // Rotación global pedida en grados.
+        let local = local_for_global_rotation(&world, child, 1, 30.0).unwrap();
+        set_local_transform(&mut world, child, local).unwrap();
+        let shown = quat_to_degrees(global_components_of(&world, child).unwrap().rotation);
+        assert!((shown[1] - 30.0).abs() < 1e-2, "{shown:?}");
+
+        // Escala global pedida (el padre escala x2).
+        let local = local_for_global_scale(&world, child, 0, 0.5).unwrap();
+        set_local_transform(&mut world, child, local).unwrap();
+        let scale = global_components_of(&world, child).unwrap().scale;
+        assert!((scale.x - 0.5).abs() < 1e-3, "{scale:?}");
+
+        // Errores: ejes y valores inválidos no tocan nada.
+        assert_eq!(
+            local_for_global_position(&world, child, 3, 1.0).unwrap_err(),
+            EditError::InvalidAxis(3)
+        );
+        assert!(matches!(
+            local_for_global_scale(&world, child, 0, 0.0).unwrap_err(),
+            EditError::InvalidValue(_)
+        ));
+        assert!(matches!(
+            local_for_global_rotation(&world, child, 0, f32::NAN).unwrap_err(),
+            EditError::InvalidValue(_)
+        ));
+    }
+
+    #[test]
+    fn keeping_children_edit_preserves_their_global() {
+        let (mut world, parent, child) = world_with_parent();
+        let child_global_before = world.global_transform_of(child).unwrap();
+        let mut target = world.transform_of(parent).unwrap();
+        target.translation.y += 3.0;
+        let photo = set_local_transform_keeping_children(&mut world, parent, target)
+            .unwrap()
+            .expect("el padre cambia");
+        assert_eq!(photo.entity, parent);
+        assert_eq!(photo.children.len(), 1, "un hijo compensado");
+        let (kept, child_before, child_after) = photo.children[0];
+        assert_eq!(kept, child);
+        assert_ne!(child_before, child_after, "el local del hijo se compensa");
+        let child_global_after = world.global_transform_of(child).unwrap();
+        assert!(
+            child_global_after.abs_diff_eq(child_global_before, 1e-3),
+            "la matriz global del hijo no cambia: {child_global_before:?} -> {child_global_after:?}"
+        );
+        // Repetir el mismo objetivo no genera foto.
+        assert!(
+            set_local_transform_keeping_children(&mut world, parent, target)
+                .unwrap()
+                .is_none()
         );
     }
 

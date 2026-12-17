@@ -15,6 +15,9 @@ pub struct NavEvent {
     pub keys: Vec<KeyEvent>,
     /// Botón derecho apretado AHORA (en cualquier parte de la ventana).
     pub right_down: bool,
+    /// El botón derecho se pulsó en ESTE frame (flanco): tras perder el
+    /// foco rearma la captura aunque la suelta anterior no llegara.
+    pub right_pressed: bool,
     /// El puntero está sobre el rect del viewport en este frame.
     pub pointer_over_viewport: bool,
     /// Desplazamiento del puntero desde el frame anterior, en puntos.
@@ -60,6 +63,9 @@ impl ViewportNav {
     pub fn apply(&mut self, camera: &mut Camera, event: &NavEvent, dt: f32) -> bool {
         for key in &event.keys {
             self.input.process_key(*key);
+        }
+        if event.right_pressed {
+            self.awaiting_press = false;
         }
         if event.right_down && event.pointer_over_viewport && !self.awaiting_press {
             self.captured = true;
@@ -214,7 +220,15 @@ mod tests {
         // no se recaptura.
         nav.apply(&mut camera, &event(true, true), 0.016);
         assert!(!nav.is_captured(), "no recaptura sin ver el botón suelto");
-        // Vista la suelta, una nueva pulsación captura otra vez.
+        // Una nueva pulsación (flanco) rearma aunque la suelta no llegara.
+        let mut ev = event(true, true);
+        ev.right_pressed = true;
+        nav.apply(&mut camera, &ev, 0.016);
+        assert!(nav.is_captured(), "una pulsación nueva rearma la captura");
+        // Y sin pulsación nueva, ver la suelta también rearma.
+        nav.release_all();
+        nav.apply(&mut camera, &event(true, true), 0.016);
+        assert!(!nav.is_captured());
         nav.apply(&mut camera, &event(false, true), 0.016);
         nav.apply(&mut camera, &event(true, true), 0.016);
         assert!(nav.is_captured());
