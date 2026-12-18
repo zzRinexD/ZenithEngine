@@ -1174,6 +1174,11 @@ pub struct EditorApp {
     texture_size: (u32, u32),
     /// Último `CursorGrab` enviado a la ventana (D81).
     cursor_grabbed: bool,
+    /// Foco de ventana visto en el frame anterior: la captura se suelta al
+    /// PERDERLO (flanco), no mientras nunca se haya tenido. Al arrancar,
+    /// egui puede no haber visto aún ningún foco (su `focused` es solo
+    /// eventos) y soltar por nivel rompía la captura del primer click.
+    window_had_focus: bool,
     /// Selección única del editor (D84/D97): la pone el click en el
     /// Viewport o en una fila de la Jerarquía (5d) y la leen ambas, el
     /// Inspector, el contorno y el gizmo. No hay selección paralela.
@@ -2381,6 +2386,7 @@ impl EditorApp {
             viewport_texture: None,
             texture_size: (0, 0),
             cursor_grabbed: false,
+            window_had_focus: false,
             selection: Selection::new(),
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
             hierarchy_layout: Vec::new(),
@@ -3955,13 +3961,22 @@ impl EditorApp {
             self.execute_delete_entity(entity);
             ctx.request_repaint();
         }
-        // Sin foco de ventana no se mantiene ninguna captura: al perderlo
+        // Sin foco de ventana no se mantiene ninguna captura: al PERDERLO
         // (Alt+Tab, clic en otra app) se sueltan botón y teclas, porque sus
-        // eventos de suelta no llegan a esta ventana. El cursor lo libera
-        // abajo el mismo bloque que gestiona CursorGrab.
-        if !ctx.input(|input| input.focused) {
+        // eventos de suelta no llegan a esta ventana. Es un flanco, no un
+        // nivel: al arrancar puede que egui no haya visto aún ningún foco
+        // (su `focused` es solo eventos y la ventana ya enfocada nunca los
+        // emite) y no hay nada que soltar todavía; soltarlo por nivel rompía
+        // la captura del primer click hasta cambiar de ventana una vez.
+        // El foco real de la ventana viene de viewport().focused (la
+        // integración lo consulta al sistema cada frame); input.focused
+        // queda como respaldo. El cursor lo libera abajo el mismo bloque
+        // que gestiona CursorGrab.
+        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(input.focused));
+        if self.window_had_focus && !focused {
             self.nav.release_all();
         }
+        self.window_had_focus = focused;
         // Con un arrastre del gizmo en curso la cámara no se alimenta: el
         // click derecho no debe interferir con el arrastre (5c).
         let changed = if self.gizmo_drag.is_some() {
@@ -3996,7 +4011,7 @@ impl EditorApp {
                 self.cursor_grabbed,
                 want_grab,
                 self.nav.is_captured(),
-                ctx.input(|input| input.focused)
+                focused
             );
             self.cursor_grabbed = want_grab;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
@@ -10862,6 +10877,81 @@ mod tests {
         // Suelta final: la app queda en reposo.
         frame(vec![right(center, false)], true, &mut app);
         gn_log::assert_clean("test losing_window_focus_releases_the_cursor_capture");
+    }
+
+    /// Al arrancar, egui-winit aún puede creer que no hay foco (su `focused`
+    /// es solo un evento y la ventana ya enfocada nunca lo emite) mientras la
+    /// ventana SÍ está enfocada: el foco real está en `viewport().focused`.
+    /// Y si la ventana aún no tiene el foco (p. ej. el terminal se lo queda),
+    /// tampoco hay nada que soltar: la captura del primer click debe durar
+    /// en ambos casos hasta que el foco se PIERDA de verdad.
+    #[test]
+    fn startup_focus_edge_cases_keep_the_cursor_capture() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+
+        // (input.focused, viewport().focused) tal como llegan al arrancar.
+        for (input_focused, viewport_focused) in [
+            (false, Some(true)),  // ventana enfocada, egui sin evento aún
+            (false, Some(false)), // ventana sin foco (el terminal lo tiene)
+            (false, None),        // sin información del viewport
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut app = EditorApp::new(I18n::spanish(), None)
+                .expect("no se pudo crear el editor sin ventana");
+            let mut time = 0.0;
+            let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+                time += 0.016;
+                let mut viewports = egui::ViewportIdMap::default();
+                viewports.insert(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        focused: viewport_focused,
+                        ..Default::default()
+                    },
+                );
+                let input = egui::RawInput {
+                    events,
+                    time: Some(time),
+                    focused: input_focused,
+                    viewports,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+                output.textures_delta.clear();
+            };
+            for _ in 0..3 {
+                frame(Vec::new(), &mut app);
+            }
+            let center = app.viewport_rect.expect("rect del Viewport").center();
+            let modifiers = egui::Modifiers::default();
+            let right = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers,
+            };
+            frame(vec![egui::Event::PointerMoved(center)], &mut app);
+            frame(vec![right(center, true)], &mut app);
+            assert!(app.nav.is_captured(), "el botón derecho captura");
+            // Varios frames con el botón aún apretado: la captura debe durar.
+            for _ in 0..3 {
+                frame(Vec::new(), &mut app);
+                assert!(
+                    app.nav.is_captured(),
+                    "la captura no puede soltarse frame a frame al arrancar \
+                     (input_focused={input_focused}, viewport_focused={viewport_focused:?})"
+                );
+            }
+            frame(vec![right(center, false)], &mut app);
+            assert!(!app.nav.is_captured());
+        }
+        gn_log::assert_clean("test startup_focus_edge_cases_keep_the_cursor_capture");
     }
 
     /// 4e etapa 2 (ruta real de UI): desmarcar «Proyecta sombra»
