@@ -3843,7 +3843,8 @@ impl EditorApp {
                                     egui::vec2(ui.available_width().max(1.0), HIERARCHY_ROW_HEIGHT),
                                     egui::Sense::click_and_drag(),
                                 );
-                                let is_selected = self.explorer.current_dir() == row.path;
+                                let is_selected =
+                                    self.explorer.selected() == Some(row.path.as_path());
                                 let folded = self.explorer.is_folded(&row.path);
                                 let (arrow_rect, _) = paint_explorer_row(
                                     ui,
@@ -3869,7 +3870,13 @@ impl EditorApp {
                                     if on_arrow {
                                         self.explorer.toggle(&row.path);
                                     } else {
+                                        // Navegar y seleccionar: el azul
+                                        // sigue al último click, no a la
+                                        // carpeta abierta (esa la marca la
+                                        // miga de pan).
+                                        self.explorer.expand(&row.path);
                                         self.explorer.set_current_dir(row.path.clone());
+                                        self.explorer.select(Some(row.path.clone()));
                                     }
                                     ui.ctx().request_repaint();
                                 }
@@ -3972,7 +3979,8 @@ impl EditorApp {
             self.finish_explorer_rename(commit);
         }
         if let Some(dir) = actions.enter_dir {
-            self.explorer.set_current_dir(dir);
+            self.explorer.set_current_dir(dir.clone());
+            self.explorer.select(Some(dir));
         }
         if let Some(path) = actions.open {
             self.open_scene_from_explorer(&path);
@@ -7299,6 +7307,78 @@ mod tests {
             egui::DragAndDrop::has_payload_of_type::<std::path::PathBuf>(&ctx),
             "arrastrar una entrada debe dejar payload para poder soltarla"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Click real (mover, pulsar, soltar) en frames headless del Explorador.
+    fn explorer_click(ctx: &egui::Context, app: &mut EditorApp, pos: egui::Pos2, time: f64) {
+        let modifiers = egui::Modifiers::default();
+        let _ = explorer_frame_with_events(ctx, app, vec![egui::Event::PointerMoved(pos)], time);
+        let _ = explorer_frame_with_events(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            time + 0.016,
+        );
+        let _ = explorer_frame_with_events(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            time + 0.032,
+        );
+    }
+
+    /// El azul del árbol es la selección, no la carpeta abierta: al
+    /// seleccionar un archivo deja de resaltarse la carpeta (bug: se
+    /// quedaba azul para siempre).
+    #[test]
+    fn tree_folder_highlight_follows_the_selection() {
+        let dir = temp_project_dir("tree_select");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("scenes")).expect("carpeta");
+        std::fs::write(dir.join("scenes/escena.zen"), "{}").expect("escena");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let rect_of = |app: &EditorApp, path: &str| {
+            app.explorer_layout
+                .iter()
+                .find(|(entry, _)| entry == std::path::Path::new(path))
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("fila {path} dibujada"))
+        };
+        let scenes = rect_of(&app, "scenes").center();
+        explorer_click(&ctx, &mut app, scenes, 0.064);
+        assert_eq!(app.explorer.current_dir(), std::path::Path::new("scenes"));
+        assert_eq!(
+            app.explorer.selected(),
+            Some(std::path::Path::new("scenes"))
+        );
+        // Un frame más para que el contenido ya pinte la carpeta nueva.
+        let _ = explorer_frame(&ctx, &mut app, 0.112);
+
+        // El archivo de dentro: al seleccionarlo, la carpeta deja de ser la
+        // seleccionada aunque siga siendo la carpeta abierta.
+        let file = rect_of(&app, "scenes/escena.zen").center();
+        explorer_click(&ctx, &mut app, file, 0.128);
+        assert_eq!(
+            app.explorer.selected(),
+            Some(std::path::Path::new("scenes/escena.zen"))
+        );
+        assert_eq!(app.explorer.current_dir(), std::path::Path::new("scenes"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
