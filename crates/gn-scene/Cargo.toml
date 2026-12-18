@@ -9,3 +9,5 @@ publish.workspace = true
 gn-core.workspace = true
 gn-math.workspace = true
 hecs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
