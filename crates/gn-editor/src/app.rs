@@ -743,6 +743,35 @@ fn draw_explorer_icon(
                 egui::Stroke::NONE,
             ));
         }
+        ProjectFileKind::Script => {
+            // Página con dos chevrones: el símbolo de código.
+            let color = crate::theme::FILE_SCRIPT;
+            let page = egui::Rect::from_center_size(center, egui::vec2(10.0, 13.0) * s);
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.25 * s, color),
+                egui::StrokeKind::Inside,
+            );
+            let chevron = egui::Stroke::new(1.25 * s, color);
+            painter.line_segment([at(-1.5, 0.0), at(-3.5, 2.0)], chevron);
+            painter.line_segment([at(-3.5, 2.0), at(-1.5, 4.0)], chevron);
+            painter.line_segment([at(1.5, 0.0), at(3.5, 2.0)], chevron);
+            painter.line_segment([at(3.5, 2.0), at(1.5, 4.0)], chevron);
+        }
+        ProjectFileKind::Audio => {
+            // Nota musical: cabeza, plica y bandera.
+            let color = crate::theme::FILE_AUDIO;
+            painter.circle_filled(at(-2.0, 3.5), 2.2 * s, color);
+            painter.line_segment(
+                [at(0.0, 3.5), at(0.0, -4.5)],
+                egui::Stroke::new(1.5 * s, color),
+            );
+            painter.line_segment(
+                [at(0.0, -4.5), at(4.0, -5.5)],
+                egui::Stroke::new(1.5 * s, color),
+            );
+        }
         ProjectFileKind::Other => {
             let color = crate::theme::TEXT_MUTED;
             let page = egui::Rect::from_center_size(center, egui::vec2(10.0, 13.0) * s);
@@ -6482,6 +6511,10 @@ mod tests {
         app.apply_switch(PendingFileAction::NewProject(dir.clone()));
         assert!(dir.join("project.zenproj").is_file());
         assert!(dir.join("scenes/principal.zen").is_file());
+        assert!(
+            dir.join("assets/models").is_dir(),
+            "la estructura de assets se crea con el proyecto"
+        );
         assert!(app.project.is_some(), "el proyecto queda abierto");
         assert_eq!(
             app.scene_path.as_deref(),
