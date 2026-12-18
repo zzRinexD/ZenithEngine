@@ -702,7 +702,12 @@ fn restore_snapshots(
     }
     let mut created = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
-        let entity = world.spawn();
+        // Una foto sin Transform es la de una entidad vacía: se recrea sin él.
+        let entity = if snapshot.transform.is_some() {
+            world.spawn()
+        } else {
+            world.spawn_empty()
+        };
         let _ = world.insert(entity, Name(snapshot.name.clone()));
         if let Some(transform) = snapshot.transform {
             let _ = world.insert(entity, transform);

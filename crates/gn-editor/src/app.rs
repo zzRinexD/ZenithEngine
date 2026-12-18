@@ -137,6 +137,8 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
 /// Objeto creable desde el menú de la Jerarquía (5h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateKind {
+    /// Entidad sin componentes (ni Transform ni malla).
+    Empty,
     Cube,
     Sphere,
     Capsule,
@@ -149,6 +151,7 @@ impl CreateKind {
     /// escena): la luz no tiene malla.
     fn mesh_source(self) -> Option<gn_scene::MeshSource> {
         match self {
+            CreateKind::Empty => None,
             CreateKind::Cube => Some(gn_scene::MeshSource::Cube),
             CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
             CreateKind::Capsule => Some(gn_scene::MeshSource::Capsule),
@@ -206,6 +209,7 @@ fn hierarchy_create_menu(
             *pending_create = Some(kind);
         }
     };
+    item(ui, CreateKind::Empty, TextKey::DemoEmpty);
     item(ui, CreateKind::Cube, TextKey::DemoCube);
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
     item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
@@ -4375,6 +4379,9 @@ impl EditorApp {
             CreateKind::Light => Err(gn_rhi::RhiError::MissingRequirement(
                 "una luz no tiene malla".into(),
             )),
+            CreateKind::Empty => Err(gn_rhi::RhiError::MissingRequirement(
+                "una entidad vacía no tiene malla".into(),
+            )),
         }
     }
 
@@ -4567,6 +4574,7 @@ impl EditorApp {
                     key,
                 )
             }
+            CreateKind::Empty => (None, None, TextKey::DemoEmpty),
             CreateKind::Light => (
                 None,
                 Some(gn_scene::DirectionalLight {
@@ -4578,13 +4586,18 @@ impl EditorApp {
             ),
         };
         let name = self.unique_entity_name(self.i18n.t(base_key));
-        let snapshot = crate::history::EntitySnapshot {
-            id: self.registry.next_id(),
-            name: name.clone(),
-            transform: Some(gn_scene::Transform {
+        // Una entidad vacía nace sin Transform; el resto en (0, 0.5, 0).
+        let transform = match kind {
+            CreateKind::Empty => None,
+            _ => Some(gn_scene::Transform {
                 translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
                 ..Default::default()
             }),
+        };
+        let snapshot = crate::history::EntitySnapshot {
+            id: self.registry.next_id(),
+            name: name.clone(),
+            transform,
             mesh,
             mesh_source: kind.mesh_source(),
             light,
@@ -7054,6 +7067,52 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    /// La «Entidad vacía» nace sin componentes y su creación es
+    /// deshacible: deshacer la borra y rehacer la recrea SIN Transform.
+    #[test]
+    fn empty_entity_has_no_components_and_is_undoable() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let before = app.world.entities().len();
+        let entity = app
+            .execute_create_kind(CreateKind::Empty)
+            .expect("crear entidad vacía");
+        assert_eq!(app.world.entities().len(), before + 1);
+        assert_eq!(app.world.transform_of(entity), None, "sin Transform");
+        assert_eq!(app.world.mesh_renderer_of(entity), None, "sin malla");
+        assert_eq!(app.world.directional_light_of(entity), None, "sin luz");
+        assert!(
+            app.world
+                .name_of(entity)
+                .unwrap_or_default()
+                .contains("Entidad vacía")
+        );
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert!(!app.world.contains(entity), "deshacer la borra");
+
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer");
+        let recreated = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|candidate| {
+                app.world
+                    .name_of(*candidate)
+                    .unwrap_or_default()
+                    .contains("Entidad vacía")
+            })
+            .expect("recreada");
+        assert_eq!(
+            app.world.transform_of(recreated),
+            None,
+            "rehacer no le inventa un Transform"
+        );
     }
 
     /// Mientras se arrastran archivos externos sobre el panel, se pinta el

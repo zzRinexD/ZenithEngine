@@ -48,6 +48,8 @@ pub enum TextKey {
     DemoSphere,
     /// Nombre de la cápsula creable desde la Jerarquía (5h).
     DemoCapsule,
+    /// Nombre de la entidad vacía creable (sin componentes).
+    DemoEmpty,
     /// Nombre de la entidad luz de la escena de demostración.
     DemoLight,
     /// Nombre de la segunda luz (contraluz) con `--second-light` (4e etapa 2).
@@ -156,7 +158,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 54] = [
+    pub const ALL: [TextKey; 55] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -166,6 +168,7 @@ impl TextKey {
         TextKey::NoSelection,
         TextKey::DemoPlane,
         TextKey::DemoCube,
+        TextKey::DemoEmpty,
         TextKey::DemoLight,
         TextKey::Position,
         TextKey::AxisX,
@@ -255,6 +258,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoCube => "Cubo",
         TextKey::DemoSphere => "Esfera",
         TextKey::DemoCapsule => "Cápsula",
+        TextKey::DemoEmpty => "Entidad vacía",
         TextKey::DemoLight => "Luz direccional",
         TextKey::DemoLightSecondary => "Contraluz",
         TextKey::DemoParent => "Padre",
