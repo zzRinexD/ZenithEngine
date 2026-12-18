@@ -3562,7 +3562,7 @@ impl EditorApp {
                             for row in &tree_rows {
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(ui.available_width().max(1.0), HIERARCHY_ROW_HEIGHT),
-                                    egui::Sense::click(),
+                                    egui::Sense::click_and_drag(),
                                 );
                                 let is_selected = self.explorer.current_dir() == row.path;
                                 let folded = self.explorer.is_folded(&row.path);
@@ -3774,7 +3774,7 @@ impl EditorApp {
         } else {
             egui::vec2(ui.available_width().max(1.0), HIERARCHY_ROW_HEIGHT)
         };
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let is_selected = self.explorer.selected() == Some(row.path.as_path());
         let is_current = self.current_scene_relative().as_deref() == Some(row.path.as_path());
         let renaming_here = self
@@ -6477,7 +6477,18 @@ mod tests {
     /// Un frame headless del panel Explorador sobre un `CentralPanel`
     /// de 300x600, sin ventana (mismo patrón que `hierarchy_frame`).
     fn explorer_frame(ctx: &egui::Context, app: &mut EditorApp, time: f64) -> egui::FullOutput {
+        explorer_frame_with_events(ctx, app, Vec::new(), time)
+    }
+
+    /// Igual, con eventos de entrada (para simular clicks y arrastres).
+    fn explorer_frame_with_events(
+        ctx: &egui::Context,
+        app: &mut EditorApp,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
+            events,
             time: Some(time),
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -6812,6 +6823,58 @@ mod tests {
         );
         assert!(app.world.mesh_renderer_of(loaded).is_some());
         assert_eq!(app.model_cache.len(), 1, "la caché por ruta se mantiene");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un arrastre real sobre una tarjeta del Explorador deja payload de
+    /// DnD (el bug: la tarjeta no tenía sentido de arrastre y nunca
+    /// empezaba el drag).
+    #[test]
+    fn dragging_an_explorer_card_sets_a_dnd_payload() {
+        let dir = temp_project_dir("drag_payload");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::write(dir.join("modelo.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let rect = app
+            .explorer_layout
+            .iter()
+            .find(|(path, _)| path == std::path::Path::new("modelo.gltf"))
+            .map(|(_, rect)| *rect)
+            .expect("tarjeta del modelo en la cuadrícula");
+        let center = rect.center();
+        let modifiers = egui::Modifiers::default();
+        let _ = explorer_frame_with_events(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            0.064,
+        );
+        let _ = explorer_frame_with_events(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.08,
+        );
+        let _ = explorer_frame_with_events(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center + egui::vec2(24.0, 0.0))],
+            0.096,
+        );
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<std::path::PathBuf>(&ctx),
+            "arrastrar una entrada debe dejar payload para poder soltarla"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
