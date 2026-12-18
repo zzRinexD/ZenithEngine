@@ -3786,6 +3786,7 @@ impl EditorApp {
                     .clicked()
                 {
                     self.explorer.set_current_dir(segment.clone());
+                    self.explorer.select(None);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3845,6 +3846,7 @@ impl EditorApp {
                                 );
                                 let is_selected =
                                     self.explorer.selected() == Some(row.path.as_path());
+                                let is_current = self.explorer.current_dir() == row.path;
                                 let folded = self.explorer.is_folded(&row.path);
                                 let (arrow_rect, _) = paint_explorer_row(
                                     ui,
@@ -3852,7 +3854,7 @@ impl EditorApp {
                                     rect,
                                     row,
                                     is_selected,
-                                    false,
+                                    is_current,
                                     response.hovered(),
                                     folded,
                                     false,
@@ -3870,13 +3872,12 @@ impl EditorApp {
                                     if on_arrow {
                                         self.explorer.toggle(&row.path);
                                     } else {
-                                        // Navegar y seleccionar: el azul
-                                        // sigue al último click, no a la
-                                        // carpeta abierta (esa la marca la
-                                        // miga de pan).
+                                        // Navegar no selecciona: el azul es
+                                        // para lo que eliges, no para la
+                                        // carpeta abierta (esa va en acento).
                                         self.explorer.expand(&row.path);
                                         self.explorer.set_current_dir(row.path.clone());
-                                        self.explorer.select(Some(row.path.clone()));
+                                        self.explorer.select(None);
                                     }
                                     ui.ctx().request_repaint();
                                 }
@@ -3946,6 +3947,11 @@ impl EditorApp {
                             ) {
                                 actions.move_to = Some(moved);
                             }
+                            // Click en el vacío: se limpia la selección (el
+                            // azul del Explorador va de elegir, no de estar).
+                            if filler_response.clicked() {
+                                self.explorer.select(None);
+                            }
                             filler_response.context_menu(|ui| {
                                 if ui.button(i18n.t(TextKey::NewScene)).clicked() {
                                     actions.new = Some(self.explorer.current_dir().to_path_buf());
@@ -3979,8 +3985,8 @@ impl EditorApp {
             self.finish_explorer_rename(commit);
         }
         if let Some(dir) = actions.enter_dir {
-            self.explorer.set_current_dir(dir.clone());
-            self.explorer.select(Some(dir));
+            self.explorer.set_current_dir(dir);
+            self.explorer.select(None);
         }
         if let Some(path) = actions.open {
             self.open_scene_from_explorer(&path);
@@ -4191,7 +4197,12 @@ impl EditorApp {
             // Sin foco de teclado: con el foco aquí se bloquearían los
             // atajos del Viewport.
             response.surrender_focus();
-            self.explorer.select(Some(row.path.clone()));
+            if is_folder {
+                // Un click en una carpeta entra en ella (como el árbol).
+                actions.enter_dir = Some(row.path.clone());
+            } else {
+                self.explorer.select(Some(row.path.clone()));
+            }
         }
         if response.double_clicked() {
             if is_folder {
@@ -7338,11 +7349,11 @@ mod tests {
         );
     }
 
-    /// El azul del árbol es la selección, no la carpeta abierta: al
-    /// seleccionar un archivo deja de resaltarse la carpeta (bug: se
-    /// quedaba azul para siempre).
+    /// Navegar no deja nada azul: un click en una carpeta la abre sin
+    /// seleccionarla, y el azul aparece solo al elegir un archivo (bug:
+    /// la carpeta se quedaba seleccionada para siempre).
     #[test]
-    fn tree_folder_highlight_follows_the_selection() {
+    fn tree_folder_click_navigates_without_selecting() {
         let dir = temp_project_dir("tree_select");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
         std::fs::create_dir_all(dir.join("scenes")).expect("carpeta");
@@ -7363,10 +7374,7 @@ mod tests {
         let scenes = rect_of(&app, "scenes").center();
         explorer_click(&ctx, &mut app, scenes, 0.064);
         assert_eq!(app.explorer.current_dir(), std::path::Path::new("scenes"));
-        assert_eq!(
-            app.explorer.selected(),
-            Some(std::path::Path::new("scenes"))
-        );
+        assert_eq!(app.explorer.selected(), None, "navegar no selecciona");
         // Un frame más para que el contenido ya pinte la carpeta nueva.
         let _ = explorer_frame(&ctx, &mut app, 0.112);
 
