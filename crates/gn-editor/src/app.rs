@@ -568,8 +568,8 @@ fn draw_explorer_icon(
     }
 }
 
-/// Primera escena (`.gng`) del árbol del Explorador en profundidad:
-/// la escena principal de reserva cuando no existe `scenes/principal.gng`.
+/// Primera escena (`.zen`) del árbol del Explorador en profundidad:
+/// la escena principal de reserva cuando no existe `scenes/principal.zen`.
 fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBuf> {
     if entry.kind == ProjectFileKind::Scene {
         return Some(entry.path.clone());
@@ -2937,14 +2937,14 @@ impl EditorApp {
         }
     }
 
-    /// Carga la escena principal del proyecto abierto: `scenes/principal.gng`
-    /// si existe; si no, la primera `.gng` del árbol; si no hay ninguna,
+    /// Carga la escena principal del proyecto abierto: `scenes/principal.zen`
+    /// si existe; si no, la primera `.zen` del árbol; si no hay ninguna,
     /// no cambia nada.
     fn load_main_scene(&mut self) {
         let Some(project) = &self.project else {
             return;
         };
-        let principal = project.absolute(std::path::Path::new("scenes/principal.gng"));
+        let principal = project.absolute(std::path::Path::new("scenes/principal.zen"));
         let path = if principal.is_file() {
             Some(principal)
         } else {
@@ -5664,7 +5664,7 @@ mod tests {
     use super::*;
 
     fn temp_scene_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("gng_{}_{name}.gng", std::process::id()))
+        std::env::temp_dir().join(format!("gng_{}_{name}.zen", std::process::id()))
     }
 
     /// Guardar escribe la cámara y el descriptor semántico de cada malla
@@ -5796,7 +5796,7 @@ mod tests {
     fn explorer_shows_project_tree_and_folds() {
         let dir = temp_project_dir("explorer_tree");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
-        std::fs::write(dir.join("escena.gng"), "{}").expect("escena");
+        std::fs::write(dir.join("escena.zen"), "{}").expect("escena");
         std::fs::create_dir_all(dir.join("assets")).expect("carpeta");
         std::fs::write(dir.join("assets/tex.png"), "x").expect("imagen");
 
@@ -5807,7 +5807,7 @@ mod tests {
             let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
         }
         let texts = output_texts(&explorer_frame(&ctx, &mut app, 0.064));
-        assert!(texts.iter().any(|text| text == "escena.gng"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "escena.zen"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "assets"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "tex.png"), "{texts:?}");
 
@@ -5833,14 +5833,14 @@ mod tests {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         app.open_project_from(&dir).expect("abrir proyecto");
         app.create_scene_in(std::path::Path::new(""));
-        let created = dir.join("Nueva escena.gng");
+        let created = dir.join("Nueva escena.zen");
         assert!(created.is_file(), "la escena nueva existe en disco");
         assert!(app.explorer.renaming().is_some(), "se empieza a renombrar");
         if let Some(renaming) = app.explorer.renaming_mut() {
             renaming.buffer = "nivel".into();
         }
         app.finish_explorer_rename(true);
-        assert!(dir.join("nivel.gng").is_file(), "renombrada en disco");
+        assert!(dir.join("nivel.zen").is_file(), "renombrada en disco");
         assert!(!created.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5949,13 +5949,13 @@ mod tests {
         let _ = std::fs::remove_file(&target);
     }
 
-    /// Abrir un proyecto carga su escena principal (`scenes/principal.gng`).
+    /// Abrir un proyecto carga su escena principal (`scenes/principal.zen`).
     #[test]
     fn opening_a_project_loads_its_main_scene() {
         let dir = temp_project_dir("main_scene");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
         std::fs::write(
-            dir.join("scenes/principal.gng"),
+            dir.join("scenes/principal.zen"),
             r#"{"version":1,"entities":[{"id":0,"name":"Luz","light":{"color":[1.0,1.0,1.0],"intensity":1.0,"casts_shadow":true}}]}"#,
         )
         .expect("escena principal");
@@ -5970,18 +5970,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Crear un proyecto deja manifiesto, `scenes/principal.gng` y lo abre.
+    /// Crear un proyecto deja manifiesto, `scenes/principal.zen` y lo abre.
     #[test]
     fn creating_a_project_makes_manifest_and_main_scene() {
         let dir = temp_project_dir("new_project");
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         app.apply_switch(PendingFileAction::NewProject(dir.clone()));
-        assert!(dir.join("project.gnproj").is_file());
-        assert!(dir.join("scenes/principal.gng").is_file());
+        assert!(dir.join("project.zenproj").is_file());
+        assert!(dir.join("scenes/principal.zen").is_file());
         assert!(app.project.is_some(), "el proyecto queda abierto");
         assert_eq!(
             app.scene_path.as_deref(),
-            Some(dir.join("scenes/principal.gng").as_path()),
+            Some(dir.join("scenes/principal.zen").as_path()),
             "la escena principal queda abierta"
         );
         let _ = std::fs::remove_dir_all(&dir);
