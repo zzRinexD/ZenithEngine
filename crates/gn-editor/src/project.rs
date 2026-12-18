@@ -144,6 +144,36 @@ impl ProjectEntry {
         }
         self.children.iter().find_map(|child| child.find(path))
     }
+
+    /// Rutas relativas de los modelos cargables del subárbol, en el orden
+    /// del Explorador (es la lista que ofrece el componente Mesh).
+    pub fn loadable_models(&self) -> Vec<PathBuf> {
+        let mut models = Vec::new();
+        self.collect_loadable_models(&mut models);
+        models
+    }
+
+    fn collect_loadable_models(&self, out: &mut Vec<PathBuf>) {
+        if self.kind == ProjectFileKind::Model && is_loadable_model(&self.path) {
+            out.push(self.path.clone());
+        }
+        for child in &self.children {
+            child.collect_loadable_models(out);
+        }
+    }
+}
+
+/// ¿Es un modelo que el motor sabe cargar hoy? Todos los formatos de
+/// modelo se listan en el Explorador, pero solo glTF/GLB tienen loader
+/// en `gn-assets` (sin distinguir mayúsculas).
+pub fn is_loadable_model(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("glb" | "gltf")
+    )
 }
 
 /// Proyecto abierto: la carpeta raíz y su manifiesto validado.
@@ -686,6 +716,25 @@ mod tests {
                 "{skipped} no debe aparecer"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loadable_models_only_lists_gltf_and_glb() {
+        let dir = temp_project_dir("models");
+        let project = Project::create(&dir, "Modelos").expect("crear");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        for name in ["a.glb", "b.GLTF", "c.obj", "d.fbx", "e.png"] {
+            std::fs::write(dir.join("assets/models").join(name), "x").expect("archivo");
+        }
+        let models = project.scan().loadable_models();
+        let names: Vec<String> = models
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.glb", "b.GLTF"], "solo los cargables, en orden");
+        assert!(is_loadable_model(Path::new("x.GLB")));
+        assert!(!is_loadable_model(Path::new("x.obj")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
