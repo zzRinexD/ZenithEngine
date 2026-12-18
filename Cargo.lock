@@ -920,6 +920,7 @@ name = "gn-editor"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "gn-assets",
  "gn-core",
  "gn-i18n",
  "gn-log",

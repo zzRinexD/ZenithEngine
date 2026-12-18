@@ -157,14 +157,16 @@ impl CreateKind {
         }
     }
 
-    /// Tipo creable que reconstruye una malla guardada.
-    fn from_mesh_source(source: gn_scene::MeshSource) -> Self {
-        match source {
+    /// Tipo creable que reconstruye una malla guardada, si es una
+    /// primitiva (los modelos se resuelven por ruta, no por tipo).
+    fn from_mesh_source(source: &gn_scene::MeshSource) -> Option<Self> {
+        Some(match source {
             gn_scene::MeshSource::Cube => CreateKind::Cube,
             gn_scene::MeshSource::Sphere => CreateKind::Sphere,
             gn_scene::MeshSource::Capsule => CreateKind::Capsule,
             gn_scene::MeshSource::Plane => CreateKind::Plane,
-        }
+            gn_scene::MeshSource::Model(_) => return None,
+        })
     }
 }
 
@@ -801,6 +803,39 @@ fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBu
         return Some(entry.path.clone());
     }
     entry.children.iter().find_map(first_scene)
+}
+
+/// ¿El archivo arrastrado es un modelo que el motor sabe cargar hoy?
+/// Todos los formatos de modelo se listan en el Explorador, pero solo
+/// glTF/GLB tienen loader en `gn-assets`.
+fn loadable_model_payload(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("glb" | "gltf")
+    )
+}
+
+/// Fusiona las primitivas de un modelo en una sola malla (los índices se
+/// desplazan por primitiva): una entidad del editor = una malla, como
+/// pide el formato de escena. Se conservan todos los vértices.
+fn merge_primitives(
+    model: &gn_assets::ModelData,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    for primitive in &model.primitives {
+        let base = positions.len() as u32;
+        positions.extend_from_slice(&primitive.positions);
+        normals.extend_from_slice(&primitive.normals);
+        uvs.extend_from_slice(&primitive.uvs);
+        indices.extend(primitive.indices.iter().map(|index| index + base));
+    }
+    (positions, normals, uvs, indices)
 }
 
 /// Flecha de plegar/desplegar de una fila con hijos (5d): triángulo
@@ -1762,6 +1797,12 @@ pub struct EditorApp {
     explorer: crate::explorer::ExplorerState,
     /// Ruta pendiente de confirmación en el modal de borrado.
     pending_delete: Option<std::path::PathBuf>,
+    /// Caché en memoria de modelos por ruta relativa (barras `/`): el
+    /// mismo modelo compartido por varias entidades se lee y sube a
+    /// Vulkan una sola vez.
+    model_cache: std::collections::HashMap<String, Handle<MeshTag>>,
+    /// Caché de imágenes decodificadas de los modelos cargados.
+    image_cache: gn_assets::ImageCache,
     /// Rects de las filas del Explorador en la última pasada (tests de UI).
     #[allow(dead_code)]
     explorer_layout: Vec<(std::path::PathBuf, egui::Rect)>,
@@ -1865,6 +1906,12 @@ impl EditorApp {
         // 5i: arrastre/soltado resuelto tras la pasada (muta el mundo).
         let mut pending_reparent: Option<(gn_scene::Entity, Option<gn_scene::Entity>, usize)> =
             None;
+        // Un modelo arrastrado desde el Explorador se suelta aquí: en el
+        // vacío o «Mundo» → raíz; sobre una fila → hijo.
+        let mut pending_model_drop: Option<(std::path::PathBuf, Option<gn_scene::Entity>)> = None;
+        // ¿Hay un modelo válido sobre el panel? Se resalta entero.
+        let mut model_payload_over = false;
+        let panel_rect = ui.max_rect();
 
         // Raíz «Mundo» (fila virtual, nombre por gn-i18n): todo objeto
         // cuelga de ella y nunca queda fuera. No es una entidad: no se
@@ -1911,6 +1958,19 @@ impl EditorApp {
             paint_drop_indicator(ui.painter(), world_rect, DropZone::Into, false);
             if let Some(dropped) = world_response.dnd_release_payload::<gn_scene::Entity>() {
                 pending_reparent = Some((*dropped, None, 0));
+            }
+        }
+        if let Some(payload) = world_response.dnd_hover_payload::<std::path::PathBuf>() {
+            let valid = loadable_model_payload(payload.as_path());
+            model_payload_over |= valid;
+            paint_drop_indicator(ui.painter(), world_rect, DropZone::Into, !valid);
+            if !valid {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            }
+            if let Some(dropped) = world_response.dnd_release_payload::<std::path::PathBuf>()
+                && valid
+            {
+                pending_model_drop = Some((dropped.as_path().to_path_buf(), None));
             }
         }
 
@@ -1974,6 +2034,20 @@ impl EditorApp {
                                 (DropZone::Before | DropZone::After, None) => 0,
                             };
                             pending_reparent = Some((*dropped, target_parent, index));
+                        }
+                    }
+                    if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
+                        let valid = loadable_model_payload(payload.as_path());
+                        model_payload_over |= valid;
+                        paint_drop_indicator(ui.painter(), rect, DropZone::Into, !valid);
+                        if !valid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) = response.dnd_release_payload::<std::path::PathBuf>()
+                            && valid
+                        {
+                            pending_model_drop =
+                                Some((dropped.as_path().to_path_buf(), Some(row.entity)));
                         }
                     }
                     let is_selected = selected == Some(row.entity);
@@ -2163,6 +2237,20 @@ impl EditorApp {
                         pending_reparent = Some((*dropped, None, 0));
                     }
                 }
+                if let Some(payload) = filler_response.dnd_hover_payload::<std::path::PathBuf>() {
+                    let valid = loadable_model_payload(payload.as_path());
+                    model_payload_over |= valid;
+                    paint_drop_indicator(ui.painter(), filler_rect, DropZone::Into, !valid);
+                    if !valid {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    }
+                    if let Some(dropped) =
+                        filler_response.dnd_release_payload::<std::path::PathBuf>()
+                        && valid
+                    {
+                        pending_model_drop = Some((dropped.as_path().to_path_buf(), None));
+                    }
+                }
                 filler_response.clone().context_menu(|ui| {
                     hierarchy_create_menu(
                         ui,
@@ -2174,6 +2262,15 @@ impl EditorApp {
                     );
                 });
             });
+        // Resaltado del panel entero mientras se arrastra un modelo válido.
+        if model_payload_over {
+            ui.painter().rect_stroke(
+                panel_rect.shrink(1.0),
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.5, crate::theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if let Some(kind) = pending_create {
             self.execute_create_kind(kind);
         }
@@ -2182,6 +2279,9 @@ impl EditorApp {
         }
         if let Some((entity, parent, index)) = pending_reparent {
             self.execute_reparent(entity, parent, index);
+        }
+        if let Some((model, parent)) = pending_model_drop {
+            self.drop_model_into_hierarchy(&model, parent);
         }
     }
 
@@ -2904,6 +3004,8 @@ impl EditorApp {
             explorer_tree: None,
             explorer: crate::explorer::ExplorerState::new(),
             pending_delete: None,
+            model_cache: std::collections::HashMap::new(),
+            image_cache: gn_assets::ImageCache::new(2),
             explorer_layout: Vec::new(),
             saved_world_json,
             pending_switch: None,
@@ -3036,10 +3138,16 @@ impl EditorApp {
             let Some(source) = world.mesh_source_of(entity) else {
                 continue;
             };
-            let kind = CreateKind::from_mesh_source(source);
-            let mesh = self
-                .mesh_handle_for_kind(kind)
-                .map_err(|error| error.to_string())?;
+            let mesh = match &source {
+                gn_scene::MeshSource::Model(path) => self.model_mesh_handle(path)?,
+                primitive => {
+                    let Some(kind) = CreateKind::from_mesh_source(primitive) else {
+                        continue;
+                    };
+                    self.mesh_handle_for_kind(kind)
+                        .map_err(|error| error.to_string())?
+                }
+            };
             let Some(material) = material.clone() else {
                 return Err("la escena tiene mallas y no hay contexto gráfico".into());
             };
@@ -3713,6 +3821,47 @@ impl EditorApp {
         if let Some(moved) = explorer_dnd(ui, &response, rect, &row.path, is_folder) {
             actions.move_to = Some(moved);
         }
+        // Copia flotante que sigue al cursor por encima de toda la
+        // interfaz mientras se arrastra una entrada del Explorador.
+        if response.dragged()
+            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+        {
+            let ghost_rect = egui::Rect::from_min_size(
+                pointer + egui::vec2(14.0, 10.0),
+                egui::vec2(170.0, HIERARCHY_ROW_HEIGHT),
+            );
+            let layer = egui::LayerId::new(
+                egui::Order::Tooltip,
+                ui.scope_id().with(("explorer_ghost", row.path.clone())),
+            );
+            let ghost = ui.ctx().layer_painter(layer);
+            ghost.rect_filled(
+                ghost_rect,
+                egui::CornerRadius::same(3),
+                crate::theme::HOVER_BG,
+            );
+            ghost.rect_stroke(
+                ghost_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.0, crate::theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(ghost_rect.left() + 5.0, ghost_rect.center().y - 8.0),
+                egui::vec2(16.0, 16.0),
+            );
+            draw_explorer_icon(&ghost, icon_rect, row.kind);
+            let font = egui::FontId::proportional(13.0);
+            let display = fit_row_label(ui, &row.name, &font, ghost_rect.width() - 32.0);
+            ghost.text(
+                egui::pos2(icon_rect.right() + 6.0, ghost_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                display,
+                font,
+                crate::theme::TEXT_NORMAL,
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         let path = row.path.clone();
         let i18n = self.i18n;
         response.clone().context_menu(|ui| {
@@ -4154,6 +4303,111 @@ impl EditorApp {
             })?
             .upload_mesh(&positions, &normals, &uvs, indices)
             .map(|handle| handle.cast::<MeshTag>())
+    }
+
+    /// Handle de la malla de un modelo, con caché por ruta: dos entidades
+    /// con el mismo modelo comparten la lectura del archivo y la subida a
+    /// Vulkan. La ruta es relativa a la raíz del proyecto (barras `/`).
+    fn model_mesh_handle(&mut self, relative: &str) -> Result<Handle<MeshTag>, String> {
+        if let Some(handle) = self.model_cache.get(relative) {
+            return Ok(handle.clone());
+        }
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        };
+        let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache)
+            .map_err(|error| format!("no se pudo cargar el modelo {}: {error}", path.display()))?;
+        let (positions, normals, uvs, indices) = merge_primitives(&model);
+        let handle = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| {
+                "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
+            })?
+            .upload_mesh(&positions, &normals, &uvs, &indices)
+            .map_err(|error| error.to_string())?
+            .cast::<MeshTag>();
+        self.model_cache
+            .insert(relative.to_string(), handle.clone());
+        info!(
+            "modelo: {relative} cargado ({} primitivas, {} vértices)",
+            model.primitives.len(),
+            positions.len()
+        );
+        Ok(handle)
+    }
+
+    /// Suelta un modelo del Explorador en la Jerarquía: crea la entidad
+    /// (deshacible) en la raíz o como hija de `parent`, con su malla, su
+    /// descriptor de ruta (para guardarla) y Transform en el origen.
+    fn drop_model_into_hierarchy(
+        &mut self,
+        relative: &std::path::Path,
+        parent: Option<gn_scene::Entity>,
+    ) {
+        // El archivo guarda siempre barras `/`.
+        let display = relative.to_string_lossy().replace('\\', "/");
+        let mesh = match self.model_mesh_handle(&display) {
+            Ok(handle) => handle,
+            Err(err) => {
+                error!("jerarquía: no se pudo cargar el modelo: {err}");
+                return;
+            }
+        };
+        let Some(material) = self
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.default_material())
+        else {
+            error!("jerarquía: sin renderer no hay material para el modelo");
+            return;
+        };
+        let stem = relative
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = self.unique_entity_name(&stem);
+        let id = self.registry.next_id();
+        let parent_id = parent.map(|entity| self.stable_id_for(entity));
+        let existing: Vec<gn_scene::Entity> = parent
+            .map(|entity| self.world.children(entity))
+            .unwrap_or_default();
+        let mut siblings: Vec<crate::history::StableEntityId> = existing
+            .into_iter()
+            .map(|child| self.stable_id_for(child))
+            .collect();
+        // La foto del padre debe incluir a la nueva al final o la
+        // reordenación al recrearla la dejaría fuera de la lista.
+        siblings.push(id);
+        let snapshot = crate::history::EntitySnapshot {
+            id,
+            name: name.clone(),
+            transform: Some(gn_scene::Transform::default()),
+            mesh: Some(gn_scene::MeshRenderer { mesh, material }),
+            mesh_source: Some(gn_scene::MeshSource::Model(display)),
+            light: None,
+            parent: parent_id,
+            children: Vec::new(),
+            siblings,
+        };
+        match self.history.execute(
+            &mut self.world,
+            &mut self.registry,
+            crate::history::Command::create_entity(snapshot),
+        ) {
+            Ok(Some(crate::history::Applied::Created { entity })) => {
+                if let Some(parent) = parent {
+                    self.hierarchy_state.expand(parent);
+                }
+                self.refresh_after_transform_edit(true);
+                self.selection.select(Some(entity));
+                self.tool = crate::gizmo::GizmoTool::Move;
+                info!("jerarquía: creada {name} desde el Explorador");
+            }
+            Ok(_) => {}
+            Err(err) => error!("jerarquía: no se pudo crear {name}: {err}"),
+        }
     }
 
     /// Nombre libre para una entidad nueva (5h): el base tal cual si
@@ -6400,6 +6654,164 @@ mod tests {
             .find(std::path::Path::new("assets/models/avocado.glb"))
             .expect("el modelo copiado aparece");
         assert_eq!(model.kind, ProjectFileKind::Model);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Modelo glTF mínimo (un triángulo) con el buffer incrustado: sirve
+    /// para probar la carga real sin depender de binarios externos.
+    const TRIANGLE_GLTF: &str = r#"{
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": 42,
+            "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIA" }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+              "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
+            { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+        "nodes": [{ "mesh": 0 }],
+        "scenes": [{ "nodes": [0] }],
+        "scene": 0
+    }"#;
+
+    fn model_with_two_primitives() -> gn_assets::ModelData {
+        let primitive = |offset: f32| gn_assets::PrimitiveData {
+            positions: vec![
+                [offset, 0.0, 0.0],
+                [offset + 1.0, 0.0, 0.0],
+                [offset, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            material: 0,
+        };
+        gn_assets::ModelData {
+            primitives: vec![primitive(0.0), primitive(10.0)],
+            materials: Vec::new(),
+            images: Vec::new(),
+            nodes: Vec::new(),
+            aabb: (gn_math::Vec3::ZERO, gn_math::Vec3::ONE),
+            image_decode_ms: 0.0,
+            images_decoded: 0,
+        }
+    }
+
+    #[test]
+    fn merge_primitives_offsets_indices() {
+        let (positions, normals, uvs, indices) = merge_primitives(&model_with_two_primitives());
+        assert_eq!(positions.len(), 6, "no se pierde ningún vértice");
+        assert_eq!(normals.len(), 6);
+        assert_eq!(uvs.len(), 6);
+        assert_eq!(
+            indices,
+            vec![0, 1, 2, 3, 4, 5],
+            "los índices de la segunda primitiva se desplazan"
+        );
+    }
+
+    #[test]
+    fn dropping_a_model_creates_an_entity_with_mesh_and_source() {
+        let dir = temp_project_dir("drop_model");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let before = app.world.entities().len();
+
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
+        assert_eq!(app.world.entities().len(), before + 1);
+        let entity = *app.world.entities().last().expect("entidad nueva");
+        assert_eq!(app.world.name_of(entity).as_deref(), Some("tri"));
+        assert_eq!(
+            app.world.mesh_source_of(entity),
+            Some(gn_scene::MeshSource::Model("assets/models/tri.gltf".into()))
+        );
+        assert!(app.world.mesh_renderer_of(entity).is_some());
+        assert_eq!(
+            app.world.transform_of(entity),
+            Some(gn_scene::Transform::default()),
+            "la entidad nace en el origen"
+        );
+        assert_eq!(app.selection.selected(), Some(entity), "queda seleccionada");
+
+        // La caché por ruta evita releer el archivo: la segunda entidad
+        // comparte el mismo handle de malla.
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
+        assert_eq!(app.model_cache.len(), 1, "una sola entrada en caché");
+        let second = *app.world.entities().last().expect("segunda entidad");
+        assert_eq!(app.world.name_of(second).as_deref(), Some("tri 2"));
+        assert_eq!(
+            app.world.mesh_renderer_of(second).map(|mesh| mesh.mesh),
+            app.world.mesh_renderer_of(entity).map(|mesh| mesh.mesh),
+            "el mismo modelo comparte la malla subida"
+        );
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer la última creación");
+        assert_eq!(app.world.entities().len(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_a_model_on_an_entity_creates_a_child() {
+        let dir = temp_project_dir("drop_child");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let parent = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), Some(parent));
+        let entity = *app.world.entities().last().expect("entidad nueva");
+        assert_eq!(app.world.parent_of(entity), Some(parent));
+        assert!(app.world.children(parent).contains(&entity));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guardar y recargar una escena con un modelo conserva la referencia
+    /// relativa (sin vértices incrustados) y resuelve la malla por ruta.
+    #[test]
+    fn scene_with_a_model_roundtrips_by_relative_reference() {
+        let dir = temp_project_dir("model_roundtrip");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
+        let saved = dir.join("scenes/modelo.zen");
+        app.save_scene_to(&saved).expect("guardar");
+
+        // El JSON guarda la ruta relativa como texto, sin datos del modelo.
+        let text = std::fs::read_to_string(&saved).expect("leer");
+        assert!(
+            text.contains(r#""mesh": "assets/models/tri.gltf""#),
+            "{text}"
+        );
+
+        let before = app.world.entities().len();
+        app.load_scene_from(&saved).expect("recargar");
+        assert_eq!(app.world.entities().len(), before);
+        let loaded = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("tri"))
+            .expect("modelo recargado");
+        assert_eq!(
+            app.world.mesh_source_of(loaded),
+            Some(gn_scene::MeshSource::Model("assets/models/tri.gltf".into()))
+        );
+        assert!(app.world.mesh_renderer_of(loaded).is_some());
+        assert_eq!(app.model_cache.len(), 1, "la caché por ruta se mantiene");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

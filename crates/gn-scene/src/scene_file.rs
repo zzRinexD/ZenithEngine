@@ -22,13 +22,70 @@ pub const SCENE_VERSION: u32 = 1;
 /// Descriptor semántico de la malla de una entidad: lo que sí sobrevive a
 /// una sesión (el `Handle<MeshTag>` no). El editor lo usa al cargar para
 /// volver a pedir la malla viva al renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// En el archivo se escribe como texto: el nombre de la primitiva
+/// (`"cube"`) o la ruta relativa al proyecto de un modelo, con barras `/`
+/// (`"assets/models/avocado.glb"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MeshSource {
     Cube,
     Sphere,
     Capsule,
     Plane,
+    /// Modelo cargado de un archivo: ruta relativa a la raíz del
+    /// proyecto con barras `/` (igual en Windows y Linux).
+    Model(String),
+}
+
+impl MeshSource {
+    /// Texto del descriptor tal como se guarda en el archivo.
+    pub fn as_str(&self) -> &str {
+        match self {
+            MeshSource::Cube => "cube",
+            MeshSource::Sphere => "sphere",
+            MeshSource::Capsule => "capsule",
+            MeshSource::Plane => "plane",
+            MeshSource::Model(path) => path,
+        }
+    }
+
+    /// Ruta del modelo (barras `/`) si la malla viene de un archivo.
+    pub fn model_path(&self) -> Option<&str> {
+        match self {
+            MeshSource::Model(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for MeshSource {
+    type Err = String;
+
+    /// Nombre de una primitiva o ruta de un modelo (se normaliza a
+    /// barras `/`).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(match text {
+            "cube" => MeshSource::Cube,
+            "sphere" => MeshSource::Sphere,
+            "capsule" => MeshSource::Capsule,
+            "plane" => MeshSource::Plane,
+            "" => return Err("descriptor de malla vacío".into()),
+            path => MeshSource::Model(path.replace('\\', "/")),
+        })
+    }
+}
+
+impl Serialize for MeshSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MeshSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 /// Pose de cámara guardada con la escena (posición y ángulos de mirada).
@@ -209,8 +266,8 @@ impl World {
             if let Some(columns) = file.parent_inverse {
                 world.insert(entity, ParentInverse(Mat4::from_cols_array(&columns)))?;
             }
-            if let Some(mesh) = file.mesh {
-                world.insert(entity, mesh)?;
+            if let Some(mesh) = &file.mesh {
+                world.insert(entity, mesh.clone())?;
             }
             if let Some(light) = &file.light {
                 world.insert(
@@ -245,7 +302,10 @@ impl World {
     /// Descriptor semántico de la malla de la entidad, si se le asignó uno.
     pub fn mesh_source_of(&self, entity: Entity) -> Option<MeshSource> {
         let handle = self.he(entity).ok()?;
-        self.inner.get::<&MeshSource>(handle).ok().map(|m| *m)
+        self.inner
+            .get::<&MeshSource>(handle)
+            .ok()
+            .map(|source| (*source).clone())
     }
 }
 
@@ -441,6 +501,27 @@ mod tests {
         let entity = by_name(&loaded, "Primer hijo");
         assert_eq!(loaded.mesh_source_of(entity), Some(MeshSource::Sphere));
         assert!(loaded.mesh_renderer_of(entity).is_none());
+    }
+
+    #[test]
+    fn mesh_source_serializes_as_text_and_normalizes_slashes() {
+        assert_eq!(
+            serde_json::to_string(&MeshSource::Cube).unwrap(),
+            "\"cube\""
+        );
+        let model: MeshSource = serde_json::from_str(r#""assets/models/avocado.glb""#).unwrap();
+        assert_eq!(model, MeshSource::Model("assets/models/avocado.glb".into()));
+        // Las barras invertidas de Windows se normalizan al leer.
+        let windows: MeshSource = serde_json::from_str(r#""assets\\models\\avocado.glb""#).unwrap();
+        assert_eq!(windows, model);
+        assert_eq!(
+            serde_json::to_string(&model).unwrap(),
+            r#""assets/models/avocado.glb""#
+        );
+        assert_eq!(
+            "".parse::<MeshSource>().unwrap_err(),
+            "descriptor de malla vacío"
+        );
     }
 
     #[test]

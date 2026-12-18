@@ -710,8 +710,8 @@ fn restore_snapshots(
         if let Some(mesh) = &snapshot.mesh {
             let _ = world.insert(entity, mesh.clone());
         }
-        if let Some(mesh_source) = snapshot.mesh_source {
-            let _ = world.insert(entity, mesh_source);
+        if let Some(mesh_source) = &snapshot.mesh_source {
+            let _ = world.insert(entity, mesh_source.clone());
         }
         if let Some(light) = snapshot.light {
             let _ = world.insert(entity, light);
