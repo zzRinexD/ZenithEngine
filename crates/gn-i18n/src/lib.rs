@@ -102,8 +102,14 @@ pub enum TextKey {
     HierarchySelectedHidden,
     /// Aviso de que Escalar no aplica a la entidad seleccionada (5e).
     ToolScaleUnavailable,
-    /// Botón de la barra de menú superior (5f etapa 2: sin funciones todavía).
+    /// Botón de la barra de menú superior (menú Archivo: Guardar/Abrir).
     FileMenu,
+    /// Ítem «Guardar» del menú Archivo (guardar escena).
+    SaveScene,
+    /// Ítem «Abrir» del menú Archivo (cargar escena).
+    OpenScene,
+    /// Tipo de archivo de escena en el diálogo nativo.
+    SceneFileType,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
     WorldRoot,
     /// Espacio local del Transform en el Inspector.
@@ -124,7 +130,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 38] = [
+    pub const ALL: [TextKey; 41] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -155,6 +161,9 @@ impl TextKey {
         TextKey::HierarchySelectedHidden,
         TextKey::ToolScaleUnavailable,
         TextKey::FileMenu,
+        TextKey::SaveScene,
+        TextKey::OpenScene,
+        TextKey::SceneFileType,
         TextKey::WorldRoot,
         TextKey::TransformSpaceLocal,
         TextKey::TransformSpaceGlobal,
@@ -236,6 +245,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::HierarchySelectedHidden => "Contiene la selección",
         TextKey::ToolScaleUnavailable => "Escalar no aplica a este tipo de entidad",
         TextKey::FileMenu => "Archivo",
+        TextKey::SaveScene => "Guardar",
+        TextKey::OpenScene => "Abrir",
+        TextKey::SceneFileType => "Escena GameNgine",
         TextKey::WorldRoot => "Mundo",
         TextKey::TransformSpaceLocal => "Local",
         TextKey::TransformSpaceGlobal => "Global",

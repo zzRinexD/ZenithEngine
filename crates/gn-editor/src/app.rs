@@ -143,6 +143,37 @@ enum CreateKind {
     Light,
 }
 
+impl CreateKind {
+    /// Descriptor semántico de la malla del tipo (para guardar la
+    /// escena): la luz no tiene malla.
+    fn mesh_source(self) -> Option<gn_scene::MeshSource> {
+        match self {
+            CreateKind::Cube => Some(gn_scene::MeshSource::Cube),
+            CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
+            CreateKind::Capsule => Some(gn_scene::MeshSource::Capsule),
+            CreateKind::Plane => Some(gn_scene::MeshSource::Plane),
+            CreateKind::Light => None,
+        }
+    }
+
+    /// Tipo creable que reconstruye una malla guardada.
+    fn from_mesh_source(source: gn_scene::MeshSource) -> Self {
+        match source {
+            gn_scene::MeshSource::Cube => CreateKind::Cube,
+            gn_scene::MeshSource::Sphere => CreateKind::Sphere,
+            gn_scene::MeshSource::Capsule => CreateKind::Capsule,
+            gn_scene::MeshSource::Plane => CreateKind::Plane,
+        }
+    }
+}
+
+/// Acción elegida en el menú Archivo, aplicada tras la pasada de paneles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Save,
+    Open,
+}
+
 /// Contenido del menú contextual de la Jerarquía (5h): los cinco
 /// objetos creables (la luz deshabilitada al llegar a las 8) y, si
 /// el click fue sobre una fila, «Eliminar». Deja la acción elegida
@@ -1306,6 +1337,9 @@ pub struct EditorApp {
     viewport_size: (u32, u32),
     viewport_dirty: bool,
     viewport_renders: u64,
+    /// Ruta del archivo de escena guardado o abierto por última vez:
+    /// Guardar vuelve a escribir ahí sin diálogo.
+    scene_path: Option<std::path::PathBuf>,
     frames: u64,
     exit_after_frames: Option<u64>,
 }
@@ -2324,6 +2358,7 @@ impl EditorApp {
                     },
                 )
                 .ok();
+            world.insert(padre, gn_scene::MeshSource::Cube).ok();
             for (suffix, translation) in [
                 ("", gn_math::Vec3::new(0.0, 1.0, 0.0)),
                 (" 2", gn_math::Vec3::new(1.0, 0.0, 0.0)),
@@ -2354,6 +2389,7 @@ impl EditorApp {
                         },
                     )
                     .ok();
+                world.insert(hijo, gn_scene::MeshSource::Cube).ok();
                 world.set_parent(hijo, padre).ok();
             }
             world.propagate();
@@ -2425,6 +2461,7 @@ impl EditorApp {
             viewport_size: (0, 0),
             viewport_dirty: true,
             viewport_renders: 0,
+            scene_path: None,
             frames: 0,
             exit_after_frames,
         })
@@ -2468,6 +2505,113 @@ impl EditorApp {
     fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
         self.world.mesh_renderer_of(entity).is_some()
             || self.world.directional_light_of(entity).is_some()
+    }
+
+    /// Carpeta inicial de los diálogos de escena: la local de escenas si
+    /// existe; si no, el directorio actual del proceso.
+    fn scene_dialog_dir(&self) -> std::path::PathBuf {
+        let scenes = std::path::Path::new(crate::scene_io::SCENES_DIR);
+        if scenes.is_dir() {
+            return scenes.to_path_buf();
+        }
+        std::env::current_dir().unwrap_or_else(|_| scenes.to_path_buf())
+    }
+
+    /// Guarda la escena en `path` (crea la carpeta si hace falta) y
+    /// devuelve la ruta efectiva, ya con extensión. La cámara viaja con
+    /// la escena.
+    fn save_scene_to(&mut self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let path = crate::scene_io::with_scene_extension(path);
+        let pose = crate::scene_io::camera_pose(&self.camera);
+        let scene = self.world.to_scene(Some(pose));
+        let json = scene.to_json().map_err(|error| error.to_string())?;
+        crate::scene_io::write_scene(&path, &json)?;
+        Ok(path)
+    }
+
+    /// Guardar del menú/atajo: escribe en el archivo actual si lo hay;
+    /// si no, pide ruta con el diálogo nativo.
+    fn save_scene(&mut self) {
+        let path = match &self.scene_path {
+            Some(path) => Some(path.clone()),
+            None => {
+                let directory = self.scene_dialog_dir();
+                crate::scene_io::save_dialog(&directory, self.i18n.t(TextKey::SceneFileType))
+            }
+        };
+        let Some(path) = path else {
+            return;
+        };
+        match self.save_scene_to(&path) {
+            Ok(path) => {
+                info!("escena: guardada en {}", path.display());
+                self.scene_path = Some(path);
+            }
+            Err(err) => error!("escena: no se pudo guardar {}: {err}", path.display()),
+        }
+    }
+
+    /// Abrir del menú/atajo: elige archivo con el diálogo nativo y lo carga.
+    fn open_scene(&mut self) {
+        let directory = self.scene_dialog_dir();
+        let Some(path) =
+            crate::scene_io::open_dialog(&directory, self.i18n.t(TextKey::SceneFileType))
+        else {
+            return;
+        };
+        if let Err(err) = self.load_scene_from(&path) {
+            error!("escena: no se pudo abrir {}: {err}", path.display());
+        }
+    }
+
+    /// Carga `path` sustituyendo mundo, cámara, selección e historial.
+    /// Es atómica: si algo falla (archivo, formato o mallas sin renderer
+    /// que las resuelva), el editor queda exactamente como estaba.
+    fn load_scene_from(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let text = crate::scene_io::read_scene(path)?;
+        let scene = gn_scene::SceneFile::from_json(&text).map_err(|error| error.to_string())?;
+        let mut world = gn_scene::World::from_scene(&scene).map_err(|error| error.to_string())?;
+        // La malla guardada es semántica: se pide el handle vivo al
+        // renderer (y el material por defecto, el único que existe).
+        let material = self
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.default_material());
+        for entity in world.entities() {
+            let Some(source) = world.mesh_source_of(entity) else {
+                continue;
+            };
+            let kind = CreateKind::from_mesh_source(source);
+            let mesh = self
+                .mesh_handle_for_kind(kind)
+                .map_err(|error| error.to_string())?;
+            let Some(material) = material.clone() else {
+                return Err("la escena tiene mallas y no hay contexto gráfico".into());
+            };
+            world
+                .insert(entity, gn_scene::MeshRenderer { mesh, material })
+                .map_err(|error| error.to_string())?;
+        }
+        world.propagate();
+        self.world = world;
+        if let Some(pose) = scene.camera {
+            self.camera = crate::scene_io::camera_from_pose(pose);
+        }
+        // Nada de la sesión anterior sobrevive: selección, historial,
+        // registro de identidad estable, renombrado y arrastres.
+        self.selection = Selection::new();
+        self.history = crate::history::History::new();
+        self.registry = crate::history::StableRegistry::new();
+        self.hierarchy_state = crate::hierarchy::HierarchyState::default();
+        self.renaming = None;
+        self.color_picker = crate::color_picker::ColorPickerState::default();
+        self.inspector_before = None;
+        self.inspector_light_before = None;
+        self.gizmo_drag = None;
+        self.scene_path = Some(path.to_path_buf());
+        self.refresh_after_transform_edit(true);
+        info!("escena: cargada desde {}", path.display());
+        Ok(())
     }
 
     /// Clave estable de una entidad viva (5g, D104): la suya si ya
@@ -2962,6 +3106,7 @@ impl EditorApp {
                 ..Default::default()
             }),
             mesh,
+            mesh_source: kind.mesh_source(),
             light,
             parent: None,
             children: Vec::new(),
@@ -3006,6 +3151,7 @@ impl EditorApp {
             name: self.world.name_of(entity).unwrap_or_default(),
             transform: self.world.transform_of(entity),
             mesh: self.world.mesh_renderer_of(entity),
+            mesh_source: self.world.mesh_source_of(entity),
             light: self.world.directional_light_of(entity),
             parent: parent_id,
             children: children
@@ -3925,6 +4071,27 @@ impl EditorApp {
                 }
             }
         }
+        // Guardar (Ctrl+S) y abrir (Ctrl+O) escenas: atajos del editor
+        // con las mismas guardas que el historial (nunca mientras se
+        // teclea en un campo, se arrastra o se navega capturando la
+        // cámara). Se ignoran con Shift/Alt para no pisar futuros atajos.
+        if self.gizmo_drag.is_none()
+            && self.inspector_before.is_none()
+            && self.inspector_light_before.is_none()
+            && !self.nav.is_captured()
+            && !ctx.egui_wants_keyboard_input()
+        {
+            for (key, modifiers) in &pressed_history_keys {
+                if !(modifiers.ctrl || modifiers.command) || modifiers.alt || modifiers.shift {
+                    continue;
+                }
+                match key {
+                    egui::Key::S => self.save_scene(),
+                    egui::Key::O => self.open_scene(),
+                    _ => {}
+                }
+            }
+        }
         // F2 renombra la entidad seleccionada (el doble click en la fila
         // es la otra vía). Mismas guardas que Supr.
         if self.gizmo_drag.is_none()
@@ -4599,20 +4766,37 @@ impl EditorApp {
                 egui::StrokeKind::Inside,
             );
         }
-        // Barra de menú: botón Archivo sin funciones todavía,
+        // Barra de menú: «Archivo» con Guardar/Abrir de escenas,
         // centrado en vertical en la barra (30 pt al mínimo).
         let menu_rect = egui::Rect::from_min_max(
             egui::pos2(layout.menu.left() + 10.0, layout.menu.top() + 2.0),
             egui::pos2(layout.menu.right() - 10.0, layout.menu.bottom() - 2.0),
         );
+        let mut file_action: Option<FileAction> = None;
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(menu_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let _ = ui.button(self.i18n.t(TextKey::FileMenu)).clicked();
+                ui.menu_button(self.i18n.t(TextKey::FileMenu), |ui| {
+                    if ui.button(self.i18n.t(TextKey::SaveScene)).clicked() {
+                        file_action = Some(FileAction::Save);
+                        ui.close();
+                    }
+                    if ui.button(self.i18n.t(TextKey::OpenScene)).clicked() {
+                        file_action = Some(FileAction::Open);
+                        ui.close();
+                    }
+                });
             },
         );
+        // La acción se aplica fuera del menú: el diálogo nativo bloquea
+        // la pasada mientras está abierto.
+        match file_action {
+            Some(FileAction::Save) => self.save_scene(),
+            Some(FileAction::Open) => self.open_scene(),
+            None => {}
+        }
 
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -4729,6 +4913,109 @@ pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_scene_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("gng_{}_{name}.gng", std::process::id()))
+    }
+
+    /// Guardar escribe la cámara y el descriptor semántico de cada malla
+    /// (los handles generacionales no se serializan).
+    #[test]
+    fn save_scene_writes_camera_and_mesh_sources() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let path = temp_scene_path("save");
+        let written = app.save_scene_to(&path).expect("guardar la escena");
+        assert_eq!(written, path, "la ruta ya tenía extensión");
+        let text = std::fs::read_to_string(&written).expect("leer la escena");
+        let scene = gn_scene::SceneFile::from_json(&text).expect("parsear la escena");
+        assert_eq!(scene.version, gn_scene::SCENE_VERSION);
+        let camera = scene.camera.expect("la cámara se guarda con la escena");
+        assert_eq!(camera.position, app.camera.position.to_array());
+        assert_eq!(camera.yaw, app.camera.yaw);
+        assert_eq!(camera.pitch, app.camera.pitch);
+        let by_name = |name: &str| {
+            scene
+                .entities
+                .iter()
+                .find(|entity| entity.name == name)
+                .unwrap_or_else(|| panic!("no está {name} en la escena"))
+        };
+        assert_eq!(
+            by_name(app.i18n.t(TextKey::DemoPlane)).mesh,
+            Some(gn_scene::MeshSource::Plane)
+        );
+        assert_eq!(
+            by_name(app.i18n.t(TextKey::DemoCube)).mesh,
+            Some(gn_scene::MeshSource::Cube)
+        );
+        let light = by_name(app.i18n.t(TextKey::DemoLight));
+        assert_eq!(light.mesh, None, "una luz no tiene malla");
+        assert!(light.light.is_some(), "la luz viaja con sus propiedades");
+        let _ = std::fs::remove_file(&written);
+    }
+
+    /// Cargar sustituye el mundo y la cámara, y deja limpios selección,
+    /// historial y registro (nada de la escena anterior sobrevive).
+    #[test]
+    fn load_scene_restores_camera_and_resets_history() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let path = temp_scene_path("load");
+        let json = r#"{"version":1,
+            "camera":{"position":[1.0,2.0,3.0],"yaw":0.5,"pitch":-0.25},
+            "entities":[{"id":0,"name":"Luz",
+                "light":{"color":[1.0,1.0,1.0],"intensity":2.0,"casts_shadow":false}}]}"#;
+        std::fs::write(&path, json).expect("escribir la escena de prueba");
+        app.load_scene_from(&path).expect("cargar la escena");
+
+        assert_eq!(app.world.entities().len(), 1, "el mundo se sustituye");
+        let entity = app.world.entities()[0];
+        assert!(app.world.directional_light_of(entity).is_some());
+        assert_eq!(app.camera.position, gn_math::Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(app.camera.yaw, 0.5);
+        assert_eq!(app.camera.pitch, -0.25);
+        assert_eq!(app.history.undo_len(), 0);
+        assert!(app.selection.selected().is_none());
+        assert_eq!(app.scene_path, Some(path.clone()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Si la escena no es válida (versión desconocida), la carga falla y
+    /// no toca nada: ni el mundo ni la ruta de guardado.
+    #[test]
+    fn load_scene_failure_keeps_the_world() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let before = app.world.entities().len();
+        let path = temp_scene_path("atomic");
+        std::fs::write(&path, r#"{"version": 99, "entities": []}"#)
+            .expect("escribir la escena de prueba");
+        assert!(app.load_scene_from(&path).is_err());
+        assert_eq!(app.world.entities().len(), before, "el mundo no cambia");
+        assert_eq!(app.scene_path, None, "la ruta actual no cambia");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Cargar una escena con mallas vuelve a pedir los handles vivos al
+    /// renderer: la entidad queda con su `MeshRenderer` real y conserva
+    /// el descriptor semántico para volver a guardarla.
+    #[test]
+    fn load_scene_resolves_mesh_sources_to_live_handles() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let path = temp_scene_path("mesh");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"entities":[{"id":0,"name":"Cubo","mesh":"cube"}]}"#,
+        )
+        .expect("escribir la escena de prueba");
+        app.load_scene_from(&path).expect("cargar la escena");
+        assert_eq!(app.world.entities().len(), 1);
+        let entity = app.world.entities()[0];
+        assert!(app.world.mesh_renderer_of(entity).is_some());
+        assert_eq!(
+            app.world.mesh_source_of(entity),
+            Some(gn_scene::MeshSource::Cube)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn parse_exit_after_frames_cases() {
