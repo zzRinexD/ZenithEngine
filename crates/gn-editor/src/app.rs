@@ -1689,6 +1689,7 @@ impl EditorApp {
         }
 
         egui::ScrollArea::vertical()
+            .id_salt("hierarchy_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for row in &rows {
@@ -3109,6 +3110,7 @@ impl EditorApp {
         self.explorer_layout.clear();
 
         egui::ScrollArea::vertical()
+            .id_salt("explorer_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for row in &rows {
@@ -5981,6 +5983,38 @@ mod tests {
             app.scene_path.as_deref(),
             Some(dir.join("scenes/principal.gng").as_path()),
             "la escena principal queda abierta"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Una pasada completa de paneles no puede pintar avisos de choque de
+    /// IDs de egui: la Jerarquía y el Explorador compartían el id
+    /// automático de su ScrollArea y egui los marcaba en rojo.
+    #[test]
+    fn full_panel_pass_has_no_id_clashes() {
+        let dir = temp_project_dir("id_clash");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            time: Some(0.0),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.editor_panels(ui));
+        });
+        output.textures_delta.clear();
+        let texts = output_texts(&output);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("use of ScrollArea") || text.contains("ID clashes")),
+            "egui pinta un choque de IDs: {texts:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
