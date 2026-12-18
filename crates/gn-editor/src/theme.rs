@@ -73,6 +73,8 @@ pub const FILE_IMAGE: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
 pub const FILE_SCRIPT: egui::Color32 = egui::Color32::from_rgb(230, 180, 120);
 /// Icono de audio en el Explorador: violeta suave.
 pub const FILE_AUDIO: egui::Color32 = egui::Color32::from_rgb(200, 140, 220);
+/// Texto de error sobre fondo oscuro (avisos del Inspector).
+pub const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(240, 120, 120);
 
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");

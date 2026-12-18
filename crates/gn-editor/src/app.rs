@@ -191,6 +191,27 @@ enum PendingFileAction {
     NewProject(std::path::PathBuf),
 }
 
+/// Fallo al asignar una textura: se distingue el caso «modelo sin
+/// textura» para avisarlo en la UI con i18n.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TextureError {
+    /// El modelo elegido no trae textura base embebida (ruta).
+    NoEmbeddedTexture(std::path::PathBuf),
+    /// Cualquier otro fallo (texto ya explicativo).
+    Load(String),
+}
+
+impl std::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextureError::NoEmbeddedTexture(path) => {
+                write!(f, "{} no tiene textura embebida", path.display())
+            }
+            TextureError::Load(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
 /// Contenido del menú contextual de la Jerarquía (5h): los cinco
 /// objetos creables (la luz deshabilitada al llegar a las 8) y, si
 /// el click fue sobre una fila, «Eliminar». Deja la acción elegida
@@ -245,6 +266,9 @@ enum InspectorEdit {
     /// Fuente de malla elegida en el componente Mesh (selector o
     /// soltando un modelo del Explorador).
     SetMeshSource(gn_scene::MeshSource),
+    /// Textura elegida en el componente Texture (selector o soltando un
+    /// archivo del Explorador).
+    SetTextureSource(gn_scene::TextureSource),
     /// Color completo de la luz desde el selector flotante.
     LightColorAll([f32; 3]),
     /// Intensidad de la luz (4e etapa 2).
@@ -961,6 +985,7 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
     match kind {
         ComponentKind::Transform => TextKey::ComponentTransform,
         ComponentKind::Mesh => TextKey::ComponentMesh,
+        ComponentKind::Texture => TextKey::ComponentTexture,
         ComponentKind::Light => TextKey::ComponentLight,
     }
 }
@@ -978,6 +1003,30 @@ fn mesh_source_label(i18n: I18n, source: &gn_scene::MeshSource) -> String {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone()),
+    }
+}
+
+/// Texto del selector de textura: «Ninguno» o el nombre del archivo.
+fn texture_source_label(i18n: I18n, texture: &gn_scene::TextureSource) -> String {
+    match texture {
+        gn_scene::TextureSource::Unassigned => i18n.t(TextKey::Unassigned).to_string(),
+        gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone())
+        }
+    }
+}
+
+/// Descriptor de textura de un archivo soltado: modelo si es glTF/GLB,
+/// imagen si no (la validez se comprobó antes).
+fn texture_source_from_path(path: &std::path::Path) -> gn_scene::TextureSource {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if crate::project::is_loadable_model(path) {
+        gn_scene::TextureSource::Model(text)
+    } else {
+        gn_scene::TextureSource::Image(text)
     }
 }
 
@@ -1883,6 +1932,13 @@ pub struct EditorApp {
     model_cache: std::collections::HashMap<String, Handle<MeshTag>>,
     /// Caché de imágenes decodificadas de los modelos cargados.
     image_cache: gn_assets::ImageCache,
+    /// Caché en memoria de materiales con textura por fuente (barras `/`):
+    /// la misma imagen (o la textura embebida del mismo modelo) se
+    /// decodifica y sube a la GPU una sola vez.
+    texture_cache: std::collections::HashMap<String, Handle<MaterialTag>>,
+    /// Último aviso del componente Texture (p. ej. modelo sin textura),
+    /// ya en texto; se limpia al siguiente cambio correcto.
+    texture_notice: Option<String>,
     /// Rects de las filas del Explorador en la última pasada (tests de UI).
     #[allow(dead_code)]
     explorer_layout: Vec<(std::path::PathBuf, egui::Rect)>,
@@ -2388,18 +2444,20 @@ impl EditorApp {
                     self.world.mesh_source_of(entity).is_some()
                         || self.world.mesh_renderer_of(entity).is_some(),
                     self.world.directional_light_of(entity).is_some(),
+                    self.world.texture_source_of(entity).is_some(),
                 );
                 panel_title_with_action(ui, self.i18n.t(TextKey::Components), |ui| {
-                    if addable.is_empty() {
-                        return;
-                    }
-                    ui.menu_button("+", |ui| {
-                        for kind in &addable {
-                            if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
-                                pending_add = Some(*kind);
-                                ui.close();
+                    // Siempre presente (aunque no haya nada que añadir) para
+                    // que la altura de la fila no dependa de la selección.
+                    ui.add_enabled_ui(!addable.is_empty(), |ui| {
+                        ui.menu_button("+", |ui| {
+                            for kind in &addable {
+                                if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
+                                    pending_add = Some(*kind);
+                                    ui.close();
+                                }
                             }
-                        }
+                        });
                     });
                 });
             }
@@ -2795,6 +2853,130 @@ impl EditorApp {
                 return Some((
                     entity,
                     InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Mesh),
+                ));
+            }
+        }
+
+        if self.world.texture_source_of(entity).is_some() {
+            let i18n = self.i18n;
+            let texture = self.world.texture_source_of(entity);
+            let images = self
+                .explorer_tree
+                .as_ref()
+                .map(|tree| tree.loadable_images())
+                .unwrap_or_default();
+            let models = self
+                .explorer_tree
+                .as_ref()
+                .map(|tree| tree.loadable_models())
+                .unwrap_or_default();
+            let mesh_model = self
+                .world
+                .mesh_source_of(entity)
+                .and_then(|source| match source {
+                    gn_scene::MeshSource::Model(path) => Some(path),
+                    _ => None,
+                });
+            let notice = self.texture_notice.clone();
+            let mut chosen: Option<gn_scene::TextureSource> = None;
+            let section = collapsible_section(
+                ui,
+                "inspector_texture",
+                crate::theme::FILE_IMAGE,
+                i18n.t(TextKey::ComponentTexture),
+                None,
+                true,
+                |ui| {
+                    let selected_text = match &texture {
+                        Some(texture) => texture_source_label(i18n, texture),
+                        None => i18n.t(TextKey::Unassigned).to_string(),
+                    };
+                    let combo = egui::ComboBox::from_id_salt("texture_source_combo")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    matches!(
+                                        &texture,
+                                        Some(gn_scene::TextureSource::Unassigned) | None
+                                    ),
+                                    i18n.t(TextKey::Unassigned),
+                                )
+                                .clicked()
+                            {
+                                chosen = Some(gn_scene::TextureSource::Unassigned);
+                            }
+                            for image in &images {
+                                let path = image.to_string_lossy().replace('\\', "/");
+                                let candidate = gn_scene::TextureSource::Image(path.clone());
+                                let name = image
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.clone());
+                                if ui
+                                    .selectable_label(texture.as_ref() == Some(&candidate), name)
+                                    .on_hover_text(path)
+                                    .clicked()
+                                {
+                                    chosen = Some(candidate);
+                                }
+                            }
+                            if !models.is_empty() {
+                                ui.separator();
+                                for model in &models {
+                                    let path = model.to_string_lossy().replace('\\', "/");
+                                    let candidate = gn_scene::TextureSource::Model(path.clone());
+                                    let name = model
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.clone());
+                                    if ui
+                                        .selectable_label(
+                                            texture.as_ref() == Some(&candidate),
+                                            name,
+                                        )
+                                        .on_hover_text(path)
+                                        .clicked()
+                                    {
+                                        chosen = Some(candidate);
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(model) = &mesh_model
+                        && ui.button(i18n.t(TextKey::UseModelTexture)).clicked()
+                    {
+                        chosen = Some(gn_scene::TextureSource::Model(model.clone()));
+                    }
+                    if let Some(notice) = &notice {
+                        ui.label(egui::RichText::new(notice).color(crate::theme::ERROR_TEXT));
+                    }
+                    // Soltar una imagen o un modelo del Explorador sobre el
+                    // campo también lo asigna.
+                    let response = combo.response;
+                    if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
+                        let path = payload.as_path();
+                        let valid = crate::project::is_image_path(path)
+                            || crate::project::is_loadable_model(path);
+                        paint_drop_indicator(ui.painter(), response.rect, DropZone::Into, !valid);
+                        if !valid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) = response.dnd_release_payload::<std::path::PathBuf>()
+                            && valid
+                        {
+                            chosen = Some(texture_source_from_path(dropped.as_path()));
+                        }
+                    }
+                },
+            );
+            if let Some(texture) = chosen {
+                return Some((entity, InspectorEdit::SetTextureSource(texture)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Texture),
                 ));
             }
         }
@@ -3210,6 +3392,8 @@ impl EditorApp {
             pending_delete: None,
             model_cache: std::collections::HashMap::new(),
             image_cache: gn_assets::ImageCache::new(2),
+            texture_cache: std::collections::HashMap::new(),
+            texture_notice: None,
             explorer_layout: Vec::new(),
             saved_world_json,
             pending_switch: None,
@@ -3360,6 +3544,32 @@ impl EditorApp {
             world
                 .insert(entity, gn_scene::MeshRenderer { mesh, material })
                 .map_err(|error| error.to_string())?;
+        }
+        // Texturas por referencia: se resuelven tras las mallas, con la
+        // caché por fuente compartida. Una textura que no se puede cargar
+        // no rompe la carga: se avisa y la entidad queda con el material
+        // por defecto.
+        for entity in world.entities() {
+            let Some(texture) = world.texture_source_of(entity) else {
+                continue;
+            };
+            let (gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path)) =
+                &texture
+            else {
+                continue;
+            };
+            let Some(mut renderer) = world.mesh_renderer_of(entity) else {
+                continue;
+            };
+            match self.texture_material(path) {
+                Ok(material) => {
+                    renderer.material = material;
+                    world
+                        .insert(entity, renderer)
+                        .map_err(|error| error.to_string())?;
+                }
+                Err(err) => warn!("escena: textura de {path}: {err}"),
+            }
         }
         world.propagate();
         self.world = world;
@@ -4662,6 +4872,102 @@ impl EditorApp {
         Ok(handle)
     }
 
+    /// Material con la textura de `source` (imagen del proyecto o textura
+    /// base embebida en un modelo glTF/GLB), con caché por ruta: la misma
+    /// fuente se decodifica y sube a Vulkan una sola vez.
+    fn texture_material(&mut self, source: &str) -> Result<Handle<MaterialTag>, TextureError> {
+        if let Some(handle) = self.texture_cache.get(source) {
+            return Ok(handle.clone());
+        }
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(source)),
+            None => std::path::PathBuf::from(source),
+        };
+        let image = if crate::project::is_loadable_model(&path) {
+            let model =
+                gn_assets::load_gltf_cached(&path, &mut self.image_cache).map_err(|error| {
+                    TextureError::Load(format!("no se pudo cargar {}: {error}", path.display()))
+                })?;
+            let index = model
+                .materials
+                .iter()
+                .find_map(|material| material.base_color_texture)
+                .ok_or_else(|| TextureError::NoEmbeddedTexture(path.clone()))?;
+            model.images.get(index).cloned().ok_or_else(|| {
+                TextureError::Load(format!("textura {index} ausente en {}", path.display()))
+            })?
+        } else {
+            gn_assets::load_image(&path).map_err(|error| TextureError::Load(error.to_string()))?
+        };
+        let handle = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| {
+                TextureError::Load(
+                    "subir una textura sin renderer: el editor no tiene contexto gráfico"
+                        .to_string(),
+                )
+            })?
+            .upload_material(
+                [1.0, 1.0, 1.0, 1.0],
+                Some((&image.pixels, image.width, image.height)),
+            )
+            .map_err(|error| TextureError::Load(error.to_string()))?;
+        self.texture_cache
+            .insert(source.to_string(), handle.clone());
+        info!(
+            "textura: {source} subida ({}x{})",
+            image.width, image.height
+        );
+        Ok(handle)
+    }
+
+    /// Cambia la textura del componente Texture (selector o soltando un
+    /// archivo): resuelve el material con la caché por fuente y lo
+    /// registra como un comando del historial. Una fuente que no se puede
+    /// cargar no cambia nada: deja el aviso para la UI.
+    fn apply_texture_source_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        texture: gn_scene::TextureSource,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let material = match &texture {
+            gn_scene::TextureSource::Unassigned => self
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.default_material()),
+            gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
+                match self.texture_material(path) {
+                    Ok(material) => Some(material),
+                    Err(err) => {
+                        error!("inspector: {err}");
+                        self.texture_notice = Some(match &err {
+                            TextureError::NoEmbeddedTexture(path) => format!(
+                                "{}: {}",
+                                self.i18n.t(TextKey::NoEmbeddedTexture),
+                                path.file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            ),
+                            TextureError::Load(_) => err.to_string(),
+                        });
+                        return Ok(false);
+                    }
+                }
+            }
+        };
+        self.texture_notice = None;
+        let mut after = before.clone();
+        after.texture = Some(texture);
+        if let Some(mesh) = &mut after.mesh
+            && let Some(material) = material
+        {
+            mesh.material = material;
+        }
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
     /// Suelta un modelo del Explorador en la Jerarquía: crea la entidad
     /// (deshacible) en la raíz o como hija de `parent`, con su malla, su
     /// descriptor de ruta (para guardarla) y Transform en el origen.
@@ -4710,6 +5016,7 @@ impl EditorApp {
             transform: Some(gn_scene::Transform::default()),
             mesh: Some(gn_scene::MeshRenderer { mesh, material }),
             mesh_source: Some(gn_scene::MeshSource::Model(display)),
+            texture: None,
             light: None,
             parent: parent_id,
             children: Vec::new(),
@@ -4825,6 +5132,7 @@ impl EditorApp {
             transform,
             mesh,
             mesh_source: kind.mesh_source(),
+            texture: None,
             light,
             parent: None,
             children: Vec::new(),
@@ -4870,6 +5178,7 @@ impl EditorApp {
             transform: self.world.transform_of(entity),
             mesh: self.world.mesh_renderer_of(entity),
             mesh_source: self.world.mesh_source_of(entity),
+            texture: self.world.texture_source_of(entity),
             light: self.world.directional_light_of(entity),
             parent: parent_id,
             children: children
@@ -5057,6 +5366,9 @@ impl EditorApp {
             InspectorEdit::SetMeshSource(source) => {
                 self.apply_mesh_source_change(entity, source)?
             }
+            InspectorEdit::SetTextureSource(texture) => {
+                self.apply_texture_source_change(entity, texture)?
+            }
         };
         if changed
             && self.inspector_before.is_none()
@@ -5096,6 +5408,21 @@ impl EditorApp {
                 } else {
                     after.mesh = None;
                     after.mesh_source = None;
+                    // La textura cuelga de la malla: se va con ella.
+                    after.texture = None;
+                }
+            }
+            ComponentKind::Texture => {
+                if add {
+                    after.texture = Some(gn_scene::TextureSource::Unassigned);
+                } else {
+                    after.texture = None;
+                    // Sin componente Texture vuelve el material por defecto.
+                    if let Some(mesh) = &mut after.mesh
+                        && let Some(renderer) = self.renderer.as_ref()
+                    {
+                        mesh.material = renderer.default_material();
+                    }
                 }
             }
             ComponentKind::Light => {
@@ -5176,6 +5503,19 @@ impl EditorApp {
             },
         };
         after.mesh_source = Some(source);
+        // Si ya tenía textura, la malla nueva conserva su material.
+        if let Some(texture) = &after.texture
+            && let Some(path) = texture.path()
+        {
+            match self.texture_material(path) {
+                Ok(material) => {
+                    if let Some(mesh) = &mut after.mesh {
+                        mesh.material = material;
+                    }
+                }
+                Err(err) => error!("inspector: {err}"),
+            }
+        }
         Ok(self.commit_components_change(entity, before, after))
     }
 
@@ -8763,6 +9103,9 @@ mod tests {
                 InspectorEdit::SetMeshSource(source) => {
                     app.apply_mesh_source_change(entity, source)
                 }
+                InspectorEdit::SetTextureSource(texture) => {
+                    app.apply_texture_source_change(entity, texture)
+                }
             };
             assert!(
                 result.is_ok(),
@@ -8900,6 +9243,9 @@ mod tests {
                 }
                 InspectorEdit::SetMeshSource(source) => {
                     app.apply_mesh_source_change(entity, source)
+                }
+                InspectorEdit::SetTextureSource(texture) => {
+                    app.apply_texture_source_change(entity, texture)
                 }
             };
             let _ = result;
@@ -15708,5 +16054,152 @@ mod tests {
             "rehacer el borrado quita esfera y sombra otra vez"
         );
         gn_log::assert_clean("test created_sphere_shadow_follows_create_delete_undo_and_redo");
+    }
+    /// PNG de 1x1 blanco válido (sin dependencias en el test).
+    const MINI_PNG: [u8; 70] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x50, 0x0f, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5a, 0x34, 0x7d, 0x6b, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Asignar una imagen al componente Texture sube el material una vez,
+    /// la caché lo comparte y se deshace completo.
+    #[test]
+    fn assigning_an_image_texture_uses_the_cache_and_is_undoable() {
+        let dir = temp_project_dir("texture_assign");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/textures")).expect("carpeta");
+        std::fs::write(dir.join("assets/textures/madera.png"), MINI_PNG).expect("imagen");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        app.apply_component_change(cube, crate::inspector::ComponentKind::Texture, true)
+            .expect("añadir Texture");
+        assert_eq!(
+            app.world.texture_source_of(cube),
+            Some(gn_scene::TextureSource::Unassigned)
+        );
+
+        let source = gn_scene::TextureSource::Image("assets/textures/madera.png".into());
+        assert!(
+            app.apply_texture_source_change(cube, source.clone())
+                .expect("asignar textura")
+        );
+        assert_eq!(app.world.texture_source_of(cube), Some(source));
+        assert_eq!(app.texture_cache.len(), 1, "una sola entrada en la caché");
+
+        // Cambiar la malla conserva la textura y su material.
+        let textured = app
+            .world
+            .mesh_renderer_of(cube)
+            .expect("malla del cubo")
+            .material;
+        assert!(
+            app.apply_mesh_source_change(cube, gn_scene::MeshSource::Plane)
+                .expect("cambiar malla")
+        );
+        assert_eq!(
+            app.world.texture_source_of(cube),
+            Some(gn_scene::TextureSource::Image(
+                "assets/textures/madera.png".into()
+            ))
+        );
+        assert_eq!(
+            app.world.mesh_renderer_of(cube).map(|mesh| mesh.material),
+            Some(textured),
+            "el material de la textura se conserva"
+        );
+
+        // Otra entidad con la misma imagen comparte el material de VRAM.
+        let sphere = app.execute_create_kind(CreateKind::Sphere).expect("esfera");
+        app.apply_component_change(sphere, crate::inspector::ComponentKind::Texture, true)
+            .expect("añadir Texture a la esfera");
+        assert!(
+            app.apply_texture_source_change(
+                sphere,
+                gn_scene::TextureSource::Image("assets/textures/madera.png".into())
+            )
+            .expect("asignar la misma textura")
+        );
+        assert_eq!(app.texture_cache.len(), 1, "la segunda usa la caché");
+        assert_eq!(
+            app.world.mesh_renderer_of(sphere).map(|mesh| mesh.material),
+            app.world.mesh_renderer_of(cube).map(|mesh| mesh.material),
+            "mismo material en VRAM"
+        );
+
+        // Deshacer: la textura de la esfera y el alta de su componente.
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer textura");
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer alta");
+        assert_eq!(app.world.texture_source_of(sphere), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un modelo sin textura embebida deja el aviso i18n y no cambia nada.
+    #[test]
+    fn assigning_a_model_without_texture_shows_a_notice_and_changes_nothing() {
+        let dir = temp_project_dir("texture_model_none");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        app.apply_component_change(cube, crate::inspector::ComponentKind::Texture, true)
+            .expect("añadir Texture");
+        let before = app.world.texture_source_of(cube);
+
+        assert!(
+            !app.apply_texture_source_change(
+                cube,
+                gn_scene::TextureSource::Model("assets/models/tri.gltf".into())
+            )
+            .expect("no rompe")
+        );
+        assert_eq!(
+            app.world.texture_source_of(cube),
+            before,
+            "la fuente no cambia"
+        );
+        let notice = app.texture_notice.clone().expect("hay aviso en la UI");
+        assert!(
+            notice.contains("El modelo no tiene textura embebida"),
+            "{notice}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quitar el componente Mesh se lleva consigo la Texture.
+    #[test]
+    fn removing_mesh_removes_texture_too() {
+        let dir = temp_project_dir("texture_with_mesh");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/textures")).expect("carpeta");
+        std::fs::write(dir.join("assets/textures/madera.png"), MINI_PNG).expect("imagen");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        app.apply_component_change(cube, crate::inspector::ComponentKind::Texture, true)
+            .expect("añadir Texture");
+        app.apply_texture_source_change(
+            cube,
+            gn_scene::TextureSource::Image("assets/textures/madera.png".into()),
+        )
+        .expect("asignar");
+        app.apply_component_change(cube, crate::inspector::ComponentKind::Mesh, false)
+            .expect("quitar Mesh");
+        assert_eq!(
+            app.world.texture_source_of(cube),
+            None,
+            "la textura cae con la malla"
+        );
+        assert_eq!(app.world.mesh_renderer_of(cube), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

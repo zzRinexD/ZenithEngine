@@ -10,6 +10,7 @@
 //! hermanos sin datos extra.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use gn_math::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,73 @@ impl<'de> Deserialize<'de> for MeshSource {
     }
 }
 
+/// Descriptor semántico de la textura de una entidad (componente Texture
+/// opcional), como [`MeshSource`]: se guarda como texto («none», ruta de
+/// imagen o ruta de modelo, con barras `/`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TextureSource {
+    /// Componente Texture presente pero sin fuente: aspecto por defecto.
+    Unassigned,
+    /// Imagen del proyecto (PNG/JPEG/WebP/TGA).
+    Image(String),
+    /// Textura base embebida en un modelo glTF/GLB.
+    Model(String),
+}
+
+impl TextureSource {
+    /// Texto del descriptor tal como se guarda en el archivo.
+    pub fn as_str(&self) -> &str {
+        match self {
+            TextureSource::Unassigned => "none",
+            TextureSource::Image(path) | TextureSource::Model(path) => path,
+        }
+    }
+
+    /// Ruta del archivo fuente (imagen o modelo), si la hay.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            TextureSource::Unassigned => None,
+            TextureSource::Image(path) | TextureSource::Model(path) => Some(path),
+        }
+    }
+}
+
+impl std::str::FromStr for TextureSource {
+    type Err = String;
+
+    /// «none», o una ruta: la extensión decide si es imagen o modelo.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "none" {
+            return Ok(TextureSource::Unassigned);
+        }
+        if text.is_empty() {
+            return Err("descriptor de textura vacío".into());
+        }
+        let path = text.replace('\\', "/");
+        let extension = Path::new(&path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        Ok(match extension.as_deref() {
+            Some("glb" | "gltf") => TextureSource::Model(path),
+            _ => TextureSource::Image(path),
+        })
+    }
+}
+
+impl Serialize for TextureSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TextureSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Pose de cámara guardada con la escena (posición y ángulos de mirada).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraPose {
@@ -142,6 +210,9 @@ pub struct EntityFile {
     pub parent_inverse: Option<[f32; 16]>,
     #[serde(default)]
     pub mesh: Option<MeshSource>,
+    /// Textura asignada (componente Texture), si la tiene.
+    #[serde(default)]
+    pub texture: Option<TextureSource>,
     #[serde(default)]
     pub light: Option<LightFile>,
 }
@@ -227,6 +298,7 @@ impl World {
             scale: transform.scale.to_array(),
             parent_inverse: self.parent_inverse_of(entity).map(|m| m.to_cols_array()),
             mesh: self.mesh_source_of(entity),
+            texture: self.texture_source_of(entity),
             light: self.directional_light_of(entity).map(|light| LightFile {
                 color: light.color,
                 intensity: light.intensity,
@@ -274,6 +346,9 @@ impl World {
             if let Some(mesh) = &file.mesh {
                 world.insert(entity, mesh.clone())?;
             }
+            if let Some(texture) = &file.texture {
+                world.insert(entity, texture.clone())?;
+            }
             if let Some(light) = &file.light {
                 world.insert(
                     entity,
@@ -309,6 +384,16 @@ impl World {
         let handle = self.he(entity).ok()?;
         self.inner
             .get::<&MeshSource>(handle)
+            .ok()
+            .map(|source| (*source).clone())
+    }
+
+    /// Descriptor de la textura de la entidad (componente Texture), si se
+    /// le asignó uno.
+    pub fn texture_source_of(&self, entity: Entity) -> Option<TextureSource> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&TextureSource>(handle)
             .ok()
             .map(|source| (*source).clone())
     }
@@ -539,6 +624,47 @@ mod tests {
     }
 
     #[test]
+    fn texture_source_roundtrips_as_text() {
+        assert_eq!(
+            serde_json::to_string(&TextureSource::Unassigned).unwrap(),
+            "\"none\""
+        );
+        let image: TextureSource = serde_json::from_str(r#""assets/textures/madera.png""#).unwrap();
+        assert_eq!(
+            image,
+            TextureSource::Image("assets/textures/madera.png".into())
+        );
+        let model: TextureSource = serde_json::from_str(r#""assets/models/avocado.glb""#).unwrap();
+        assert_eq!(
+            model,
+            TextureSource::Model("assets/models/avocado.glb".into())
+        );
+        // Barras invertidas de Windows normalizadas a `/`.
+        let windows: TextureSource =
+            serde_json::from_str(r#""assets\\textures\\madera.png""#).unwrap();
+        assert_eq!(windows, image);
+    }
+
+    #[test]
+    fn scene_roundtrips_the_texture_component() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                TextureSource::Image("assets/textures/madera.png".into()),
+            )
+            .unwrap();
+        let scene = world.to_scene(None);
+        let parsed = SceneFile::from_json(&scene.to_json().unwrap()).unwrap();
+        let loaded = World::from_scene(&parsed).unwrap();
+        assert_eq!(
+            loaded.texture_source_of(loaded.entities()[0]),
+            Some(TextureSource::Image("assets/textures/madera.png".into()))
+        );
+    }
+
+    #[test]
     fn scene_json_rejects_unknown_version() {
         let error = SceneFile::from_json(r#"{"version": 99, "entities": []}"#).unwrap_err();
         assert!(matches!(error, SceneError::Malformed(_)));
@@ -566,6 +692,7 @@ mod tests {
                     scale: default_scale(),
                     parent_inverse: None,
                     mesh: None,
+                    texture: None,
                     light: None,
                 },
                 EntityFile {
@@ -577,6 +704,7 @@ mod tests {
                     scale: default_scale(),
                     parent_inverse: None,
                     mesh: None,
+                    texture: None,
                     light: None,
                 },
             ],
@@ -599,6 +727,7 @@ mod tests {
                 scale: default_scale(),
                 parent_inverse: None,
                 mesh: None,
+                texture: None,
                 light: None,
             }],
         };
@@ -617,6 +746,7 @@ mod tests {
             scale: default_scale(),
             parent_inverse: None,
             mesh: None,
+            texture: None,
             light: None,
         };
         let scene = SceneFile {

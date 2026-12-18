@@ -39,7 +39,8 @@ use std::{collections::HashMap, collections::VecDeque, fmt};
 
 use gn_math::Mat4;
 use gn_scene::{
-    Children, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Transform, World,
+    Children, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, TextureSource, Transform,
+    World,
 };
 
 use crate::inspector::{
@@ -181,6 +182,8 @@ pub struct EntitySnapshot {
     pub mesh: Option<MeshRenderer>,
     /// Descriptor semántico de la malla (para guardar la escena), si lo tiene.
     pub mesh_source: Option<MeshSource>,
+    /// Descriptor de la textura (componente Texture), si lo tiene.
+    pub texture: Option<TextureSource>,
     /// Luz direccional, si la tiene.
     pub light: Option<DirectionalLight>,
     /// Padre por clave estable, si lo tiene.
@@ -200,6 +203,7 @@ pub struct EntityComponents {
     pub transform: Option<Transform>,
     pub mesh: Option<MeshRenderer>,
     pub mesh_source: Option<MeshSource>,
+    pub texture: Option<TextureSource>,
     pub light: Option<DirectionalLight>,
 }
 
@@ -210,6 +214,7 @@ impl EntityComponents {
             transform: world.transform_of(entity),
             mesh: world.mesh_renderer_of(entity),
             mesh_source: world.mesh_source_of(entity),
+            texture: world.texture_source_of(entity),
             light: world.directional_light_of(entity),
         }
     }
@@ -235,6 +240,12 @@ impl EntityComponents {
                 let _ = world.insert(entity, source.clone());
             }
             None => world.remove::<MeshSource>(entity),
+        }
+        match &self.texture {
+            Some(texture) => {
+                let _ = world.insert(entity, texture.clone());
+            }
+            None => world.remove::<TextureSource>(entity),
         }
         match self.light {
             Some(light) => {
@@ -803,6 +814,9 @@ fn restore_snapshots(
         }
         if let Some(mesh_source) = &snapshot.mesh_source {
             let _ = world.insert(entity, mesh_source.clone());
+        }
+        if let Some(texture) = &snapshot.texture {
+            let _ = world.insert(entity, texture.clone());
         }
         if let Some(light) = snapshot.light {
             let _ = world.insert(entity, light);
@@ -1612,6 +1626,7 @@ mod tests {
             transform: Some(transform),
             mesh,
             mesh_source: None,
+            texture: None,
             light,
             parent: parent.map(StableEntityId),
             children: children.iter().map(|c| StableEntityId(*c)).collect(),

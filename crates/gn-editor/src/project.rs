@@ -112,7 +112,7 @@ impl ProjectFileKind {
             .as_deref()
         {
             Some("zen") => ProjectFileKind::Scene,
-            Some("png" | "jpg" | "jpeg") => ProjectFileKind::Image,
+            Some("png" | "jpg" | "jpeg" | "webp" | "tga") => ProjectFileKind::Image,
             // Formatos estándar de malla; la extensión ya viene en minúsculas.
             Some("glb" | "gltf" | "obj" | "fbx" | "stl" | "dae") => ProjectFileKind::Model,
             Some("rs" | "lua" | "js" | "wgsl") => ProjectFileKind::Script,
@@ -161,6 +161,23 @@ impl ProjectEntry {
             child.collect_loadable_models(out);
         }
     }
+
+    /// Rutas relativas de las imágenes del subárbol, en el orden del
+    /// Explorador (es la lista que ofrece el componente Texture).
+    pub fn loadable_images(&self) -> Vec<PathBuf> {
+        let mut images = Vec::new();
+        self.collect_loadable_images(&mut images);
+        images
+    }
+
+    fn collect_loadable_images(&self, out: &mut Vec<PathBuf>) {
+        if self.kind == ProjectFileKind::Image {
+            out.push(self.path.clone());
+        }
+        for child in &self.children {
+            child.collect_loadable_images(out);
+        }
+    }
 }
 
 /// ¿Es un modelo que el motor sabe cargar hoy? Todos los formatos de
@@ -173,6 +190,18 @@ pub fn is_loadable_model(path: &Path) -> bool {
             .map(str::to_ascii_lowercase)
             .as_deref(),
         Some("glb" | "gltf")
+    )
+}
+
+/// ¿La extensión es de imagen soportada (por el Explorador y el
+/// decodificador de `gn-assets`)? Sin distinguir mayúsculas.
+pub fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "tga")
     )
 }
 
@@ -863,6 +892,35 @@ mod tests {
         // Importar una carpeta dentro de sí misma es un error claro.
         let error = import_path(&source, &source.join("sub")).expect_err("dentro de sí misma");
         assert!(matches!(error, ProjectError::Malformed(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn image_kinds_cover_webp_and_tga() {
+        for name in ["a.png", "b.JPG", "c.jpeg", "d.webp", "e.TGA"] {
+            assert_eq!(
+                ProjectFileKind::from_path(Path::new(name)),
+                ProjectFileKind::Image,
+                "{name}"
+            );
+            assert!(is_image_path(Path::new(name)), "{name}");
+        }
+        assert!(!is_image_path(Path::new("a.glb")));
+    }
+
+    #[test]
+    fn loadable_images_lists_the_image_files() {
+        let dir = temp_project_dir("images");
+        let project = Project::create(&dir, "Imágenes").expect("crear");
+        std::fs::create_dir_all(dir.join("assets/textures")).expect("carpeta");
+        for name in ["a.png", "b.webp", "c.glb"] {
+            std::fs::write(dir.join("assets/textures").join(name), "x").expect("archivo");
+        }
+        let images = project.scan().loadable_images();
+        let names: Vec<String> = images
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.png", "b.webp"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

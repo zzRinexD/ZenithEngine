@@ -205,6 +205,14 @@ pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     load_gltf_inner(path, None)
 }
 
+/// Decodifica un archivo de imagen (PNG/JPEG/WebP/TGA) a RGBA8: el
+/// mismo decodificador que usan los modelos glTF.
+pub fn load_image(path: &Path) -> Result<ImageData, AssetError> {
+    let raw = std::fs::read(path)
+        .map_err(|error| AssetError::Io(format!("{}: {error}", path.display())))?;
+    decode_image(&raw)
+}
+
 /// Igual que `load_gltf`, pero reutiliza imÃ¡genes ya decodificadas por hash
 /// del contenido codificado (PNG/JPEG) + sRGB. Evita decodificar de nuevo.
 pub fn load_gltf_cached(path: &Path, cache: &mut ImageCache) -> Result<ModelData, AssetError> {
