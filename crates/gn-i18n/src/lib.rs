@@ -132,6 +132,8 @@ pub enum TextKey {
     ViewList,
     /// Tamaño de los iconos de la cuadrícula del Explorador.
     IconSize,
+    /// Aviso al arrastrar archivos externos sobre el Explorador.
+    DropToImport,
     /// Tipo de archivo de escena en el diálogo nativo.
     SceneFileType,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
@@ -154,7 +156,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 53] = [
+    pub const ALL: [TextKey; 54] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -199,6 +201,7 @@ impl TextKey {
         TextKey::ViewGrid,
         TextKey::ViewList,
         TextKey::IconSize,
+        TextKey::DropToImport,
         TextKey::SceneFileType,
         TextKey::WorldRoot,
         TextKey::TransformSpaceLocal,
@@ -295,6 +298,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ViewGrid => "Cuadrícula",
         TextKey::ViewList => "Lista",
         TextKey::IconSize => "Tamaño de iconos",
+        TextKey::DropToImport => "Soltar para importar aquí",
         TextKey::SceneFileType => "Escena GameNgine",
         TextKey::WorldRoot => "Mundo",
         TextKey::TransformSpaceLocal => "Local",
