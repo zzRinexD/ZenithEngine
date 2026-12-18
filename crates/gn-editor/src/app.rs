@@ -3375,6 +3375,46 @@ impl EditorApp {
         self.request_switch(PendingFileAction::OpenScene(path));
     }
 
+    /// Importa archivos o carpetas soltados desde el sistema operativo en
+    /// la carpeta `target` del proyecto, sin pisar (sufijo numérico), y
+    /// deja el resultado a la vista: navega a la carpeta y selecciona lo
+    /// importado.
+    fn import_external_files(&mut self, sources: &[std::path::PathBuf], target: &std::path::Path) {
+        let Some(project) = &self.project else {
+            warn!("importar: no hay proyecto abierto; se ignoran los archivos soltados");
+            return;
+        };
+        let target_dir = project.absolute(target);
+        let mut imported = Vec::new();
+        for source in sources {
+            match crate::project::import_path(source, &target_dir) {
+                Ok(mut destinations) => imported.append(&mut destinations),
+                Err(err) => error!("importar: {}: {err}", source.display()),
+            }
+        }
+        if imported.is_empty() {
+            return;
+        }
+        info!(
+            "importar: {} entrada(s) en {}",
+            imported.len(),
+            target_dir.display()
+        );
+        self.explorer.expand(target);
+        self.rescan_explorer();
+        self.explorer.set_current_dir(target.to_path_buf());
+        // La selección es única: se deja seleccionada la primera entrada
+        // importada (las demás quedan visibles en la carpeta).
+        if let Some(first) = imported.first() {
+            let relative = self
+                .project
+                .as_ref()
+                .map(|project| project.relative(first))
+                .unwrap_or_default();
+            self.explorer.select(Some(relative));
+        }
+    }
+
     /// Mueve `source` dentro de la carpeta `target` del proyecto (raíz si
     /// está vacía): renombra en disco, sigue la ruta activa si el archivo
     /// movido (o una carpeta que lo contiene) era la escena abierta y
@@ -3476,6 +3516,39 @@ impl EditorApp {
         };
         let i18n = self.i18n;
         let pointer_pos = ui.ctx().input(|input| input.pointer.interact_pos());
+
+        // Archivos arrastrados desde el sistema operativo: al soltarlos se
+        // copian en la carpeta bajo el cursor (árbol o tarjeta) o en la
+        // carpeta abierta; el resaltado se pinta al final del panel. La
+        // disposición usada es la de la pasada anterior (aún no se limpió).
+        let panel_rect = ui.max_rect();
+        let external_hover = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
+        let dropped_paths: Vec<std::path::PathBuf> = ui.ctx().input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            let target = pointer_pos
+                .and_then(|pos| {
+                    self.explorer_layout
+                        .iter()
+                        .rev()
+                        .find(|(_, rect)| rect.contains(pos))
+                        .map(|(path, _)| path.clone())
+                })
+                .filter(|path| {
+                    self.explorer_tree
+                        .as_ref()
+                        .and_then(|tree| tree.find(path))
+                        .is_some_and(|entry| entry.is_folder())
+                })
+                .unwrap_or_else(|| self.explorer.current_dir().to_path_buf());
+            self.import_external_files(&dropped_paths, &target);
+        }
 
         // Barra superior: buscador, miga de pan, vista y zoom.
         ui.horizontal(|ui| {
@@ -3594,6 +3667,8 @@ impl EditorApp {
                                     }
                                     ui.ctx().request_repaint();
                                 }
+                                // También es zona de destino al importar del SO.
+                                self.explorer_layout.push((row.path.clone(), rect));
                             }
                         });
                 },
@@ -3668,6 +3743,23 @@ impl EditorApp {
                 },
             );
         });
+
+        // Zona válida para soltar archivos externos: borde y aviso.
+        if external_hover && pointer_pos.is_some_and(|pos| panel_rect.contains(pos)) {
+            ui.painter().rect_stroke(
+                panel_rect.shrink(1.0),
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(2.0, crate::theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                egui::pos2(panel_rect.center().x, panel_rect.top() + 8.0),
+                egui::Align2::CENTER_TOP,
+                i18n.t(TextKey::DropToImport),
+                egui::FontId::proportional(14.0),
+                crate::theme::ACCENT_TEXT,
+            );
+        }
 
         // Acciones fuera de la pasada de UI (mutan disco o mundo).
         if let Some(commit) = actions.finish_rename {
@@ -6874,6 +6966,129 @@ mod tests {
         assert!(
             egui::DragAndDrop::has_payload_of_type::<std::path::PathBuf>(&ctx),
             "arrastrar una entrada debe dejar payload para poder soltarla"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Archivo soltado desde el sistema operativo (lo que entrega
+    /// winit/eframe): se copia en la carpeta abierta, sin pisar, y queda
+    /// seleccionado.
+    #[test]
+    fn dropping_os_files_imports_into_the_open_folder() {
+        #[derive(Debug)]
+        struct TestDroppedFile(std::path::PathBuf);
+
+        impl egui::DroppedFile for TestDroppedFile {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = temp_project_dir("os_drop");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let external_dir = std::env::temp_dir().join(format!("gng_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&external_dir);
+        std::fs::create_dir_all(&external_dir).expect("carpeta externa");
+        let source = external_dir.join("externo.gltf");
+        std::fs::write(&source, TRIANGLE_GLTF).expect("modelo externo");
+
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.explorer
+            .set_current_dir(std::path::PathBuf::from("assets/models"));
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let drop =
+            |ctx: &egui::Context, app: &mut EditorApp, sources: &[&std::path::Path], time: f64| {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 600.0),
+                    )),
+                    dropped_files: sources
+                        .iter()
+                        .map(|source| {
+                            std::sync::Arc::new(TestDroppedFile(source.to_path_buf()))
+                                as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.explorer_panel(ui));
+                });
+                output.textures_delta.clear();
+            };
+        drop(&ctx, &mut app, &[&source], 0.064);
+
+        let imported = dir.join("assets/models/externo.gltf");
+        assert!(imported.is_file(), "se copia a la carpeta abierta");
+        assert_eq!(
+            std::fs::read_to_string(&imported).expect("leer"),
+            TRIANGLE_GLTF
+        );
+        assert!(source.exists(), "el original no se mueve");
+        assert_eq!(
+            app.explorer.selected(),
+            Some(std::path::Path::new("assets/models/externo.gltf")),
+            "lo importado queda seleccionado"
+        );
+
+        // Varios archivos a la vez y sin pisar: sufijo numérico.
+        let segundo = external_dir.join("otro.gltf");
+        std::fs::write(&segundo, TRIANGLE_GLTF).expect("segundo modelo");
+        drop(&ctx, &mut app, &[&source, &segundo], 0.08);
+        assert!(
+            dir.join("assets/models/externo (1).gltf").is_file(),
+            "el duplicado se renombra"
+        );
+        assert!(
+            dir.join("assets/models/otro.gltf").is_file(),
+            "el segundo archivo del mismo drop también se importa"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    /// Mientras se arrastran archivos externos sobre el panel, se pinta el
+    /// aviso de zona válida (texto desde i18n).
+    #[test]
+    fn hovering_external_files_highlights_the_explorer() {
+        let dir = temp_project_dir("os_hover");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let input = egui::RawInput {
+            time: Some(0.064),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(egui::pos2(150.0, 300.0))],
+            hovered_files: vec![egui::HoveredFile {
+                path: None,
+                mime: String::new(),
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.explorer_panel(ui));
+        });
+        output.textures_delta.clear();
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "Soltar para importar aquí"),
+            "{texts:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

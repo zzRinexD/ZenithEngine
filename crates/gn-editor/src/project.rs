@@ -356,6 +356,98 @@ pub fn delete_entry(path: &Path) -> Result<(), ProjectError> {
     })
 }
 
+/// Importa `source` (archivo o carpeta entera, de forma recursiva)
+/// dentro de `target_dir` sin pisar nada: si el nombre ya existe se
+/// añade « (1)», « (2)»… antes de la extensión. Devuelve las rutas
+/// destino de nivel superior.
+pub fn import_path(source: &Path, target_dir: &Path) -> Result<Vec<PathBuf>, ProjectError> {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            ProjectError::Malformed(format!("ruta sin nombre válido: {}", source.display()))
+        })?;
+    // Copiar una carpeta dentro de sí misma o de un descendiente no termina.
+    if source.is_dir() && target_dir.starts_with(source) {
+        return Err(ProjectError::Malformed(format!(
+            "no se puede importar {} dentro de sí misma",
+            source.display()
+        )));
+    }
+    std::fs::create_dir_all(target_dir).map_err(|error| {
+        ProjectError::Io(format!(
+            "no se pudo crear {}: {error}",
+            target_dir.display()
+        ))
+    })?;
+    let destination = unique_child_path(target_dir, name);
+    if source.is_dir() {
+        copy_dir(source, &destination)?;
+    } else {
+        std::fs::copy(source, &destination).map_err(|error| {
+            ProjectError::Io(format!(
+                "no se pudo copiar {} a {}: {error}",
+                source.display(),
+                destination.display()
+            ))
+        })?;
+    }
+    Ok(vec![destination])
+}
+
+/// Ruta libre dentro de `dir` para `name`: el nombre tal cual o, si ya
+/// existe, «modelo (1).glb», «modelo (2).glb»… (nunca pisa).
+fn unique_child_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let mut suffix = 1u32;
+    loop {
+        let file_name = match extension {
+            Some(extension) => format!("{stem} ({suffix}).{extension}"),
+            None => format!("{stem} ({suffix})"),
+        };
+        let candidate = dir.join(file_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Copia recursiva de una carpeta (los enlaces simbólicos se tratan como
+/// sus entradas: no se sigue el ciclo, `read_dir` los lista como archivo).
+fn copy_dir(from: &Path, to: &Path) -> Result<(), ProjectError> {
+    std::fs::create_dir_all(to)
+        .map_err(|error| ProjectError::Io(format!("no se pudo crear {}: {error}", to.display())))?;
+    let entries = std::fs::read_dir(from).map_err(|error| {
+        ProjectError::Io(format!("no se pudo leer {}: {error}", from.display()))
+    })?;
+    for entry in entries.flatten() {
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_dir(&source, &destination)?;
+        } else {
+            std::fs::copy(&source, &destination).map_err(|error| {
+                ProjectError::Io(format!(
+                    "no se pudo copiar {} a {}: {error}",
+                    source.display(),
+                    destination.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn scan_dir(dir: &Path, entry: &mut ProjectEntry, depth: usize) {
     if depth >= MAX_SCAN_DEPTH {
         return;
@@ -674,6 +766,54 @@ mod tests {
         assert!(!to.exists());
         delete_entry(&dir.join("carpeta")).expect("borrar carpeta");
         assert!(!dir.join("carpeta").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_copies_files_and_renames_collisions() {
+        let dir = temp_project_dir("import");
+        let target = dir.join("scenes");
+        std::fs::create_dir_all(&target).expect("carpeta");
+        let source = dir.join("modelo.gltf");
+        std::fs::write(&source, "uno").expect("origen");
+
+        let first = import_path(&source, &target).expect("importar");
+        assert_eq!(first, vec![target.join("modelo.gltf")]);
+        assert_eq!(std::fs::read_to_string(&first[0]).expect("leer"), "uno");
+        assert!(source.exists(), "el origen se copia, no se mueve");
+
+        let second = import_path(&source, &target).expect("importar otra vez");
+        assert_eq!(second, vec![target.join("modelo (1).gltf")]);
+        let third = import_path(&source, &target).expect("importar otra vez");
+        assert_eq!(third, vec![target.join("modelo (2).gltf")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_copies_folders_recursively_and_refuses_into_itself() {
+        let dir = temp_project_dir("import_dir");
+        let source = dir.join("pack");
+        std::fs::create_dir_all(source.join("sub")).expect("origen");
+        std::fs::write(source.join("a.txt"), "a").expect("archivo");
+        std::fs::write(source.join("sub/b.txt"), "b").expect("archivo");
+        let target = dir.join("assets");
+        std::fs::create_dir_all(&target).expect("destino");
+
+        let imported = import_path(&source, &target).expect("importar carpeta");
+        assert_eq!(imported, vec![target.join("pack")]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("pack/sub/b.txt")).expect("leer"),
+            "b",
+            "las subcarpetas se copian"
+        );
+
+        // La segunda importación del mismo pack no pisa la primera.
+        let second = import_path(&source, &target).expect("importar otra vez");
+        assert_eq!(second, vec![target.join("pack (1)")]);
+
+        // Importar una carpeta dentro de sí misma es un error claro.
+        let error = import_path(&source, &source.join("sub")).expect_err("dentro de sí misma");
+        assert!(matches!(error, ProjectError::Malformed(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
