@@ -10,7 +10,7 @@ use gn_math::Vec3;
 use gn_scene::CameraPose;
 
 /// Extensión de los archivos de escena del editor.
-pub const SCENE_EXTENSION: &str = "gng";
+pub const SCENE_EXTENSION: &str = "zen";
 
 /// Carpeta por defecto de las escenas guardadas. Es un asset local del
 /// usuario: vive en `assets_local/`, fuera del control de versiones.
@@ -92,7 +92,7 @@ mod tests {
     fn scene_extension_only_when_missing() {
         assert_eq!(
             with_scene_extension(Path::new("a/b")),
-            PathBuf::from("a/b.gng")
+            PathBuf::from("a/b.zen")
         );
         assert_eq!(
             with_scene_extension(Path::new("a/b.json")),

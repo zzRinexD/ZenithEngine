@@ -1,6 +1,6 @@
-//! Proyecto del editor: una carpeta con manifiesto `project.gnproj`.
+//! Proyecto del editor: una carpeta con manifiesto `project.zenproj`.
 //!
-//! La escena (`.gng`) es solo los datos del mundo; el proyecto es la
+//! La escena (`.zen`) es solo los datos del mundo; el proyecto es la
 //! carpeta que la contiene junto con sus assets y subcarpetas. Este
 //! módulo es puro (sin egui ni ventana): crear/abrir el proyecto,
 //! validar el manifiesto y escanear el árbol real de archivos que
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Nombre del manifiesto que identifica la carpeta como proyecto.
-pub const PROJECT_MANIFEST: &str = "project.gnproj";
+pub const PROJECT_MANIFEST: &str = "project.zenproj";
 
 /// Versión del formato del manifiesto.
 pub const PROJECT_VERSION: u32 = 1;
@@ -43,7 +43,7 @@ impl std::fmt::Display for ProjectError {
 
 impl std::error::Error for ProjectError {}
 
-/// Contenido del manifiesto `project.gnproj`.
+/// Contenido del manifiesto `project.zenproj`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
     /// Nombre visible del proyecto.
@@ -105,7 +105,7 @@ impl ProjectFileKind {
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("gng") => ProjectFileKind::Scene,
+            Some("zen") => ProjectFileKind::Scene,
             Some("png" | "jpg" | "jpeg") => ProjectFileKind::Image,
             Some("glb" | "gltf") => ProjectFileKind::Model,
             _ => ProjectFileKind::Other,
@@ -235,7 +235,7 @@ impl Project {
     }
 }
 
-/// Nombre de escena libre dentro de `dir`: «{base}.gng», «{base} 2.gng»…
+/// Nombre de escena libre dentro de `dir`: «{base}.zen», «{base} 2.zen»…
 /// La extensión sale del formato de escena del editor.
 pub fn unique_scene_path(dir: &Path, base: &str) -> PathBuf {
     let extension = crate::scene_io::SCENE_EXTENSION;
@@ -253,7 +253,7 @@ pub fn unique_scene_path(dir: &Path, base: &str) -> PathBuf {
     }
 }
 
-/// Crea una escena vacía (`.gng` válido, versión actual, sin entidades).
+/// Crea una escena vacía (`.zen` válido, versión actual, sin entidades).
 pub fn create_empty_scene(path: &Path) -> Result<(), ProjectError> {
     let scene = gn_scene::World::new().to_scene(None);
     let json = scene
@@ -439,9 +439,9 @@ mod tests {
         let dir = temp_project_dir("scan");
         let project = Project::create(&dir, "Escaneo").expect("crear");
         std::fs::create_dir_all(dir.join("scenes/sub")).expect("subcarpeta");
-        std::fs::write(dir.join("scenes/sub/zeta.gng"), "{}").expect("escena");
+        std::fs::write(dir.join("scenes/sub/zeta.zen"), "{}").expect("escena");
         std::fs::write(dir.join("b.png"), "x").expect("imagen");
-        std::fs::write(dir.join("a.gng"), "{}").expect("escena");
+        std::fs::write(dir.join("a.zen"), "{}").expect("escena");
         std::fs::write(dir.join("modelo.glb"), "x").expect("modelo");
         std::fs::write(dir.join("notas.txt"), "x").expect("otro");
 
@@ -455,7 +455,7 @@ mod tests {
         // Carpetas primero (scenes), luego archivos alfabéticos.
         assert_eq!(
             names,
-            ["scenes", "a.gng", "b.png", "modelo.glb", "notas.txt"]
+            ["scenes", "a.zen", "b.png", "modelo.glb", "notas.txt"]
         );
 
         let scenes = tree
@@ -472,10 +472,10 @@ mod tests {
         let zeta = sub
             .children
             .iter()
-            .find(|c| c.name == "zeta.gng")
+            .find(|c| c.name == "zeta.zen")
             .expect("zeta");
         assert_eq!(zeta.kind, ProjectFileKind::Scene);
-        assert_eq!(zeta.path, Path::new("scenes/sub/zeta.gng"));
+        assert_eq!(zeta.path, Path::new("scenes/sub/zeta.zen"));
 
         assert_eq!(
             tree.find(Path::new("b.png")).map(|e| e.kind),
@@ -498,7 +498,7 @@ mod tests {
         let project = Project::create(&dir, "Saltos").expect("crear");
         for skipped in SKIPPED_DIRS {
             std::fs::create_dir_all(dir.join(skipped)).expect("carpeta ruidosa");
-            std::fs::write(dir.join(skipped).join("ruido.gng"), "{}").expect("archivo");
+            std::fs::write(dir.join(skipped).join("ruido.zen"), "{}").expect("archivo");
         }
         let tree = project.scan();
         for skipped in SKIPPED_DIRS {
@@ -514,7 +514,7 @@ mod tests {
     fn relative_and_absolute_roundtrip() {
         let dir = temp_project_dir("paths");
         let project = Project::create(&dir, "Rutas").expect("crear");
-        let relative = Path::new("scenes/principal.gng");
+        let relative = Path::new("scenes/principal.zen");
         assert_eq!(project.relative(&project.absolute(relative)), relative);
     }
 
@@ -523,10 +523,10 @@ mod tests {
         let dir = temp_project_dir("unique");
         std::fs::create_dir_all(&dir).expect("carpeta");
         let first = unique_scene_path(&dir, "Nueva escena");
-        assert_eq!(first.file_name().unwrap(), "Nueva escena.gng");
+        assert_eq!(first.file_name().unwrap(), "Nueva escena.zen");
         std::fs::write(&first, "{}").expect("crear la primera");
         let second = unique_scene_path(&dir, "Nueva escena");
-        assert_eq!(second.file_name().unwrap(), "Nueva escena 2.gng");
+        assert_eq!(second.file_name().unwrap(), "Nueva escena 2.zen");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -534,7 +534,7 @@ mod tests {
     fn create_empty_scene_writes_a_valid_scene() {
         let dir = temp_project_dir("empty_scene");
         std::fs::create_dir_all(&dir).expect("carpeta");
-        let path = dir.join("vacia.gng");
+        let path = dir.join("vacia.zen");
         create_empty_scene(&path).expect("crear escena");
         let scene = gn_scene::SceneFile::from_json(&std::fs::read_to_string(&path).expect("leer"))
             .expect("escena válida");
@@ -547,26 +547,26 @@ mod tests {
     fn renamed_entry_path_sanitizes_and_keeps_extension() {
         let dir = temp_project_dir("rename");
         std::fs::create_dir_all(&dir).expect("carpeta");
-        let from = dir.join("escena.gng");
+        let from = dir.join("escena.zen");
         std::fs::write(&from, "{}").expect("archivo");
 
         assert_eq!(
             renamed_entry_path(&from, "otra").expect("renombrar"),
-            dir.join("otra.gng"),
+            dir.join("otra.zen"),
             "conserva la extensión si no se escribió otra"
         );
         assert_eq!(
             renamed_entry_path(&from, "a/b:c").expect("saneado"),
-            dir.join("a_b_c.gng"),
+            dir.join("a_b_c.zen"),
             "los caracteres prohibidos se sustituyen"
         );
         assert!(
             renamed_entry_path(&from, "  ").is_err(),
             "un nombre vacío no vale"
         );
-        std::fs::write(dir.join("ocupada.gng"), "{}").expect("otro archivo");
+        std::fs::write(dir.join("ocupada.zen"), "{}").expect("otro archivo");
         assert!(
-            renamed_entry_path(&from, "ocupada.gng").is_err(),
+            renamed_entry_path(&from, "ocupada.zen").is_err(),
             "no se pisa un archivo existente"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -576,13 +576,13 @@ mod tests {
     fn rename_and_delete_entries_on_disk() {
         let dir = temp_project_dir("fs_ops");
         std::fs::create_dir_all(dir.join("carpeta")).expect("carpeta");
-        let from = dir.join("vieja.gng");
+        let from = dir.join("vieja.zen");
         std::fs::write(&from, "{}").expect("archivo");
-        let to = dir.join("nueva.gng");
+        let to = dir.join("nueva.zen");
         rename_entry(&from, &to).expect("renombrar");
         assert!(!from.exists() && to.exists());
 
-        std::fs::write(dir.join("carpeta/dentro.gng"), "{}").expect("dentro");
+        std::fs::write(dir.join("carpeta/dentro.zen"), "{}").expect("dentro");
         delete_entry(&to).expect("borrar archivo");
         assert!(!to.exists());
         delete_entry(&dir.join("carpeta")).expect("borrar carpeta");

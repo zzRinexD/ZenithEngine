@@ -168,7 +168,7 @@ mod tests {
     /// Árbol de prueba:
     /// ```text
     /// scenes/
-    ///   a.gng
+    ///   a.zen
     /// b.png
     /// ```
     fn tree() -> ProjectEntry {
@@ -179,7 +179,7 @@ mod tests {
                 entry(
                     "scenes",
                     ProjectFileKind::Folder,
-                    vec![entry("scenes/a.gng", ProjectFileKind::Scene, Vec::new())],
+                    vec![entry("scenes/a.zen", ProjectFileKind::Scene, Vec::new())],
                 ),
                 entry("b.png", ProjectFileKind::Image, Vec::new()),
             ],
@@ -191,7 +191,7 @@ mod tests {
         let mut state = ExplorerState::new();
         let rows = visible_rows(&tree(), &state);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["scenes", "a.gng", "b.png"]);
+        assert_eq!(names, ["scenes", "a.zen", "b.png"]);
         assert_eq!(rows[0].depth, 0);
         assert_eq!(rows[1].depth, 1);
         assert!(rows[0].has_children);
@@ -219,15 +219,15 @@ mod tests {
     fn prune_drops_paths_that_left_the_tree() {
         let mut state = ExplorerState::new();
         state.toggle(Path::new("scenes"));
-        state.select(Some(PathBuf::from("scenes/a.gng")));
+        state.select(Some(PathBuf::from("scenes/a.zen")));
         state.start_rename(Path::new("b.png"), "b".into());
         state.prune(&tree());
         assert!(state.is_folded(Path::new("scenes")));
-        assert_eq!(state.selected(), Some(Path::new("scenes/a.gng")));
+        assert_eq!(state.selected(), Some(Path::new("scenes/a.zen")));
         assert!(state.renaming().is_some());
 
-        state.select(Some(PathBuf::from("fantasma.gng")));
-        state.start_rename(Path::new("fantasma.gng"), "x".into());
+        state.select(Some(PathBuf::from("fantasma.zen")));
+        state.start_rename(Path::new("fantasma.zen"), "x".into());
         state.prune(&tree());
         assert_eq!(state.selected(), None);
         assert!(state.renaming().is_none());
