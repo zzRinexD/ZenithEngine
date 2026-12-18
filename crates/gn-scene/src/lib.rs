@@ -260,28 +260,49 @@ impl World {
             .ok_or(SceneError::MissingEntity)
     }
 
-    /// Crea una entidad vacía (con `Transform` y `GlobalTransform` por defecto).
-    pub fn spawn(&mut self) -> Entity {
-        let index = if let Some(index) = self.free.pop() {
+    /// Reserva un índice de entidad (reutilizando libres) para un handle nuevo.
+    fn allocate_index(&mut self) -> u32 {
+        if let Some(index) = self.free.pop() {
             index
         } else {
             let index = self.next;
             self.next += 1;
             self.generations.push(0);
             index
-        };
-        let handle = self.inner.spawn((
-            Transform::default(),
-            GlobalTransform(Mat4::IDENTITY),
-            Children(Vec::new()),
-            Name(String::new()),
-        ));
+        }
+    }
+
+    /// Ata un handle de `hecs` a su índice propio y devuelve la entidad.
+    fn bind(&mut self, index: u32, handle: HecsEntity) -> Entity {
         self.to_hecs.insert(index, handle);
         self.to_id.insert(handle, index);
         Entity {
             index,
             generation: self.generations[index as usize],
         }
+    }
+
+    /// Crea una entidad con `Transform` y `GlobalTransform` por defecto.
+    pub fn spawn(&mut self) -> Entity {
+        let index = self.allocate_index();
+        let handle = self.inner.spawn((
+            Transform::default(),
+            GlobalTransform(Mat4::IDENTITY),
+            Children(Vec::new()),
+            Name(String::new()),
+        ));
+        self.bind(index, handle)
+    }
+
+    /// Crea una entidad SIN `Transform` (ni `GlobalTransform`), sin malla
+    /// ni luz: la «entidad vacía» del editor. Conserva el nombre y la
+    /// lista de hijos internos que la Jerarquía necesita.
+    pub fn spawn_empty(&mut self) -> Entity {
+        let index = self.allocate_index();
+        let handle = self
+            .inner
+            .spawn((Children(Vec::new()), Name(String::new())));
+        self.bind(index, handle)
     }
 
     /// Inserta o reemplaza un componente.
@@ -294,6 +315,31 @@ impl World {
         self.inner
             .insert_one(handle, component)
             .map_err(|_| SceneError::MissingEntity)
+    }
+
+    /// Pone el `Transform` de la entidad. El `GlobalTransform` derivado
+    /// vive siempre junto a él: si falta se añade, y se propaga para que
+    /// la matriz global sea correcta en el acto.
+    pub fn insert_transform(&mut self, e: Entity, transform: Transform) -> Result<(), SceneError> {
+        let handle = self.he(e)?;
+        self.inner
+            .insert_one(handle, transform)
+            .map_err(|_| SceneError::MissingEntity)?;
+        if !matches!(self.inner.satisfies::<&GlobalTransform>(handle), Ok(true)) {
+            self.inner
+                .insert_one(handle, GlobalTransform(Mat4::IDENTITY))
+                .map_err(|_| SceneError::MissingEntity)?;
+        }
+        self.propagate();
+        Ok(())
+    }
+
+    /// Quita el `Transform` de la entidad (y su `GlobalTransform`): sus
+    /// hijos pasan a heredar la identidad/origen del espacio.
+    pub fn remove_transform(&mut self, e: Entity) {
+        self.remove_component::<Transform>(e);
+        self.remove_component::<GlobalTransform>(e);
+        self.propagate();
     }
 
     fn remove_component<T: hecs::Component>(&mut self, e: Entity) {
@@ -1367,6 +1413,67 @@ mod editor_api_tests {
             world.transform_properties(light),
             None,
             "entidad muerta: sin propiedades"
+        );
+    }
+
+    /// Entidad vacía: sin Transform; sus hijos heredan identidad. Añadir
+    /// y quitar Transform lo mete y lo saca del espacio.
+    #[test]
+    fn empty_entity_has_no_transform_and_children_fall_back_to_identity() {
+        let mut world = World::new();
+        let parent = world.spawn_empty();
+        assert_eq!(world.transform_of(parent), None);
+        assert_eq!(world.global_transform_of(parent), None);
+
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+        assert!(
+            world
+                .global_transform_of(child)
+                .unwrap()
+                .abs_diff_eq(Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)), 1e-6),
+            "un padre sin Transform no aporta espacio: identidad"
+        );
+
+        // Añadirlo lo hace participar (y crea su GlobalTransform).
+        world
+            .insert_transform(
+                parent,
+                Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(world.global_transform_of(parent).is_some());
+        assert!(
+            world
+                .global_transform_of(child)
+                .unwrap()
+                .abs_diff_eq(Mat4::from_translation(Vec3::new(11.0, 2.0, 3.0)), 1e-6),
+            "con Transform, el hijo se compone con el padre"
+        );
+
+        // Quitarlo lo deja fuera otra vez.
+        world.remove_transform(parent);
+        assert_eq!(world.transform_of(parent), None);
+        assert_eq!(world.global_transform_of(parent), None);
+        assert!(
+            world
+                .global_transform_of(child)
+                .unwrap()
+                .abs_diff_eq(Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)), 1e-6),
+            "sin Transform vuelve a la identidad"
         );
     }
 }
