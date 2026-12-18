@@ -23,6 +23,10 @@ pub const MAX_SCAN_DEPTH: usize = 16;
 /// Carpetas que el Explorador nunca recorre (ruido de build/repos).
 pub const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
+/// Carpetas que se aseguran dentro de `assets/`: modelos, texturas,
+/// scripts y audio. Se crean si faltan al crear o abrir un proyecto.
+pub const ASSET_DIRS: [&str; 4] = ["models", "textures", "scripts", "audio"];
+
 /// Error del proyecto: siempre con el motivo en texto.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectError {
@@ -93,6 +97,8 @@ pub enum ProjectFileKind {
     Scene,
     Image,
     Model,
+    Script,
+    Audio,
     Other,
 }
 
@@ -108,6 +114,8 @@ impl ProjectFileKind {
             Some("zen") => ProjectFileKind::Scene,
             Some("png" | "jpg" | "jpeg") => ProjectFileKind::Image,
             Some("glb" | "gltf") => ProjectFileKind::Model,
+            Some("rs" | "lua" | "js" | "wgsl") => ProjectFileKind::Script,
+            Some("wav" | "mp3" | "ogg") => ProjectFileKind::Audio,
             _ => ProjectFileKind::Other,
         }
     }
@@ -157,9 +165,7 @@ impl Project {
                 manifest_path.display()
             )));
         }
-        std::fs::create_dir_all(root.join("scenes")).map_err(|error| {
-            ProjectError::Io(format!("no se pudo crear {}: {error}", root.display()))
-        })?;
+        Self::ensure_layout(root)?;
         let manifest = ProjectManifest::new(name);
         std::fs::write(&manifest_path, manifest.to_json()?).map_err(|error| {
             ProjectError::Io(format!(
@@ -173,7 +179,9 @@ impl Project {
         })
     }
 
-    /// Abre el proyecto de `root` leyendo y validando su manifiesto.
+    /// Abre el proyecto de `root` leyendo y validando su manifiesto, y
+    /// asegura su estructura de carpetas (scenes y assets con sus
+    /// subcarpetas) por si falta alguna.
     pub fn open(root: &Path) -> Result<Self, ProjectError> {
         let manifest_path = root.join(PROJECT_MANIFEST);
         let text = std::fs::read_to_string(&manifest_path).map_err(|error| {
@@ -182,10 +190,27 @@ impl Project {
                 manifest_path.display()
             ))
         })?;
+        let manifest = ProjectManifest::from_json(&text)?;
+        Self::ensure_layout(root)?;
         Ok(Self {
             root: root.to_path_buf(),
-            manifest: ProjectManifest::from_json(&text)?,
+            manifest,
         })
+    }
+
+    /// Asegura la estructura de carpetas del proyecto: `scenes/` y
+    /// `assets/` con `models`, `textures`, `scripts` y `audio`. Se llama
+    /// al crear y al abrir: si el usuario borró alguna, vuelve a existir.
+    fn ensure_layout(root: &Path) -> Result<(), ProjectError> {
+        let assets = root.join("assets");
+        let mut dirs = vec![root.join("scenes"), assets.clone()];
+        dirs.extend(ASSET_DIRS.iter().map(|name| assets.join(name)));
+        for dir in dirs {
+            std::fs::create_dir_all(&dir).map_err(|error| {
+                ProjectError::Io(format!("no se pudo crear {}: {error}", dir.display()))
+            })?;
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -408,6 +433,55 @@ mod tests {
     }
 
     #[test]
+    fn create_makes_the_asset_layout() {
+        let dir = temp_project_dir("layout");
+        Project::create(&dir, "Assets").expect("crear");
+        assert!(dir.join("scenes").is_dir());
+        assert!(dir.join("assets").is_dir());
+        for name in ASSET_DIRS {
+            assert!(
+                dir.join("assets").join(name).is_dir(),
+                "falta assets/{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_restores_missing_asset_folders() {
+        let dir = temp_project_dir("layout_restore");
+        Project::create(&dir, "Assets").expect("crear");
+        std::fs::remove_dir_all(dir.join("assets/audio")).expect("borrar audio");
+        std::fs::remove_dir_all(dir.join("scenes")).expect("borrar scenes");
+        Project::open(&dir).expect("abrir");
+        assert!(dir.join("scenes").is_dir(), "scenes vuelve");
+        assert!(dir.join("assets/audio").is_dir(), "assets/audio vuelve");
+        for name in ASSET_DIRS {
+            assert!(dir.join("assets").join(name).is_dir());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_kind_by_extension() {
+        let cases = [
+            ("nivel.zen", ProjectFileKind::Scene),
+            ("foto.png", ProjectFileKind::Image),
+            ("cubo.glb", ProjectFileKind::Model),
+            ("jugador.rs", ProjectFileKind::Script),
+            ("pasos.wav", ProjectFileKind::Audio),
+            ("notas.txt", ProjectFileKind::Other),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                ProjectFileKind::from_path(Path::new(name)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn create_refuses_to_overwrite_an_existing_project() {
         let dir = temp_project_dir("overwrite");
         Project::create(&dir, "Uno").expect("crear");
@@ -452,10 +526,17 @@ mod tests {
             .iter()
             .map(|child| child.name.as_str())
             .collect();
-        // Carpetas primero (scenes), luego archivos alfabéticos.
+        // Carpetas primero (assets y scenes), luego archivos alfabéticos.
         assert_eq!(
             names,
-            ["scenes", "a.zen", "b.png", "modelo.glb", "notas.txt"]
+            [
+                "assets",
+                "scenes",
+                "a.zen",
+                "b.png",
+                "modelo.glb",
+                "notas.txt"
+            ]
         );
 
         let scenes = tree
