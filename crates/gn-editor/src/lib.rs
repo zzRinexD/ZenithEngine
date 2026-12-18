@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod color_picker;
+pub mod explorer;
 pub mod gizmo;
 pub mod hierarchy;
 pub mod history;

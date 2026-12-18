@@ -108,6 +108,16 @@ pub enum TextKey {
     SaveScene,
     /// Ítem «Abrir» del menú Archivo (cargar escena).
     OpenScene,
+    /// Ítem «Abrir proyecto…» del menú Archivo (cargar proyecto).
+    OpenProject,
+    /// Ítem «Nueva escena» del menú contextual del Explorador.
+    NewScene,
+    /// Ítem «Renombrar» del menú contextual del Explorador.
+    Rename,
+    /// Ítem «Eliminar» del menú contextual del Explorador.
+    Delete,
+    /// Botón «Cancelar» de los diálogos del editor.
+    Cancel,
     /// Tipo de archivo de escena en el diálogo nativo.
     SceneFileType,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
@@ -130,7 +140,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 41] = [
+    pub const ALL: [TextKey; 46] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -163,6 +173,11 @@ impl TextKey {
         TextKey::FileMenu,
         TextKey::SaveScene,
         TextKey::OpenScene,
+        TextKey::OpenProject,
+        TextKey::NewScene,
+        TextKey::Rename,
+        TextKey::Delete,
+        TextKey::Cancel,
         TextKey::SceneFileType,
         TextKey::WorldRoot,
         TextKey::TransformSpaceLocal,
@@ -247,6 +262,11 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::FileMenu => "Archivo",
         TextKey::SaveScene => "Guardar",
         TextKey::OpenScene => "Abrir",
+        TextKey::OpenProject => "Abrir proyecto…",
+        TextKey::NewScene => "Nueva escena",
+        TextKey::Rename => "Renombrar",
+        TextKey::Delete => "Eliminar",
+        TextKey::Cancel => "Cancelar",
         TextKey::SceneFileType => "Escena GameNgine",
         TextKey::WorldRoot => "Mundo",
         TextKey::TransformSpaceLocal => "Local",
