@@ -229,7 +229,7 @@ fn hierarchy_create_menu(
 }
 
 /// Edición pedida desde el Inspector (5b), aplicada tras pintar el panel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum InspectorEdit {
     Position(usize, f32),
     Rotation(usize, f32),
@@ -242,6 +242,9 @@ enum InspectorEdit {
     AddComponent(crate::inspector::ComponentKind),
     /// Quitar un componente desde su cabecera.
     RemoveComponent(crate::inspector::ComponentKind),
+    /// Fuente de malla elegida en el componente Mesh (selector o
+    /// soltando un modelo del Explorador).
+    SetMeshSource(gn_scene::MeshSource),
     /// Color completo de la luz desde el selector flotante.
     LightColorAll([f32; 3]),
     /// Intensidad de la luz (4e etapa 2).
@@ -813,19 +816,6 @@ fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBu
     entry.children.iter().find_map(first_scene)
 }
 
-/// ¿El archivo arrastrado es un modelo que el motor sabe cargar hoy?
-/// Todos los formatos de modelo se listan en el Explorador, pero solo
-/// glTF/GLB tienen loader en `gn-assets`.
-fn loadable_model_payload(path: &std::path::Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("glb" | "gltf")
-    )
-}
-
 /// Fusiona las primitivas de un modelo en una sola malla (los índices se
 /// desplazan por primitiva): una entidad del editor = una malla, como
 /// pide el formato de escena. Se conservan todos los vértices.
@@ -972,6 +962,22 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
         ComponentKind::Transform => TextKey::ComponentTransform,
         ComponentKind::Mesh => TextKey::ComponentMesh,
         ComponentKind::Light => TextKey::ComponentLight,
+    }
+}
+
+/// Texto del selector de malla: nombre traducido de la primitiva,
+/// «Ninguno» o el nombre del archivo del modelo.
+fn mesh_source_label(i18n: I18n, source: &gn_scene::MeshSource) -> String {
+    match source {
+        gn_scene::MeshSource::Cube => i18n.t(TextKey::DemoCube).to_string(),
+        gn_scene::MeshSource::Sphere => i18n.t(TextKey::DemoSphere).to_string(),
+        gn_scene::MeshSource::Capsule => i18n.t(TextKey::DemoCapsule).to_string(),
+        gn_scene::MeshSource::Plane => i18n.t(TextKey::DemoPlane).to_string(),
+        gn_scene::MeshSource::Unassigned => i18n.t(TextKey::Unassigned).to_string(),
+        gn_scene::MeshSource::Model(path) => std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone()),
     }
 }
 
@@ -2035,7 +2041,7 @@ impl EditorApp {
             }
         }
         if let Some(payload) = world_response.dnd_hover_payload::<std::path::PathBuf>() {
-            let valid = loadable_model_payload(payload.as_path());
+            let valid = crate::project::is_loadable_model(payload.as_path());
             model_payload_over |= valid;
             paint_drop_indicator(ui.painter(), world_rect, DropZone::Into, !valid);
             if !valid {
@@ -2111,7 +2117,7 @@ impl EditorApp {
                         }
                     }
                     if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
-                        let valid = loadable_model_payload(payload.as_path());
+                        let valid = crate::project::is_loadable_model(payload.as_path());
                         model_payload_over |= valid;
                         paint_drop_indicator(ui.painter(), rect, DropZone::Into, !valid);
                         if !valid {
@@ -2312,7 +2318,7 @@ impl EditorApp {
                     }
                 }
                 if let Some(payload) = filler_response.dnd_hover_payload::<std::path::PathBuf>() {
-                    let valid = loadable_model_payload(payload.as_path());
+                    let valid = crate::project::is_loadable_model(payload.as_path());
                     model_payload_over |= valid;
                     paint_drop_indicator(ui.painter(), filler_rect, DropZone::Into, !valid);
                     if !valid {
@@ -2695,6 +2701,12 @@ impl EditorApp {
         {
             let i18n = self.i18n;
             let source = self.world.mesh_source_of(entity);
+            let models = self
+                .explorer_tree
+                .as_ref()
+                .map(|tree| tree.loadable_models())
+                .unwrap_or_default();
+            let mut chosen: Option<gn_scene::MeshSource> = None;
             let section = collapsible_section(
                 ui,
                 "inspector_mesh",
@@ -2702,23 +2714,83 @@ impl EditorApp {
                 i18n.t(TextKey::ComponentMesh),
                 None,
                 true,
-                |ui| match &source {
-                    Some(source) if *source != gn_scene::MeshSource::Unassigned => {
-                        ui.label(format!(
-                            "{}: {}",
-                            i18n.t(TextKey::ComponentMesh),
-                            source.as_str()
-                        ));
-                    }
-                    _ => {
-                        ui.label(format!(
-                            "{}: {}",
-                            i18n.t(TextKey::ComponentMesh),
-                            i18n.t(TextKey::Unassigned)
-                        ));
+                |ui| {
+                    let selected_text = match &source {
+                        Some(source) => mesh_source_label(i18n, source),
+                        None => i18n.t(TextKey::Unassigned).to_string(),
+                    };
+                    let combo = egui::ComboBox::from_id_salt("mesh_source_combo")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    matches!(
+                                        &source,
+                                        Some(gn_scene::MeshSource::Unassigned) | None
+                                    ),
+                                    i18n.t(TextKey::Unassigned),
+                                )
+                                .clicked()
+                            {
+                                chosen = Some(gn_scene::MeshSource::Unassigned);
+                            }
+                            for (key, primitive) in [
+                                (TextKey::DemoCube, gn_scene::MeshSource::Cube),
+                                (TextKey::DemoSphere, gn_scene::MeshSource::Sphere),
+                                (TextKey::DemoCapsule, gn_scene::MeshSource::Capsule),
+                                (TextKey::DemoPlane, gn_scene::MeshSource::Plane),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        source.as_ref() == Some(&primitive),
+                                        i18n.t(key),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(primitive);
+                                }
+                            }
+                            if !models.is_empty() {
+                                ui.separator();
+                                for model in &models {
+                                    let path = model.to_string_lossy().replace('\\', "/");
+                                    let candidate = gn_scene::MeshSource::Model(path.clone());
+                                    let name = model
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.clone());
+                                    if ui
+                                        .selectable_label(source.as_ref() == Some(&candidate), name)
+                                        .on_hover_text(path)
+                                        .clicked()
+                                    {
+                                        chosen = Some(candidate);
+                                    }
+                                }
+                            }
+                        });
+                    // Arrastrar un modelo del Explorador y soltarlo sobre
+                    // el campo también lo asigna.
+                    let response = combo.response;
+                    if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
+                        let valid = crate::project::is_loadable_model(payload.as_path());
+                        paint_drop_indicator(ui.painter(), response.rect, DropZone::Into, !valid);
+                        if !valid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) = response.dnd_release_payload::<std::path::PathBuf>()
+                            && valid
+                        {
+                            chosen = Some(gn_scene::MeshSource::Model(
+                                dropped.as_path().to_string_lossy().replace('\\', "/"),
+                            ));
+                        }
                     }
                 },
             );
+            if let Some(source) = chosen {
+                return Some((entity, InspectorEdit::SetMeshSource(source)));
+            }
             if section.remove {
                 return Some((
                     entity,
@@ -4963,6 +5035,9 @@ impl EditorApp {
             InspectorEdit::RemoveComponent(kind) => {
                 self.apply_component_change(entity, kind, false)?
             }
+            InspectorEdit::SetMeshSource(source) => {
+                self.apply_mesh_source_change(entity, source)?
+            }
         };
         if changed
             && self.inspector_before.is_none()
@@ -5008,12 +5083,23 @@ impl EditorApp {
                 after.light = add.then(gn_scene::DirectionalLight::default);
             }
         }
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Registra y aplica una foto nueva de componentes de la entidad (si
+    /// cambió de verdad): un solo comando de historial.
+    fn commit_components_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        before: crate::history::EntityComponents,
+        after: crate::history::EntityComponents,
+    ) -> bool {
         let Some(command) = crate::history::Command::set_components(
             self.stable_id_for(entity),
             before,
             after.clone(),
         ) else {
-            return Ok(false);
+            return false;
         };
         after.apply(&mut self.world, entity);
         let changed = self.history.push(command);
@@ -5024,7 +5110,54 @@ impl EditorApp {
                 self.world.name_of(entity).unwrap_or_default()
             );
         }
-        Ok(changed)
+        changed
+    }
+
+    /// Cambia la fuente de malla del componente Mesh (selector o soltando
+    /// un modelo): resuelve el handle con la caché por ruta y lo registra
+    /// como un comando del historial. Un modelo que no se puede cargar no
+    /// cambia nada (el error se registra).
+    fn apply_mesh_source_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        source: gn_scene::MeshSource,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.mesh = match &source {
+            gn_scene::MeshSource::Unassigned => None,
+            gn_scene::MeshSource::Model(path) => match self.model_mesh_handle(path) {
+                Ok(mesh) => self
+                    .renderer
+                    .as_ref()
+                    .map(|renderer| gn_scene::MeshRenderer {
+                        mesh,
+                        material: renderer.default_material(),
+                    }),
+                Err(err) => {
+                    error!("inspector: {err}");
+                    return Ok(false);
+                }
+            },
+            primitive => match CreateKind::from_mesh_source(primitive) {
+                Some(kind) => match self.mesh_handle_for_kind(kind) {
+                    Ok(mesh) => self
+                        .renderer
+                        .as_ref()
+                        .map(|renderer| gn_scene::MeshRenderer {
+                            mesh,
+                            material: renderer.default_material(),
+                        }),
+                    Err(err) => {
+                        error!("inspector: no se pudo asignar la malla: {err}");
+                        return Ok(false);
+                    }
+                },
+                None => return Ok(false),
+            },
+        };
+        after.mesh_source = Some(source);
+        Ok(self.commit_components_change(entity, before, after))
     }
 
     /// ¿La edición local debe conservar la global de los hijos? Solo en el
@@ -7376,6 +7509,99 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Asignar un modelo desde el componente Mesh usa la caché por ruta y
+    /// queda en el historial.
+    #[test]
+    fn assigning_a_model_in_the_mesh_component_uses_the_cache() {
+        let dir = temp_project_dir("mesh_assign");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.execute_create_kind(CreateKind::Empty).expect("entidad");
+        app.apply_component_change(entity, crate::inspector::ComponentKind::Mesh, true)
+            .expect("añadir Mesh");
+        assert_eq!(
+            app.world.mesh_source_of(entity),
+            Some(gn_scene::MeshSource::Unassigned)
+        );
+
+        let model = gn_scene::MeshSource::Model("assets/models/tri.gltf".into());
+        assert!(
+            app.apply_mesh_source_change(entity, model.clone())
+                .expect("asignar")
+        );
+        assert_eq!(app.model_cache.len(), 1);
+        let mesh = app.world.mesh_renderer_of(entity).expect("malla resuelta");
+        assert_eq!(app.world.mesh_source_of(entity), Some(model.clone()));
+
+        // Otra entidad con el mismo modelo reutiliza la caché.
+        let other = app.execute_create_kind(CreateKind::Empty).expect("otra");
+        assert!(
+            app.apply_mesh_source_change(other, model)
+                .expect("asignar a otra")
+        );
+        assert_eq!(app.model_cache.len(), 1, "una sola entrada en caché");
+        assert_eq!(
+            app.world
+                .mesh_renderer_of(other)
+                .map(|renderer| renderer.mesh),
+            Some(mesh.mesh)
+        );
+
+        // Deshacer devuelve la segunda entidad a su estado anterior.
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(app.world.mesh_source_of(other), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asignar una primitiva desde el componente Mesh resuelve su handle y
+    /// se deshace completa (fuente y malla).
+    #[test]
+    fn assigning_a_primitive_in_the_mesh_component_is_undoable() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.execute_create_kind(CreateKind::Empty).expect("entidad");
+        assert!(
+            app.apply_mesh_source_change(entity, gn_scene::MeshSource::Cube)
+                .expect("asignar cubo")
+        );
+        assert_eq!(
+            app.world.mesh_source_of(entity),
+            Some(gn_scene::MeshSource::Cube)
+        );
+        assert!(app.world.mesh_renderer_of(entity).is_some());
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(app.world.mesh_source_of(entity), None);
+        assert!(app.world.mesh_renderer_of(entity).is_none());
+    }
+
+    /// El componente Mesh muestra la fuente asignada y ya no pinta los
+    /// textos muertos de handles («Material: …»).
+    #[test]
+    fn mesh_component_shows_the_assigned_source() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        let mut seen: Vec<String> = Vec::new();
+        for step in 0..3 {
+            let (_, texts) = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+            seen = texts.into_iter().map(|(label, _)| label).collect();
+        }
+        assert!(seen.iter().any(|text| text == "Cubo"), "{seen:?}");
+        assert!(
+            !seen.iter().any(|text| text.contains("Material")),
+            "sin textos muertos: {seen:?}"
+        );
+    }
+
     /// Mientras se arrastran archivos externos sobre el panel, se pinta el
     /// aviso de zona válida (texto desde i18n).
     #[test]
@@ -8446,6 +8672,9 @@ mod tests {
                 InspectorEdit::RemoveComponent(kind) => {
                     app.apply_component_change(entity, kind, false)
                 }
+                InspectorEdit::SetMeshSource(source) => {
+                    app.apply_mesh_source_change(entity, source)
+                }
             };
             assert!(
                 result.is_ok(),
@@ -8580,6 +8809,9 @@ mod tests {
                 InspectorEdit::AddComponent(kind) => app.apply_component_change(entity, kind, true),
                 InspectorEdit::RemoveComponent(kind) => {
                     app.apply_component_change(entity, kind, false)
+                }
+                InspectorEdit::SetMeshSource(source) => {
+                    app.apply_mesh_source_change(entity, source)
                 }
             };
             let _ = result;
