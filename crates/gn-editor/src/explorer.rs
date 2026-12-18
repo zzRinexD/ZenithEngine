@@ -149,6 +149,20 @@ fn push_entry(
     }
 }
 
+/// ¿Se puede mover `source` dentro de la carpeta `target` (rutas
+/// relativas al proyecto; `target` vacío = raíz)? Rechaza soltar sobre
+/// sí misma, dentro de un descendiente suyo o donde ya está (no-op).
+pub fn can_move_into(source: &Path, target: &Path) -> bool {
+    if source.as_os_str().is_empty() {
+        return false;
+    }
+    // Dentro de sí misma o de un descendiente se perdería el árbol.
+    if target.starts_with(source) {
+        return false;
+    }
+    source.parent() != Some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +227,25 @@ mod tests {
         assert_eq!(state.selected(), Some(Path::new("b.png")));
         assert!(state.select(None));
         assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn can_move_into_rejects_self_descendant_and_noop() {
+        // Un archivo a otra carpeta: válido.
+        assert!(can_move_into(Path::new("a.zen"), Path::new("scenes")));
+        // A su carpeta actual o a la raíz estando ya en la raíz: no-op.
+        assert!(!can_move_into(
+            Path::new("scenes/a.zen"),
+            Path::new("scenes")
+        ));
+        assert!(!can_move_into(Path::new("a.zen"), Path::new("")));
+        // Una carpeta dentro de sí misma o de un descendiente: inválido.
+        assert!(!can_move_into(Path::new("scenes"), Path::new("scenes")));
+        assert!(!can_move_into(Path::new("scenes"), Path::new("scenes/sub")));
+        // Una carpeta a la raíz desde dentro: válido.
+        assert!(can_move_into(Path::new("scenes/sub"), Path::new("")));
+        // La raíz no se mueve.
+        assert!(!can_move_into(Path::new(""), Path::new("scenes")));
     }
 
     #[test]
