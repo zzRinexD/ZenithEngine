@@ -82,6 +82,12 @@ pub enum TextKey {
     Unassigned,
     /// Nombre del componente de luz en el Inspector.
     ComponentLight,
+    /// Nombre del componente de textura en el Inspector.
+    ComponentTexture,
+    /// Aviso de que el modelo elegido no trae textura embebida.
+    NoEmbeddedTexture,
+    /// Botón rápido para usar la textura base del modelo de la malla.
+    UseModelTexture,
     /// Color de la luz (editable desde 4e etapa 2).
     LightColor,
     /// Intensidad de la luz (editable desde 4e etapa 2).
@@ -160,7 +166,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 56] = [
+    pub const ALL: [TextKey; 59] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -183,6 +189,9 @@ impl TextKey {
         TextKey::Unassigned,
         TextKey::ComponentMaterial,
         TextKey::ComponentLight,
+        TextKey::ComponentTexture,
+        TextKey::NoEmbeddedTexture,
+        TextKey::UseModelTexture,
         TextKey::LightColor,
         TextKey::LightIntensity,
         TextKey::Reset,
@@ -279,6 +288,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentMaterial => "Material",
         TextKey::Unassigned => "Ninguno",
         TextKey::ComponentLight => "Luz",
+        TextKey::ComponentTexture => "Textura",
+        TextKey::NoEmbeddedTexture => "El modelo no tiene textura embebida",
+        TextKey::UseModelTexture => "Usar textura del modelo",
         TextKey::LightColor => "Color",
         TextKey::LightIntensity => "Intensidad",
         TextKey::ColorRed => "R",

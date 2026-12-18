@@ -10,7 +10,7 @@ gn-core.workspace = true
 gn-log.workspace = true
 gn-math.workspace = true
 gltf.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tga"] }
 base64 = "0.22"
 
 [dev-dependencies]
