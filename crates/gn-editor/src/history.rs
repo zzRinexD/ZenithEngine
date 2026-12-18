@@ -192,6 +192,60 @@ pub struct EntitySnapshot {
     pub siblings: Vec<StableEntityId>,
 }
 
+/// Foto de los componentes editables de una entidad (los que el panel
+/// Componentes puede añadir, quitar o cambiar). Cada categoría es
+/// `Option`: `None` = el componente no está.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityComponents {
+    pub transform: Option<Transform>,
+    pub mesh: Option<MeshRenderer>,
+    pub mesh_source: Option<MeshSource>,
+    pub light: Option<DirectionalLight>,
+}
+
+impl EntityComponents {
+    /// Foto de la entidad tal como está ahora en el mundo.
+    pub fn of(world: &World, entity: Entity) -> Self {
+        Self {
+            transform: world.transform_of(entity),
+            mesh: world.mesh_renderer_of(entity),
+            mesh_source: world.mesh_source_of(entity),
+            light: world.directional_light_of(entity),
+        }
+    }
+
+    /// Escribe la foto en el mundo: inserta lo que tiene y quita lo que
+    /// no. El Transform va con su GlobalTransform (invariante de
+    /// `gn-scene`).
+    pub fn apply(&self, world: &mut World, entity: Entity) {
+        match self.transform {
+            Some(transform) => {
+                let _ = world.insert_transform(entity, transform);
+            }
+            None => world.remove_transform(entity),
+        }
+        match &self.mesh {
+            Some(mesh) => {
+                let _ = world.insert(entity, mesh.clone());
+            }
+            None => world.remove::<MeshRenderer>(entity),
+        }
+        match &self.mesh_source {
+            Some(source) => {
+                let _ = world.insert(entity, source.clone());
+            }
+            None => world.remove::<MeshSource>(entity),
+        }
+        match self.light {
+            Some(light) => {
+                let _ = world.insert(entity, light);
+            }
+            None => world.remove::<DirectionalLight>(entity),
+        }
+        world.propagate();
+    }
+}
+
 /// Error al aplicar un comando del historial.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HistoryError {
@@ -347,6 +401,17 @@ pub enum Command {
         /// Local después.
         after: Transform,
     },
+    /// Componentes editables de una entidad cambiaron desde el Inspector
+    /// (añadir, quitar o cambiar la malla): fotos completas antes y
+    /// después, como el resto.
+    SetComponents {
+        /// Entidad afectada, por su id estable.
+        entity: StableEntityId,
+        /// Foto antes del cambio.
+        before: EntityComponents,
+        /// Foto después del cambio.
+        after: EntityComponents,
+    },
 }
 
 impl Command {
@@ -446,6 +511,20 @@ impl Command {
         })
     }
 
+    /// Comando de cambio de componentes del Inspector, o `None` si la
+    /// foto no cambia (p. ej. añadir algo ya presente).
+    pub fn set_components(
+        entity: StableEntityId,
+        before: EntityComponents,
+        after: EntityComponents,
+    ) -> Option<Self> {
+        (before != after).then_some(Self::SetComponents {
+            entity,
+            before,
+            after,
+        })
+    }
+
     /// Comando de una edición local que conservó la global de los hijos,
     /// o `None` si el padre no cambió.
     pub fn set_transform_keeping_children(
@@ -476,6 +555,7 @@ impl Command {
             Command::Reparent { entity, .. } => *entity,
             Command::Rename { entity, .. } => *entity,
             Command::SetParentInverse { entity, .. } => *entity,
+            Command::SetComponents { entity, .. } => *entity,
         }
     }
 
@@ -502,6 +582,7 @@ impl Command {
                 after,
                 ..
             } => before_inverse == after_inverse && before == after,
+            Command::SetComponents { before, after, .. } => before == after,
         }
     }
 }
@@ -552,6 +633,11 @@ pub enum Applied {
     },
     /// Se cambió la matriz padre-inversa de una entidad.
     ParentInverseChanged {
+        /// Entidad tocada (handle vivo).
+        entity: Entity,
+    },
+    /// Se cambiaron componentes editables desde el Inspector.
+    ComponentsChanged {
         /// Entidad tocada (handle vivo).
         entity: Entity,
     },
@@ -975,6 +1061,18 @@ fn apply_command(
                 )
                 .map_err(|_| HistoryError::StaleEntity(*id))?;
             Ok(Applied::ParentInverseChanged { entity })
+        }
+        Command::SetComponents {
+            entity: id,
+            before,
+            after,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            let components = if use_before { before } else { after };
+            components.apply(world, entity);
+            Ok(Applied::ComponentsChanged { entity })
         }
     }
 }
@@ -1526,6 +1624,44 @@ mod tests {
             mesh: Handle::<MeshTag>::stale(index, 1),
             material: Handle::<MaterialTag>::stale(index, 2),
         }
+    }
+
+    /// SetComponents: cambiar la composición de una entidad (quitar
+    /// Transform, poner Luz) se deshace y rehace con fotos completas.
+    #[test]
+    fn set_components_command_undoes_and_redoes() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        let transform = Transform {
+            translation: gn_math::Vec3::Y,
+            ..Default::default()
+        };
+        world.insert(entity, transform).unwrap();
+        let mut registry = StableRegistry::new();
+        let id = StableEntityId(1);
+        registry.register(entity, id);
+        let mut history = History::new();
+
+        let before = EntityComponents::of(&world, entity);
+        let mut after = before.clone();
+        after.transform = None;
+        after.light = Some(DirectionalLight::default());
+        let command = Command::set_components(id, before, after).expect("la composición cambia");
+        let applied = history
+            .execute(&mut world, &mut registry, command)
+            .unwrap()
+            .expect("se aplica");
+        assert_eq!(applied, Applied::ComponentsChanged { entity });
+        assert_eq!(world.transform_of(entity), None);
+        assert!(world.directional_light_of(entity).is_some());
+
+        history.undo(&mut world, &mut registry).unwrap();
+        assert_eq!(world.transform_of(entity), Some(transform));
+        assert!(world.directional_light_of(entity).is_none());
+
+        history.redo(&mut world, &mut registry).unwrap();
+        assert_eq!(world.transform_of(entity), None);
+        assert!(world.directional_light_of(entity).is_some());
     }
 
     /// 5h: ejecutar una creación, deshacerla y rehacerla recrea la

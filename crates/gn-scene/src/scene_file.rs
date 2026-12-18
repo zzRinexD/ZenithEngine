@@ -32,6 +32,9 @@ pub enum MeshSource {
     Sphere,
     Capsule,
     Plane,
+    /// Componente Mesh presente pero sin fuente asignada: la entidad no
+    /// dibuja nada (estado «Ninguno» del Inspector).
+    Unassigned,
     /// Modelo cargado de un archivo: ruta relativa a la raíz del
     /// proyecto con barras `/` (igual en Windows y Linux).
     Model(String),
@@ -45,6 +48,7 @@ impl MeshSource {
             MeshSource::Sphere => "sphere",
             MeshSource::Capsule => "capsule",
             MeshSource::Plane => "plane",
+            MeshSource::Unassigned => "none",
             MeshSource::Model(path) => path,
         }
     }
@@ -69,6 +73,7 @@ impl std::str::FromStr for MeshSource {
             "sphere" => MeshSource::Sphere,
             "capsule" => MeshSource::Capsule,
             "plane" => MeshSource::Plane,
+            "none" => MeshSource::Unassigned,
             "" => return Err("descriptor de malla vacío".into()),
             path => MeshSource::Model(path.replace('\\', "/")),
         })
@@ -508,6 +513,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&MeshSource::Cube).unwrap(),
             "\"cube\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MeshSource::Unassigned).unwrap(),
+            "\"none\"",
+            "el componente Mesh vacío se guarda explícito"
+        );
+        assert_eq!(
+            serde_json::from_str::<MeshSource>("\"none\"").unwrap(),
+            MeshSource::Unassigned
         );
         let model: MeshSource = serde_json::from_str(r#""assets/models/avocado.glb""#).unwrap();
         assert_eq!(model, MeshSource::Model("assets/models/avocado.glb".into()));

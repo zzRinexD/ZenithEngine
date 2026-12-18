@@ -317,6 +317,12 @@ impl World {
             .map_err(|_| SceneError::MissingEntity)
     }
 
+    /// Quita un componente de la entidad (si lo tiene). No propaga: quien
+    /// lo necesite llama a [`World::propagate`] después.
+    pub fn remove<T: hecs::Component>(&mut self, e: Entity) {
+        self.remove_component::<T>(e);
+    }
+
     /// Pone el `Transform` de la entidad. El `GlobalTransform` derivado
     /// vive siempre junto a él: si falta se añade, y se propaga para que
     /// la matriz global sea correcta en el acto.

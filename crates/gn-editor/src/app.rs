@@ -168,7 +168,7 @@ impl CreateKind {
             gn_scene::MeshSource::Sphere => CreateKind::Sphere,
             gn_scene::MeshSource::Capsule => CreateKind::Capsule,
             gn_scene::MeshSource::Plane => CreateKind::Plane,
-            gn_scene::MeshSource::Model(_) => return None,
+            gn_scene::MeshSource::Model(_) | gn_scene::MeshSource::Unassigned => return None,
         })
     }
 }
@@ -238,6 +238,10 @@ enum InspectorEdit {
     /// convertida desde el valor global pedido.
     Transform(gn_scene::Transform),
     Reset,
+    /// Añadir un componente desde el botón + del panel.
+    AddComponent(crate::inspector::ComponentKind),
+    /// Quitar un componente desde su cabecera.
+    RemoveComponent(crate::inspector::ComponentKind),
     /// Color completo de la luz desde el selector flotante.
     LightColorAll([f32; 3]),
     /// Intensidad de la luz (4e etapa 2).
@@ -930,7 +934,8 @@ fn draw_hierarchy_icon(
 /// seminegrita y color atenuado sobre el fondo del panel, con un
 /// separador sutil debajo. Los títulos grandes de egui competían con
 /// el contenido; esto es una etiqueta de sección, no un titular.
-fn panel_title(ui: &mut egui::Ui, text: &str) {
+/// Texto de título de panel (5f): seminegrita de 11 pt y color atenuado.
+fn panel_title_text(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .font(egui::FontId::new(
@@ -939,9 +944,35 @@ fn panel_title(ui: &mut egui::Ui, text: &str) {
             ))
             .color(crate::theme::TEXT_MUTED),
     );
+}
+
+fn panel_title(ui: &mut egui::Ui, text: &str) {
+    panel_title_text(ui, text);
     ui.add_space(2.0);
     ui.separator();
     ui.add_space(4.0);
+}
+
+/// Igual que [`panel_title`] pero con una acción alineada a la derecha
+/// en la misma fila (el botón + del Inspector).
+fn panel_title_with_action(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        panel_title_text(ui, text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), action);
+    });
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
+}
+
+/// Texto de un componente en el menú del + del Inspector.
+fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
+    use crate::inspector::ComponentKind;
+    match kind {
+        ComponentKind::Transform => TextKey::ComponentTransform,
+        ComponentKind::Mesh => TextKey::ComponentMesh,
+        ComponentKind::Light => TextKey::ComponentLight,
+    }
 }
 
 /// Etiqueta de una fila de la Jerarquía recortada con elipsis para
@@ -1240,20 +1271,32 @@ fn draw_light_marker(
 /// icono de componente, nombre y botón opcional a la derecha; click en la
 /// cabecera pliega/despliega. Devuelve el valor del cuerpo y si se pulsó
 /// el botón.
+/// Resultado de una sección plegable del Inspector: lo que devolvió su
+/// cuerpo (si se pintó) y qué botones de la cabecera se pulsaron.
+struct SectionResult<R> {
+    body: Option<R>,
+    /// Botón opcional de la cabecera («Restablecer»).
+    button: bool,
+    /// Botón ⋮ de eliminar el componente.
+    remove: bool,
+}
+
 fn collapsible_section<R>(
     ui: &mut egui::Ui,
     salt: &str,
     icon_color: egui::Color32,
     title: &str,
     reset_label: Option<&str>,
+    removable: bool,
     body: impl FnOnce(&mut egui::Ui) -> R,
-) -> (Option<R>, bool) {
+) -> SectionResult<R> {
     let mut state = egui::containers::collapsing_header::CollapsingState::load_with_default_open(
         ui.ctx(),
         ui.scope_id().with(salt),
         true,
     );
     let mut reset_clicked = false;
+    let mut remove_clicked = false;
     // Con wrap: en paneles estrechos (150 pt) el botón de la derecha
     // baja a su propia línea en vez de desbordar (5f ajuste).
     let header = ui.horizontal_wrapped(|ui| {
@@ -1298,16 +1341,43 @@ fn collapsible_section<R>(
                 .strong()
                 .color(crate::theme::TEXT_NORMAL),
         );
-        if let Some(label) = reset_label {
+        if reset_label.is_some() || removable {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(label).clicked() {
+                if removable {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                    let color = if response.hovered() {
+                        crate::theme::TEXT_NORMAL
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    };
+                    // Tres puntos verticales (⋮) pintados: nada de glifos
+                    // que la fuente pudiera no tener.
+                    for step in 0..3 {
+                        ui.painter().circle_filled(
+                            egui::pos2(rect.center().x, rect.center().y - 4.0 + step as f32 * 4.0),
+                            1.3,
+                            color,
+                        );
+                    }
+                    if response.clicked() {
+                        remove_clicked = true;
+                    }
+                }
+                if let Some(label) = reset_label
+                    && ui.small_button(label).clicked()
+                {
                     reset_clicked = true;
                 }
             });
         }
     });
     let body_response = state.show_body_indented(&header.response, ui, body);
-    (body_response.map(|response| response.inner), reset_clicked)
+    SectionResult {
+        body: body_response.map(|response| response.inner),
+        button: reset_clicked,
+        remove: remove_clicked,
+    }
 }
 
 /// Resultado de un campo X/Y/Z en una pasada (5g): la edición si el
@@ -2304,11 +2374,38 @@ impl EditorApp {
             self.finish_light_interaction();
         }
         self.inspector_field_rects.clear();
-        panel_title(ui, self.i18n.t(TextKey::Components));
+        let mut pending_add: Option<crate::inspector::ComponentKind> = None;
+        match self.selection.selected() {
+            Some(entity) => {
+                let addable = crate::inspector::addable_components(
+                    self.world.transform_of(entity).is_some(),
+                    self.world.mesh_source_of(entity).is_some()
+                        || self.world.mesh_renderer_of(entity).is_some(),
+                    self.world.directional_light_of(entity).is_some(),
+                );
+                panel_title_with_action(ui, self.i18n.t(TextKey::Components), |ui| {
+                    if addable.is_empty() {
+                        return;
+                    }
+                    ui.menu_button("+", |ui| {
+                        for kind in &addable {
+                            if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
+                                pending_add = Some(*kind);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+            None => panel_title(ui, self.i18n.t(TextKey::Components)),
+        }
         let Some(entity) = self.selection.selected() else {
             ui.label(self.i18n.t(TextKey::NoSelection));
             return None;
         };
+        if let Some(kind) = pending_add {
+            return Some((entity, InspectorEdit::AddComponent(kind)));
+        }
         ui.label(
             egui::RichText::new(hierarchy::display_label(
                 &self.world,
@@ -2366,12 +2463,13 @@ impl EditorApp {
             // agrupar el arrastre o el tecleo en un solo comando.
             let mut field_started = false;
             let mut field_ended = false;
-            let (transform_edit, reset_clicked) = collapsible_section(
+            let section = collapsible_section(
                 ui,
                 "inspector_transform",
                 crate::theme::ACCENT_TEXT,
                 i18n.t(TextKey::ComponentTransform),
                 Some(i18n.t(TextKey::Reset)),
+                true,
                 |ui| {
                     let mut edit = None;
                     // El conmutador solo tiene sentido si la entidad puede
@@ -2539,6 +2637,14 @@ impl EditorApp {
                     edit
                 },
             );
+            let transform_edit = section.body;
+            let reset_clicked = section.button;
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Transform),
+                ));
+            }
             self.inspector_field_rects = field_rects;
             // 5g: al empezar una interacción se guarda la foto exacta
             // actual (la edición de este frame aún no se ha aplicado:
@@ -2584,27 +2690,41 @@ impl EditorApp {
             }
         }
 
-        if let Some(renderer) = self.world.mesh_renderer_of(entity) {
+        if self.world.mesh_source_of(entity).is_some()
+            || self.world.mesh_renderer_of(entity).is_some()
+        {
             let i18n = self.i18n;
-            collapsible_section(
+            let source = self.world.mesh_source_of(entity);
+            let section = collapsible_section(
                 ui,
                 "inspector_mesh",
                 crate::theme::TEXT_MUTED,
                 i18n.t(TextKey::ComponentMesh),
                 None,
-                |ui| {
-                    ui.label(format!(
-                        "{}: {}",
-                        i18n.t(TextKey::ComponentMesh),
-                        renderer.mesh.key().0
-                    ));
-                    ui.label(format!(
-                        "{}: {}",
-                        i18n.t(TextKey::ComponentMaterial),
-                        renderer.material.key().0
-                    ));
+                true,
+                |ui| match &source {
+                    Some(source) if *source != gn_scene::MeshSource::Unassigned => {
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::ComponentMesh),
+                            source.as_str()
+                        ));
+                    }
+                    _ => {
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::ComponentMesh),
+                            i18n.t(TextKey::Unassigned)
+                        ));
+                    }
                 },
             );
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Mesh),
+                ));
+            }
         }
 
         if let Some(light) = self.world.directional_light_of(entity) {
@@ -2620,12 +2740,13 @@ impl EditorApp {
             let mut light_started = false;
             let mut light_ended = false;
             let mut shadow_rect: Option<egui::Rect> = None;
-            let (light_edit, _) = collapsible_section(
+            let section = collapsible_section(
                 ui,
                 "inspector_light",
                 crate::theme::SUN_YELLOW,
                 i18n.t(TextKey::ComponentLight),
                 None,
+                true,
                 |ui| {
                     let mut edit = None;
                     let previous = if matches!(
@@ -2757,6 +2878,13 @@ impl EditorApp {
                     edit
                 },
             );
+            let light_edit = section.body;
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Light),
+                ));
+            }
             self.light_field_rects = light_field_rects;
             self.light_shadow_rect = shadow_rect;
             if light_started
@@ -3144,6 +3272,8 @@ impl EditorApp {
             };
             let mesh = match &source {
                 gn_scene::MeshSource::Model(path) => self.model_mesh_handle(path)?,
+                // Componente Mesh sin asignar: existe pero no dibuja.
+                gn_scene::MeshSource::Unassigned => continue,
                 primitive => {
                     let Some(kind) = CreateKind::from_mesh_source(primitive) else {
                         continue;
@@ -4224,6 +4354,10 @@ impl EditorApp {
                         self.refresh_after_transform_edit(true);
                         entity
                     }
+                    crate::history::Applied::ComponentsChanged { entity } => {
+                        self.refresh_after_transform_edit(true);
+                        entity
+                    }
                 };
                 info!(
                     "historial: {} en {}",
@@ -4825,6 +4959,10 @@ impl EditorApp {
                 self.apply_light_shadow_edit(entity, casts_shadow)?
             }
             InspectorEdit::ClearParentInverse => self.apply_clear_parent_inverse(entity)?,
+            InspectorEdit::AddComponent(kind) => self.apply_component_change(entity, kind, true)?,
+            InspectorEdit::RemoveComponent(kind) => {
+                self.apply_component_change(entity, kind, false)?
+            }
         };
         if changed
             && self.inspector_before.is_none()
@@ -4837,6 +4975,54 @@ impl EditorApp {
             && let Some(before) = before_light
         {
             self.record_light_change(entity, before);
+        }
+        Ok(changed)
+    }
+
+    /// Añade o quita un componente del Inspector como un comando del
+    /// historial: foto completa antes y después, aplicada en el acto.
+    fn apply_component_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        kind: crate::inspector::ComponentKind,
+        add: bool,
+    ) -> Result<bool, crate::inspector::EditError> {
+        use crate::inspector::ComponentKind;
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        match kind {
+            ComponentKind::Transform => {
+                after.transform = add.then(gn_scene::Transform::default);
+            }
+            ComponentKind::Mesh => {
+                if add {
+                    // Malla vacía: existe el componente pero no dibuja.
+                    after.mesh = None;
+                    after.mesh_source = Some(gn_scene::MeshSource::Unassigned);
+                } else {
+                    after.mesh = None;
+                    after.mesh_source = None;
+                }
+            }
+            ComponentKind::Light => {
+                after.light = add.then(gn_scene::DirectionalLight::default);
+            }
+        }
+        let Some(command) = crate::history::Command::set_components(
+            self.stable_id_for(entity),
+            before,
+            after.clone(),
+        ) else {
+            return Ok(false);
+        };
+        after.apply(&mut self.world, entity);
+        let changed = self.history.push(command);
+        if changed {
+            self.refresh_after_transform_edit(true);
+            info!(
+                "componentes: editados en {}",
+                self.world.name_of(entity).unwrap_or_default()
+            );
         }
         Ok(changed)
     }
@@ -7115,6 +7301,81 @@ mod tests {
         );
     }
 
+    /// Añadir/quitar componentes desde el Inspector queda en el historial.
+    #[test]
+    fn component_changes_from_the_inspector_are_undoable() {
+        use crate::inspector::ComponentKind;
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let empty = app
+            .execute_create_kind(CreateKind::Empty)
+            .expect("crear vacía");
+        assert_eq!(app.world.transform_of(empty), None);
+
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Transform, true)
+                .expect("añadir Transform")
+        );
+        assert!(app.world.transform_of(empty).is_some(), "Transform añadido");
+        assert!(
+            app.world.global_transform_of(empty).is_some(),
+            "con su GlobalTransform"
+        );
+
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Mesh, true)
+                .expect("añadir Mesh")
+        );
+        assert_eq!(
+            app.world.mesh_source_of(empty),
+            Some(gn_scene::MeshSource::Unassigned)
+        );
+        assert!(
+            app.world.mesh_renderer_of(empty).is_none(),
+            "malla vacía: no dibuja"
+        );
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer Mesh");
+        assert_eq!(app.world.mesh_source_of(empty), None);
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer Transform");
+        assert_eq!(app.world.transform_of(empty), None);
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer Transform");
+        assert!(app.world.transform_of(empty).is_some());
+    }
+
+    /// El componente Mesh vacío sobrevive a guardar/cargar como "none".
+    #[test]
+    fn unassigned_mesh_serializes_as_none() {
+        use crate::inspector::ComponentKind;
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let empty = app
+            .execute_create_kind(CreateKind::Empty)
+            .expect("crear vacía");
+        app.apply_component_change(empty, ComponentKind::Mesh, true)
+            .expect("añadir Mesh");
+        let path = temp_scene_path("mesh_none");
+        app.save_scene_to(&path).expect("guardar");
+        let text = std::fs::read_to_string(&path).expect("leer");
+        assert!(text.contains(r#""mesh": "none""#), "{text}");
+
+        app.load_scene_from(&path).expect("recargar");
+        let loaded = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.world.mesh_source_of(*entity) == Some(gn_scene::MeshSource::Unassigned)
+            })
+            .expect("la malla vacía se recarga");
+        assert!(app.world.mesh_renderer_of(loaded).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Mientras se arrastran archivos externos sobre el panel, se pinta el
     /// aviso de zona válida (texto desde i18n).
     #[test]
@@ -8181,6 +8442,10 @@ mod tests {
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
                 InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
+                InspectorEdit::AddComponent(kind) => app.apply_component_change(entity, kind, true),
+                InspectorEdit::RemoveComponent(kind) => {
+                    app.apply_component_change(entity, kind, false)
+                }
             };
             assert!(
                 result.is_ok(),
@@ -8312,6 +8577,10 @@ mod tests {
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
                 InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
+                InspectorEdit::AddComponent(kind) => app.apply_component_change(entity, kind, true),
+                InspectorEdit::RemoveComponent(kind) => {
+                    app.apply_component_change(entity, kind, false)
+                }
             };
             let _ = result;
         }

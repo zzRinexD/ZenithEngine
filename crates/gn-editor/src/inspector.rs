@@ -690,9 +690,64 @@ fn commit_transform(
     Ok(true)
 }
 
+/// Componentes editables desde el panel Componentes (los que se pueden
+/// añadir o quitar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComponentKind {
+    Transform,
+    Mesh,
+    Light,
+}
+
+/// Componentes que se pueden añadir a una entidad con esta composición,
+/// en el orden del menú: cada uno es único, y Luz y Mesh son
+/// incompatibles entre sí (una luz no tiene geometría que dibujar y una
+/// malla no ilumina).
+pub fn addable_components(
+    has_transform: bool,
+    has_mesh: bool,
+    has_light: bool,
+) -> Vec<ComponentKind> {
+    let mut addable = Vec::new();
+    if !has_transform {
+        addable.push(ComponentKind::Transform);
+    }
+    if !has_mesh && !has_light {
+        addable.push(ComponentKind::Mesh);
+    }
+    if !has_light && !has_mesh {
+        addable.push(ComponentKind::Light);
+    }
+    addable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addable_components_respects_uniqueness_and_compatibility() {
+        use ComponentKind::{Light, Mesh, Transform};
+        assert_eq!(
+            addable_components(false, false, false),
+            vec![Transform, Mesh, Light],
+            "vacía: todo"
+        );
+        assert_eq!(addable_components(true, false, false), vec![Mesh, Light]);
+        assert_eq!(
+            addable_components(true, true, false),
+            Vec::new(),
+            "con malla no se añade luz"
+        );
+        assert_eq!(
+            addable_components(true, false, true),
+            Vec::new(),
+            "con luz no se añade malla"
+        );
+        assert_eq!(addable_components(false, true, false), vec![Transform]);
+        assert_eq!(addable_components(false, false, true), vec![Transform]);
+        assert_eq!(addable_components(true, true, true), Vec::new());
+    }
     use gn_math::{Quat, Vec3};
     use gn_scene::Transform;
 
