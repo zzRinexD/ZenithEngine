@@ -20,12 +20,43 @@ pub struct ExplorerRenaming {
     pub focus: bool,
 }
 
-/// Estado del panel Explorador: plegados, selección y renombrado.
-#[derive(Debug, Clone, Default)]
+/// Vista del contenido del Explorador: cuadrícula de tarjetas o lista.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExplorerView {
+    #[default]
+    Grid,
+    List,
+}
+
+/// Estado del panel Explorador: plegados, selección, renombrado, carpeta
+/// actual, búsqueda, vista y zoom.
+#[derive(Debug, Clone)]
 pub struct ExplorerState {
     folded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     renaming: Option<ExplorerRenaming>,
+    /// Carpeta cuyo contenido se muestra (vacía = raíz del proyecto).
+    current_dir: PathBuf,
+    /// Texto del buscador: filtra el contenido, no el árbol de carpetas.
+    search: String,
+    /// Vista del contenido y zoom de los iconos de la cuadrícula (0..1).
+    view: ExplorerView,
+    zoom: f32,
+}
+
+impl Default for ExplorerState {
+    fn default() -> Self {
+        Self {
+            folded: HashSet::new(),
+            selected: None,
+            renaming: None,
+            current_dir: PathBuf::new(),
+            search: String::new(),
+            view: ExplorerView::Grid,
+            // Punto medio: iconos medianos por defecto.
+            zoom: 0.5,
+        }
+    }
 }
 
 impl ExplorerState {
@@ -66,6 +97,42 @@ impl ExplorerState {
         true
     }
 
+    pub fn current_dir(&self) -> &Path {
+        &self.current_dir
+    }
+
+    /// Entra en una carpeta (la que muestra la cuadrícula y la miga).
+    pub fn set_current_dir(&mut self, path: PathBuf) {
+        self.current_dir = path;
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    pub fn set_search(&mut self, text: String) {
+        self.search = text;
+    }
+
+    pub fn view(&self) -> ExplorerView {
+        self.view
+    }
+
+    pub fn toggle_view(&mut self) {
+        self.view = match self.view {
+            ExplorerView::Grid => ExplorerView::List,
+            ExplorerView::List => ExplorerView::Grid,
+        };
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.0, 1.0);
+    }
+
     pub fn renaming(&self) -> Option<&ExplorerRenaming> {
         self.renaming.as_ref()
     }
@@ -102,6 +169,9 @@ impl ExplorerState {
         {
             self.renaming = None;
         }
+        if root.find(&self.current_dir).is_none() {
+            self.current_dir = PathBuf::new();
+        }
     }
 }
 
@@ -117,38 +187,6 @@ pub struct ExplorerRow {
     pub has_children: bool,
 }
 
-/// Filas visibles del árbol: recorrido en profundidad sin las ramas
-/// plegadas. La raíz del proyecto no es una fila (su contenido empieza
-/// en profundidad 0).
-pub fn visible_rows(root: &ProjectEntry, state: &ExplorerState) -> Vec<ExplorerRow> {
-    let mut rows = Vec::new();
-    for child in &root.children {
-        push_entry(child, 0, state, &mut rows);
-    }
-    rows
-}
-
-fn push_entry(
-    entry: &ProjectEntry,
-    depth: usize,
-    state: &ExplorerState,
-    rows: &mut Vec<ExplorerRow>,
-) {
-    let has_children = entry.is_folder() && !entry.children.is_empty();
-    rows.push(ExplorerRow {
-        path: entry.path.clone(),
-        name: entry.name.clone(),
-        depth,
-        kind: entry.kind,
-        has_children,
-    });
-    if has_children && !state.is_folded(&entry.path) {
-        for child in &entry.children {
-            push_entry(child, depth + 1, state, rows);
-        }
-    }
-}
-
 /// ¿Se puede mover `source` dentro de la carpeta `target` (rutas
 /// relativas al proyecto; `target` vacío = raíz)? Rechaza soltar sobre
 /// sí misma, dentro de un descendiente suyo o donde ya está (no-op).
@@ -161,6 +199,71 @@ pub fn can_move_into(source: &Path, target: &Path) -> bool {
         return false;
     }
     source.parent() != Some(target)
+}
+
+/// Filas del árbol de carpetas del panel (solo carpetas, con plegado y
+/// profundidad): la navegación de la izquierda.
+pub fn folder_rows(root: &ProjectEntry, state: &ExplorerState) -> Vec<ExplorerRow> {
+    let mut rows = Vec::new();
+    for child in &root.children {
+        push_folder(child, 0, state, &mut rows);
+    }
+    rows
+}
+
+fn push_folder(
+    entry: &ProjectEntry,
+    depth: usize,
+    state: &ExplorerState,
+    rows: &mut Vec<ExplorerRow>,
+) {
+    if !entry.is_folder() {
+        return;
+    }
+    let has_children = entry.children.iter().any(ProjectEntry::is_folder);
+    rows.push(ExplorerRow {
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        depth,
+        kind: entry.kind,
+        has_children,
+    });
+    if has_children && !state.is_folded(&entry.path) {
+        for child in &entry.children {
+            push_folder(child, depth + 1, state, rows);
+        }
+    }
+}
+
+/// Entradas de la carpeta `current` para la cuadrícula/lista, filtradas
+/// por `search` (subcadena sin distinguir mayúsculas; vacío = todo).
+/// Sin flechas de plegado: aquí se navega con doble click, no plegando.
+pub fn folder_entries(root: &ProjectEntry, current: &Path, search: &str) -> Vec<ExplorerRow> {
+    let Some(folder) = root.find(current) else {
+        return Vec::new();
+    };
+    let needle = search.trim().to_lowercase();
+    folder
+        .children
+        .iter()
+        .filter(|child| needle.is_empty() || child.name.to_lowercase().contains(&needle))
+        .map(|child| ExplorerRow {
+            path: child.path.clone(),
+            name: child.name.clone(),
+            depth: 0,
+            kind: child.kind,
+            has_children: false,
+        })
+        .collect()
+}
+
+/// Segmentos de la miga de pan para `current`, desde la raíz (ruta
+/// vacía) hasta la carpeta actual:
+/// `""`, `"scenes"`, `"scenes/sub"` → `["", "scenes", "scenes/sub"]`.
+pub fn breadcrumb(current: &Path) -> Vec<PathBuf> {
+    let mut segments: Vec<PathBuf> = current.ancestors().map(Path::to_path_buf).collect();
+    segments.reverse();
+    segments
 }
 
 #[cfg(test)]
@@ -201,25 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_depth_and_hide_folded_branches() {
-        let mut state = ExplorerState::new();
-        let rows = visible_rows(&tree(), &state);
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["scenes", "a.zen", "b.png"]);
-        assert_eq!(rows[0].depth, 0);
-        assert_eq!(rows[1].depth, 1);
-        assert!(rows[0].has_children);
-        assert!(!rows[1].has_children);
-        assert_eq!(rows[1].kind, ProjectFileKind::Scene);
-
-        assert!(state.toggle(Path::new("scenes")), "se pliega");
-        let rows = visible_rows(&tree(), &state);
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["scenes", "b.png"], "los hijos plegados no salen");
-        assert!(!state.toggle(Path::new("scenes")), "se despliega");
-    }
-
-    #[test]
     fn selection_changes_only_when_it_changes() {
         let mut state = ExplorerState::new();
         assert!(state.select(Some(PathBuf::from("b.png"))));
@@ -246,6 +330,78 @@ mod tests {
         assert!(can_move_into(Path::new("scenes/sub"), Path::new("")));
         // La raíz no se mueve.
         assert!(!can_move_into(Path::new(""), Path::new("scenes")));
+    }
+
+    #[test]
+    fn folder_rows_list_only_folders_with_folding() {
+        let nested = entry(
+            "",
+            ProjectFileKind::Folder,
+            vec![entry(
+                "scenes",
+                ProjectFileKind::Folder,
+                vec![entry("scenes/sub", ProjectFileKind::Folder, Vec::new())],
+            )],
+        );
+        let mut state = ExplorerState::new();
+        let rows = folder_rows(&nested, &state);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["scenes", "sub"], "solo carpetas, con profundidad");
+        assert!(rows[0].has_children);
+        assert_eq!(rows[1].depth, 1);
+
+        state.toggle(Path::new("scenes"));
+        let rows = folder_rows(&nested, &state);
+        assert_eq!(rows.len(), 1, "plegada sigue saliendo, sus hijas no");
+    }
+
+    #[test]
+    fn folder_entries_are_filtered_by_search() {
+        let rows = folder_entries(&tree(), Path::new(""), "");
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["scenes", "b.png"], "solo el contenido de la raíz");
+
+        let rows = folder_entries(&tree(), Path::new(""), "B");
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["b.png"], "búsqueda sin distinguir mayúsculas");
+
+        let rows = folder_entries(&tree(), Path::new("scenes"), "");
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["a.zen"]);
+
+        assert!(
+            folder_entries(&tree(), Path::new("no-existe"), "").is_empty(),
+            "una carpeta que no está en el árbol no muestra nada"
+        );
+    }
+
+    #[test]
+    fn breadcrumb_goes_from_root_to_current() {
+        assert_eq!(breadcrumb(Path::new("")), vec![PathBuf::from("")]);
+        assert_eq!(
+            breadcrumb(Path::new("scenes/sub")),
+            vec![
+                PathBuf::from(""),
+                PathBuf::from("scenes"),
+                PathBuf::from("scenes/sub")
+            ]
+        );
+    }
+
+    #[test]
+    fn view_zoom_and_current_dir_state() {
+        let mut state = ExplorerState::new();
+        assert_eq!(state.view(), ExplorerView::Grid);
+        state.toggle_view();
+        assert_eq!(state.view(), ExplorerView::List);
+        state.set_zoom(3.0);
+        assert_eq!(state.zoom(), 1.0, "el zoom se acota a 0..1");
+        state.set_current_dir(PathBuf::from("scenes"));
+        state.prune(&tree());
+        assert_eq!(state.current_dir(), Path::new("scenes"));
+        state.set_current_dir(PathBuf::from("fantasma"));
+        state.prune(&tree());
+        assert_eq!(state.current_dir(), Path::new(""), "vuelve a la raíz");
     }
 
     #[test]

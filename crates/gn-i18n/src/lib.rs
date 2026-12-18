@@ -124,6 +124,14 @@ pub enum TextKey {
     Delete,
     /// Botón «Cancelar» de los diálogos del editor.
     Cancel,
+    /// Marcador del campo de búsqueda del Explorador.
+    Search,
+    /// Vista de cuadrícula del Explorador.
+    ViewGrid,
+    /// Vista de lista del Explorador.
+    ViewList,
+    /// Tamaño de los iconos de la cuadrícula del Explorador.
+    IconSize,
     /// Tipo de archivo de escena en el diálogo nativo.
     SceneFileType,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
@@ -146,7 +154,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 49] = [
+    pub const ALL: [TextKey; 53] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -187,6 +195,10 @@ impl TextKey {
         TextKey::Rename,
         TextKey::Delete,
         TextKey::Cancel,
+        TextKey::Search,
+        TextKey::ViewGrid,
+        TextKey::ViewList,
+        TextKey::IconSize,
         TextKey::SceneFileType,
         TextKey::WorldRoot,
         TextKey::TransformSpaceLocal,
@@ -279,6 +291,10 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Rename => "Renombrar",
         TextKey::Delete => "Eliminar",
         TextKey::Cancel => "Cancelar",
+        TextKey::Search => "Buscar…",
+        TextKey::ViewGrid => "Cuadrícula",
+        TextKey::ViewList => "Lista",
+        TextKey::IconSize => "Tamaño de iconos",
         TextKey::SceneFileType => "Escena GameNgine",
         TextKey::WorldRoot => "Mundo",
         TextKey::TransformSpaceLocal => "Local",
