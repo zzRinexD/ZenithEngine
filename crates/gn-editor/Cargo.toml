@@ -15,4 +15,6 @@ gn-platform.workspace = true
 gn-rhi.workspace = true
 gn-scene.workspace = true
 rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 winit.workspace = true
