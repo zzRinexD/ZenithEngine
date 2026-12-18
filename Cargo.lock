@@ -928,6 +928,8 @@ dependencies = [
  "gn-rhi",
  "gn-scene",
  "rfd",
+ "serde",
+ "serde_json",
  "winit",
 ]
 
