@@ -23,6 +23,10 @@ winit = "0.30"
 # Editor (D80): egui vía eframe con backend wgpu (Vulkan). Sin features por
 # defecto para no arrastrar acceso a ficheros/clipboard/portapapeles del SO.
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
+# Diálogos nativos de archivo (guardar/abrir escenas): Rust puro sobre las
+# APIs del sistema. Sin features por defecto: en Windows el backend nativo
+# no necesita ninguna.
+rfd = { version = "0.15", default-features = false }
 
 # Shaders: WGSL -> SPIR-V, 100% Rust
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }

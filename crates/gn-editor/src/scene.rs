@@ -1,7 +1,7 @@
 //! Escena de demostración del editor (etapa 1, D80): un plano en el suelo,
-//! un cubo apoyado sobre él y la luz direccional. Sin guardar/cargar: el
-//! mundo vive en memoria y lo construye esta función pura sobre handles que
-//! quien llama subió al renderer.
+//! un cubo apoyado sobre él y la luz direccional. El mundo vive en memoria y
+//! lo construye esta función pura sobre handles que quien llama subió al
+//! renderer; guardar/cargar vive en `scene_io` y en `gn-scene::SceneFile`.
 
 use gn_core::{
     Camera,
@@ -9,7 +9,7 @@ use gn_core::{
 };
 use gn_i18n::{I18n, TextKey};
 use gn_math::{Vec3, light_rotation_from_dir};
-use gn_scene::{DirectionalLight, Entity, MeshRenderer, Name, Transform, World};
+use gn_scene::{DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Transform, World};
 
 /// Entidades de la escena demo, para referenciarlas desde la Jerarquía.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub fn build_demo_scene(
             },
         )
         .ok();
+    world.insert(plane, MeshSource::Plane).ok();
 
     let cube = world.spawn();
     world
@@ -81,6 +82,7 @@ pub fn build_demo_scene(
             },
         )
         .ok();
+    world.insert(cube, MeshSource::Cube).ok();
 
     let light = world.spawn();
     world

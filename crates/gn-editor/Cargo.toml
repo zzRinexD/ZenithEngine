@@ -14,4 +14,5 @@ gn-math.workspace = true
 gn-platform.workspace = true
 gn-rhi.workspace = true
 gn-scene.workspace = true
+rfd.workspace = true
 winit.workspace = true

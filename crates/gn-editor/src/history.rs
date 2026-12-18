@@ -38,7 +38,9 @@
 use std::{collections::HashMap, collections::VecDeque, fmt};
 
 use gn_math::Mat4;
-use gn_scene::{Children, DirectionalLight, Entity, MeshRenderer, Name, Transform, World};
+use gn_scene::{
+    Children, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Transform, World,
+};
 
 use crate::inspector::{
     EditError, LightProperties, light_properties_of, set_light_properties, set_local_transform,
@@ -177,6 +179,8 @@ pub struct EntitySnapshot {
     pub transform: Option<Transform>,
     /// Malla y material, si los tiene.
     pub mesh: Option<MeshRenderer>,
+    /// Descriptor semántico de la malla (para guardar la escena), si lo tiene.
+    pub mesh_source: Option<MeshSource>,
     /// Luz direccional, si la tiene.
     pub light: Option<DirectionalLight>,
     /// Padre por clave estable, si lo tiene.
@@ -705,6 +709,9 @@ fn restore_snapshots(
         }
         if let Some(mesh) = &snapshot.mesh {
             let _ = world.insert(entity, mesh.clone());
+        }
+        if let Some(mesh_source) = snapshot.mesh_source {
+            let _ = world.insert(entity, mesh_source);
         }
         if let Some(light) = snapshot.light {
             let _ = world.insert(entity, light);
@@ -1501,6 +1508,7 @@ mod tests {
             name: name.to_string(),
             transform: Some(transform),
             mesh,
+            mesh_source: None,
             light,
             parent: parent.map(StableEntityId),
             children: children.iter().map(|c| StableEntityId(*c)).collect(),
@@ -1532,6 +1540,12 @@ mod tests {
             &[],
             &[],
         );
+        // El descriptor semántico de la malla viaja con la foto (para
+        // que guardar la escena tras deshacer no lo pierda).
+        let snapshot = EntitySnapshot {
+            mesh_source: Some(MeshSource::Cube),
+            ..snapshot
+        };
         let applied = history
             .execute(
                 &mut world,
@@ -1546,6 +1560,7 @@ mod tests {
         assert_eq!(world.transform_of(entity), snapshot.transform);
         assert_eq!(world.name_of(entity).as_deref(), Some("Cubo"));
         assert_eq!(world.mesh_renderer_of(entity), snapshot.mesh);
+        assert_eq!(world.mesh_source_of(entity), snapshot.mesh_source);
         assert_eq!(registry.resolve(StableEntityId(5)), Some(entity));
 
         history.undo(&mut world, &mut registry).unwrap();
@@ -1556,6 +1571,7 @@ mod tests {
         let recreated = registry.resolve(StableEntityId(5)).expect("recreada");
         assert_eq!(world.transform_of(recreated), snapshot.transform);
         assert_eq!(world.mesh_renderer_of(recreated), snapshot.mesh);
+        assert_eq!(world.mesh_source_of(recreated), snapshot.mesh_source);
     }
 
     /// 5h: la secuencia mover → eliminar → deshacer eliminación →

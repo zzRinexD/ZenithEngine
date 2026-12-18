@@ -17,7 +17,7 @@ use hecs::Entity as HecsEntity;
 
 mod scene_file;
 
-pub use scene_file::{CameraPose, MeshSource, SCENE_VERSION, SceneFile};
+pub use scene_file::{CameraPose, EntityFile, LightFile, MeshSource, SCENE_VERSION, SceneFile};
 
 /// Identificador de entidad propio (no expone `hecs`): índice + generación.
 /// Un handle viejo (generación distinta) es inválido tras reutilizar su índice.
