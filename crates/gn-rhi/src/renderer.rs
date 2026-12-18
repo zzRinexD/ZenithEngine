@@ -12,14 +12,14 @@ use gn_math::{Mat4, Vec3};
 use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
-    Aabb, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage, GpuAllocator,
-    GpuBuffer, GridPipeline, GridVertex, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
+    Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
+    GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
     MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
     SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex,
     choose_depth_format, clip_per_world, composite_pipeline::CompositePush, create_depth,
     create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture, cube_indices,
-    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, grid_indices,
-    grid_vertices, line_vertices_bytes, mip_level_count, procedural_pixels, texel_world_size,
+    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes,
+    mip_level_count, procedural_pixels, texel_world_size,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -39,6 +39,18 @@ pub fn should_recreate_swapchain(current: (u32, u32), requested: (u32, u32), for
 /// Redondea al alineamiento pedido (row pitch del readback).
 fn align_up(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
+}
+
+/// Proyección de la cámara con la convención única del motor (D47):
+/// reverse-Z infinita Y-up RH.
+fn camera_proj(aspect: f32, near: f32) -> Mat4 {
+    gn_core::reverse_z_perspective(FOV_Y, aspect, near)
+}
+
+/// `view_proj` de la cámara: la usan el UBO y el dibujo de la rejilla (que
+/// necesita su inversa para reconstruir el rayo de cada píxel).
+fn camera_view_proj(view: Mat4, aspect: f32, near: f32) -> Mat4 {
+    camera_proj(aspect, near) * view
 }
 
 /// Deja un mapa de sombras en `SHADER_READ_ONLY_OPTIMAL` y con el fondo (1.0)
@@ -303,6 +315,7 @@ pub struct Renderer {
     command_buffers: Vec<vk::CommandBuffer>,
     pipeline: CubePipeline,
     grid_pipeline: GridPipeline,
+    background_pipeline: BackgroundPipeline,
     line_pipeline: LinePipeline,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
@@ -325,8 +338,6 @@ pub struct Renderer {
     sampler: vk::Sampler,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
-    grid_vertex_buffer: Option<GpuBuffer>,
-    grid_index_buffer: Option<GpuBuffer>,
     depths: Vec<DepthImage>,
     /// Mapas de sombras por slot y frame en vuelo (D75, 4e revisión):
     /// índice `[slot][frame]`, con un mapa de 4096² por luz que
@@ -604,6 +615,8 @@ impl Renderer {
         let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
         let grid_pipeline =
             GridPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
+        let background_pipeline =
+            BackgroundPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
         let line_pipeline =
             LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
         let picking_pipeline = PickingPipeline::new(
@@ -627,9 +640,6 @@ impl Renderer {
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
         let index_buffer = upload_u32_indices(&ctx, &mut allocator, &cube_indices_u32)?;
-        let grid_vertices_data = grid_vertices();
-        let grid_vertex_buffer = upload_grid_vertices(&ctx, &mut allocator, &grid_vertices_data)?;
-        let grid_index_buffer = upload_grid_indices(&ctx, &mut allocator, &grid_indices())?;
         let line_vertices = grid_and_gizmo_vertices();
         let line_vertex_count = line_vertices.len();
         let line_vertex_buffer = upload_line_vertices(&ctx, &mut allocator, &line_vertices)?;
@@ -964,6 +974,7 @@ impl Renderer {
             command_buffers,
             pipeline,
             grid_pipeline,
+            background_pipeline,
             line_pipeline,
             picking_pipeline,
             picking_pipeline_flat,
@@ -988,8 +999,6 @@ impl Renderer {
             sampler,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
-            grid_vertex_buffer: Some(grid_vertex_buffer),
-            grid_index_buffer: Some(grid_index_buffer),
             depths,
             shadow_images,
             shadow_pipeline,
@@ -1625,7 +1634,7 @@ impl Renderer {
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
         // + front_face CCW. `--no-helpers` NO cambia la proyección; solo apaga
         // rejilla y gizmo.
-        let proj = gn_core::reverse_z_perspective(FOV_Y, aspect, self.near);
+        let proj = camera_proj(aspect, self.near);
         let view_proj = proj * view_matrix;
 
         // Caja de la escena dibujada y matriz de la luz (D75): la MISMA para el
@@ -3248,6 +3257,8 @@ impl Renderer {
             };
             device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
             device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+            // Fondo del mundo primero (sin depth): la escena se dibuja encima.
+            self.draw_background(command_buffer, self.descriptor_sets[frame]);
             device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -3314,7 +3325,12 @@ impl Renderer {
 
             if !self.no_helpers {
                 if !self.no_grid {
-                    self.draw_grid(command_buffer, camera, self.descriptor_sets[frame]);
+                    self.draw_grid(
+                        command_buffer,
+                        camera,
+                        self.descriptor_sets[frame],
+                        extent.width as f32 / extent.height as f32,
+                    );
                 }
                 self.draw_lines(command_buffer, self.descriptor_sets[frame]);
             }
@@ -3607,23 +3623,46 @@ impl Renderer {
         Ok(())
     }
 
-    /// Dibuja la rejilla por shader (quad en Y=0, snap a 10).
+    /// Dibuja el fondo con degradado del horizonte (triángulo a
+    /// pantalla completa, sin depth).
+    fn draw_background(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        descriptor_set: vk::DescriptorSet,
+    ) {
+        let device = &self.ctx.device;
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.background_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.background_pipeline.layout,
+                0,
+                slice::from_ref(&descriptor_set),
+                &[],
+            );
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+        }
+    }
+
+    /// Dibuja la rejilla infinita por shader: triángulo de pantalla completa
+    /// que corta el rayo de cada píxel con el plano Y=0.
     fn draw_grid(
         &self,
         command_buffer: vk::CommandBuffer,
         camera: &Camera,
         descriptor_set: vk::DescriptorSet,
+        aspect: f32,
     ) {
         let device = &self.ctx.device;
-        let snap = 10.0;
-        let model = Mat4::from_translation(Vec3::new(
-            (camera.position.x / snap).round() * snap,
-            0.0,
-            (camera.position.z / snap).round() * snap,
-        ));
+        let inv_view_proj = camera_view_proj(camera.view(), aspect, self.near).inverse();
         let bytes: &[u8] = unsafe {
             slice::from_raw_parts(
-                &model as *const Mat4 as *const u8,
+                &inv_view_proj as *const Mat4 as *const u8,
                 std::mem::size_of::<Mat4>(),
             )
         };
@@ -3644,32 +3683,11 @@ impl Renderer {
             device.cmd_push_constants(
                 command_buffer,
                 self.grid_pipeline.layout,
-                vk::ShaderStageFlags::VERTEX,
+                vk::ShaderStageFlags::FRAGMENT,
                 0,
                 bytes,
             );
-            device.cmd_bind_vertex_buffers(
-                command_buffer,
-                0,
-                slice::from_ref(
-                    &self
-                        .grid_vertex_buffer
-                        .as_ref()
-                        .expect("grid vertex buffer")
-                        .buffer,
-                ),
-                &[0],
-            );
-            device.cmd_bind_index_buffer(
-                command_buffer,
-                self.grid_index_buffer
-                    .as_ref()
-                    .expect("grid index buffer")
-                    .buffer,
-                0,
-                vk::IndexType::UINT16,
-            );
-            device.cmd_draw_indexed(command_buffer, 6, 1, 0, 0, 0);
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
         }
     }
 
@@ -3865,18 +3883,13 @@ impl Drop for Renderer {
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el UBO");
             }
-            if let Some(buffer) = self.grid_index_buffer.take() {
-                self.allocator.destroy_buffer(buffer).expect("grid index");
-            }
-            if let Some(buffer) = self.grid_vertex_buffer.take() {
-                self.allocator.destroy_buffer(buffer).expect("grid vertex");
-            }
-            self.grid_pipeline.destroy(device);
             if let Some(buffer) = self.line_vertex_buffer.take() {
                 self.allocator
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el line vertex buffer");
             }
+            self.grid_pipeline.destroy(device);
+            self.background_pipeline.destroy(device);
             self.line_pipeline.destroy(device);
             self.picking_pipeline.destroy(device);
             self.picking_pipeline_flat.destroy(device);
@@ -3947,30 +3960,6 @@ fn upload_line_vertices(
 ) -> Result<GpuBuffer> {
     let bytes = line_vertices_bytes(vertices);
     upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
-}
-
-/// Sube vértices de la rejilla (vec2 xz) con staging.
-fn upload_grid_vertices(
-    ctx: &Context,
-    allocator: &mut GpuAllocator,
-    vertices: &[GridVertex],
-) -> Result<GpuBuffer> {
-    let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
-    for vertex in vertices {
-        bytes.extend_from_slice(&vertex.xz[0].to_le_bytes());
-        bytes.extend_from_slice(&vertex.xz[1].to_le_bytes());
-    }
-    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::VERTEX_BUFFER)
-}
-
-/// Sube índices de la rejilla (u16).
-fn upload_grid_indices(
-    ctx: &Context,
-    allocator: &mut GpuAllocator,
-    indices: &[u16],
-) -> Result<GpuBuffer> {
-    let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-    upload(ctx, allocator, &bytes, vk::BufferUsageFlags::INDEX_BUFFER)
 }
 
 /// Sube índices u16: staging → buffer INDEX_BUFFER en GpuOnly.

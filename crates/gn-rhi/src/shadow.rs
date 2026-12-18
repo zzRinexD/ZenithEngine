@@ -139,7 +139,9 @@ pub fn create_shadow_sampler(ctx: &Context) -> Result<vk::Sampler> {
     }
     .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
     if !linear_supported {
-        warn!("sombras: D32_SFLOAT sin SAMPLED_IMAGE_FILTER_LINEAR; sampler de comparación NEAREST en vez de PCF bilineal (usa una GPU o controlador con filtrado lineal en profundidad para bordes suaves)");
+        warn!(
+            "sombras: D32_SFLOAT sin SAMPLED_IMAGE_FILTER_LINEAR; sampler de comparación NEAREST en vez de PCF bilineal (usa una GPU o controlador con filtrado lineal en profundidad para bordes suaves)"
+        );
     }
     let filter = shadow_compare_filter(linear_supported);
     let mipmap_mode = if filter == vk::Filter::LINEAR {
