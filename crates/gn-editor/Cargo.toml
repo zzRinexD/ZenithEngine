@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 eframe.workspace = true
 gn-core.workspace = true
+gn-assets.workspace = true
 gn-i18n.workspace = true
 gn-log.workspace = true
 gn-math.workspace = true
