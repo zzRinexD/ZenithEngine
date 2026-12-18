@@ -110,6 +110,12 @@ pub enum TextKey {
     OpenScene,
     /// Ítem «Abrir proyecto…» del menú Archivo (cargar proyecto).
     OpenProject,
+    /// Ítem «Nuevo proyecto…» del menú Archivo (crear proyecto).
+    NewProject,
+    /// Botón «Descartar» del aviso de cambios sin guardar.
+    Discard,
+    /// Título del aviso de cambios sin guardar al cambiar de escena o proyecto.
+    UnsavedChanges,
     /// Ítem «Nueva escena» del menú contextual del Explorador.
     NewScene,
     /// Ítem «Renombrar» del menú contextual del Explorador.
@@ -140,7 +146,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 46] = [
+    pub const ALL: [TextKey; 49] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -174,6 +180,9 @@ impl TextKey {
         TextKey::SaveScene,
         TextKey::OpenScene,
         TextKey::OpenProject,
+        TextKey::NewProject,
+        TextKey::Discard,
+        TextKey::UnsavedChanges,
         TextKey::NewScene,
         TextKey::Rename,
         TextKey::Delete,
@@ -263,6 +272,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::SaveScene => "Guardar",
         TextKey::OpenScene => "Abrir",
         TextKey::OpenProject => "Abrir proyecto…",
+        TextKey::NewProject => "Nuevo proyecto…",
+        TextKey::Discard => "Descartar",
+        TextKey::UnsavedChanges => "Hay cambios sin guardar",
         TextKey::NewScene => "Nueva escena",
         TextKey::Rename => "Renombrar",
         TextKey::Delete => "Eliminar",
