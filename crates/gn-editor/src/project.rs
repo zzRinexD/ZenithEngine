@@ -235,6 +235,101 @@ impl Project {
     }
 }
 
+/// Nombre de escena libre dentro de `dir`: «{base}.gng», «{base} 2.gng»…
+/// La extensión sale del formato de escena del editor.
+pub fn unique_scene_path(dir: &Path, base: &str) -> PathBuf {
+    let extension = crate::scene_io::SCENE_EXTENSION;
+    let first = dir.join(format!("{base}.{extension}"));
+    if !first.exists() {
+        return first;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = dir.join(format!("{base} {suffix}.{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Crea una escena vacía (`.gng` válido, versión actual, sin entidades).
+pub fn create_empty_scene(path: &Path) -> Result<(), ProjectError> {
+    let scene = gn_scene::World::new().to_scene(None);
+    let json = scene
+        .to_json()
+        .map_err(|error| ProjectError::Malformed(error.to_string()))?;
+    std::fs::write(path, json)
+        .map_err(|error| ProjectError::Io(format!("no se pudo crear {}: {error}", path.display())))
+}
+
+/// Sanea un nombre de archivo escrito por el usuario: recorta espacios,
+/// rechaza vacío/`.`/`..` y sustituye separadores y caracteres prohibidos
+/// en Windows por `_` (nunca puede escapar de su carpeta).
+pub fn sanitize_file_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            control if control.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    // Windows no admite nombres terminados en punto o espacio.
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+/// Ruta destino al renombrar `from` a `new_name`: misma carpeta, nombre
+/// saneado y la extensión original conservada si no se escribió otra.
+/// Falla con nombre inválido o si el destino ya existe.
+pub fn renamed_entry_path(from: &Path, new_name: &str) -> Result<PathBuf, ProjectError> {
+    let mut name = sanitize_file_name(new_name).ok_or_else(|| {
+        ProjectError::Malformed("el nombre no puede estar vacío ni ser . o ..".into())
+    })?;
+    if from.extension().is_some() && Path::new(&name).extension().is_none() {
+        if let Some(extension) = from.extension().and_then(|extension| extension.to_str()) {
+            name = format!("{name}.{extension}");
+        }
+    }
+    let parent = from.parent().unwrap_or_else(|| Path::new(""));
+    let target = parent.join(name);
+    if target != from && target.exists() {
+        return Err(ProjectError::Malformed(format!(
+            "ya existe {}",
+            target.display()
+        )));
+    }
+    Ok(target)
+}
+
+/// Renombra una entrada dentro del proyecto.
+pub fn rename_entry(from: &Path, to: &Path) -> Result<(), ProjectError> {
+    std::fs::rename(from, to).map_err(|error| {
+        ProjectError::Io(format!(
+            "no se pudo renombrar {} a {}: {error}",
+            from.display(),
+            to.display()
+        ))
+    })
+}
+
+/// Borra un archivo o una carpeta con todo su contenido.
+pub fn delete_entry(path: &Path) -> Result<(), ProjectError> {
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.map_err(|error| {
+        ProjectError::Io(format!("no se pudo eliminar {}: {error}", path.display()))
+    })
+}
+
 fn scan_dir(dir: &Path, entry: &mut ProjectEntry, depth: usize) {
     if depth >= MAX_SCAN_DEPTH {
         return;
@@ -421,5 +516,77 @@ mod tests {
         let project = Project::create(&dir, "Rutas").expect("crear");
         let relative = Path::new("scenes/principal.gng");
         assert_eq!(project.relative(&project.absolute(relative)), relative);
+    }
+
+    #[test]
+    fn unique_scene_path_avoids_collisions() {
+        let dir = temp_project_dir("unique");
+        std::fs::create_dir_all(&dir).expect("carpeta");
+        let first = unique_scene_path(&dir, "Nueva escena");
+        assert_eq!(first.file_name().unwrap(), "Nueva escena.gng");
+        std::fs::write(&first, "{}").expect("crear la primera");
+        let second = unique_scene_path(&dir, "Nueva escena");
+        assert_eq!(second.file_name().unwrap(), "Nueva escena 2.gng");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_empty_scene_writes_a_valid_scene() {
+        let dir = temp_project_dir("empty_scene");
+        std::fs::create_dir_all(&dir).expect("carpeta");
+        let path = dir.join("vacia.gng");
+        create_empty_scene(&path).expect("crear escena");
+        let scene = gn_scene::SceneFile::from_json(&std::fs::read_to_string(&path).expect("leer"))
+            .expect("escena válida");
+        assert_eq!(scene.version, gn_scene::SCENE_VERSION);
+        assert!(scene.entities.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_entry_path_sanitizes_and_keeps_extension() {
+        let dir = temp_project_dir("rename");
+        std::fs::create_dir_all(&dir).expect("carpeta");
+        let from = dir.join("escena.gng");
+        std::fs::write(&from, "{}").expect("archivo");
+
+        assert_eq!(
+            renamed_entry_path(&from, "otra").expect("renombrar"),
+            dir.join("otra.gng"),
+            "conserva la extensión si no se escribió otra"
+        );
+        assert_eq!(
+            renamed_entry_path(&from, "a/b:c").expect("saneado"),
+            dir.join("a_b_c.gng"),
+            "los caracteres prohibidos se sustituyen"
+        );
+        assert!(
+            renamed_entry_path(&from, "  ").is_err(),
+            "un nombre vacío no vale"
+        );
+        std::fs::write(dir.join("ocupada.gng"), "{}").expect("otro archivo");
+        assert!(
+            renamed_entry_path(&from, "ocupada.gng").is_err(),
+            "no se pisa un archivo existente"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_delete_entries_on_disk() {
+        let dir = temp_project_dir("fs_ops");
+        std::fs::create_dir_all(dir.join("carpeta")).expect("carpeta");
+        let from = dir.join("vieja.gng");
+        std::fs::write(&from, "{}").expect("archivo");
+        let to = dir.join("nueva.gng");
+        rename_entry(&from, &to).expect("renombrar");
+        assert!(!from.exists() && to.exists());
+
+        std::fs::write(dir.join("carpeta/dentro.gng"), "{}").expect("dentro");
+        delete_entry(&to).expect("borrar archivo");
+        assert!(!to.exists());
+        delete_entry(&dir.join("carpeta")).expect("borrar carpeta");
+        assert!(!dir.join("carpeta").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use eframe::egui;
 use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_i18n::{I18n, TextKey};
-use gn_log::{debug, error, info};
+use gn_log::{debug, error, info, warn};
 use gn_platform::KeyEvent;
 use gn_rhi::{Context, DrawItem, PickItem, Renderer, plane_mesh};
 use gn_scene::World;
@@ -23,6 +23,7 @@ use crate::{
     hierarchy,
     history::EntityRegistry as _,
     nav::ViewportNav,
+    project::ProjectFileKind,
     scene,
     selection::{Selection, click_pixel, entity_at_color, pick_items},
 };
@@ -172,6 +173,7 @@ impl CreateKind {
 enum FileAction {
     Save,
     Open,
+    OpenProject,
 }
 
 /// Contenido del menú contextual de la Jerarquía (5h): los cinco
@@ -386,6 +388,174 @@ fn paint_hierarchy_row(
         );
     }
     (arrow_rect, icon_rect)
+}
+
+/// Pinta el contenido visual de una fila del Explorador: fondo de
+/// selección o hover, flecha de carpeta, icono por tipo y nombre
+/// recortado. Devuelve los rects de la flecha (si tiene hijos) y del
+/// icono, que anclan el renombrado en línea.
+fn paint_explorer_row(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    row: &crate::explorer::ExplorerRow,
+    is_selected: bool,
+    is_current: bool,
+    hovered: bool,
+    folded: bool,
+    renaming: bool,
+) -> (Option<egui::Rect>, egui::Rect) {
+    if is_selected {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(3),
+            ui.visuals().selection.bg_fill,
+        );
+    } else if hovered {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(3),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let indent = row.depth as f32 * HIERARCHY_INDENT;
+    let arrow_rect = row.has_children.then(|| {
+        egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 9.0),
+            egui::vec2(18.0, 18.0),
+        )
+    });
+    if let Some(arrow) = arrow_rect {
+        draw_hierarchy_arrow(painter, arrow, folded, crate::theme::TEXT_NORMAL);
+    }
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x + indent + 21.0, rect.center().y - 8.0),
+        egui::vec2(16.0, 16.0),
+    );
+    draw_explorer_icon(painter, icon_rect, row.kind);
+    if !renaming {
+        let text_color = if is_selected {
+            crate::theme::SELECTION_TEXT
+        } else if is_current {
+            // La escena abierta se distingue del resto sin seleccionarla.
+            crate::theme::ACCENT_TEXT
+        } else {
+            crate::theme::TEXT_NORMAL
+        };
+        let row_font = egui::FontId::proportional(14.0);
+        let text_x = icon_rect.max.x + 6.0;
+        let display = fit_row_label(ui, &row.name, &row_font, rect.max.x - text_x - 6.0);
+        painter.text(
+            egui::pos2(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display.as_str(),
+            row_font,
+            text_color,
+        );
+    }
+    (arrow_rect, icon_rect)
+}
+
+/// Icono del Explorador por tipo de entrada, dibujado con el painter
+/// (sin glifos de fuente): carpeta amarilla, escena con rejilla azul,
+/// imagen verde, modelo como cubo isométrico y archivo genérico gris.
+fn draw_explorer_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    kind: crate::project::ProjectFileKind,
+) {
+    use crate::project::ProjectFileKind;
+    let center = rect.center();
+    let at = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
+    match kind {
+        ProjectFileKind::Folder => {
+            let color = crate::theme::SUN_YELLOW;
+            painter.rect_filled(
+                egui::Rect::from_min_size(at(-6.0, -5.5), egui::vec2(6.0, 3.0)),
+                egui::CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(at(-6.5, -3.0), at(6.5, 5.0)),
+                egui::CornerRadius::same(2),
+                color,
+            );
+        }
+        ProjectFileKind::Scene => {
+            let color = crate::theme::ACCENT_TEXT;
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0)),
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.25, color),
+                egui::StrokeKind::Inside,
+            );
+            for step in -1..=1 {
+                let y = center.y + step as f32 * 3.0;
+                painter.line_segment(
+                    [egui::pos2(center.x - 4.0, y), egui::pos2(center.x + 4.0, y)],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
+        ProjectFileKind::Image => {
+            let color = crate::theme::FILE_IMAGE;
+            let frame = egui::Rect::from_center_size(center, egui::vec2(12.0, 10.0));
+            painter.rect_stroke(
+                frame,
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.25, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    at(-4.5, 4.0),
+                    at(-1.0, -1.5),
+                    at(2.0, 2.0),
+                    at(4.5, -0.5),
+                    at(4.5, 4.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.circle_filled(at(2.0, -2.5), 1.25, color);
+        }
+        ProjectFileKind::Model => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.0, -6.0), at(6.0, -3.0), at(0.0, 0.0), at(-6.0, -3.0)],
+                crate::theme::MESH_ICON_TOP,
+                egui::Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(-6.0, -3.0), at(0.0, 0.0), at(0.0, 6.0), at(-6.0, 3.0)],
+                crate::theme::MESH_ICON_LEFT,
+                egui::Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(0.0, 0.0), at(6.0, -3.0), at(6.0, 3.0), at(0.0, 6.0)],
+                crate::theme::MESH_ICON_RIGHT,
+                egui::Stroke::NONE,
+            ));
+        }
+        ProjectFileKind::Other => {
+            let color = crate::theme::TEXT_MUTED;
+            let page = egui::Rect::from_center_size(center, egui::vec2(10.0, 13.0));
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(1.25, color),
+                egui::StrokeKind::Inside,
+            );
+            for dy in [-2.0, 1.5] {
+                painter.line_segment(
+                    [
+                        egui::pos2(page.left() + 2.5, center.y + dy),
+                        egui::pos2(page.right() - 2.5, center.y + dy),
+                    ],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
+    }
 }
 
 /// Flecha de plegar/desplegar de una fila con hijos (5d): triángulo
@@ -1337,6 +1507,19 @@ pub struct EditorApp {
     viewport_size: (u32, u32),
     viewport_dirty: bool,
     viewport_renders: u64,
+    /// Proyecto abierto (una carpeta con manifiesto), si lo hay: el
+    /// Explorador navega su árbol y las escenas se crean dentro.
+    project: Option<crate::project::Project>,
+    /// Árbol escaneado del proyecto para el Explorador (se rescaniza
+    /// tras cada operación de archivos).
+    explorer_tree: Option<crate::project::ProjectEntry>,
+    /// Estado del Explorador: plegados, selección y renombrado.
+    explorer: crate::explorer::ExplorerState,
+    /// Ruta pendiente de confirmación en el modal de borrado.
+    pending_delete: Option<std::path::PathBuf>,
+    /// Rects de las filas del Explorador en la última pasada (tests de UI).
+    #[allow(dead_code)]
+    explorer_layout: Vec<(std::path::PathBuf, egui::Rect)>,
     /// Ruta del archivo de escena guardado o abierto por última vez:
     /// Guardar vuelve a escribir ahí sin diálogo.
     scene_path: Option<std::path::PathBuf>,
@@ -2461,6 +2644,11 @@ impl EditorApp {
             viewport_size: (0, 0),
             viewport_dirty: true,
             viewport_renders: 0,
+            project: None,
+            explorer_tree: None,
+            explorer: crate::explorer::ExplorerState::new(),
+            pending_delete: None,
+            explorer_layout: Vec::new(),
             scene_path: None,
             frames: 0,
             exit_after_frames,
@@ -2507,9 +2695,13 @@ impl EditorApp {
             || self.world.directional_light_of(entity).is_some()
     }
 
-    /// Carpeta inicial de los diálogos de escena: la local de escenas si
-    /// existe; si no, el directorio actual del proceso.
+    /// Carpeta inicial de los diálogos de escena: la raíz del proyecto
+    /// abierto si lo hay; si no, la local de escenas; si no existe, el
+    /// directorio actual del proceso.
     fn scene_dialog_dir(&self) -> std::path::PathBuf {
+        if let Some(project) = &self.project {
+            return project.root().to_path_buf();
+        }
         let scenes = std::path::Path::new(crate::scene_io::SCENES_DIR);
         if scenes.is_dir() {
             return scenes.to_path_buf();
@@ -2612,6 +2804,348 @@ impl EditorApp {
         self.refresh_after_transform_edit(true);
         info!("escena: cargada desde {}", path.display());
         Ok(())
+    }
+
+    /// Abrir proyecto del menú: elige la carpeta con el diálogo nativo.
+    fn open_project(&mut self) {
+        let directory = self.scene_dialog_dir();
+        let Some(dir) = rfd::FileDialog::new()
+            .set_directory(directory)
+            .pick_folder()
+        else {
+            return;
+        };
+        if let Err(err) = self.open_project_from(&dir) {
+            error!("proyecto: no se pudo abrir {}: {err}", dir.display());
+        }
+    }
+
+    /// Abre el proyecto de `dir` y escanea su árbol para el Explorador.
+    /// No toca la escena abierta.
+    fn open_project_from(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let project = crate::project::Project::open(dir).map_err(|error| error.to_string())?;
+        self.explorer_tree = Some(project.scan());
+        self.explorer = crate::explorer::ExplorerState::new();
+        info!(
+            "proyecto: abierto «{}» en {}",
+            project.name(),
+            dir.display()
+        );
+        self.project = Some(project);
+        Ok(())
+    }
+
+    /// Vuelve a escanear la carpeta del proyecto (tras crear, renombrar
+    /// o borrar) y limpia del estado las rutas que ya no existen.
+    fn rescan_explorer(&mut self) {
+        let Some(tree) = self.project.as_ref().map(|project| project.scan()) else {
+            return;
+        };
+        self.explorer.prune(&tree);
+        self.explorer_tree = Some(tree);
+    }
+
+    /// Crea una escena vacía en la carpeta `dir_relative` del proyecto
+    /// (raíz si está vacía) y empieza a renombrarla en línea.
+    fn create_scene_in(&mut self, dir_relative: &std::path::Path) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let dir = project.absolute(dir_relative);
+        let path = crate::project::unique_scene_path(&dir, self.i18n.t(TextKey::NewScene));
+        match crate::project::create_empty_scene(&path) {
+            Ok(()) => {
+                info!("explorador: creada {}", path.display());
+                self.explorer.expand(dir_relative);
+                self.rescan_explorer();
+                let relative = self
+                    .project
+                    .as_ref()
+                    .map(|project| project.relative(&path))
+                    .unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.explorer.start_rename(&relative, name);
+            }
+            Err(err) => error!("explorador: no se pudo crear la escena: {err}"),
+        }
+    }
+
+    /// Abre en el editor la escena `relative` del proyecto.
+    fn open_scene_from_explorer(&mut self, relative: &std::path::Path) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let path = project.absolute(relative);
+        if let Err(err) = self.load_scene_from(&path) {
+            error!("explorador: no se pudo abrir {}: {err}", path.display());
+        }
+    }
+
+    /// Termina el renombrado del Explorador: con `commit`, renombra en
+    /// disco (sanea el nombre, conserva la extensión y no pisa otro
+    /// archivo) y actualiza la ruta de la escena si era la abierta.
+    fn finish_explorer_rename(&mut self, commit: bool) {
+        let Some(renaming) = self.explorer.take_rename() else {
+            return;
+        };
+        if !commit {
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let from = project.absolute(&renaming.path);
+        let to = match crate::project::renamed_entry_path(&from, &renaming.buffer) {
+            Ok(to) => to,
+            Err(err) => {
+                error!("explorador: no se renombra: {err}");
+                return;
+            }
+        };
+        if to == from {
+            return;
+        }
+        match crate::project::rename_entry(&from, &to) {
+            Ok(()) => {
+                if self.scene_path.as_deref() == Some(from.as_path()) {
+                    self.scene_path = Some(to.clone());
+                }
+                info!(
+                    "explorador: renombrado {} a {}",
+                    from.display(),
+                    to.display()
+                );
+                self.rescan_explorer();
+            }
+            Err(err) => error!("explorador: {err}"),
+        }
+    }
+
+    /// Panel Explorador: pinta el árbol del proyecto abierto con plegado,
+    /// selección, renombrado en línea y menú contextual (crear escena,
+    /// renombrar y eliminar). Sin proyecto muestra el marcador de siempre.
+    fn explorer_panel(&mut self, ui: &mut egui::Ui) {
+        panel_title(ui, self.i18n.t(TextKey::Explorer));
+        let rows = match &self.explorer_tree {
+            Some(tree) => crate::explorer::visible_rows(tree, &self.explorer),
+            None => {
+                ui.label(
+                    egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
+                        .color(crate::theme::TEXT_MUTED),
+                );
+                return;
+            }
+        };
+        let i18n = self.i18n;
+        let pointer_pos = ui.ctx().input(|input| input.pointer.interact_pos());
+        let current_scene = self
+            .scene_path
+            .as_ref()
+            .and_then(|path| self.project.as_ref().map(|project| project.relative(path)));
+        let mut pending_new: Option<std::path::PathBuf> = None;
+        let mut pending_rename: Option<std::path::PathBuf> = None;
+        let mut pending_delete_row: Option<std::path::PathBuf> = None;
+        let mut pending_open: Option<std::path::PathBuf> = None;
+        let mut finish_rename: Option<bool> = None;
+        self.explorer_layout.clear();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in &rows {
+                    let width = ui.available_width().max(1.0);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(width, HIERARCHY_ROW_HEIGHT),
+                        egui::Sense::click(),
+                    );
+                    let is_selected = self.explorer.selected() == Some(row.path.as_path());
+                    let is_current = current_scene.as_deref() == Some(row.path.as_path());
+                    let folded = self.explorer.is_folded(&row.path);
+                    let renaming_here = self
+                        .explorer
+                        .renaming()
+                        .is_some_and(|renaming| renaming.path == row.path);
+                    let (arrow_rect, icon_rect) = paint_explorer_row(
+                        ui,
+                        ui.painter(),
+                        rect,
+                        row,
+                        is_selected,
+                        is_current,
+                        response.hovered(),
+                        folded,
+                        renaming_here,
+                    );
+                    if renaming_here {
+                        let renaming = self.explorer.renaming_mut().expect("renombrando esta fila");
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(icon_rect.max.x + 6.0, rect.top() + 2.0),
+                            egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+                        );
+                        let field = ui.put(
+                            text_rect,
+                            egui::TextEdit::singleline(&mut renaming.buffer).id(ui
+                                .scope_id()
+                                .with(("explorer_rename", renaming.path.clone()))),
+                        );
+                        if renaming.focus {
+                            field.request_focus();
+                            if let Some(mut edit_state) =
+                                egui::text_edit::TextEditState::load(ui.ctx(), field.id)
+                            {
+                                edit_state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(renaming.buffer.chars().count()),
+                                    ),
+                                ));
+                                edit_state.store(ui.ctx(), field.id);
+                            }
+                            renaming.focus = false;
+                        }
+                        let (escape, enter) = ui.input(|input| {
+                            (
+                                input.key_pressed(egui::Key::Escape),
+                                input.key_pressed(egui::Key::Enter),
+                            )
+                        });
+                        let lost = field.lost_focus();
+                        if escape {
+                            finish_rename = Some(false);
+                        } else if enter || lost {
+                            finish_rename = Some(true);
+                        }
+                    }
+                    let path = row.path.clone();
+                    let kind = row.kind;
+                    response.clone().context_menu(|ui| {
+                        if kind == ProjectFileKind::Folder
+                            && ui.button(i18n.t(TextKey::NewScene)).clicked()
+                        {
+                            pending_new = Some(path.clone());
+                            ui.close();
+                        }
+                        if ui.button(i18n.t(TextKey::Rename)).clicked() {
+                            pending_rename = Some(path.clone());
+                            ui.close();
+                        }
+                        if ui.button(i18n.t(TextKey::Delete)).clicked() {
+                            pending_delete_row = Some(path.clone());
+                            ui.close();
+                        }
+                    });
+                    response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        // La fila no se queda el foco: el Explorador no
+                        // tiene entrada de teclado y con el foco aquí se
+                        // bloquearían los atajos del Viewport.
+                        response.surrender_focus();
+                        let on_arrow = arrow_rect.is_some_and(|arrow| {
+                            pointer_pos.is_some_and(|pos| arrow.contains(pos))
+                        });
+                        if on_arrow {
+                            self.explorer.toggle(&row.path);
+                            ui.ctx().request_repaint();
+                        } else {
+                            self.explorer.select(Some(row.path.clone()));
+                        }
+                    }
+                    if response.double_clicked() && kind == ProjectFileKind::Scene {
+                        pending_open = Some(row.path.clone());
+                    }
+                    self.explorer_layout.push((row.path.clone(), rect));
+                }
+                // Espacio vacío: menú para crear una escena en la raíz.
+                let filler_height = ui.available_height().max(48.0);
+                let (_, filler_response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(1.0), filler_height),
+                    egui::Sense::click(),
+                );
+                filler_response.context_menu(|ui| {
+                    if ui.button(i18n.t(TextKey::NewScene)).clicked() {
+                        pending_new = Some(std::path::PathBuf::new());
+                        ui.close();
+                    }
+                });
+            });
+
+        if let Some(commit) = finish_rename {
+            self.finish_explorer_rename(commit);
+        }
+        if let Some(path) = pending_open {
+            self.open_scene_from_explorer(&path);
+        }
+        if let Some(dir) = pending_new {
+            self.create_scene_in(&dir);
+        }
+        if let Some(path) = pending_rename {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.explorer.start_rename(&path, name);
+        }
+        if let Some(path) = pending_delete_row {
+            self.pending_delete = Some(path);
+        }
+
+        // Modal de confirmación de borrado (una carpeta borra su contenido).
+        if let Some(relative) = self.pending_delete.clone() {
+            let shown = self
+                .project
+                .as_ref()
+                .map(|project| project.relative(&project.absolute(&relative)))
+                .unwrap_or_else(|| relative.clone());
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new(self.i18n.t(TextKey::Delete))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.label(shown.display().to_string());
+                    ui.horizontal(|ui| {
+                        if ui.button(self.i18n.t(TextKey::Delete)).clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button(self.i18n.t(TextKey::Cancel)).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.pending_delete = None;
+                let Some(project) = &self.project else {
+                    return;
+                };
+                let absolute = project.absolute(&relative);
+                match crate::project::delete_entry(&absolute) {
+                    Ok(()) => {
+                        if self
+                            .scene_path
+                            .as_ref()
+                            .is_some_and(|scene| scene.starts_with(&absolute))
+                        {
+                            warn!(
+                                "explorador: se eliminó la escena abierta {}",
+                                absolute.display()
+                            );
+                            self.scene_path = None;
+                        }
+                        info!("explorador: eliminado {}", absolute.display());
+                        self.rescan_explorer();
+                    }
+                    Err(err) => error!("explorador: {err}"),
+                }
+            } else if cancelled {
+                self.pending_delete = None;
+            }
+        }
     }
 
     /// Clave estable de una entidad viva (5g, D104): la suya si ya
@@ -4787,6 +5321,10 @@ impl EditorApp {
                         file_action = Some(FileAction::Open);
                         ui.close();
                     }
+                    if ui.button(self.i18n.t(TextKey::OpenProject)).clicked() {
+                        file_action = Some(FileAction::OpenProject);
+                        ui.close();
+                    }
                 });
             },
         );
@@ -4795,6 +5333,7 @@ impl EditorApp {
         match file_action {
             Some(FileAction::Save) => self.save_scene(),
             Some(FileAction::Open) => self.open_scene(),
+            Some(FileAction::OpenProject) => self.open_project(),
             None => {}
         }
 
@@ -4836,14 +5375,7 @@ impl EditorApp {
             egui::UiBuilder::new()
                 .max_rect(layout.explorer.shrink(10.0))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                panel_title(ui, self.i18n.t(TextKey::Explorer));
-                // Marcador de la etapa 1: el Explorador se llena después.
-                ui.label(
-                    egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
-                        .color(crate::theme::TEXT_MUTED),
-                );
-            },
+            |ui| self.explorer_panel(ui),
         );
 
         ui.scope_builder(
@@ -5015,6 +5547,97 @@ mod tests {
             Some(gn_scene::MeshSource::Cube)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_project_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gng_app_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Un frame headless del panel Explorador sobre un `CentralPanel`
+    /// de 300x600, sin ventana (mismo patrón que `hierarchy_frame`).
+    fn explorer_frame(ctx: &egui::Context, app: &mut EditorApp, time: f64) -> egui::FullOutput {
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.explorer_panel(ui));
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// El Explorador pinta el árbol real del proyecto y plegar una
+    /// carpeta oculta sus hijos.
+    #[test]
+    fn explorer_shows_project_tree_and_folds() {
+        let dir = temp_project_dir("explorer_tree");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::write(dir.join("escena.gng"), "{}").expect("escena");
+        std::fs::create_dir_all(dir.join("assets")).expect("carpeta");
+        std::fs::write(dir.join("assets/tex.png"), "x").expect("imagen");
+
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let texts = output_texts(&explorer_frame(&ctx, &mut app, 0.064));
+        assert!(texts.iter().any(|text| text == "escena.gng"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "assets"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "tex.png"), "{texts:?}");
+
+        app.explorer.toggle(std::path::Path::new("assets"));
+        let texts = output_texts(&explorer_frame(&ctx, &mut app, 0.08));
+        assert!(
+            texts.iter().any(|text| text == "assets"),
+            "la carpeta sigue"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "tex.png"),
+            "los hijos plegados no se pintan: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Crear escena desde el Explorador escribe el archivo, lo deja en
+    /// renombrado y al confirmar renombra en disco.
+    #[test]
+    fn explorer_creates_a_scene_and_renames_it() {
+        let dir = temp_project_dir("explorer_create");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.create_scene_in(std::path::Path::new(""));
+        let created = dir.join("Nueva escena.gng");
+        assert!(created.is_file(), "la escena nueva existe en disco");
+        assert!(app.explorer.renaming().is_some(), "se empieza a renombrar");
+        if let Some(renaming) = app.explorer.renaming_mut() {
+            renaming.buffer = "nivel".into();
+        }
+        app.finish_explorer_rename(true);
+        assert!(dir.join("nivel.gng").is_file(), "renombrada en disco");
+        assert!(!created.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Abrir una carpeta que no es proyecto falla y no deja estado a medias.
+    #[test]
+    fn opening_a_non_project_folder_fails_and_keeps_state() {
+        let dir = temp_project_dir("explorer_bad");
+        std::fs::create_dir_all(&dir).expect("carpeta");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.open_project_from(&dir).is_err());
+        assert!(app.project.is_none());
+        assert!(app.explorer_tree.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

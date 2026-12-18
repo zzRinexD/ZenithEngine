@@ -67,6 +67,8 @@ pub const AXIS_Z: egui::Color32 = egui::Color32::from_rgb(110, 160, 255);
 pub const MESH_ICON_TOP: egui::Color32 = egui::Color32::from_rgb(170, 200, 240);
 pub const MESH_ICON_LEFT: egui::Color32 = egui::Color32::from_rgb(110, 160, 220);
 pub const MESH_ICON_RIGHT: egui::Color32 = egui::Color32::from_rgb(70, 110, 170);
+/// Icono de imagen en el Explorador: verde suave, distinto del acento.
+pub const FILE_IMAGE: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
 
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
