@@ -78,6 +78,8 @@ pub enum TextKey {
     ComponentMesh,
     /// Material del componente de malla (solo lectura).
     ComponentMaterial,
+    /// Estado «Ninguno» de un componente Mesh sin fuente asignada.
+    Unassigned,
     /// Nombre del componente de luz en el Inspector.
     ComponentLight,
     /// Color de la luz (editable desde 4e etapa 2).
@@ -158,7 +160,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 55] = [
+    pub const ALL: [TextKey; 56] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -178,6 +180,7 @@ impl TextKey {
         TextKey::Scale,
         TextKey::ComponentTransform,
         TextKey::ComponentMesh,
+        TextKey::Unassigned,
         TextKey::ComponentMaterial,
         TextKey::ComponentLight,
         TextKey::LightColor,
@@ -274,6 +277,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentTransform => "Transform",
         TextKey::ComponentMesh => "Malla",
         TextKey::ComponentMaterial => "Material",
+        TextKey::Unassigned => "Ninguno",
         TextKey::ComponentLight => "Luz",
         TextKey::LightColor => "Color",
         TextKey::LightIntensity => "Intensidad",
