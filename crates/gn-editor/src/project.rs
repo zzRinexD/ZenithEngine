@@ -113,7 +113,8 @@ impl ProjectFileKind {
         {
             Some("zen") => ProjectFileKind::Scene,
             Some("png" | "jpg" | "jpeg") => ProjectFileKind::Image,
-            Some("glb" | "gltf") => ProjectFileKind::Model,
+            // Formatos estándar de malla; la extensión ya viene en minúsculas.
+            Some("glb" | "gltf" | "obj" | "fbx" | "stl" | "dae") => ProjectFileKind::Model,
             Some("rs" | "lua" | "js" | "wgsl") => ProjectFileKind::Script,
             Some("wav" | "mp3" | "ogg") => ProjectFileKind::Audio,
             _ => ProjectFileKind::Other,
@@ -468,6 +469,11 @@ mod tests {
             ("nivel.zen", ProjectFileKind::Scene),
             ("foto.png", ProjectFileKind::Image),
             ("cubo.glb", ProjectFileKind::Model),
+            ("escena.GLTF", ProjectFileKind::Model),
+            ("malla.obj", ProjectFileKind::Model),
+            ("rig.fbx", ProjectFileKind::Model),
+            ("pieza.stl", ProjectFileKind::Model),
+            ("collada.dae", ProjectFileKind::Model),
             ("jugador.rs", ProjectFileKind::Script),
             ("pasos.wav", ProjectFileKind::Audio),
             ("notas.txt", ProjectFileKind::Other),

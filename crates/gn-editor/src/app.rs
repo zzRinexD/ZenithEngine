@@ -5279,6 +5279,12 @@ impl EditorApp {
         if self.window_had_focus && !focused {
             self.nav.release_all();
         }
+        // Recuperar el foco es el momento de rescanear el proyecto: si se
+        // copiaron archivos desde el sistema operativo, el Explorador los
+        // muestra sin reiniciar el editor.
+        if focused && !self.window_had_focus {
+            self.rescan_explorer();
+        }
         self.window_had_focus = focused;
         // Con un arrastre del gizmo en curso la cámara no se alimenta: el
         // click derecho no debe interferir con el arrastre (5c).
@@ -6375,6 +6381,25 @@ mod tests {
             "el destino no se pisa"
         );
         assert!(dir.join("scenes/a.zen").is_file(), "el origen sigue ahí");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rescanear tras recuperar el foco (o tras operaciones) recoge los
+    /// archivos copiados desde el sistema operativo sin reiniciar.
+    #[test]
+    fn rescan_explorer_picks_up_new_files() {
+        let dir = temp_project_dir("rescan");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/avocado.glb"), "x").expect("modelo");
+        app.rescan_explorer();
+        let tree = app.explorer_tree.as_ref().expect("árbol escaneado");
+        let model = tree
+            .find(std::path::Path::new("assets/models/avocado.glb"))
+            .expect("el modelo copiado aparece");
+        assert_eq!(model.kind, ProjectFileKind::Model);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
