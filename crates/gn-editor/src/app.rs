@@ -174,6 +174,16 @@ enum FileAction {
     Save,
     Open,
     OpenProject,
+    NewProject,
+}
+
+/// Acción que sustituye la escena actual: con cambios sin guardar se
+/// queda pendiente hasta elegir Guardar, Descartar o Cancelar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingFileAction {
+    OpenScene(std::path::PathBuf),
+    OpenProject(std::path::PathBuf),
+    NewProject(std::path::PathBuf),
 }
 
 /// Contenido del menú contextual de la Jerarquía (5h): los cinco
@@ -556,6 +566,15 @@ fn draw_explorer_icon(
             }
         }
     }
+}
+
+/// Primera escena (`.gng`) del árbol del Explorador en profundidad:
+/// la escena principal de reserva cuando no existe `scenes/principal.gng`.
+fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBuf> {
+    if entry.kind == ProjectFileKind::Scene {
+        return Some(entry.path.clone());
+    }
+    entry.children.iter().find_map(first_scene)
 }
 
 /// Flecha de plegar/desplegar de una fila con hijos (5d): triángulo
@@ -1520,6 +1539,13 @@ pub struct EditorApp {
     /// Rects de las filas del Explorador en la última pasada (tests de UI).
     #[allow(dead_code)]
     explorer_layout: Vec<(std::path::PathBuf, egui::Rect)>,
+    /// Instantánea del mundo tal como se guardó o cargó por última vez
+    /// (sin la cámara: moverla no es una edición). `None` desactiva el
+    /// aviso de cambios sin guardar.
+    saved_world_json: Option<String>,
+    /// Acción que sustituye la escena actual, esperando la decisión del
+    /// aviso de cambios sin guardar.
+    pending_switch: Option<PendingFileAction>,
     /// Ruta del archivo de escena guardado o abierto por última vez:
     /// Guardar vuelve a escribir ahí sin diálogo.
     scene_path: Option<std::path::PathBuf>,
@@ -2593,6 +2619,9 @@ impl EditorApp {
                 model,
             })
             .collect();
+        // Punto de partida del aviso de cambios sin guardar: el mundo tal
+        // cual se acaba de construir (la cámara no cuenta como edición).
+        let saved_world_json = world.to_scene(None).to_json().ok();
 
         Ok(Self {
             i18n,
@@ -2649,6 +2678,8 @@ impl EditorApp {
             explorer: crate::explorer::ExplorerState::new(),
             pending_delete: None,
             explorer_layout: Vec::new(),
+            saved_world_json,
+            pending_switch: None,
             scene_path: None,
             frames: 0,
             exit_after_frames,
@@ -2718,12 +2749,14 @@ impl EditorApp {
         let scene = self.world.to_scene(Some(pose));
         let json = scene.to_json().map_err(|error| error.to_string())?;
         crate::scene_io::write_scene(&path, &json)?;
+        // Lo guardado pasa a ser el punto de partida del aviso de cambios.
+        self.saved_world_json = self.world_json();
         Ok(path)
     }
 
     /// Guardar del menú/atajo: escribe en el archivo actual si lo hay;
-    /// si no, pide ruta con el diálogo nativo.
-    fn save_scene(&mut self) {
+    /// si no, pide ruta con el diálogo nativo. Devuelve si se guardó.
+    fn save_scene(&mut self) -> bool {
         let path = match &self.scene_path {
             Some(path) => Some(path.clone()),
             None => {
@@ -2732,18 +2765,23 @@ impl EditorApp {
             }
         };
         let Some(path) = path else {
-            return;
+            return false;
         };
         match self.save_scene_to(&path) {
             Ok(path) => {
                 info!("escena: guardada en {}", path.display());
                 self.scene_path = Some(path);
+                true
             }
-            Err(err) => error!("escena: no se pudo guardar {}: {err}", path.display()),
+            Err(err) => {
+                error!("escena: no se pudo guardar {}: {err}", path.display());
+                false
+            }
         }
     }
 
-    /// Abrir del menú/atajo: elige archivo con el diálogo nativo y lo carga.
+    /// Abrir del menú/atajo: elige archivo con el diálogo nativo y lo
+    /// carga (con el aviso de cambios sin guardar si hace falta).
     fn open_scene(&mut self) {
         let directory = self.scene_dialog_dir();
         let Some(path) =
@@ -2751,9 +2789,7 @@ impl EditorApp {
         else {
             return;
         };
-        if let Err(err) = self.load_scene_from(&path) {
-            error!("escena: no se pudo abrir {}: {err}", path.display());
-        }
+        self.request_switch(PendingFileAction::OpenScene(path));
     }
 
     /// Carga `path` sustituyendo mundo, cámara, selección e historial.
@@ -2802,11 +2838,14 @@ impl EditorApp {
         self.gizmo_drag = None;
         self.scene_path = Some(path.to_path_buf());
         self.refresh_after_transform_edit(true);
+        // La escena recién cargada es el punto de partida del aviso.
+        self.saved_world_json = self.world_json();
         info!("escena: cargada desde {}", path.display());
         Ok(())
     }
 
-    /// Abrir proyecto del menú: elige la carpeta con el diálogo nativo.
+    /// Abrir proyecto del menú: elige la carpeta con el diálogo nativo y
+    /// la abre (con el aviso de cambios sin guardar si hace falta).
     fn open_project(&mut self) {
         let directory = self.scene_dialog_dir();
         let Some(dir) = rfd::FileDialog::new()
@@ -2815,8 +2854,111 @@ impl EditorApp {
         else {
             return;
         };
-        if let Err(err) = self.open_project_from(&dir) {
-            error!("proyecto: no se pudo abrir {}: {err}", dir.display());
+        self.request_switch(PendingFileAction::OpenProject(dir));
+    }
+
+    /// Nuevo proyecto del menú: elige la carpeta donde crearlo.
+    fn new_project(&mut self) {
+        let directory = self.scene_dialog_dir();
+        let Some(dir) = rfd::FileDialog::new()
+            .set_directory(directory)
+            .pick_folder()
+        else {
+            return;
+        };
+        self.request_switch(PendingFileAction::NewProject(dir));
+    }
+
+    /// JSON del mundo actual (sin cámara): la unidad de comparación del
+    /// aviso de cambios sin guardar.
+    fn world_json(&self) -> Option<String> {
+        self.world.to_scene(None).to_json().ok()
+    }
+
+    /// ¿Hay ediciones del mundo sin guardar? Solo cuenta el mundo, no la
+    /// cámara (se guarda con la escena, pero moverla no es una edición).
+    /// Sin instantánea no se puede afirmar que haya cambios: no se avisa.
+    fn has_unsaved_changes(&self) -> bool {
+        match (&self.saved_world_json, self.world_json()) {
+            (Some(saved), Some(current)) => *saved != current,
+            _ => false,
+        }
+    }
+
+    /// Pide una acción que sustituye la escena: con cambios sin guardar
+    /// queda pendiente del aviso; si no, se aplica ya.
+    fn request_switch(&mut self, action: PendingFileAction) {
+        if self.has_unsaved_changes() {
+            self.pending_switch = Some(action);
+        } else {
+            self.apply_switch(action);
+        }
+    }
+
+    /// Aplica una acción que sustituye la escena (ya confirmada).
+    fn apply_switch(&mut self, action: PendingFileAction) {
+        match action {
+            PendingFileAction::OpenScene(path) => {
+                if let Err(err) = self.load_scene_from(&path) {
+                    error!("escena: no se pudo abrir {}: {err}", path.display());
+                }
+            }
+            PendingFileAction::OpenProject(dir) => match self.open_project_from(&dir) {
+                Ok(()) => self.load_main_scene(),
+                Err(err) => error!("proyecto: no se pudo abrir {}: {err}", dir.display()),
+            },
+            PendingFileAction::NewProject(dir) => self.create_project_in(&dir),
+        }
+    }
+
+    /// Crea un proyecto en `dir` (nombre = nombre de la carpeta), lo abre
+    /// y crea/abre su escena principal.
+    fn create_project_in(&mut self, dir: &std::path::Path) {
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Proyecto")
+            .to_string();
+        match crate::project::Project::create(dir, name) {
+            Ok(project) => {
+                info!("proyecto: creado «{}» en {}", project.name(), dir.display());
+                self.project = Some(project);
+                self.explorer = crate::explorer::ExplorerState::new();
+                self.rescan_explorer();
+                let scenes = std::path::Path::new("scenes");
+                if let Some(scene) = self.create_scene_named(scenes, "principal") {
+                    if let Err(err) = self.load_scene_from(&scene) {
+                        error!("proyecto: no se pudo abrir la escena principal: {err}");
+                    }
+                }
+            }
+            Err(err) => error!("proyecto: no se pudo crear en {}: {err}", dir.display()),
+        }
+    }
+
+    /// Carga la escena principal del proyecto abierto: `scenes/principal.gng`
+    /// si existe; si no, la primera `.gng` del árbol; si no hay ninguna,
+    /// no cambia nada.
+    fn load_main_scene(&mut self) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let principal = project.absolute(std::path::Path::new("scenes/principal.gng"));
+        let path = if principal.is_file() {
+            Some(principal)
+        } else {
+            self.explorer_tree
+                .as_ref()
+                .and_then(first_scene)
+                .map(|relative| project.absolute(&relative))
+        };
+        if let Some(path) = path {
+            if let Err(err) = self.load_scene_from(&path) {
+                error!(
+                    "proyecto: no se pudo abrir la escena principal {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -2845,43 +2987,57 @@ impl EditorApp {
         self.explorer_tree = Some(tree);
     }
 
-    /// Crea una escena vacía en la carpeta `dir_relative` del proyecto
-    /// (raíz si está vacía) y empieza a renombrarla en línea.
-    fn create_scene_in(&mut self, dir_relative: &std::path::Path) {
-        let Some(project) = &self.project else {
-            return;
-        };
+    /// Crea una escena vacía con nombre libre en `dir_relative` del
+    /// proyecto y devuelve su ruta absoluta (no cambia la escena abierta).
+    fn create_scene_named(
+        &mut self,
+        dir_relative: &std::path::Path,
+        base: &str,
+    ) -> Option<std::path::PathBuf> {
+        let project = self.project.as_ref()?;
         let dir = project.absolute(dir_relative);
-        let path = crate::project::unique_scene_path(&dir, self.i18n.t(TextKey::NewScene));
+        let path = crate::project::unique_scene_path(&dir, base);
         match crate::project::create_empty_scene(&path) {
             Ok(()) => {
                 info!("explorador: creada {}", path.display());
                 self.explorer.expand(dir_relative);
                 self.rescan_explorer();
-                let relative = self
-                    .project
-                    .as_ref()
-                    .map(|project| project.relative(&path))
-                    .unwrap_or_default();
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.explorer.start_rename(&relative, name);
+                Some(path)
             }
-            Err(err) => error!("explorador: no se pudo crear la escena: {err}"),
+            Err(err) => {
+                error!("explorador: no se pudo crear la escena: {err}");
+                None
+            }
         }
     }
 
-    /// Abre en el editor la escena `relative` del proyecto.
+    /// Crea una escena vacía en la carpeta `dir_relative` del proyecto
+    /// (raíz si está vacía) y empieza a renombrarla en línea.
+    fn create_scene_in(&mut self, dir_relative: &std::path::Path) {
+        let base = self.i18n.t(TextKey::NewScene);
+        let Some(path) = self.create_scene_named(dir_relative, base) else {
+            return;
+        };
+        let relative = self
+            .project
+            .as_ref()
+            .map(|project| project.relative(&path))
+            .unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.explorer.start_rename(&relative, name);
+    }
+
+    /// Abre en el editor la escena `relative` del proyecto (con el aviso
+    /// de cambios sin guardar si hace falta).
     fn open_scene_from_explorer(&mut self, relative: &std::path::Path) {
         let Some(project) = &self.project else {
             return;
         };
         let path = project.absolute(relative);
-        if let Err(err) = self.load_scene_from(&path) {
-            error!("explorador: no se pudo abrir {}: {err}", path.display());
-        }
+        self.request_switch(PendingFileAction::OpenScene(path));
     }
 
     /// Termina el renombrado del Explorador: con `commit`, renombra en
@@ -4620,7 +4776,9 @@ impl EditorApp {
                     continue;
                 }
                 match key {
-                    egui::Key::S => self.save_scene(),
+                    egui::Key::S => {
+                        self.save_scene();
+                    }
                     egui::Key::O => self.open_scene(),
                     _ => {}
                 }
@@ -5307,6 +5465,16 @@ impl EditorApp {
             egui::pos2(layout.menu.right() - 10.0, layout.menu.bottom() - 2.0),
         );
         let mut file_action: Option<FileAction> = None;
+        // Ruta de la escena actual junto al menú: relativa al proyecto si lo
+        // hay, o solo el nombre del archivo si la escena vive fuera.
+        let scene_label: Option<String> =
+            self.scene_path.as_ref().map(|scene| match &self.project {
+                Some(project) => project.relative(scene).display().to_string(),
+                None => scene
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            });
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(menu_rect)
@@ -5325,16 +5493,63 @@ impl EditorApp {
                         file_action = Some(FileAction::OpenProject);
                         ui.close();
                     }
+                    if ui.button(self.i18n.t(TextKey::NewProject)).clicked() {
+                        file_action = Some(FileAction::NewProject);
+                        ui.close();
+                    }
                 });
+                if let Some(label) = &scene_label {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .color(crate::theme::TEXT_MUTED)
+                            .size(12.0),
+                    );
+                }
             },
         );
         // La acción se aplica fuera del menú: el diálogo nativo bloquea
         // la pasada mientras está abierto.
         match file_action {
-            Some(FileAction::Save) => self.save_scene(),
+            Some(FileAction::Save) => {
+                self.save_scene();
+            }
             Some(FileAction::Open) => self.open_scene(),
             Some(FileAction::OpenProject) => self.open_project(),
+            Some(FileAction::NewProject) => self.new_project(),
             None => {}
+        }
+        // Aviso de cambios sin guardar: la acción que sustituye la escena
+        // espera aquí a que el usuario decida.
+        if let Some(action) = self.pending_switch.clone() {
+            let mut choice: Option<bool> = None;
+            let mut cancel = false;
+            egui::Window::new(self.i18n.t(TextKey::UnsavedChanges))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(self.i18n.t(TextKey::SaveScene)).clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button(self.i18n.t(TextKey::Discard)).clicked() {
+                            choice = Some(false);
+                        }
+                        if ui.button(self.i18n.t(TextKey::Cancel)).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                self.pending_switch = None;
+            } else if let Some(save_first) = choice {
+                // Si se elige guardar y el diálogo de guardado se cancela,
+                // el aviso se queda para poder reintentar o descartar.
+                if !save_first || self.save_scene() {
+                    self.pending_switch = None;
+                    self.apply_switch(action);
+                }
+            }
         }
 
         ui.scope_builder(
@@ -5637,6 +5852,136 @@ mod tests {
         assert!(app.open_project_from(&dir).is_err());
         assert!(app.project.is_none());
         assert!(app.explorer_tree.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// El aviso de cambios sigue las ediciones del mundo, no la cámara, y
+    /// guardar lo limpia.
+    #[test]
+    fn unsaved_changes_follow_world_edits_and_saving() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(
+            !app.has_unsaved_changes(),
+            "recién arrancado no hay cambios"
+        );
+        app.camera.position.x += 1.0;
+        assert!(
+            !app.has_unsaved_changes(),
+            "mover la cámara no es una edición"
+        );
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        let transform = app.world.transform_of(cube).expect("transform del cubo");
+        app.world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: transform.translation + gn_math::Vec3::X,
+                    ..transform
+                },
+            )
+            .expect("mover el cubo");
+        assert!(app.has_unsaved_changes(), "mover una entidad sí es edición");
+        let path = temp_scene_path("dirty");
+        app.save_scene_to(&path).expect("guardar");
+        assert!(!app.has_unsaved_changes(), "guardar limpia el aviso");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Cambiar de escena con cambios sin guardar queda pendiente del aviso
+    /// (no se aplica) hasta que se elige; descartar aplica la acción.
+    #[test]
+    fn switching_scene_with_unsaved_changes_waits_for_the_choice() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        let transform = app.world.transform_of(cube).expect("transform del cubo");
+        app.world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: transform.translation + gn_math::Vec3::Y,
+                    ..transform
+                },
+            )
+            .expect("mover el cubo");
+        let target = temp_scene_path("switch_target");
+        std::fs::write(
+            &target,
+            r#"{"version":1,"entities":[{"id":0,"name":"Luz","light":{"color":[1.0,1.0,1.0],"intensity":1.0,"casts_shadow":true}}]}"#,
+        )
+        .expect("escribir la escena destino");
+        let before = app.world.entities().len();
+
+        app.request_switch(PendingFileAction::OpenScene(target.clone()));
+        assert!(app.pending_switch.is_some(), "con cambios se espera");
+        assert_eq!(
+            app.world.entities().len(),
+            before,
+            "todavía no se ha cargado nada"
+        );
+
+        // Descartar = aplicar sin guardar.
+        let action = app.pending_switch.take().expect("acción pendiente");
+        app.apply_switch(action);
+        assert_eq!(app.world.entities().len(), 1, "la escena destino se cargó");
+        assert_eq!(app.scene_path, Some(target.clone()));
+        assert!(
+            !app.has_unsaved_changes(),
+            "lo cargado es el nuevo punto de partida"
+        );
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// Sin cambios pendientes, cambiar de escena se aplica en el acto.
+    #[test]
+    fn switching_scene_without_changes_applies_immediately() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let target = temp_scene_path("switch_clean");
+        std::fs::write(
+            &target,
+            r#"{"version":1,"entities":[{"id":0,"name":"Luz","light":{"color":[1.0,1.0,1.0],"intensity":1.0,"casts_shadow":true}}]}"#,
+        )
+        .expect("escribir la escena destino");
+        app.request_switch(PendingFileAction::OpenScene(target.clone()));
+        assert!(app.pending_switch.is_none());
+        assert_eq!(app.world.entities().len(), 1);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// Abrir un proyecto carga su escena principal (`scenes/principal.gng`).
+    #[test]
+    fn opening_a_project_loads_its_main_scene() {
+        let dir = temp_project_dir("main_scene");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::write(
+            dir.join("scenes/principal.gng"),
+            r#"{"version":1,"entities":[{"id":0,"name":"Luz","light":{"color":[1.0,1.0,1.0],"intensity":1.0,"casts_shadow":true}}]}"#,
+        )
+        .expect("escena principal");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.apply_switch(PendingFileAction::OpenProject(dir.clone()));
+        assert_eq!(app.project.as_ref().map(|p| p.name()), Some("Demo"));
+        assert_eq!(
+            app.world.entities().len(),
+            1,
+            "la escena principal se cargó"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Crear un proyecto deja manifiesto, `scenes/principal.gng` y lo abre.
+    #[test]
+    fn creating_a_project_makes_manifest_and_main_scene() {
+        let dir = temp_project_dir("new_project");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.apply_switch(PendingFileAction::NewProject(dir.clone()));
+        assert!(dir.join("project.gnproj").is_file());
+        assert!(dir.join("scenes/principal.gng").is_file());
+        assert!(app.project.is_some(), "el proyecto queda abierto");
+        assert_eq!(
+            app.scene_path.as_deref(),
+            Some(dir.join("scenes/principal.gng").as_path()),
+            "la escena principal queda abierta"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
