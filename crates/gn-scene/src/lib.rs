@@ -15,6 +15,10 @@ use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_math::{Mat4, Quat, Vec3, Vec4};
 use hecs::Entity as HecsEntity;
 
+mod scene_file;
+
+pub use scene_file::{CameraPose, MeshSource, SCENE_VERSION, SceneFile};
+
 /// Identificador de entidad propio (no expone `hecs`): índice + generación.
 /// Un handle viejo (generación distinta) es inválido tras reutilizar su índice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,6 +188,9 @@ pub enum SceneError {
     MissingEntity,
     /// El handle pertenece a una generación anterior (índice reutilizado).
     StaleEntity,
+    /// El archivo de escena no es válido (JSON roto, versión desconocida,
+    /// ids duplicados, padre inexistente...). El texto dice qué se esperaba.
+    Malformed(String),
 }
 
 impl fmt::Display for SceneError {
@@ -200,6 +207,9 @@ impl fmt::Display for SceneError {
                 f,
                 "el handle de entidad es de una generación anterior (su índice fue reutilizado)"
             ),
+            SceneError::Malformed(reason) => {
+                write!(f, "archivo de escena no válido: {reason}")
+            }
         }
     }
 }

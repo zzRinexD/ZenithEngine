@@ -679,8 +679,12 @@ fn commit_transform(
     transform: Transform,
 ) -> Result<bool, EditError> {
     world.insert(entity, transform).map_err(|err| match err {
-        SceneError::MissingEntity | SceneError::StaleEntity => EditError::StaleEntity,
-        SceneError::Cycle => EditError::StaleEntity,
+        SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+            EditError::StaleEntity
+        }
+        // `insert` nunca produce un error de archivo; se trata como entidad
+        // inválida para que el match quede exhaustivo sin ocultar el caso.
+        SceneError::Malformed(_) => EditError::StaleEntity,
     })?;
     world.propagate();
     Ok(true)

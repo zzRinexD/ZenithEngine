@@ -978,6 +978,8 @@ dependencies = [
  "gn-core",
  "gn-math",
  "hecs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

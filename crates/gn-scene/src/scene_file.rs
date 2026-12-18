@@ -1,0 +1,534 @@
+//! Archivo de escena (guardar/cargar): formato versionado en JSON.
+//!
+//! Los handles de malla, material y entidad son generacionales y no valen
+//! entre sesiones (D55), así que el archivo guarda datos semánticos
+//! ([`MeshSource`], ids propios) y quien carga reconstruye los handles.
+//!
+//! El orden de las entidades en el archivo es un recorrido en profundidad
+//! desde las raíces (hijos en su orden real): al recargar se crean en ese
+//! mismo orden, así que se conservan el orden de las raíces y el de los
+//! hermanos sin datos extra.
+
+use std::collections::{HashMap, HashSet};
+
+use gn_math::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::{DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, World};
+
+/// Versión del formato de archivo de escena. Se rechaza cualquier otra.
+pub const SCENE_VERSION: u32 = 1;
+
+/// Descriptor semántico de la malla de una entidad: lo que sí sobrevive a
+/// una sesión (el `Handle<MeshTag>` no). El editor lo usa al cargar para
+/// volver a pedir la malla viva al renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshSource {
+    Cube,
+    Sphere,
+    Capsule,
+    Plane,
+}
+
+/// Pose de cámara guardada con la escena (posición y ángulos de mirada).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraPose {
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// Luz direccional serializada (el color es lineal, como en `DirectionalLight`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LightFile {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    #[serde(default = "default_casts_shadow")]
+    pub casts_shadow: bool,
+}
+
+fn default_casts_shadow() -> bool {
+    true
+}
+
+fn default_rotation() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+fn default_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+/// Una entidad del archivo. `id` es el índice de entidad de origen y solo
+/// se usa dentro del archivo (`parent` referencia ids del propio archivo).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityFile {
+    pub id: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<u32>,
+    #[serde(default)]
+    pub translation: [f32; 3],
+    #[serde(default = "default_rotation")]
+    pub rotation: [f32; 4],
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 3],
+    /// Matriz padre-inversa (corrección de emparentado), columnas de 4x4.
+    #[serde(default)]
+    pub parent_inverse: Option<[f32; 16]>,
+    #[serde(default)]
+    pub mesh: Option<MeshSource>,
+    #[serde(default)]
+    pub light: Option<LightFile>,
+}
+
+/// Contenido completo de un archivo de escena.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneFile {
+    pub version: u32,
+    #[serde(default)]
+    pub camera: Option<CameraPose>,
+    #[serde(default)]
+    pub entities: Vec<EntityFile>,
+}
+
+impl SceneFile {
+    /// Serializa a JSON legible (diff amigable en git).
+    pub fn to_json(&self) -> Result<String, SceneError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|error| SceneError::Malformed(format!("no se pudo serializar: {error}")))
+    }
+
+    /// Lee JSON y comprueba la versión del formato.
+    pub fn from_json(text: &str) -> Result<Self, SceneError> {
+        let scene: SceneFile = serde_json::from_str(text)
+            .map_err(|error| SceneError::Malformed(format!("JSON no válido: {error}")))?;
+        scene.check_version()?;
+        Ok(scene)
+    }
+
+    fn check_version(&self) -> Result<(), SceneError> {
+        if self.version == SCENE_VERSION {
+            Ok(())
+        } else {
+            Err(SceneError::Malformed(format!(
+                "versión de escena {} no soportada (se esperaba {SCENE_VERSION})",
+                self.version
+            )))
+        }
+    }
+}
+
+impl World {
+    /// Serializa el mundo entero (jerarquía, transforms, luces y mallas) en
+    /// orden profundo desde las raíces. La cámara la aporta el editor.
+    pub fn to_scene(&self, camera: Option<CameraPose>) -> SceneFile {
+        let mut ordered: Vec<Entity> = Vec::new();
+        let mut stack: Vec<Entity> = self.roots().into_iter().rev().collect();
+        while let Some(entity) = stack.pop() {
+            ordered.push(entity);
+            for child in self.children(entity).into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        // Defensivo: una entidad solo alcanzable fuera de las raíces (p. ej.
+        // con el padre muerto) no se pierde al guardar.
+        let seen: HashSet<u32> = ordered.iter().map(|entity| entity.index).collect();
+        for entity in self.entities() {
+            if !seen.contains(&entity.index) {
+                ordered.push(entity);
+            }
+        }
+        SceneFile {
+            version: SCENE_VERSION,
+            camera,
+            entities: ordered
+                .into_iter()
+                .map(|entity| self.entity_to_file(entity))
+                .collect(),
+        }
+    }
+
+    fn entity_to_file(&self, entity: Entity) -> EntityFile {
+        let transform = self.transform_of(entity).unwrap_or_default();
+        EntityFile {
+            id: entity.index,
+            name: self.name_of(entity).unwrap_or_default(),
+            parent: self
+                .parent_of(entity)
+                .filter(|parent| self.contains(*parent))
+                .map(|parent| parent.index),
+            translation: transform.translation.to_array(),
+            rotation: transform.rotation.to_array(),
+            scale: transform.scale.to_array(),
+            parent_inverse: self.parent_inverse_of(entity).map(|m| m.to_cols_array()),
+            mesh: self.mesh_source_of(entity),
+            light: self.directional_light_of(entity).map(|light| LightFile {
+                color: light.color,
+                intensity: light.intensity,
+                casts_shadow: light.casts_shadow,
+            }),
+        }
+    }
+
+    /// Reconstruye un mundo nuevo desde el archivo. Los handles de malla y
+    /// material no vienen del archivo: quedan como [`MeshSource`] y el
+    /// editor resuelve el `MeshRenderer` real tras cargar.
+    pub fn from_scene(scene: &SceneFile) -> Result<Self, SceneError> {
+        scene.check_version()?;
+        let mut world = World::new();
+        let mut by_id: HashMap<u32, Entity> = HashMap::new();
+        for file in &scene.entities {
+            if by_id.contains_key(&file.id) {
+                return Err(SceneError::Malformed(format!(
+                    "id de entidad duplicado: {}",
+                    file.id
+                )));
+            }
+            let entity = world.spawn();
+            by_id.insert(file.id, entity);
+        }
+        for file in &scene.entities {
+            let entity = by_id[&file.id];
+            world.insert(entity, Name(file.name.clone()))?;
+            world.insert(
+                entity,
+                Transform {
+                    translation: Vec3::from(file.translation),
+                    rotation: Quat::from_xyzw(
+                        file.rotation[0],
+                        file.rotation[1],
+                        file.rotation[2],
+                        file.rotation[3],
+                    ),
+                    scale: Vec3::from(file.scale),
+                },
+            )?;
+            if let Some(columns) = file.parent_inverse {
+                world.insert(entity, ParentInverse(Mat4::from_cols_array(&columns)))?;
+            }
+            if let Some(mesh) = file.mesh {
+                world.insert(entity, mesh)?;
+            }
+            if let Some(light) = &file.light {
+                world.insert(
+                    entity,
+                    DirectionalLight {
+                        color: light.color,
+                        intensity: light.intensity,
+                        casts_shadow: light.casts_shadow,
+                    },
+                )?;
+            }
+        }
+        // Jerarquía en el orden del archivo: `set_parent` añade al final de la
+        // lista de hijos, así que se conserva el orden de hermanos guardado.
+        for file in &scene.entities {
+            let Some(parent_id) = file.parent else {
+                continue;
+            };
+            let child = by_id[&file.id];
+            let parent = *by_id.get(&parent_id).ok_or_else(|| {
+                SceneError::Malformed(format!(
+                    "la entidad {} referencia al padre {parent_id}, que no está en el archivo",
+                    file.id
+                ))
+            })?;
+            world.set_parent(child, parent)?;
+        }
+        world.propagate();
+        Ok(world)
+    }
+
+    /// Descriptor semántico de la malla de la entidad, si se le asignó uno.
+    pub fn mesh_source_of(&self, entity: Entity) -> Option<MeshSource> {
+        let handle = self.he(entity).ok()?;
+        self.inner.get::<&MeshSource>(handle).ok().map(|m| *m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gn_core::store::{MaterialTag, MeshTag, Store};
+    use gn_math::Quat;
+
+    fn test_world() -> World {
+        let mut world = World::new();
+        let mut meshes: Store<MeshTag> = Store::new(2);
+        let mut materials: Store<MaterialTag> = Store::new(2);
+        let mesh = meshes.insert(MeshTag, 0);
+        let material = materials.insert(MaterialTag, 0);
+
+        // Raíz con dos hijos ordenados y un nieto.
+        let parent = world.spawn();
+        world.insert(parent, Name("Padre".into())).unwrap();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    rotation: Quat::from_rotation_y(0.5),
+                    scale: Vec3::new(2.0, 2.0, 2.0),
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                parent,
+                crate::MeshRenderer {
+                    mesh: mesh.clone(),
+                    material: material.clone(),
+                },
+            )
+            .unwrap();
+        world.insert(parent, MeshSource::Cube).unwrap();
+
+        let first = world.spawn();
+        world.insert(first, Name("Primer hijo".into())).unwrap();
+        world
+            .insert(
+                first,
+                Transform {
+                    translation: Vec3::new(0.5, -1.0, 0.25),
+                    rotation: Quat::from_rotation_x(-0.3),
+                    scale: Vec3::new(0.5, 1.5, 2.0),
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                first,
+                crate::MeshRenderer {
+                    mesh: mesh.clone(),
+                    material: material.clone(),
+                },
+            )
+            .unwrap();
+        world.insert(first, MeshSource::Sphere).unwrap();
+        world.set_parent(first, parent).unwrap();
+        // Matriz padre-inversa para probar que sobrevive.
+        world
+            .set_parent_inverse(
+                first,
+                Some(Mat4::from_translation(Vec3::new(0.1, 0.2, 0.3))),
+            )
+            .unwrap();
+
+        let second = world.spawn();
+        world.insert(second, Name("Segundo hijo".into())).unwrap();
+        world.set_parent(second, parent).unwrap();
+
+        let grandchild = world.spawn();
+        world.insert(grandchild, Name("Nieto".into())).unwrap();
+        world.set_parent(grandchild, first).unwrap();
+
+        // Otra raíz: una luz con parámetros no por defecto.
+        let light = world.spawn();
+        world.insert(light, Name("Sol".into())).unwrap();
+        world
+            .insert(
+                light,
+                Transform {
+                    translation: Vec3::new(-3.0, 4.0, 0.0),
+                    rotation: Quat::from_rotation_z(0.8),
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                light,
+                DirectionalLight {
+                    color: [0.9, 0.8, 0.7],
+                    intensity: 2.5,
+                    casts_shadow: false,
+                },
+            )
+            .unwrap();
+        world.propagate();
+        world
+    }
+
+    fn by_name(world: &World, name: &str) -> Entity {
+        world
+            .entities()
+            .into_iter()
+            .find(|entity| world.name_of(*entity).as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no existe la entidad {name}"))
+    }
+
+    fn load_error(scene: &SceneFile) -> SceneError {
+        match World::from_scene(scene) {
+            Ok(_) => panic!("se esperaba un error al cargar la escena"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn scene_roundtrip_preserves_hierarchy_transforms_and_components() {
+        let world = test_world();
+        let camera = CameraPose {
+            position: [5.0, 6.0, 7.0],
+            yaw: 0.25,
+            pitch: -0.5,
+        };
+        let scene = world.to_scene(Some(camera));
+        let json = scene.to_json().unwrap();
+        let parsed = SceneFile::from_json(&json).unwrap();
+        assert_eq!(parsed, scene);
+        assert_eq!(parsed.camera, Some(camera));
+
+        let loaded = World::from_scene(&parsed).unwrap();
+        assert_eq!(loaded.entities().len(), world.entities().len());
+
+        // Jerarquía y orden de hermanos.
+        let parent = by_name(&loaded, "Padre");
+        assert!(loaded.parent_of(parent).is_none());
+        let first = by_name(&loaded, "Primer hijo");
+        let second = by_name(&loaded, "Segundo hijo");
+        assert_eq!(loaded.parent_of(first), Some(parent));
+        assert_eq!(loaded.children(parent), vec![first, second]);
+        let grandchild = by_name(&loaded, "Nieto");
+        assert_eq!(loaded.parent_of(grandchild), Some(first));
+
+        // Transforms, matriz inversa y luz.
+        let original_parent = by_name(&world, "Padre");
+        assert_eq!(
+            loaded.transform_of(parent),
+            world.transform_of(original_parent)
+        );
+        let original_first = by_name(&world, "Primer hijo");
+        assert_eq!(
+            loaded.parent_inverse_of(first),
+            world.parent_inverse_of(original_first)
+        );
+        let light = by_name(&loaded, "Sol");
+        let original_light = by_name(&world, "Sol");
+        assert_eq!(
+            loaded.directional_light_of(light),
+            world.directional_light_of(original_light)
+        );
+
+        // Las globales recalculadas coinciden.
+        for name in ["Padre", "Primer hijo", "Segundo hijo", "Nieto", "Sol"] {
+            let a = loaded.global_transform_of(by_name(&loaded, name)).unwrap();
+            let b = world.global_transform_of(by_name(&world, name)).unwrap();
+            assert!(a.abs_diff_eq(b, 1e-5), "global distinta en {name}");
+        }
+    }
+
+    #[test]
+    fn scene_keeps_mesh_sources_and_ignores_generational_handles() {
+        let world = test_world();
+        let scene = world.to_scene(None);
+        let parent = scene
+            .entities
+            .iter()
+            .find(|entity| entity.name == "Padre")
+            .expect("Padre en el archivo");
+        assert_eq!(parent.mesh, Some(MeshSource::Cube));
+        let first = scene
+            .entities
+            .iter()
+            .find(|entity| entity.name == "Primer hijo")
+            .expect("Primer hijo en el archivo");
+        assert_eq!(first.mesh, Some(MeshSource::Sphere));
+
+        let loaded = World::from_scene(&scene).unwrap();
+        let entity = by_name(&loaded, "Primer hijo");
+        assert_eq!(loaded.mesh_source_of(entity), Some(MeshSource::Sphere));
+        assert!(loaded.mesh_renderer_of(entity).is_none());
+    }
+
+    #[test]
+    fn scene_json_rejects_unknown_version() {
+        let error = SceneFile::from_json(r#"{"version": 99, "entities": []}"#).unwrap_err();
+        assert!(matches!(error, SceneError::Malformed(_)));
+        assert!(error.to_string().contains("versión"));
+    }
+
+    #[test]
+    fn scene_json_rejects_garbage() {
+        let error = SceneFile::from_json("no es json").unwrap_err();
+        assert!(matches!(error, SceneError::Malformed(_)));
+    }
+
+    #[test]
+    fn scene_load_rejects_duplicate_ids() {
+        let scene = SceneFile {
+            version: SCENE_VERSION,
+            camera: None,
+            entities: vec![
+                EntityFile {
+                    id: 0,
+                    name: "a".into(),
+                    parent: None,
+                    translation: [0.0; 3],
+                    rotation: default_rotation(),
+                    scale: default_scale(),
+                    parent_inverse: None,
+                    mesh: None,
+                    light: None,
+                },
+                EntityFile {
+                    id: 0,
+                    name: "b".into(),
+                    parent: None,
+                    translation: [0.0; 3],
+                    rotation: default_rotation(),
+                    scale: default_scale(),
+                    parent_inverse: None,
+                    mesh: None,
+                    light: None,
+                },
+            ],
+        };
+        let error = load_error(&scene);
+        assert!(matches!(error, SceneError::Malformed(_)));
+    }
+
+    #[test]
+    fn scene_load_rejects_missing_parent() {
+        let scene = SceneFile {
+            version: SCENE_VERSION,
+            camera: None,
+            entities: vec![EntityFile {
+                id: 0,
+                name: "huérfano".into(),
+                parent: Some(7),
+                translation: [0.0; 3],
+                rotation: default_rotation(),
+                scale: default_scale(),
+                parent_inverse: None,
+                mesh: None,
+                light: None,
+            }],
+        };
+        let error = load_error(&scene);
+        assert!(matches!(error, SceneError::Malformed(_)));
+    }
+
+    #[test]
+    fn scene_load_rejects_cycles() {
+        let entity = |id: u32, parent: u32| EntityFile {
+            id,
+            name: String::new(),
+            parent: Some(parent),
+            translation: [0.0; 3],
+            rotation: default_rotation(),
+            scale: default_scale(),
+            parent_inverse: None,
+            mesh: None,
+            light: None,
+        };
+        let scene = SceneFile {
+            version: SCENE_VERSION,
+            camera: None,
+            entities: vec![entity(0, 1), entity(1, 0)],
+        };
+        assert_eq!(load_error(&scene), SceneError::Cycle);
+    }
+}
