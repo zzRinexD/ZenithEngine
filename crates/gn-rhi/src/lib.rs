@@ -3,6 +3,7 @@
 //! Todo el código `unsafe` del motor está confinado a este crate.
 
 mod allocator;
+mod background_pipeline;
 mod composite_pipeline;
 mod context;
 mod depth;
@@ -19,13 +20,14 @@ pub mod pipeline;
 pub mod shader_compile;
 
 pub use allocator::{GpuAllocator, GpuBuffer};
+pub use background_pipeline::BackgroundPipeline;
 pub use composite_pipeline::CompositePipeline;
 pub use context::{Context, GpuInfo, HeapInfo};
 pub use depth::{
     DepthImage, choose_depth_format, create_depth, create_depth_with_usage, destroy_depth,
 };
 pub use error::RhiError;
-pub use grid_pipeline::{GridPipeline, GridVertex, grid_indices, grid_vertices};
+pub use grid_pipeline::GridPipeline;
 pub use line_pipeline::{
     LinePipeline, LineVertex, axis_endpoint, grid_and_gizmo_vertices, line_vertices_bytes,
 };

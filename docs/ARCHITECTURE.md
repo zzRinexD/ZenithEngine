@@ -63,7 +63,7 @@ Interfaz de hardware de render sobre Vulkan. Todo el `unsafe` vive aquí.
 | `allocator` | Envoltorio de `gpu-allocator`: `create_buffer`, `create_readback_buffer`, `destroy_buffer`, `read_bytes`, `write_bytes`, `allocated_bytes`. Se libera antes que el device. |
 | `shader_compile` | WGSL → SPIR-V (naga). Usada por `build.rs` y por los tests. |
 | `pipeline` | Pipeline gráfico del cubo: dynamic rendering, push constants (modelo), descriptor set layout 0 (UBO cámara) y 1 (textura+sampler), depth, culling, viewport/scissor dinámicos. `front_face` según la dirección de la proyección (D43). También genera mallas por código: `cube_vertices`/`cube_indices`, `plane_mesh` (plano XZ, CCW desde +Y, D64) y desde 5h `sphere_mesh`/`capsule_mesh` (normales suaves analíticas para los objetos creables del editor). |
-| `grid_pipeline` | Rejilla por shader (D42): quad en Y=0 (snap 10, ±1000), alpha blending, depth sin escritura, culling off, líneas con `fwidth` y fade por distancia. |
+| `grid_pipeline` | Rejilla por shader (D42/D107): triángulo de pantalla completa que corta el rayo de cada píxel con Y=0 (infinita, sin quad ni borde), `frag_depth` escrita para que la geometría la tape, alpha blending, depth test sin escritura, culling off y líneas multinivel con `fwidth`. |
 | `line_pipeline` | Gizmo de ejes en el origen (LINE_LIST, longitud 2). |
 | `shadow` | Mapa de sombras 4c.1: `Aabb` (caja envolvente), `ShadowPipeline` (solo profundidad, push constants de 128 B) y `ShadowDump` (lectura cruda). |
 | `texture` | Textura 2D `R8G8B8A8_SRGB`, subida por staging, mipmaps por blit, sampler y textura procedural. |
@@ -109,7 +109,8 @@ Tests en `tests/capture.rs`.
 2. Barrera `UNDEFINED → DEPTH_ATTACHMENT_OPTIMAL` (depth) y
    `UNDEFINED → COLOR_ATTACHMENT_OPTIMAL` (color).
 3. `cmd_begin_rendering` (color + depth), push constants, draw indexado del cubo.
-   Si hay helpers: draw de la rejilla (quad) y del gizmo (líneas).
+   Si hay helpers: draw de la rejilla (triángulo de pantalla completa) y del
+   gizmo (líneas).
 4. Barrera `COLOR_ATTACHMENT_OPTIMAL → TRANSFER_SRC_OPTIMAL` (si hay captura) y
    copia a readback.
 5. Barrera a `PRESENT_SRC_KHR`, submit, present (semáforo por imagen).
@@ -171,9 +172,12 @@ Tests en `tests/capture.rs`.
 
 - La cámara libre (`gn-core`) vive **fuera** del renderer; el renderer recibe la
   `Camera` y construye la vista/ubo de cámara por frame.
-- La rejilla "infinita" es una ilusión por desvanecimiento (D42): un quad en
-  Y=0 con snap a 10 y fade por distancia; `--no-helpers` desactiva rejilla y
-  gizmo (regresión de goldens 2c con proyección Y-down, D43).
+- La rejilla del mundo es infinita de verdad (D107, sustituye el quad finito
+  de D42): un triángulo de pantalla completa reconstruye el rayo de cada píxel
+  con `inv(view_proj)` y lo corta con Y=0, así que llega hasta el horizonte sin
+  borde; escribe `frag_depth` para que los objetos la sigan tapando.
+  `--no-helpers` desactiva rejilla y gizmo (regresión de goldens 2c con
+  proyección Y-down, D43).
 - La escena (`gn-scene`) vive fuera del renderer: `gn-app` construye la lista de
   matrices de modelo por frame y la pasa a `Renderer::render(..., draw_items)`. El
   renderer ya no tiene lista fija de objetos; dibuja una instancia por modelo con

@@ -1,16 +1,11 @@
-//! Pipeline de la rejilla por shader (quad en Y=0, alpha blending).
+//! Pipeline de la rejilla por shader (triángulo de pantalla completa que
+//! corta el rayo de cada píxel con Y=0, alpha blending).
 
 use std::slice;
 
 use ash::vk;
 
 use crate::{Context, Result, RhiError};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct GridVertex {
-    pub xz: [f32; 2],
-}
 
 pub struct GridPipeline {
     pub pipeline: vk::Pipeline,
@@ -64,18 +59,10 @@ impl GridPipeline {
                 .module(fragment_module)
                 .name(c"fs_main"),
         ];
-        let bindings = [vk::VertexInputBindingDescription::default()
-            .binding(0)
-            .stride(std::mem::size_of::<GridVertex>() as u32)
-            .input_rate(vk::VertexInputRate::VERTEX)];
-        let attributes = [vk::VertexInputAttributeDescription::default()
-            .location(0)
-            .binding(0)
-            .format(vk::Format::R32G32_SFLOAT)
-            .offset(0)];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attributes);
+        // Sin vértices de entrada: el triángulo de pantalla completa se genera
+        // en el vertex shader con vertex_index. El estado vacío se pasa igual:
+        // Vulkan exige pVertexInputState no nulo (VUID-...-pStages-02097).
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST)
             .primitive_restart_enable(false);
@@ -109,7 +96,7 @@ impl GridPipeline {
             .scissor_count(1);
 
         let push_range = vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(std::mem::size_of::<gn_math::Mat4>() as u32);
         let set_layouts = [camera_layout];
@@ -169,26 +156,4 @@ impl GridPipeline {
             device.destroy_pipeline_layout(self.layout, None);
         }
     }
-}
-
-/// Quad del plano XZ (±1000) + índices.
-pub fn grid_vertices() -> [GridVertex; 4] {
-    [
-        GridVertex {
-            xz: [-1000.0, -1000.0],
-        },
-        GridVertex {
-            xz: [1000.0, -1000.0],
-        },
-        GridVertex {
-            xz: [1000.0, 1000.0],
-        },
-        GridVertex {
-            xz: [-1000.0, 1000.0],
-        },
-    ]
-}
-
-pub fn grid_indices() -> [u16; 6] {
-    [0, 1, 2, 0, 2, 3]
 }

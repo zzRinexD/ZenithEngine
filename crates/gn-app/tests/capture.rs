@@ -496,19 +496,106 @@ fn grid_is_effectively_infinite_and_fades_at_horizon() {
         "debe haber líneas de rejilla entre z=-30 y z=-60 (encontradas {line_pixels})"
     );
 
-    // Cerca del horizonte (z muy lejos) la rejilla se desvanece hacia el fondo.
-    let horizon = project(view_proj, width, height, Vec3::new(0.0, 0.0, -400.0));
+    // Cerca del horizonte (z muy lejos) la rejilla se desvanece: se compara
+    // contra la misma vista sin rejilla (el fondo ya no es un color plano).
+    // Se muestrea a z=-8000: dentro del quad (±20000) y donde las líneas ya
+    // no se resuelven (solo quedan los ejes).
+    let reference_path = temp_png("grid_infinite_ref");
+    run_capture(
+        &reference_path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "0,2,0",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "-0.1",
+            "--no-grid",
+        ],
+    );
+    let reference = decode(&reference_path);
+    let horizon = project(view_proj, width, height, Vec3::new(0.0, 0.0, -8000.0));
     let hy = horizon.1 as u32;
     let mut non_bg = 0u32;
     for x in 0..width {
         let c = pixel(&decoded, x, hy);
-        if c != [167, 200, 247] {
+        let r = pixel(&reference, x, hy);
+        if c.iter().zip(r.iter()).any(|(a, b)| a.abs_diff(*b) > 2) {
             non_bg += 1;
         }
     }
     assert!(
         non_bg < width / 8,
         "cerca del horizonte la rejilla debe desvanecerse (no_bg={non_bg} de {width})"
+    );
+}
+
+#[test]
+fn grid_extends_past_the_old_finite_quad_from_high_camera() {
+    // Cámara a 5000 de altura con pitch -0.5: el quad finito antiguo (±20000)
+    // terminaba a ~0.245 rad bajo el horizonte, así que la banda entre ambos
+    // era cielo puro. Con la rejilla por rayo-plano no hay borde: esa banda
+    // debe tener rejilla (tinte sólido a esas distancias).
+    let path = temp_png("grid_infinite_high");
+    run_capture(
+        &path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "0,5000,0",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "-0.5",
+        ],
+    );
+    let decoded = decode(&path);
+    let (width, height) = (decoded.width, decoded.height);
+    let aspect = width as f32 / height as f32;
+    let eye = Vec3::new(0.0, 5000.0, 0.0);
+    let pitch = -0.5_f32;
+    let forward = Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let view = gn_math::camera::rh::view::look_at_mat4(eye, eye + forward, Vec3::Y);
+    let proj = gn_math::camera::rh::proj::directx::perspective_infinite_reverse(1.2, aspect, 0.1);
+    let view_proj = proj * view;
+
+    // Fila a mitad de camino entre el horizonte y el borde del quad antiguo.
+    let horizon_y = project(view_proj, width, height, Vec3::new(0.0, 0.0, -1.0e7)).1;
+    let old_edge_y = project(view_proj, width, height, Vec3::new(0.0, 0.0, -20000.0)).1;
+    let row = ((horizon_y + old_edge_y) * 0.5) as u32;
+
+    // Referencia sin rejilla en la misma vista (el cielo no es un color plano).
+    let reference_path = temp_png("grid_infinite_high_ref");
+    run_capture(
+        &reference_path,
+        1,
+        Some((900, 600)),
+        &[
+            "--cam-pos",
+            "0,5000,0",
+            "--cam-yaw",
+            "0",
+            "--cam-pitch",
+            "-0.5",
+            "--no-grid",
+        ],
+    );
+    let reference = decode(&reference_path);
+
+    let mut drawn = 0u32;
+    for x in 0..width {
+        let c = pixel(&decoded, x, row);
+        let r = pixel(&reference, x, row);
+        if c.iter().zip(r.iter()).any(|(a, b)| a.abs_diff(*b) > 2) {
+            drawn += 1;
+        }
+    }
+    assert!(
+        drawn > width / 2,
+        "bajo el horizonte debe haber rejilla más allá de 20000 u (fila {row}, dibujados {drawn} de {width})"
     );
 }
 
@@ -861,7 +948,8 @@ fn gltf_quad_with_f_texture_is_upright() {
 }
 
 /// Diferencia máxima del cubo (recorte superior-derecho, evitando el gizmo)
-/// entre dos imágenes. Ignora fondo y píxeles de color del gizmo.
+/// entre dos imágenes. Ignora fondo (degradado: referencia por fila) y
+/// píxeles de color del gizmo.
 fn central_crop_diff(a: &Decoded, b: &Decoded) -> (u8, u32) {
     let (w, h) = (a.width, a.height);
     let (x0, x1) = (w / 2 + 12, w / 2 + 52);
@@ -872,14 +960,22 @@ fn central_crop_diff(a: &Decoded, b: &Decoded) -> (u8, u32) {
             || (g > 150 && g - r > 60 && g - bl > 60)
             || (bl > 200 && bl - r > 60 && bl - g > 60)
     };
-    let is_bg = |[r, g, bl]: [u8; 3]| r == 167 && g == 200 && bl == 247;
+    // El fondo ya no es un color plano: se compara con el píxel de la
+    // columna izquierda de la misma fila (el cubo está centrado).
+    let is_bg = |img: &Decoded, x: u32, y: u32| {
+        let c = pixel(img, x, y);
+        let bg = pixel(img, 0, y);
+        c.iter()
+            .zip(bg.iter())
+            .all(|(channel, reference)| channel.abs_diff(*reference) <= 8)
+    };
     let mut max = 0u8;
     let mut compared = 0u32;
     for y in y0..y1 {
         for x in x0..x1 {
             let pa = pixel(a, x, y);
             let pb = pixel(b, x, y);
-            if is_bg(pa) || is_bg(pb) || is_gizmo(pa) {
+            if is_bg(a, x, y) || is_bg(b, x, y) || is_gizmo(pa) {
                 continue;
             }
             compared += 1;
@@ -895,10 +991,16 @@ fn central_crop_diff(a: &Decoded, b: &Decoded) -> (u8, u32) {
 fn same_cube_with_and_without_helpers() {
     // Misma escena y ángulo fijo: la zona del cubo debe ser idéntica con y sin
     // helpers (la rejilla/gizmo no la tocan). Una sola convención (D47).
+    // La cámara se fija en LAS DOS capturas (también en la de helpers) para
+    // que el fondo con degradado coincida píxel a píxel.
     let with = temp_png("cube_with");
-    run_capture(&with, 1, Some((900, 600)), &[]);
+    run_capture(
+        &with,
+        1,
+        Some((900, 600)),
+        &["--cam-pos", "0,2,6", "--cam-pitch", "-0.3"],
+    );
     let without = temp_png("cube_without");
-    // Fijamos la cámara para que --no-helpers no active la órbita (2c).
     run_capture(
         &without,
         1,
@@ -1081,9 +1183,17 @@ fn face_diff(decoded: &Decoded, texture: &[u8], size: u32, kind: u8) -> f32 {
     let mut x1 = 0;
     let mut y0 = h;
     let mut y1 = 0;
+    // El fondo ya no es un color plano (degradado del horizonte): se toma
+    // como referencia el píxel de la columna izquierda de cada fila, que es
+    // fondo (el cubo está centrado) y varía con la altura.
     for y in 0..h {
+        let background = pixel(decoded, 0, y);
         for x in 0..w {
-            if pixel(decoded, x, y) != [167, 200, 247] {
+            let c = pixel(decoded, x, y);
+            if c.iter()
+                .zip(background.iter())
+                .any(|(a, b)| a.abs_diff(*b) > 30)
+            {
                 x0 = x0.min(x);
                 x1 = x1.max(x);
                 y0 = y0.min(y);
@@ -2519,7 +2629,10 @@ fn invalid_extra_light_is_rejected() {
             .args(["--extra-light", spec, "--frames", "1"])
             .output()
             .expect("no se pudo ejecutar gn-app");
-        assert!(!output.status.success(), "--extra-light {spec} debía fallar");
+        assert!(
+            !output.status.success(),
+            "--extra-light {spec} debía fallar"
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.contains("--extra-light"),
@@ -2732,12 +2845,48 @@ fn two_shadow_lights_cast_two_shadows_end_to_end() {
             ));
         }
     };
-    check("visible para ambas (dos luces con sombra)", visible_both[1], 1.183, 0.08, &mut failures);
-    check("tapado solo para extra (con sombra)", main_lit_extra_shadow[1], 0.910, 0.08, &mut failures);
-    check("tapado solo para extra (marcada sin sombra)", main_lit_extra_shadow[2], 1.183, 0.08, &mut failures);
-    check("tapado solo para principal (con sombra)", main_shadow_extra_lit[1], 0.423, 0.08, &mut failures);
-    check("tapado para ambas (con sombra)", both_shadow[1], 0.15, 0.08, &mut failures);
-    check("tapado solo para principal (solo principal)", main_shadow_extra_lit[0], 0.15, 0.08, &mut failures);
+    check(
+        "visible para ambas (dos luces con sombra)",
+        visible_both[1],
+        1.183,
+        0.08,
+        &mut failures,
+    );
+    check(
+        "tapado solo para extra (con sombra)",
+        main_lit_extra_shadow[1],
+        0.910,
+        0.08,
+        &mut failures,
+    );
+    check(
+        "tapado solo para extra (marcada sin sombra)",
+        main_lit_extra_shadow[2],
+        1.183,
+        0.08,
+        &mut failures,
+    );
+    check(
+        "tapado solo para principal (con sombra)",
+        main_shadow_extra_lit[1],
+        0.423,
+        0.08,
+        &mut failures,
+    );
+    check(
+        "tapado para ambas (con sombra)",
+        both_shadow[1],
+        0.15,
+        0.08,
+        &mut failures,
+    );
+    check(
+        "tapado solo para principal (solo principal)",
+        main_shadow_extra_lit[0],
+        0.15,
+        0.08,
+        &mut failures,
+    );
     if main_lit_extra_shadow[2] - main_lit_extra_shadow[1] < 0.15 {
         failures.push(format!(
             "la sombra de la extra apenas se nota: con={:.3} sin={:.3}",
@@ -2934,8 +3083,18 @@ fn mirror_shadow_lights_cast_equally_dark_shadows_end_to_end() {
 #[allow(clippy::type_complexity)] // tabla de casos del test
 fn lateral_faces_have_no_self_shadowing() {
     let cases: Vec<(&str, &str, Vec<(usize, f32)>, Option<&str>)> = vec![
-        ("luz1", "-5,4,-2", vec![(0, -0.5), (2, -0.5), (1, 1.0)], None),
-        ("luz2", "5,4,2", vec![(0, 0.5), (2, 0.5), (1, 1.0)], Some("-0.5,-1,-0.2")),
+        (
+            "luz1",
+            "-5,4,-2",
+            vec![(0, -0.5), (2, -0.5), (1, 1.0)],
+            None,
+        ),
+        (
+            "luz2",
+            "5,4,2",
+            vec![(0, 0.5), (2, 0.5), (1, 1.0)],
+            Some("-0.5,-1,-0.2"),
+        ),
     ];
     let configs: Vec<(u32, f32)> = vec![
         (0, 2.0),
@@ -2948,7 +3107,7 @@ fn lateral_faces_have_no_self_shadowing() {
         (3, 1.0),
         (3, 1.5),
         (3, 2.0),
-    ];    // texel_mundo: 0.0105 (X) y 0.0094 (Z); se usa el mayor (conservador).
+    ]; // texel_mundo: 0.0105 (X) y 0.0094 (Z); se usa el mayor (conservador).
     let texel = 0.0105f32;
     let cubes = [
         (Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5)),
@@ -2960,11 +3119,15 @@ fn lateral_faces_have_no_self_shadowing() {
         for axis in 0..3 {
             let (o, dd, lo, hi) = (origin[axis], d[axis], min[axis], max[axis]);
             if dd.abs() < 1e-8 {
-                if o < lo || o > hi { return None; }
+                if o < lo || o > hi {
+                    return None;
+                }
                 continue;
             }
             let (mut a, mut b) = ((lo - o) / dd, (hi - o) / dd);
-            if a > b { std::mem::swap(&mut a, &mut b); }
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
             t0 = t0.max(a);
             t1 = t1.min(b);
         }
@@ -2980,16 +3143,31 @@ fn lateral_faces_have_no_self_shadowing() {
         let pixel_of = |p: Vec3| -> (u32, u32) {
             let clip = vp * Vec4::new(p.x, p.y, p.z, 1.0);
             let ndc = clip.truncate() / clip.w;
-            (((ndc.x + 1.0) * 0.5 * 900.0) as u32, ((1.0 - ndc.y) * 0.5 * 600.0) as u32)
+            (
+                ((ndc.x + 1.0) * 0.5 * 900.0) as u32,
+                ((1.0 - ndc.y) * 0.5 * 600.0) as u32,
+            )
         };
         let mut base_args = vec!["--scene", "shadows", "--cam-pos", cam];
-        if let Some(l) = light { base_args.extend(["--light-dir", l]); }
+        if let Some(l) = light {
+            base_args.extend(["--light-dir", l]);
+        }
         let mut off_args = base_args.clone();
         off_args.push("--no-shadows");
         let reference = capture_plain(&format!("mref_{cam}"), &off_args);
-        let light_dir = light.map(|l| { let v: Vec<f32> = l.split(',').map(|v| v.parse().expect("luz")).collect(); Vec3::new(v[0], v[1], v[2]) }).unwrap_or(Vec3::new(0.4, -1.0, 0.3)).normalize();
+        let light_dir = light
+            .map(|l| {
+                let v: Vec<f32> = l.split(',').map(|v| v.parse().expect("luz")).collect();
+                Vec3::new(v[0], v[1], v[2])
+            })
+            .unwrap_or(Vec3::new(0.4, -1.0, 0.3))
+            .normalize();
         let to_light = -light_dir;
-        let b_hit = |p: Vec3| -> bool { slab(p, to_light, cubes[1].0, cubes[1].1).filter(|t| *t > 1e-4).is_some() };
+        let b_hit = |p: Vec3| -> bool {
+            slab(p, to_light, cubes[1].0, cubes[1].1)
+                .filter(|t| *t > 1e-4)
+                .is_some()
+        };
         for (r, s) in &configs {
             let rv = r.to_string();
             let sv = s.to_string();
@@ -3002,8 +3180,13 @@ fn lateral_faces_have_no_self_shadowing() {
             let shot = capture_plain(&format!("m_{cam}_{r}_{s}"), &args);
             let e = (1.5 * *r as f32 * *s * texel + 0.02).min(0.12);
             for (axis, value) in faces {
-                let (ax1, ax2) = match axis { 0 => (1, 2), 1 => (0, 2), _ => (0, 1) };
-                let mut pixels: std::collections::HashMap<(u32, u32), Vec3> = std::collections::HashMap::new();
+                let (ax1, ax2) = match axis {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    _ => (0, 1),
+                };
+                let mut pixels: std::collections::HashMap<(u32, u32), Vec3> =
+                    std::collections::HashMap::new();
                 for i in 0..20 {
                     for j in 0..20 {
                         let a = -0.4 + i as f32 * 0.8 / 19.0;
@@ -3017,34 +3200,91 @@ fn lateral_faces_have_no_self_shadowing() {
                 }
                 let lo1 = if ax1 == 1 { 0.0 } else { -0.5 };
                 let lo2 = if ax2 == 1 { 0.0 } else { -0.5 };
-                let (mut darker, mut from_b, mut from_a, mut excluded, mut residual, mut face_border, mut unexplained) = (0, 0, 0, 0, 0, 0, 0);
+                let (
+                    mut darker,
+                    mut from_b,
+                    mut from_a,
+                    mut excluded,
+                    mut residual,
+                    mut face_border,
+                    mut unexplained,
+                ) = (0, 0, 0, 0, 0, 0, 0);
                 let mut rows: Vec<String> = Vec::new();
                 for ((x, y), p) in &pixels {
-                    if lum_at(&reference, *x, *y) - lum_at(&shot, *x, *y) <= 0.02 { continue; }
+                    if lum_at(&reference, *x, *y) - lum_at(&shot, *x, *y) <= 0.02 {
+                        continue;
+                    }
                     darker += 1;
-                    let first_pos = cubes.iter().enumerate().filter_map(|(i, (lo, hi))| slab(*p, to_light, *lo, *hi).filter(|t| *t > 1e-4).map(|t| (t, i))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i);
-                    if first_pos == Some(1) { from_b += 1; continue; }
+                    let first_pos = cubes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (lo, hi))| {
+                            slab(*p, to_light, *lo, *hi)
+                                .filter(|t| *t > 1e-4)
+                                .map(|t| (t, i))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, i)| i);
+                    if first_pos == Some(1) {
+                        from_b += 1;
+                        continue;
+                    }
                     from_a += 1;
                     let u = p[ax1] - lo1;
                     let v = p[ax2] - lo2;
                     let dists = [(u, "izq"), (1.0 - u, "der"), (v, "base"), (1.0 - v, "sup")];
-                    let (d_border, border) = dists.iter().cloned().fold((f32::INFINITY, ""), |acc, d| if d.0 < acc.0 { d } else { acc });
+                    let (d_border, border) =
+                        dists.iter().cloned().fold((f32::INFINITY, ""), |acc, d| {
+                            if d.0 < acc.0 { d } else { acc }
+                        });
                     let mut d_b: f32 = 0.3;
-                    for (d1, d2) in [(1.0f32, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2), (-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2), (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2), (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)] {
+                    for (d1, d2) in [
+                        (1.0f32, 0.0),
+                        (-1.0, 0.0),
+                        (0.0, 1.0),
+                        (0.0, -1.0),
+                        (
+                            std::f32::consts::FRAC_1_SQRT_2,
+                            std::f32::consts::FRAC_1_SQRT_2,
+                        ),
+                        (
+                            -std::f32::consts::FRAC_1_SQRT_2,
+                            std::f32::consts::FRAC_1_SQRT_2,
+                        ),
+                        (
+                            std::f32::consts::FRAC_1_SQRT_2,
+                            -std::f32::consts::FRAC_1_SQRT_2,
+                        ),
+                        (
+                            -std::f32::consts::FRAC_1_SQRT_2,
+                            -std::f32::consts::FRAC_1_SQRT_2,
+                        ),
+                    ] {
                         for step in 1..=60 {
                             let t = step as f32 * 0.005;
                             let mut q = *p;
                             q[ax1] += d1 * t;
                             q[ax2] += d2 * t;
-                            if b_hit(q) != b_hit(*p) { if t < d_b { d_b = t; } break; }
+                            if b_hit(q) != b_hit(*p) {
+                                if t < d_b {
+                                    d_b = t;
+                                }
+                                break;
+                            }
                         }
                     }
                     let r_lum = lum_at(&reference, *x, *y);
                     let s_lum = lum_at(&shot, *x, *y);
                     let factor = if r_lum > 1e-5 { s_lum / r_lum } else { 0.0 };
-                    if d_b <= e { excluded += 1; } else {
+                    if d_b <= e {
+                        excluded += 1;
+                    } else {
                         residual += 1;
-                        if d_border <= *r as f32 * *s * texel + 0.02 { face_border += 1; } else { unexplained += 1; }
+                        if d_border <= *r as f32 * *s * texel + 0.02 {
+                            face_border += 1;
+                        } else {
+                            unexplained += 1;
+                        }
                         rows.push(format!("px({x},{y}) cara_eje{axis}={value} u={u:.3} v={v:.3} borde={d_border:.3}({border}) dB={d_b:.3} factor={factor:.3}"));
                     }
                 }
@@ -3055,10 +3295,14 @@ fn lateral_faces_have_no_self_shadowing() {
                     (2, false) => "+Z",
                     _ => "+Y",
                 };
-                eprintln!("{case_label} r={r} s={s} {face_label} px={} oscuros={darker} B={from_b} A={from_a} excluidos={excluded} residuos={residual} borde_cara={face_border} sin_explicar={unexplained}", pixels.len());
+                eprintln!(
+                    "{case_label} r={r} s={s} {face_label} px={} oscuros={darker} B={from_b} A={from_a} excluidos={excluded} residuos={residual} borde_cara={face_border} sin_explicar={unexplained}",
+                    pixels.len()
+                );
                 assert_eq!(residual, 0, "{case_label} r={r} s={s} {face_label}");
                 if !rows.is_empty() {
-                    let path = std::env::temp_dir().join(format!("gn_d2_res_{case_label}_{r}_{s}_{axis}.txt"));
+                    let path = std::env::temp_dir()
+                        .join(format!("gn_d2_res_{case_label}_{r}_{s}_{axis}.txt"));
                     std::fs::write(&path, rows.join("\n") + "\n").expect("residuos");
                     eprintln!("  residuos en {}", path.display());
                 }
@@ -3102,7 +3346,8 @@ fn edge_mask(img: &Decoded) -> Vec<(u32, u32)> {
 
 /// Cuenta píxeles distintos, la diferencia máxima por canal y la distancia
 /// máxima de un píxel distinto a la máscara de borde.
-fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize, i32, f32) {    let mut count = 0;
+fn diff_vs(img: &Decoded, golden_img: &Decoded, edges: &[(u32, u32)]) -> (usize, i32, f32) {
+    let mut count = 0;
     let mut max_diff = 0i32;
     let mut max_dist = 0.0f32;
     for y in 0..golden_img.height {
@@ -3169,7 +3414,14 @@ fn factor_edge_mask(img: &Decoded, reference: &Decoded) -> Vec<(u32, u32)> {
 fn spread1_matches_its_golden() {
     let shot = capture_plain(
         "spread1_golden",
-        &["--scene", "shadows", "--shadow-pcf", "2", "--shadow-spread", "1"],
+        &[
+            "--scene",
+            "shadows",
+            "--shadow-pcf",
+            "2",
+            "--shadow-spread",
+            "1",
+        ],
     );
     let golden_img = decode(&golden("shadows_pcf2_spread1_900x600.png"));
     let diff = max_channel_diff(&shot, &golden_img);
@@ -3178,12 +3430,22 @@ fn spread1_matches_its_golden() {
 
     let hard = capture_plain(
         "spread6_pcf0",
-        &["--scene", "shadows", "--shadow-pcf", "0", "--shadow-spread", "6"],
+        &[
+            "--scene",
+            "shadows",
+            "--shadow-pcf",
+            "0",
+            "--shadow-spread",
+            "6",
+        ],
     );
     let golden0 = decode(&golden("shadows_pcf0_900x600.png"));
     let diff0 = max_channel_diff(&hard, &golden0);
     eprintln!("pcf0 spread6 vs golden duro actual: max_channel_diff={diff0}");
-    assert!(diff0 <= 3, "pcf0 con spread difiere del duro: {diff0} (tol 3)");
+    assert!(
+        diff0 <= 3,
+        "pcf0 con spread difiere del duro: {diff0} (tol 3)"
+    );
 }
 
 /// 4c.4 (D77): con el spread por defecto, todos los píxeles que cambian respecto
@@ -3201,7 +3463,10 @@ fn spread_default_only_changes_shadow_edges() {
         edges.len()
     );
     assert!(count > 0, "el spread no cambió nada");
-    assert!(max_dist <= 6.0, "píxel distinto a {max_dist:.2} px (límite 6)");
+    assert!(
+        max_dist <= 6.0,
+        "píxel distinto a {max_dist:.2} px (límite 6)"
+    );
 
     // lit_cube: misma medición (no tiene receptor de sombra).
     let lit_hard = decode(&golden("lit_cube_900x600.png"));
@@ -3223,8 +3488,14 @@ fn spread_default_only_changes_shadow_edges() {
 /// fallan con mensaje; `--shadow-pcf 0` y `--no-shadows` lo ignoran.
 #[test]
 fn shadow_spread_flag_e2e() {
-    let a = capture_plain("spread_flag1", &["--scene", "shadows", "--shadow-spread", "1"]);
-    let b = capture_plain("spread_flag4", &["--scene", "shadows", "--shadow-spread", "3"]);
+    let a = capture_plain(
+        "spread_flag1",
+        &["--scene", "shadows", "--shadow-spread", "1"],
+    );
+    let b = capture_plain(
+        "spread_flag4",
+        &["--scene", "shadows", "--shadow-spread", "3"],
+    );
     let differing = a
         .rgba
         .as_chunks::<4>()
@@ -3238,7 +3509,14 @@ fn shadow_spread_flag_e2e() {
 
     for bad in ["0.5", "9", "abc", "NaN"] {
         let output = Command::new(env!("CARGO_BIN_EXE_gn-app"))
-            .args(["--scene", "shadows", "--shadow-spread", bad, "--frames", "1"])
+            .args([
+                "--scene",
+                "shadows",
+                "--shadow-spread",
+                bad,
+                "--frames",
+                "1",
+            ])
             .output()
             .expect("no se pudo ejecutar gn-app");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3254,7 +3532,14 @@ fn shadow_spread_flag_e2e() {
     let hard = capture_plain("spread_flag0", &["--scene", "shadows", "--shadow-pcf", "0"]);
     let hard4 = capture_plain(
         "spread_flag0_4",
-        &["--scene", "shadows", "--shadow-pcf", "0", "--shadow-spread", "3"],
+        &[
+            "--scene",
+            "shadows",
+            "--shadow-pcf",
+            "0",
+            "--shadow-spread",
+            "3",
+        ],
     );
     assert_eq!(max_channel_diff(&hard, &hard4), 0, "pcf 0 ignora el spread");
     let off = capture_plain("spread_off", &["--scene", "shadows", "--no-shadows"]);
@@ -3432,7 +3717,8 @@ fn pcf_measures_shadow_edge_transition() {
 #[test]
 fn pcf_spread_widens_shadow_edge_transition() {
     let reference = capture_plain("spread_ref", &["--scene", "shadows", "--no-light"]);
-    let variants: &[(u32, &str, &str)] = &[(2, "1", "s=1"), (2, "2", "s=2 (defecto)"), (2, "3", "s=3")];
+    let variants: &[(u32, &str, &str)] =
+        &[(2, "1", "s=1"), (2, "2", "s=2 (defecto)"), (2, "3", "s=3")];
     let mut imgs = Vec::new();
     for (radius, spread, _) in variants {
         imgs.push(capture_plain(
@@ -3608,9 +3894,21 @@ fn lateral_lit_faces_have_no_self_shadow_dense() {
             "luz por defecto",
             "-5,4,-2",
             vec![
-                Face { label: "-X", axis: 0, value: -0.5 },
-                Face { label: "-Z", axis: 2, value: -0.5 },
-                Face { label: "+Y", axis: 1, value: 1.0 },
+                Face {
+                    label: "-X",
+                    axis: 0,
+                    value: -0.5,
+                },
+                Face {
+                    label: "-Z",
+                    axis: 2,
+                    value: -0.5,
+                },
+                Face {
+                    label: "+Y",
+                    axis: 1,
+                    value: 1.0,
+                },
             ],
             None,
         ),
@@ -3618,9 +3916,21 @@ fn lateral_lit_faces_have_no_self_shadow_dense() {
             "luz -0.5,-1,-0.2",
             "5,4,2",
             vec![
-                Face { label: "+X", axis: 0, value: 0.5 },
-                Face { label: "+Z", axis: 2, value: 0.5 },
-                Face { label: "+Y", axis: 1, value: 1.0 },
+                Face {
+                    label: "+X",
+                    axis: 0,
+                    value: 0.5,
+                },
+                Face {
+                    label: "+Z",
+                    axis: 2,
+                    value: 0.5,
+                },
+                Face {
+                    label: "+Y",
+                    axis: 1,
+                    value: 1.0,
+                },
             ],
             Some("-0.5,-1,-0.2"),
         ),
@@ -3739,7 +4049,11 @@ fn lateral_lit_faces_have_no_self_shadow_dense() {
                     face.label,
                     pixels.len()
                 );
-                assert!(pixels.len() >= 150, "solo {} píxeles interiores", pixels.len());
+                assert!(
+                    pixels.len() >= 150,
+                    "solo {} píxeles interiores",
+                    pixels.len()
+                );
                 // r=0 es, por contrato, idéntico a 4c.2; se informa todo.
                 let _ = from_a;
             }
@@ -3757,7 +4071,14 @@ fn shadow_filter_rule_e2e() {
             .output()
             .expect("no se pudo ejecutar gn-app")
     };
-    let bad = run(&["--scene", "shadows", "--shadow-spread", "4", "--frames", "1"]);
+    let bad = run(&[
+        "--scene",
+        "shadows",
+        "--shadow-spread",
+        "4",
+        "--frames",
+        "1",
+    ]);
     let stderr = String::from_utf8_lossy(&bad.stderr);
     eprintln!(
         "spread 4 solo: exit={} stderr={}",
@@ -3767,21 +4088,48 @@ fn shadow_filter_rule_e2e() {
     assert!(!bad.status.success(), "spread 4 con pcf 2 debía fallar");
     assert!(stderr.contains("huella de 8.00 texels"), "{stderr}");
     let ok = run(&[
-        "--scene", "shadows", "--shadow-pcf", "2", "--shadow-spread", "3",
-        "--frames", "1", "--debug-exit-after-ms", "500",
+        "--scene",
+        "shadows",
+        "--shadow-pcf",
+        "2",
+        "--shadow-spread",
+        "3",
+        "--frames",
+        "1",
+        "--debug-exit-after-ms",
+        "500",
     ]);
     let ok_rev = run(&[
-        "--scene", "shadows", "--shadow-spread", "3", "--shadow-pcf", "2",
-        "--frames", "1", "--debug-exit-after-ms", "500",
+        "--scene",
+        "shadows",
+        "--shadow-spread",
+        "3",
+        "--shadow-pcf",
+        "2",
+        "--frames",
+        "1",
+        "--debug-exit-after-ms",
+        "500",
     ]);
-    eprintln!("pcf 2 spread 3: exit={} | orden invertido: exit={}", ok.status, ok_rev.status);
+    eprintln!(
+        "pcf 2 spread 3: exit={} | orden invertido: exit={}",
+        ok.status, ok_rev.status
+    );
     assert!(ok.status.success() && ok_rev.status.success());
     let shot_path = std::env::temp_dir().join("gn_shadow_pcf1_spread6.png");
     let _ = std::fs::remove_file(&shot_path);
     let shot_str = shot_path.to_string_lossy();
     let p1s6 = run(&[
-        "--scene", "shadows", "--shadow-pcf", "1", "--shadow-spread", "6",
-        "--frames", "1", "--screenshot", &shot_str,
+        "--scene",
+        "shadows",
+        "--shadow-pcf",
+        "1",
+        "--shadow-spread",
+        "6",
+        "--frames",
+        "1",
+        "--screenshot",
+        &shot_str,
     ]);
     eprintln!(
         "pcf 1 spread 6: exit={} shot={} bytes={}",
@@ -3789,10 +4137,15 @@ fn shadow_filter_rule_e2e() {
         shot_str,
         std::fs::metadata(&shot_path).map(|m| m.len()).unwrap_or(0)
     );
-    assert!(p1s6.status.success(), "pcf 1 spread 6 debia salir con exit 0");
+    assert!(
+        p1s6.status.success(),
+        "pcf 1 spread 6 debia salir con exit 0"
+    );
     assert!(
         shot_path.exists()
-            && std::fs::metadata(&shot_path).map(|m| m.len() > 0).unwrap_or(false),
+            && std::fs::metadata(&shot_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
         "pcf 1 spread 6 debia crear un PNG no vacio en {}",
         shot_str
     );

@@ -472,8 +472,6 @@ pub fn validate_shadow_filter(pcf: u32, spread: f32) -> Result<(), String> {
     Ok(())
 }
 
-
-
 fn parse_size(text: &str) -> (u32, u32) {
     let (width, height) = text
         .split_once(['x', 'X'])
@@ -534,16 +532,19 @@ fn parse_extra_light(spec: &str) -> Result<ExtraLightArg, String> {
     let vec3 = |text: &str, name: &str| -> Result<(f32, f32, f32), String> {
         let parts: Vec<&str> = text.split(',').collect();
         if parts.len() != 3 {
-            return Err(format!("--extra-light: {name} debe tener 3 componentes (recibido '{text}'); {formato}"));
+            return Err(format!(
+                "--extra-light: {name} debe tener 3 componentes (recibido '{text}'); {formato}"
+            ));
         }
         let mut values = [0.0f32; 3];
         for (slot, part) in parts.iter().enumerate() {
-            values[slot] = part
-                .trim()
-                .parse::<f32>()
-                .map_err(|_| format!("--extra-light: {name} no es un número ('{part}'); {formato}"))?;
+            values[slot] = part.trim().parse::<f32>().map_err(|_| {
+                format!("--extra-light: {name} no es un número ('{part}'); {formato}")
+            })?;
             if !values[slot].is_finite() {
-                return Err(format!("--extra-light: {name} debe ser finito (recibido '{text}'); {formato}"));
+                return Err(format!(
+                    "--extra-light: {name} debe ser finito (recibido '{text}'); {formato}"
+                ));
             }
         }
         Ok((values[0], values[1], values[2]))
@@ -554,10 +555,12 @@ fn parse_extra_light(spec: &str) -> Result<ExtraLightArg, String> {
             "--extra-light: la dirección no puede ser nula; {formato}"
         ));
     }
-    let intensity: f32 = fields[1]
-        .trim()
-        .parse()
-        .map_err(|_| format!("--extra-light: la intensidad no es un número ('{}'); {formato}", fields[1]))?;
+    let intensity: f32 = fields[1].trim().parse().map_err(|_| {
+        format!(
+            "--extra-light: la intensidad no es un número ('{}'); {formato}",
+            fields[1]
+        )
+    })?;
     if !intensity.is_finite() {
         return Err(format!(
             "--extra-light: la intensidad debe ser finita (recibido '{}'); {formato}",
@@ -658,15 +661,15 @@ mod extra_light_tests {
     #[test]
     fn rejects_malformed_extra_light_specs() {
         for spec in [
-            "-1,0,0;0.7;1,1,1",          // falta la sombra
-            "-1,0,0;0.7;1,1,1;0;extra",  // sobra un campo
-            "0,0,0;0.7;1,1,1;0",         // dirección nula
-            "NaN,0,0;0.7;1,1,1;0",       // dirección no finita
-            "-1,0;0.7;1,1,1;0",          // dirección de 2 componentes
-            "-1,0,0;inf;1,1,1;0",        // intensidad no finita
-            "-1,0,0;0.7;1,1;0",          // color de 2 componentes
-            "-1,0,0;0.7;1,1,1;si",       // sombra que no es 0/1
-            "x,y,z;0.7;1,1,1;0",         // no numérico
+            "-1,0,0;0.7;1,1,1",         // falta la sombra
+            "-1,0,0;0.7;1,1,1;0;extra", // sobra un campo
+            "0,0,0;0.7;1,1,1;0",        // dirección nula
+            "NaN,0,0;0.7;1,1,1;0",      // dirección no finita
+            "-1,0;0.7;1,1,1;0",         // dirección de 2 componentes
+            "-1,0,0;inf;1,1,1;0",       // intensidad no finita
+            "-1,0,0;0.7;1,1;0",         // color de 2 componentes
+            "-1,0,0;0.7;1,1,1;si",      // sombra que no es 0/1
+            "x,y,z;0.7;1,1,1;0",        // no numérico
         ] {
             let err = parse_extra_light(spec).unwrap_err();
             assert!(
