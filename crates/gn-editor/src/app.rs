@@ -3041,6 +3041,50 @@ impl EditorApp {
         self.request_switch(PendingFileAction::OpenScene(path));
     }
 
+    /// Mueve `source` dentro de la carpeta `target` del proyecto (raíz si
+    /// está vacía): renombra en disco, sigue la ruta activa si el archivo
+    /// movido (o una carpeta que lo contiene) era la escena abierta y
+    /// rescaniza. Nunca pisa un destino existente.
+    fn move_entry_to(&mut self, source: &std::path::Path, target: &std::path::Path) {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let from = project.absolute(source);
+        let Some(name) = from.file_name() else {
+            return;
+        };
+        let to = project.absolute(target).join(name);
+        if to.exists() {
+            error!(
+                "explorador: no se mueve {}: ya existe {}",
+                from.display(),
+                to.display()
+            );
+            return;
+        }
+        match crate::project::rename_entry(&from, &to) {
+            Ok(()) => {
+                // La ruta activa sigue al archivo movido, también si se movió
+                // una carpeta que lo contiene.
+                let moved_scene = self.scene_path.as_ref().and_then(|scene| {
+                    scene.strip_prefix(&from).ok().map(|rest| {
+                        if rest.as_os_str().is_empty() {
+                            to.clone()
+                        } else {
+                            to.join(rest)
+                        }
+                    })
+                });
+                if let Some(moved) = moved_scene {
+                    self.scene_path = Some(moved);
+                }
+                info!("explorador: movido {} a {}", from.display(), to.display());
+                self.rescan_explorer();
+            }
+            Err(err) => error!("explorador: {err}"),
+        }
+    }
+
     /// Termina el renombrado del Explorador: con `commit`, renombra en
     /// disco (sanea el nombre, conserva la extensión y no pisa otro
     /// archivo) y actualiza la ruta de la escena si era la abierta.
@@ -3106,6 +3150,7 @@ impl EditorApp {
         let mut pending_rename: Option<std::path::PathBuf> = None;
         let mut pending_delete_row: Option<std::path::PathBuf> = None;
         let mut pending_open: Option<std::path::PathBuf> = None;
+        let mut pending_move: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
         let mut finish_rename: Option<bool> = None;
         self.explorer_layout.clear();
 
@@ -3179,6 +3224,25 @@ impl EditorApp {
                     }
                     let path = row.path.clone();
                     let kind = row.kind;
+                    // Arrastrar y soltar: cualquier entrada se arrastra;
+                    // solo las carpetas son destino (o el vacío = raíz).
+                    response.dnd_set_drag_payload(path.clone());
+                    if let Some(dragged) = response.dnd_hover_payload::<std::path::PathBuf>() {
+                        let valid = kind == ProjectFileKind::Folder
+                            && crate::explorer::can_move_into(dragged.as_path(), &path);
+                        paint_drop_indicator(ui.painter(), rect, DropZone::Into, !valid);
+                        if !valid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        // El payload se consume SIEMPRE al soltar (aunque el
+                        // destino sea inválido): si no, quedaría vivo y el
+                        // siguiente arrastre lo reutilizaría.
+                        if let Some(dropped) = response.dnd_release_payload::<std::path::PathBuf>()
+                            && valid
+                        {
+                            pending_move = Some((dropped.as_path().to_path_buf(), path.clone()));
+                        }
+                    }
                     response.clone().context_menu(|ui| {
                         if kind == ProjectFileKind::Folder
                             && ui.button(i18n.t(TextKey::NewScene)).clicked()
@@ -3218,12 +3282,24 @@ impl EditorApp {
                     }
                     self.explorer_layout.push((row.path.clone(), rect));
                 }
-                // Espacio vacío: menú para crear una escena en la raíz.
+                // Espacio vacío: menú para crear una escena en la raíz y
+                // destino para devolver algo a la raíz arrastrando.
                 let filler_height = ui.available_height().max(48.0);
-                let (_, filler_response) = ui.allocate_exact_size(
+                let (filler_rect, filler_response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width().max(1.0), filler_height),
                     egui::Sense::click(),
                 );
+                if let Some(dragged) = filler_response.dnd_hover_payload::<std::path::PathBuf>() {
+                    let valid = crate::explorer::can_move_into(dragged.as_path(), std::path::Path::new(""));
+                    paint_drop_indicator(ui.painter(), filler_rect, DropZone::Into, !valid);
+                    if let Some(dropped) =
+                        filler_response.dnd_release_payload::<std::path::PathBuf>()
+                        && valid
+                    {
+                        pending_move =
+                            Some((dropped.as_path().to_path_buf(), std::path::PathBuf::new()));
+                    }
+                }
                 filler_response.context_menu(|ui| {
                     if ui.button(i18n.t(TextKey::NewScene)).clicked() {
                         pending_new = Some(std::path::PathBuf::new());
@@ -3250,6 +3326,9 @@ impl EditorApp {
         }
         if let Some(path) = pending_delete_row {
             self.pending_delete = Some(path);
+        }
+        if let Some((source, target)) = pending_move {
+            self.move_entry_to(&source, &target);
         }
 
         // Modal de confirmación de borrado (una carpeta borra su contenido).
@@ -5842,6 +5921,74 @@ mod tests {
         app.finish_explorer_rename(true);
         assert!(dir.join("nivel.zen").is_file(), "renombrada en disco");
         assert!(!created.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mover la escena abierta a otra carpeta actualiza su ruta activa.
+    #[test]
+    fn moving_the_open_scene_updates_its_path() {
+        let dir = temp_project_dir("move_scene");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("scenes")).expect("carpeta");
+        let scene = dir.join("scenes/nivel.zen");
+        std::fs::write(&scene, r#"{"version":1,"entities":[]}"#).expect("escena");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.load_scene_from(&scene).expect("abrir la escena");
+        app.move_entry_to(
+            std::path::Path::new("scenes/nivel.zen"),
+            std::path::Path::new(""),
+        );
+        assert!(dir.join("nivel.zen").is_file(), "movida a la raíz");
+        assert!(!scene.exists());
+        assert_eq!(
+            app.scene_path,
+            Some(dir.join("nivel.zen")),
+            "la ruta activa sigue al archivo movido"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mover una carpeta con la escena abierta dentro también la sigue.
+    #[test]
+    fn moving_a_folder_updates_the_open_scene_inside() {
+        let dir = temp_project_dir("move_folder");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("scenes/sub")).expect("carpeta");
+        let scene = dir.join("scenes/sub/nivel.zen");
+        std::fs::write(&scene, r#"{"version":1,"entities":[]}"#).expect("escena");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.load_scene_from(&scene).expect("abrir la escena");
+        app.move_entry_to(std::path::Path::new("scenes/sub"), std::path::Path::new(""));
+        assert_eq!(
+            app.scene_path,
+            Some(dir.join("sub/nivel.zen")),
+            "la ruta activa sigue dentro de la carpeta movida"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No se mueve encima de un nombre que ya existe: nada cambia.
+    #[test]
+    fn moving_onto_an_existing_name_is_refused() {
+        let dir = temp_project_dir("move_collision");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("scenes")).expect("carpeta");
+        std::fs::write(dir.join("a.zen"), "uno").expect("en la raíz");
+        std::fs::write(dir.join("scenes/a.zen"), "dos").expect("en scenes");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.move_entry_to(
+            std::path::Path::new("scenes/a.zen"),
+            std::path::Path::new(""),
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.zen")).expect("leer"),
+            "uno",
+            "el destino no se pisa"
+        );
+        assert!(dir.join("scenes/a.zen").is_file(), "el origen sigue ahí");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
