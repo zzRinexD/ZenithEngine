@@ -2068,13 +2068,12 @@ fn row_group_layout(
 }
 
 /// Un campo X/Y/Z del Inspector (5f etapa 2, estilo Prowl en la
-/// revisión de interfaz): una sola caja con la letra del eje dentro, a
-/// la izquierda, y el `DragValue` ocupando el resto. La letra mide un
-/// ancho fijo (10 pt) para que las tres cajas de una fila tengan el
-/// MISMO rect de valor sin depender del glifo (X/Y/Z no miden igual).
-/// Devuelve `(eje, valor)` si cambió en este frame. El `changed` del
-/// DragValue va en la respuesta interna del scope (`.inner`), no en la
-/// del contenedor (`.response`): leer la segunda perdía toda edición
+/// revisión de interfaz): una sola caja con la letra del eje como
+/// prefijo del propio `DragValue` (así conserva su fondo, borde y hover
+/// nativos) y el ancho EXACTO que decidió la disposición. Devuelve
+/// `(eje, valor)` si cambió en este frame. El `changed` del DragValue
+/// va en la respuesta interna del scope (`.inner`), no en la del
+/// contenedor (`.response`): leer la segunda perdía toda edición
 /// (arreglo 5b, verificado headless).
 fn vec3_field(
     ui: &mut egui::Ui,
@@ -2086,70 +2085,58 @@ fn vec3_field(
     rects: &mut Vec<egui::Rect>,
 ) -> FieldOutcome {
     let key = axis_label;
+    // Alto natural del DragValue: alto de su fuente (Button) más el
+    // relleno vertical del botón. Fijarlo permite reservar el rect
+    // exacto y recortar el texto largo sin desalinear la fila.
+    let text_style = ui.style().drag_value_text_style.clone();
+    let font = ui
+        .style()
+        .text_styles
+        .get(&text_style)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(13.0));
+    let height = ui.text_style_height(&text_style) + 2.0 * ui.spacing().button_padding.y;
     let response = ui
         .scope(|ui| {
             ui.set_width(field_width);
-            egui::Frame::new()
-                .fill(crate::theme::FIELD_BG)
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(4, 1))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.add_sized(
-                            [10.0, 0.0],
-                            egui::Label::new(
-                                egui::RichText::new(i18n.t(key))
-                                    .color(axis_color(axis))
-                                    .small(),
-                            ),
-                        );
-                        // El DragValue no se deja encoger (crece con el
-                        // texto), así que se le da un hijo de ancho EXACTO,
-                        // se recorta su pintado a esa caja y el padre
-                        // avanza solo ese ancho: la fila mide siempre lo
-                        // que decidió la disposición, con cualquier valor.
-                        let width = (field_width - 20.0).max(1.0);
-                        let start = ui.cursor().min;
-                        let clip = egui::Rect::from_min_size(
-                            start,
-                            egui::vec2(width, ui.available_height()),
-                        );
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(clip)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        child.set_clip_rect(clip);
-                        let response = child.add_sized(
-                            [width, 0.0],
-                            egui::DragValue::new(value)
-                                .speed(0.1)
-                                .max_decimals(3)
-                                // Nunca «-0.0»: el formateador redondea a
-                                // cero y lo pinta como «0.0» (5f etapa 2).
-                                .custom_formatter(|value, _range| {
-                                    crate::inspector::format_editor_value(value)
-                                })
-                                // Sin esto, lo tecleado se aplica tecla a
-                                // tecla: un intermedio parseado que las
-                                // operaciones puras rechacen (la escala 0)
-                                // deja el mundo con el valor anterior y
-                                // egui descarta el texto por obsoleto,
-                                // cancelando la edición al primer carácter.
-                                .update_while_editing(false),
-                        );
-                        let visible = egui::Rect::from_min_size(
-                            start,
-                            egui::vec2(width, response.rect.height()),
-                        );
-                        ui.advance_cursor_after_rect(visible);
-                        rects.push(visible);
-                        response
-                    })
-                    .inner
-                })
-                .inner
+            // El DragValue no se deja encoger (crece con el texto), así
+            // que se le da un hijo del tamaño EXACTO, se recorta su
+            // pintado a esa caja y el padre avanza solo ese tamaño: la
+            // fila mide siempre lo que decidió la disposición, con
+            // cualquier valor.
+            let start = ui.cursor().min;
+            let rect = egui::Rect::from_min_size(start, egui::vec2(field_width, height));
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.set_clip_rect(rect);
+            let response = child.add_sized(
+                [field_width, height],
+                egui::DragValue::new(value)
+                    .prefix(
+                        egui::RichText::new(format!("{} ", i18n.t(key)))
+                            .color(axis_color(axis))
+                            .font(font.clone()),
+                    )
+                    .speed(0.1)
+                    .max_decimals(3)
+                    // Nunca «-0.0»: el formateador redondea a
+                    // cero y lo pinta como «0.0» (5f etapa 2).
+                    .custom_formatter(|value, _range| crate::inspector::format_editor_value(value))
+                    // Sin esto, lo tecleado se aplica tecla a
+                    // tecla: un intermedio parseado que las
+                    // operaciones puras rechacen (la escala 0)
+                    // deja el mundo con el valor anterior y
+                    // egui descarta el texto por obsoleto,
+                    // cancelando la edición al primer carácter.
+                    .update_while_editing(false)
+                    .min_size(egui::vec2(field_width, height)),
+            );
+            ui.advance_cursor_after_rect(rect);
+            rects.push(rect);
+            response
         })
         .inner;
     FieldOutcome {
