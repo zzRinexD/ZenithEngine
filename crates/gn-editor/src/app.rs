@@ -7939,6 +7939,14 @@ impl EditorApp {
     /// `shown_panels` para el test de UI. Extraído de `ui()` para
     /// poder ejecutar la disposición real sin ventana.
     fn editor_panels(&mut self, ui: &mut egui::Ui) {
+        // Fondo de la ventana pintado explícito con la base del tema: no se
+        // depende del color de limpieza del backend (que puede pasar por
+        // otra conversión de color y salir más oscuro).
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            egui::CornerRadius::ZERO,
+            crate::theme::BASE_BG,
+        );
         // F5 arranca o detiene el Modo Play desde cualquier punto (también
         // con la ventana de juego abierta en P2, cuando se implemente).
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
