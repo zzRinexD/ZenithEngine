@@ -7919,6 +7919,47 @@ impl EditorApp {
             |ui| self.viewport_panel(ui),
         );
 
+        // Barra de estado inferior: mensaje/ruta a la izquierda y
+        // telemetría (FPS, motor y backend) a la derecha.
+        let status = layout.status;
+        ui.painter().rect(
+            status,
+            egui::CornerRadius::same(3),
+            crate::theme::STATUS_BAR_BG,
+            egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let left = if let Some(project) = &self.project {
+            project.root().display().to_string()
+        } else if let Some(scene) = &self.scene_path {
+            scene.display().to_string()
+        } else {
+            self.i18n.t(TextKey::AppTitle).to_string()
+        };
+        let font = egui::FontId::proportional(11.0);
+        let left = fit_row_label(ui, &left, &font, status.width() * 0.5);
+        ui.painter().text(
+            egui::pos2(status.left() + 8.0, status.center().y),
+            egui::Align2::LEFT_CENTER,
+            left,
+            font.clone(),
+            crate::theme::TEXT_MUTED,
+        );
+        let dt = ui.ctx().input(|input| input.stable_dt).max(1e-4);
+        let right = format!(
+            "{:.0} FPS ({:.1} ms)  ·  Zenith Engine {}  ·  Vulkan",
+            (1.0 / dt).min(999.0),
+            dt * 1000.0,
+            env!("CARGO_PKG_VERSION"),
+        );
+        ui.painter().text(
+            egui::pos2(status.right() - 8.0, status.center().y),
+            egui::Align2::RIGHT_CENTER,
+            right,
+            font,
+            crate::theme::TEXT_MUTED,
+        );
+
         // El Modo Play pide 60 FPS con foco y 15 en segundo plano.
         if self.play.is_some() {
             let focused = ui
@@ -17466,6 +17507,34 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == "En ejecución"),
             "ya no se juega: {texts:?}"
+        );
+    }
+    /// La barra de estado muestra la telemetría: FPS, motor y backend,
+    /// y a la izquierda el mensaje/ruta por defecto.
+    #[test]
+    fn status_bar_shows_telemetry() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            time: Some(0.0),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+        output.textures_delta.clear();
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text.contains("FPS")
+                && text.contains("Vulkan")
+                && text.contains("Zenith Engine")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "GameDitor"),
+            "mensaje por defecto a la izquierda: {texts:?}"
         );
     }
 }

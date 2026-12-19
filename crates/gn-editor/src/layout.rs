@@ -26,6 +26,8 @@ pub struct PanelLayout {
     pub components: egui::Rect,
     pub explorer: egui::Rect,
     pub viewport: egui::Rect,
+    /// Barra de estado inferior (telemetría), pegada al borde.
+    pub status: egui::Rect,
 }
 
 /// Fracción del ancho de la ventana para cada panel lateral
@@ -41,6 +43,8 @@ pub const MENU_MIN_HEIGHT: f32 = 30.0;
 /// Separación entre paneles vecinos, en puntos de egui (la mitad se
 /// recorta de cada lado): deja aire para los bordes redondeados.
 pub const PANEL_GAP: f32 = 4.0;
+/// Alto de la barra de estado inferior (telemetría), en puntos.
+pub const STATUS_HEIGHT: f32 = 22.0;
 
 /// Alto de la barra de menú: `MENU_HEIGHT_FRACTION` del alto de la
 /// ventana, con un mínimo de `MENU_MIN_HEIGHT` (y sin pasar nunca del
@@ -75,12 +79,25 @@ pub fn panel_layout(window_size: egui::Vec2) -> PanelLayout {
     // esquinas redondeadas quedan limpias.
     let gap = PANEL_GAP / 2.0;
     let inset = |rect: egui::Rect| rect.shrink(gap);
+    // La barra de estado ocupa el borde inferior: los paneles acaban encima.
+    let content_bottom = (height - STATUS_HEIGHT).max(menu_h);
     PanelLayout {
         menu: inset(rect(0.0, 0.0, width, menu_h)),
-        hierarchy: inset(rect(0.0, menu_h, side_w, height)),
-        components: inset(rect(width - side_w, menu_h, width, height)),
-        explorer: inset(rect(side_w, height - explorer_h, width - side_w, height)),
-        viewport: inset(rect(side_w, menu_h, width - side_w, height - explorer_h)),
+        hierarchy: inset(rect(0.0, menu_h, side_w, content_bottom)),
+        components: inset(rect(width - side_w, menu_h, width, content_bottom)),
+        explorer: inset(rect(
+            side_w,
+            content_bottom - explorer_h,
+            width - side_w,
+            content_bottom,
+        )),
+        viewport: inset(rect(
+            side_w,
+            menu_h,
+            width - side_w,
+            content_bottom - explorer_h,
+        )),
+        status: inset(rect(0.0, content_bottom, width, height)),
     }
 }
 
@@ -146,8 +163,13 @@ mod tests {
             let raw_explorer = (h / 4.0).min(h - raw_menu);
             close(
                 layout.viewport.height(),
-                h - raw_menu - raw_explorer - gap,
+                h - raw_menu - raw_explorer - STATUS_HEIGHT - gap,
                 "alto del Viewport (lo que queda)",
+            );
+            close(
+                layout.status.width(),
+                w - gap,
+                "la barra de estado cubre todo el ancho",
             );
             close(
                 layout.menu.width(),
@@ -172,6 +194,7 @@ mod tests {
                 layout.components,
                 layout.explorer,
                 layout.viewport,
+                layout.status,
             ];
             // Ningún par se solapa (intersección sin área).
             for (i, a) in rects.iter().enumerate() {
@@ -207,8 +230,8 @@ mod tests {
             );
             close(
                 layout.hierarchy.bottom(),
-                h - PANEL_GAP / 2.0,
-                "margen inferior de Jerarquía",
+                h - STATUS_HEIGHT - PANEL_GAP / 2.0,
+                "margen inferior de Jerarquía (sobre la barra)",
             );
             close(
                 layout.components.right(),
@@ -217,8 +240,13 @@ mod tests {
             );
             close(
                 layout.explorer.bottom(),
+                h - STATUS_HEIGHT - PANEL_GAP / 2.0,
+                "margen inferior del Explorador (sobre la barra)",
+            );
+            close(
+                layout.status.bottom(),
                 h - PANEL_GAP / 2.0,
-                "margen inferior del Explorador",
+                "margen inferior de la barra de estado",
             );
             // Entre vecinos: una separación entera.
             close(
