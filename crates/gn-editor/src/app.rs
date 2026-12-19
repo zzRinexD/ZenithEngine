@@ -1287,7 +1287,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
         ui.painter().rect_filled(
             egui::Rect::from_center_size(center, egui::vec2(8.0, 8.0)),
             egui::CornerRadius::same(1),
-            crate::theme::SELECTION_HIDDEN,
+            crate::theme::STOP_RED,
         );
     } else {
         ui.painter().add(egui::Shape::convex_polygon(
@@ -6916,23 +6916,6 @@ impl EditorApp {
             }
         });
         ui.separator();
-        // Estado del Modo Play sobre las pestañas: la simulación corre en
-        // la pestaña Cámara y se puede parar desde aquí.
-        if self.play.is_some() {
-            let mut stop = false;
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(self.i18n.t(TextKey::Playing))
-                        .color(crate::theme::ACCENT_TEXT),
-                );
-                if ui.button(self.i18n.t(TextKey::StopPlay)).clicked() {
-                    stop = true;
-                }
-            });
-            if stop {
-                self.toggle_play(ui.ctx());
-            }
-        }
         if self.central_tab == CentralTab::Camera {
             self.camera_preview_panel(ui);
             return;
@@ -17617,8 +17600,7 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
         output.textures_delta.clear();
         let texts = output_texts(&output);
-        assert!(texts.iter().any(|text| text == "En ejecución"), "{texts:?}");
-        assert!(texts.iter().any(|text| text == "Detener"), "{texts:?}");
+
         assert!(
             texts.iter().any(|text| text == "Jerarquía"),
             "los paneles siguen: {texts:?}"

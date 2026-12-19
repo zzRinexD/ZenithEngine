@@ -99,6 +99,9 @@ pub const FILE_IMAGE: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
 pub const FILE_SCRIPT: egui::Color32 = egui::Color32::from_rgb(230, 180, 120);
 /// Icono de audio en el Explorador: violeta suave.
 pub const FILE_AUDIO: egui::Color32 = egui::Color32::from_rgb(200, 140, 220);
+/// Cuadrado de parar del botón de ejecución (rojo).
+pub const STOP_RED: egui::Color32 = egui::Color32::from_rgb(235, 90, 90);
+
 /// Texto de error sobre fondo oscuro (avisos del Inspector).
 pub const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(240, 120, 120);
 
