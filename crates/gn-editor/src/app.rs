@@ -1999,14 +1999,15 @@ struct RowGroupLayout {
     field_width: f32,
 }
 
-/// Ancho mínimo de un campo X/Y/Z para que la fila siga siendo
-/// usable: por debajo de esto se pasa a etiqueta arriba o se apila.
-/// 56 pt da cabida a un valor con signo y decimales (p. ej.
-/// «-126.87»): un umbral menor dejaba al DragValue crecer por
-/// encima de su ancho asignado y desalineaba la fila. Es fijo a
-/// propósito y no depende de los valores de la entidad: el
-/// Transform de una luz (sin Escala) y el de una malla deben verse
-/// exactamente iguales al mismo tamaño de ventana.
+/// Ancho mínimo de la caja de un campo X/Y/Z para que la fila siga
+/// siendo usable: por debajo de esto se pasa a etiqueta arriba o se
+/// apila. La caja incluye la letra del eje, sus márgenes y la
+/// separación (unos 20 pt), así que 56 deja ~36 para el valor: cabe un
+/// número corto con signo y decimales. Igual que antes, un valor muy
+/// largo se recorta DENTRO de su campo: el ancho lo decide la sección,
+/// nunca los valores. Es fijo a propósito: el Transform de una luz (sin
+/// Escala) y el de una malla deben verse exactamente iguales al mismo
+/// tamaño de ventana.
 const MIN_FIELD_WIDTH: f32 = 56.0;
 
 /// Decisión pura de la disposición de un grupo de filas: con el
@@ -2021,10 +2022,12 @@ fn decide_row_layout(
     label_width: f32,
     previous: Option<RowLayout>,
 ) -> (RowLayout, f32) {
-    // Huecos: letra de 10 pt por campo y separaciones de 2 pt.
-    let inline_field = ((available - label_width - 3.0 * 10.0 - 6.0 * 2.0) / 3.0).max(20.0);
-    let label_above_field = ((available - 3.0 * 10.0 - 5.0 * 2.0) / 3.0).max(20.0);
-    let stacked_field = (available - 10.0 - 4.0).max(20.0);
+    // Huecos: 2 pt entre campos (3 huecos con la etiqueta delante, 2
+    // sin ella). La letra del eje va DENTRO de la caja del campo
+    // (estilo Prowl), así que no reserva ancho aparte.
+    let inline_field = ((available - label_width - 3.0 * 2.0) / 3.0).max(20.0);
+    let label_above_field = ((available - 2.0 * 2.0) / 3.0).max(20.0);
+    let stacked_field = available.max(20.0);
     let candidate = if inline_field >= MIN_FIELD_WIDTH {
         RowLayout::Inline
     } else if label_above_field >= MIN_FIELD_WIDTH {
@@ -2064,13 +2067,14 @@ fn row_group_layout(
     }
 }
 
-/// Un campo X/Y/Z del Inspector (5f etapa 2): letra de eje en color
-/// y su `DragValue` con el ancho dado como mínimo (sin el mínimo, el
-/// rect sale del ancho del texto y las columnas no quedan iguales:
-/// medido 32.9 frente a 35.5 pt segun el valor). Devuelve
-/// `(eje, valor)` si cambió en este frame. El `changed` del DragValue
-/// va en la respuesta interna del scope (`.inner`), no en la del
-/// contenedor (`.response`): leer la segunda perdía toda edición
+/// Un campo X/Y/Z del Inspector (5f etapa 2, estilo Prowl en la
+/// revisión de interfaz): una sola caja con la letra del eje dentro, a
+/// la izquierda, y el `DragValue` ocupando el resto. La letra mide un
+/// ancho fijo (10 pt) para que las tres cajas de una fila tengan el
+/// MISMO rect de valor sin depender del glifo (X/Y/Z no miden igual).
+/// Devuelve `(eje, valor)` si cambió en este frame. El `changed` del
+/// DragValue va en la respuesta interna del scope (`.inner`), no en la
+/// del contenedor (`.response`): leer la segunda perdía toda edición
 /// (arreglo 5b, verificado headless).
 fn vec3_field(
     ui: &mut egui::Ui,
@@ -2082,37 +2086,72 @@ fn vec3_field(
     rects: &mut Vec<egui::Rect>,
 ) -> FieldOutcome {
     let key = axis_label;
-    ui.add_sized(
-        [10.0, 0.0],
-        egui::Label::new(egui::RichText::new(i18n.t(key)).color(axis_color(axis))),
-    );
     let response = ui
         .scope(|ui| {
             ui.set_width(field_width);
-            // `add_sized`: el rect es EXACTAMENTE field_width aunque
-            // el texto pida más (sin esto el DragValue desborda el
-            // panel con valores largos; el ancho ya se eligió para
-            // que el texto quepa, en línea o apilado).
-            ui.add_sized(
-                [field_width, 0.0],
-                egui::DragValue::new(value)
-                    .speed(0.1)
-                    .max_decimals(3)
-                    // Nunca «-0.0»: el formateador redondea a
-                    // cero y lo pinta como «0.0» (5f etapa 2).
-                    .custom_formatter(|value, _range| crate::inspector::format_editor_value(value))
-                    // Sin esto, lo tecleado se aplica tecla a
-                    // tecla: un intermedio parseado que las
-                    // operaciones puras rechacen (la escala 0)
-                    // deja el mundo con el valor anterior y
-                    // egui descarta el texto por obsoleto,
-                    // cancelando la edición al primer carácter.
-                    .update_while_editing(false)
-                    .min_size(egui::vec2(field_width, 0.0)),
-            )
+            egui::Frame::new()
+                .fill(crate::theme::FIELD_BG)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(4, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.add_sized(
+                            [10.0, 0.0],
+                            egui::Label::new(
+                                egui::RichText::new(i18n.t(key))
+                                    .color(axis_color(axis))
+                                    .small(),
+                            ),
+                        );
+                        // El DragValue no se deja encoger (crece con el
+                        // texto), así que se le da un hijo de ancho EXACTO,
+                        // se recorta su pintado a esa caja y el padre
+                        // avanza solo ese ancho: la fila mide siempre lo
+                        // que decidió la disposición, con cualquier valor.
+                        let width = (field_width - 20.0).max(1.0);
+                        let start = ui.cursor().min;
+                        let clip = egui::Rect::from_min_size(
+                            start,
+                            egui::vec2(width, ui.available_height()),
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(clip)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(clip);
+                        let response = child.add_sized(
+                            [width, 0.0],
+                            egui::DragValue::new(value)
+                                .speed(0.1)
+                                .max_decimals(3)
+                                // Nunca «-0.0»: el formateador redondea a
+                                // cero y lo pinta como «0.0» (5f etapa 2).
+                                .custom_formatter(|value, _range| {
+                                    crate::inspector::format_editor_value(value)
+                                })
+                                // Sin esto, lo tecleado se aplica tecla a
+                                // tecla: un intermedio parseado que las
+                                // operaciones puras rechacen (la escala 0)
+                                // deja el mundo con el valor anterior y
+                                // egui descarta el texto por obsoleto,
+                                // cancelando la edición al primer carácter.
+                                .update_while_editing(false),
+                        );
+                        let visible = egui::Rect::from_min_size(
+                            start,
+                            egui::vec2(width, response.rect.height()),
+                        );
+                        ui.advance_cursor_after_rect(visible);
+                        rects.push(visible);
+                        response
+                    })
+                    .inner
+                })
+                .inner
         })
         .inner;
-    rects.push(response.rect);
     FieldOutcome {
         edit: response.changed().then_some((axis, *value)),
         started: response.drag_started() || response.gained_focus(),
@@ -2178,7 +2217,12 @@ fn vec3_edit_row(
             // en fracciones de punto (medido: 155.5/156.2/156.6).
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.add_sized([layout.label_width, 0.0], egui::Label::new(i18n.t(label)));
+                ui.add_sized(
+                    [layout.label_width, 0.0],
+                    egui::Label::new(
+                        egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED),
+                    ),
+                );
                 for (axis, value) in values.iter_mut().enumerate() {
                     let outcome = vec3_field(
                         ui,
@@ -2204,7 +2248,7 @@ fn vec3_edit_row(
             let mut ended = false;
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.label(i18n.t(label));
+                ui.label(egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED));
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (axis, value) in values.iter_mut().enumerate() {
@@ -2233,7 +2277,7 @@ fn vec3_edit_row(
             let mut ended = false;
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                ui.label(i18n.t(label));
+                ui.label(egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED));
                 for (axis, value) in values.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -16293,20 +16337,22 @@ mod tests {
     /// modo se congela.
     #[test]
     fn decide_row_layout_ignores_values_and_is_sticky() {
-        // Con etiqueta de 60 pt y MIN_FIELD_WIDTH = 56:
-        //   300 disponibles -> en línea: (300-60-30-12)/3 = 66
-        //   240 disponibles -> etiqueta arriba: en línea 46 < 56,
-        //                       etiqueta arriba (240-40)/3 = 66.7
-        //   140 disponibles -> apilado: etiqueta arriba 33.3 < 56
-        let inline_width = (300.0 - 60.0 - 30.0 - 12.0) / 3.0;
-        let label_above_width = (240.0 - 30.0 - 10.0) / 3.0;
+        // Con etiqueta de 60 pt y MIN_FIELD_WIDTH = 56 (la letra del eje
+        // va dentro de la caja, así que solo cuentan los huecos entre
+        // campos, 2 pt):
+        //   300 disponibles -> en línea: (300-60-6)/3 = 78
+        //   200 disponibles -> etiqueta arriba: en línea 44.7 < 56,
+        //                       etiqueta arriba (200-4)/3 = 65.3
+        //   140 disponibles -> apilado: etiqueta arriba 45.3 < 56
+        let inline_width = (300.0 - 60.0 - 6.0) / 3.0;
+        let label_above_width = (200.0 - 4.0) / 3.0;
         let (mode, field) = decide_row_layout(300.0, 60.0, None);
         assert_eq!(mode, RowLayout::Inline);
         assert!(
             (field - inline_width).abs() < 1e-4,
             "{field} vs {inline_width}"
         );
-        let (mode, field) = decide_row_layout(240.0, 60.0, None);
+        let (mode, field) = decide_row_layout(200.0, 60.0, None);
         assert_eq!(mode, RowLayout::LabelAbove);
         assert!(
             (field - label_above_width).abs() < 1e-4,
@@ -16314,12 +16360,12 @@ mod tests {
         );
         let (mode, field) = decide_row_layout(140.0, 60.0, None);
         assert_eq!(mode, RowLayout::Stacked);
-        assert!((field - (140.0 - 10.0 - 4.0)).abs() < 1e-4);
+        assert!((field - 140.0).abs() < 1e-4);
         // Congelado: aunque el ancho pida apilar, se mantiene el modo
         // que había al empezar la interacción.
         let (mode, field) = decide_row_layout(140.0, 60.0, Some(RowLayout::Inline));
         assert_eq!(mode, RowLayout::Inline);
-        assert!((field - 20.0).abs() < 1e-4);
+        assert!((field - (140.0 - 60.0 - 6.0) / 3.0).abs() < 1e-4);
     }
 
     /// Revisión de interfaz: las filas X/Y/Z del Transform comparten una
