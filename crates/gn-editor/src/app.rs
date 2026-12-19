@@ -3992,6 +3992,8 @@ impl EditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 self.i18n.t(TextKey::AppTitle).to_string(),
             ));
+            // El editor recupera el foco al parar el juego.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         } else if self.start_play() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.play_window_title()));
         }
@@ -6576,7 +6578,7 @@ impl EditorApp {
     /// botón o Escape.
     fn play_panel(&mut self, ui: &mut egui::Ui) {
         if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.stop_play();
+            self.toggle_play(ui.ctx());
             return;
         }
         let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
@@ -6620,7 +6622,7 @@ impl EditorApp {
                 .request_repaint_after(std::time::Duration::from_secs_f32(1.0 / 15.0));
         }
         if stop {
-            self.stop_play();
+            self.toggle_play(ui.ctx());
         }
     }
 
@@ -17226,6 +17228,40 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == "Explorador"),
             "sin paneles: {texts:?}"
+        );
+    }
+    /// Al parar (botón o Esc) el editor recupera sus paneles y la escena
+    /// queda igual.
+    #[test]
+    fn stopping_play_brings_the_editor_back() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        assert!(app.start_play());
+        let ctx = egui::Context::default();
+        let mut frame = |app: &mut EditorApp, time: f64| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output_texts(&output)
+        };
+        let _ = frame(&mut app, 0.0);
+        app.stop_play();
+        let texts = frame(&mut app, 0.1);
+        assert!(
+            texts.iter().any(|text| text == "Jerarquía"),
+            "los paneles vuelven: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "En ejecución"),
+            "ya no se juega: {texts:?}"
         );
     }
 }
