@@ -911,9 +911,9 @@ fn camera_frustum_quads(
     camera: &gn_scene::CameraComponent,
     global: &gn_math::Mat4,
     aspect: f32,
+    near_depth: f32,
+    far_depth: f32,
 ) -> [[gn_math::Vec3; 4]; 2] {
-    let near_depth = 0.4f32;
-    let far_depth = 2.0f32;
     let quad = |depth: f32| {
         let (half_w, half_h) = match camera.projection {
             gn_scene::CameraProjection::Perspective { fov_degrees } => {
@@ -933,6 +933,43 @@ fn camera_frustum_quads(
         ]
     };
     [quad(near_depth), quad(far_depth)]
+}
+
+/// Distancia máxima a la que se dibuja el frustum de una cámara
+/// seleccionada (su far real puede ser enorme).
+const MAX_FRUSTUM_DISTANCE: f32 = 1000.0;
+
+/// Plano de recorte delante de la cámara del editor para no proyectar
+/// segmentos que quedan detrás de ella.
+const VIEW_CLIP_NEAR: f32 = 0.05;
+
+/// Recorta un segmento de mundo contra el plano cercano de la cámara del
+/// editor (en espacio vista) para que no se invierta ni se dispare al
+/// proyectarlo: devuelve el tramo visible, si queda alguno.
+fn clip_segment_to_view(
+    view: &gn_math::Mat4,
+    near: f32,
+    a: gn_math::Vec3,
+    b: gn_math::Vec3,
+) -> Option<(gn_math::Vec3, gn_math::Vec3)> {
+    let va = view.transform_point3(a);
+    let vb = view.transform_point3(b);
+    // En espacio vista RH la cámara mira a -Z: delante es -z > near.
+    let da = -va.z - near;
+    let db = -vb.z - near;
+    if da < 0.0 && db < 0.0 {
+        return None;
+    }
+    if da >= 0.0 && db >= 0.0 {
+        return Some((a, b));
+    }
+    let t = da / (da - db);
+    let cut = a.lerp(b, t);
+    if da >= 0.0 {
+        Some((a, cut))
+    } else {
+        Some((cut, b))
+    }
 }
 
 /// Fusiona las primitivas de un modelo en una sola malla (los índices se
@@ -7360,10 +7397,11 @@ impl EditorApp {
         let rings_to_draw = self.gizmo_rings(&view);
         let scale_to_draw = self.gizmo_scale_segments(&view);
         let markers_to_draw = self.light_markers(&view);
-        // Frustum wireframe de las cámaras de la escena: dónde están y
-        // hacia dónde miran mientras se edita.
+        // Frustum wireframe de las cámaras: la seleccionada con su
+        // volumen real (near→far); las demás, corto para no saturar.
         let aspect = rect.width() / rect.height().max(1.0);
-        let mut frustum_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
+        let editor_view = self.camera.view();
+        let mut frustum_segments: Vec<(egui::Pos2, egui::Pos2, bool)> = Vec::new();
         let inspected = self.inspected_world();
         for entity in inspected.entities() {
             let (Some(camera), Some(global)) = (
@@ -7372,14 +7410,16 @@ impl EditorApp {
             ) else {
                 continue;
             };
-            let quads = camera_frustum_quads(&camera, &global, aspect);
-            let mut points: [Option<egui::Pos2>; 8] = [None; 8];
-            for (index, corner) in quads.iter().flatten().enumerate() {
-                points[index] = view
-                    .project(*corner)
-                    .map(|point| egui::pos2(point.x, point.y));
-            }
-            for (a, b) in [
+            let selected = self.selection.selected() == Some(entity);
+            let (near_depth, far_depth) = if selected {
+                let near = camera.near.max(0.01);
+                (near, camera.far.min(MAX_FRUSTUM_DISTANCE).max(near + 0.01))
+            } else {
+                (0.4, 2.0)
+            };
+            let quads = camera_frustum_quads(&camera, &global, aspect, near_depth, far_depth);
+            let corners: Vec<gn_math::Vec3> = quads.iter().flatten().copied().collect();
+            let edges = [
                 (0, 1),
                 (1, 2),
                 (2, 3),
@@ -7392,9 +7432,32 @@ impl EditorApp {
                 (1, 5),
                 (2, 6),
                 (3, 7),
-            ] {
-                if let (Some(from), Some(to)) = (points[a], points[b]) {
-                    frustum_segments.push((from, to));
+            ];
+            let mut world_segments: Vec<(gn_math::Vec3, gn_math::Vec3)> = edges
+                .iter()
+                .map(|(a, b)| (corners[*a], corners[*b]))
+                .collect();
+            // Triángulo de «arriba» sobre la arista superior del plano cercano.
+            let up = global
+                .transform_vector3(gn_math::Vec3::Y)
+                .normalize_or_zero();
+            let base_mid = (corners[2] + corners[3]) * 0.5;
+            let half_height = (corners[3] - corners[0]).length() * 0.5;
+            let apex = base_mid + up * half_height * 0.35;
+            world_segments.push((corners[3], apex));
+            world_segments.push((apex, corners[2]));
+            for (a, b) in world_segments {
+                // Recorte contra el plano cercano de la cámara del editor:
+                // lo que queda detrás no se proyecta (se invertiría).
+                let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b) else {
+                    continue;
+                };
+                if let (Some(from), Some(to)) = (view.project(a), view.project(b)) {
+                    frustum_segments.push((
+                        egui::pos2(from.x, from.y),
+                        egui::pos2(to.x, to.y),
+                        selected,
+                    ));
                 }
             }
         }
@@ -7413,11 +7476,13 @@ impl EditorApp {
                 });
                 draw_light_marker(&painter, marker, selected_entity == Some(*entity), hovered);
             }
-            for (from, to) in &frustum_segments {
-                painter.line_segment(
-                    [*from, *to],
-                    egui::Stroke::new(1.0, crate::theme::ACCENT_TEXT),
-                );
+            for (from, to, selected) in &frustum_segments {
+                let (color, width) = if *selected {
+                    (crate::theme::CAMERA_FRUSTUM, 1.5)
+                } else {
+                    (crate::theme::ACCENT_TEXT, 1.0)
+                };
+                painter.line_segment([*from, *to], egui::Stroke::new(width, color));
             }
             let active_axis =
                 self.gizmo_drag
@@ -17048,13 +17113,47 @@ mod tests {
             "la cámara activa renderiza su vista"
         );
     }
+    /// El recorte contra el plano cercano de la cámara del editor deja
+    /// pasar lo que está delante y corta justo en el plano lo que cruza.
+    #[test]
+    fn clip_segment_to_view_cuts_behind_the_camera() {
+        let view = gn_math::Mat4::IDENTITY;
+        let a = gn_math::Vec3::new(0.0, 0.0, -2.0);
+        let b = gn_math::Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(clip_segment_to_view(&view, 0.05, a, b), Some((a, b)));
+        assert_eq!(
+            clip_segment_to_view(
+                &view,
+                0.05,
+                gn_math::Vec3::new(0.0, 0.0, 1.0),
+                gn_math::Vec3::new(0.0, 0.0, 2.0)
+            ),
+            None,
+            "detrás de la cámara no queda nada"
+        );
+        let (from, to) = clip_segment_to_view(
+            &view,
+            0.05,
+            gn_math::Vec3::new(0.0, 0.0, -1.0),
+            gn_math::Vec3::new(0.0, 0.0, 1.0),
+        )
+        .expect("queda tramo visible");
+        assert!(
+            from.z <= -0.05 + 1e-5 && to.z <= -0.05 + 1e-5,
+            "todo delante: {from:?}..{to:?}"
+        );
+        assert!(
+            (to.z + 0.05).abs() < 1e-5,
+            "el corte cae en el plano: {to:?}"
+        );
+    }
     /// El frustum visual crece con la profundidad en perspectiva y
     /// mantiene el tamaño en ortográfica.
     #[test]
     fn camera_frustum_shape_follows_projection() {
         use gn_scene::{CameraComponent, CameraProjection};
         let perspective = CameraComponent::default();
-        let quads = camera_frustum_quads(&perspective, &gn_math::Mat4::IDENTITY, 2.0);
+        let quads = camera_frustum_quads(&perspective, &gn_math::Mat4::IDENTITY, 2.0, 0.4, 2.0);
         let width = |quad: &[gn_math::Vec3; 4]| (quad[1].x - quad[0].x).abs();
         assert!(
             width(&quads[1]) > width(&quads[0]),
@@ -17066,7 +17165,7 @@ mod tests {
             projection: CameraProjection::Orthographic { size: 10.0 },
             ..CameraComponent::default()
         };
-        let quads = camera_frustum_quads(&orthographic, &gn_math::Mat4::IDENTITY, 1.0);
+        let quads = camera_frustum_quads(&orthographic, &gn_math::Mat4::IDENTITY, 1.0, 0.4, 2.0);
         assert_eq!(
             width(&quads[0]),
             width(&quads[1]),
