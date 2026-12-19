@@ -4134,6 +4134,7 @@ impl EditorApp {
         let previous_tab = self.central_tab;
         // La simulación se ve en la pestaña Cámara (se restaura al parar).
         self.central_tab = CentralTab::Camera;
+        self.viewport_dirty = true;
         let mut play = PlayMode::new(world);
         play.previous_tab = previous_tab;
         self.play = Some(play);
@@ -4146,6 +4147,10 @@ impl EditorApp {
     fn stop_play(&mut self) {
         if let Some(play) = self.play.take() {
             self.central_tab = play.previous_tab;
+            // La textura es compartida con la vista de juego: hay que
+            // repintarla desde la cámara del editor ya mismo (si no, se
+            // queda la última imagen de la cámara de juego hasta mover).
+            self.viewport_dirty = true;
             info!("play: modo detenido");
         }
     }
@@ -17633,7 +17638,12 @@ mod tests {
             output_texts(&output)
         };
         let _ = frame(&mut app, 0.0);
+        app.viewport_dirty = false;
         app.stop_play();
+        assert!(
+            app.viewport_dirty,
+            "al parar se repinta el Viewport desde la cámara del editor"
+        );
         assert_eq!(
             app.central_tab,
             CentralTab::Viewport,
