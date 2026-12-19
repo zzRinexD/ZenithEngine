@@ -8066,7 +8066,7 @@ impl EditorApp {
             group_rect,
             egui::CornerRadius::same(6),
             crate::theme::CONTROL_BAR_BG,
-            egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
+            egui::Stroke::new(1.0, crate::theme::CONTROL_BAR_BORDER),
             egui::StrokeKind::Inside,
         );
         let mut play_ui = ui.new_child(
