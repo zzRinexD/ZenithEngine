@@ -8276,22 +8276,7 @@ impl EditorApp {
             egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
             egui::StrokeKind::Inside,
         );
-        let left = if let Some(project) = &self.project {
-            project.root().display().to_string()
-        } else if let Some(scene) = &self.scene_path {
-            scene.display().to_string()
-        } else {
-            self.i18n.t(TextKey::AppTitle).to_string()
-        };
         let font = egui::FontId::proportional(11.0);
-        let left = fit_row_label(ui, &left, &font, status.width() * 0.5);
-        ui.painter().text(
-            egui::pos2(status.left() + 8.0, status.center().y),
-            egui::Align2::LEFT_CENTER,
-            left,
-            font.clone(),
-            crate::theme::TEXT_MUTED,
-        );
         let dt = ui.ctx().input(|input| input.stable_dt).max(1e-4);
         let right = format!(
             "{:.0} FPS ({:.1} ms)  ·  Zenith Engine {}  ·  Vulkan",
@@ -17882,10 +17867,6 @@ mod tests {
                 && text.contains("Vulkan")
                 && text.contains("Zenith Engine")),
             "{texts:?}"
-        );
-        assert!(
-            texts.iter().any(|text| text == "GameDitor"),
-            "mensaje por defecto a la izquierda: {texts:?}"
         );
     }
     /// El gizmo de orientación proyecta los ejes del mundo según la
