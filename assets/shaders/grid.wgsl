@@ -1,8 +1,10 @@
-// Rejilla infinita en el plano Y=0 por intersección rayo-plano en espacio de
-// pantalla: un triángulo que cubre el viewport reconstruye el rayo de cada
-// píxel con inv(view_proj) y lo corta con Y=0. No hay quad: la rejilla no
-// tiene borde y llega hasta el horizonte. La profundidad del corte se escribe
-// (frag_depth) para que la geometría opaca la siga tapando como antes.
+// Rejilla infinita en el plano Y=-0.1 (0.1 por debajo del origen, para que
+// los objetos apoyados en Y=0 no z-fighteen con sus líneas) por
+// intersección rayo-plano en espacio de pantalla: un triángulo que cubre el
+// viewport reconstruye el rayo de cada píxel con inv(view_proj) y lo corta
+// con ese plano. No hay quad: la rejilla no tiene borde y llega hasta el
+// horizonte. La profundidad del corte se escribe (frag_depth) para que la
+// geometría opaca la siga tapando como antes.
 // Multinivel (1, 10 y 100 unidades): cada nivel se dibuja nítido mientras su
 // celda ocupa píxeles de sobra y, al dejar de resolverse, se sustituye por su
 // TINTE MEDIO (el promedio de sus líneas) en vez de desaparecer: no hay saltos
@@ -22,6 +24,9 @@ struct Push {
 }
 
 var<immediate> push: Push;
+
+// Altura del plano de la rejilla del mundo (0.1 por debajo del origen).
+const GRID_Y: f32 = -0.1;
 
 struct VSOut {
     @builtin(position) position: vec4f,
@@ -98,16 +103,17 @@ fn fs_main(input: VSOut) -> FSOut {
     let origin = camera.camera_pos.xyz;
     let dir = normalize(mid_h.xyz / mid_h.w - near_h.xyz / near_h.w);
 
-    // Solo píxeles cuyo rayo corta el plano Y=0 delante de la cámara.
+    // Solo píxeles cuyo rayo corta el plano de la rejilla delante de la cámara.
     if (abs(dir.y) < 1e-6) {
         discard;
     }
-    let t = -origin.y / dir.y;
+    let t = (GRID_Y - origin.y) / dir.y;
     if (t <= 0.0) {
         discard;
     }
-    // Sin tope de distancia: el rayo corta el plano Y=0 esté donde esté.
-    // La guarda de dir.y es la única que evita el desbordamiento a infinito.
+    // Sin tope de distancia: el rayo corta el plano de la rejilla esté donde
+    // esté. La guarda de dir.y es la única que evita el desbordamiento a
+    // infinito.
     let world = origin + t * dir;
 
     // Profundidad real del punto del plano (reverse-Z: z/w en [0,1]).
