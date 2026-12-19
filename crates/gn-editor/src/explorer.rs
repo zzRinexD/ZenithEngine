@@ -202,12 +202,12 @@ pub fn can_move_into(source: &Path, target: &Path) -> bool {
 }
 
 /// Filas del árbol de carpetas del panel (solo carpetas, con plegado y
-/// profundidad): la navegación de la izquierda.
+/// profundidad): la navegación de la izquierda. La primera fila es la
+/// propia carpeta del proyecto (ruta vacía), y `assets`, `scenes` y lo
+/// demás cuelgan de ella como en el disco.
 pub fn folder_rows(root: &ProjectEntry, state: &ExplorerState) -> Vec<ExplorerRow> {
     let mut rows = Vec::new();
-    for child in &root.children {
-        push_folder(child, 0, state, &mut rows);
-    }
+    push_folder(root, 0, state, &mut rows);
     rows
 }
 
@@ -346,13 +346,22 @@ mod tests {
         let mut state = ExplorerState::new();
         let rows = folder_rows(&nested, &state);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["scenes", "sub"], "solo carpetas, con profundidad");
+        assert_eq!(
+            names,
+            ["", "scenes", "sub"],
+            "la raíz del proyecto primero, luego solo carpetas con profundidad"
+        );
         assert!(rows[0].has_children);
         assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[2].depth, 2);
 
         state.toggle(Path::new("scenes"));
         let rows = folder_rows(&nested, &state);
-        assert_eq!(rows.len(), 1, "plegada sigue saliendo, sus hijas no");
+        assert_eq!(
+            rows.len(),
+            2,
+            "plegada sigue saliendo (con la raíz), sus hijas no"
+        );
     }
 
     #[test]

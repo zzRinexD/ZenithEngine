@@ -5160,8 +5160,9 @@ impl EditorApp {
             );
         });
 
-        // Contador discreto de lo que muestra la carpeta actual, abajo a
-        // la izquierda del panel.
+        // Contador discreto de lo que muestra la carpeta actual, flotando
+        // abajo a la derecha del panel: a la derecha de la columna del
+        // árbol, así que no pisa sus filas al expandir carpetas.
         let count = entries.len();
         let noun = if count == 1 {
             i18n.t(TextKey::ElementOne)
@@ -5169,8 +5170,8 @@ impl EditorApp {
             i18n.t(TextKey::ElementMany)
         };
         ui.painter().text(
-            egui::pos2(panel_rect.left() + 8.0, panel_rect.bottom() - 6.0),
-            egui::Align2::LEFT_BOTTOM,
+            egui::pos2(panel_rect.right() - 8.0, panel_rect.bottom() - 3.0),
+            egui::Align2::RIGHT_BOTTOM,
             format!("{count} {noun}"),
             egui::FontId::proportional(11.0),
             crate::theme::TEXT_MUTED,
@@ -7307,7 +7308,6 @@ impl EditorApp {
                 }
             }
         });
-        ui.separator();
         if self.central_tab == CentralTab::Camera {
             self.camera_preview_panel(ui);
             return;
@@ -8258,10 +8258,10 @@ impl EditorApp {
 
 impl EditorApp {
     /// Paneles de la ventana con la distribución fija de 5f etapa 2
-    /// (`layout::panel_layout`): barra de menú arriba, Jerarquía y
-    /// Componentes a 3/16 del ancho a los lados, Explorador a 1/4 del
-    /// alto solo bajo el Viewport y este en el resto. Ningún borde se
-    /// arrastra. Asignación manual por scopes sobre los rectángulos
+    /// (`layout::panel_layout`): barra de menú arriba, Jerarquía a 13/80
+    /// del ancho a la izquierda, Componentes a 3/16 a la derecha,
+    /// Explorador a 11/40 del alto solo bajo el Viewport y este en el
+    /// resto. Ningún borde se arrastra. Asignación manual por scopes sobre los rectángulos
     /// de la función pura, sin `egui::Panel`: el PanelState de egui
     /// 0.38 realimentaba la asignación del panel derecho y su borde
     /// oscilaba unos puntos durante los arrastres continuos con la
@@ -8759,6 +8759,14 @@ mod tests {
             let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
         }
         let texts = output_texts(&explorer_frame(&ctx, &mut app, 0.064));
+        let root_name = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .expect("nombre de la carpeta del proyecto");
+        assert!(
+            texts.iter().any(|text| text == &root_name),
+            "la raíz del árbol es la carpeta del proyecto («{root_name}»): {texts:?}"
+        );
         assert!(texts.iter().any(|text| text == "escena.zen"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "assets"), "{texts:?}");
         assert!(
@@ -8798,6 +8806,46 @@ mod tests {
             !texts.iter().any(|text| text == "sub"),
             "la subcarpeta plegada no se pinta en el árbol: {texts:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// El contador del pie no pisa ningún texto del panel: con el árbol
+    /// desbordando (muchas carpetas expandidas), va abajo a la derecha,
+    /// a la derecha de la columna del árbol.
+    #[test]
+    fn explorer_counter_stays_out_of_the_tree() {
+        let dir = temp_project_dir("explorer_footer");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        for index in 0..40 {
+            std::fs::create_dir_all(dir.join(format!("assets/sub{index}"))).expect("carpetas");
+        }
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let output = explorer_frame(&ctx, &mut app, 0.064);
+        let mut counter: Option<egui::Rect> = None;
+        let mut others: Vec<egui::Rect> = Vec::new();
+        for clipped in &output.shapes {
+            let egui::epaint::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            if text.galley.text().ends_with(" elementos") {
+                counter = Some(rect);
+            } else {
+                others.push(rect);
+            }
+        }
+        let counter = counter.expect("contador pintado");
+        for rect in others {
+            assert!(
+                !counter.intersects(rect),
+                "el contador {counter:?} pisa el texto {rect:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
