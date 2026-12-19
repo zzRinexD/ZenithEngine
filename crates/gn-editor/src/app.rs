@@ -206,8 +206,6 @@ struct PlayMode {
     previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
     accumulator: f32,
-    /// Segundos simulados desde el inicio.
-    elapsed: f32,
     /// Pasos fijos ejecutados (tests y profiler futuro).
     fixed_steps: u64,
 }
@@ -218,7 +216,6 @@ impl PlayMode {
             world,
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
-            elapsed: 0.0,
             fixed_steps: 0,
         }
     }
@@ -227,7 +224,6 @@ impl PlayMode {
     /// con acumulador (determinista para la física futura). Si va muy
     /// retrasado se descarta el exceso en vez de acumular pasos.
     fn update(&mut self, dt: f32) {
-        self.elapsed += dt;
         self.accumulator += dt;
         let mut steps = 0;
         while self.accumulator >= FIXED_STEP && steps < 8 {
@@ -6740,12 +6736,6 @@ impl EditorApp {
                 ui.label(
                     egui::RichText::new(self.i18n.t(TextKey::Playing))
                         .color(crate::theme::ACCENT_TEXT),
-                );
-                let elapsed = self.play.as_ref().map_or(0.0, |play| play.elapsed);
-                ui.label(
-                    egui::RichText::new(format!("{elapsed:.1}s"))
-                        .color(crate::theme::TEXT_MUTED)
-                        .size(12.0),
                 );
                 if ui.button(self.i18n.t(TextKey::StopPlay)).clicked() {
                     stop = true;
@@ -17178,7 +17168,6 @@ mod tests {
         }
         assert_eq!(a.fixed_steps, b.fixed_steps, "misma entrada, mismo paso");
         assert!(a.fixed_steps > 0, "avanza con el tiempo");
-        assert!((a.elapsed - 0.169).abs() < 1e-4);
 
         // Un frame gigante no acumula pasos atrasados sin fin.
         let mut c = PlayMode::new(gn_scene::World::new());
