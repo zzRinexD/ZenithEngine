@@ -7770,27 +7770,31 @@ impl EditorApp {
         ui.painter()
             .circle_filled(origin, 2.0, crate::theme::TEXT_MUTED);
 
-        // Marco del Viewport pixel-exacto (solo esta pestaña: la vista de
-        // cámara no lo lleva): cuatro lados rellenos sobre los bordes del
-        // rect, sin antialiasing ni huecos en las esquinas.
+        // Marco semirredondeado sin huecos (solo esta pestaña: la vista de
+        // cámara no lo lleva): trazo redondeado (radio 2) sobre el rect
+        // desplazado a la izquierda, más un píxel en cada esquina para
+        // cerrar el hueco que deja el arco.
         let frame_width = 2.0;
         let border = crate::theme::VIEWPORT_BORDER;
         // El lado izquierdo va 1 px más afuera (el derecho se queda donde está).
-        let left = rect.min.x - 1.0;
-        for side in [
-            egui::Rect::from_min_max(
-                egui::pos2(left, rect.min.y),
-                egui::pos2(rect.max.x, rect.min.y + frame_width),
-            ),
-            egui::Rect::from_min_max(egui::pos2(left, rect.max.y - frame_width), rect.max),
-            egui::Rect::from_min_max(
-                egui::pos2(left, rect.min.y),
-                egui::pos2(left + frame_width, rect.max.y),
-            ),
-            egui::Rect::from_min_max(egui::pos2(rect.max.x - frame_width, rect.min.y), rect.max),
+        let frame = egui::Rect::from_min_max(egui::pos2(rect.min.x - 1.0, rect.min.y), rect.max);
+        ui.painter().rect_stroke(
+            frame,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(frame_width, border),
+            egui::StrokeKind::Inside,
+        );
+        for (corner, offset) in [
+            (frame.left_top(), egui::vec2(0.0, 0.0)),
+            (frame.right_top(), egui::vec2(-1.0, 0.0)),
+            (frame.left_bottom(), egui::vec2(0.0, -1.0)),
+            (frame.right_bottom(), egui::vec2(-1.0, -1.0)),
         ] {
-            ui.painter()
-                .rect_filled(side, egui::CornerRadius::ZERO, border);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(corner + offset, egui::vec2(1.0, 1.0)),
+                egui::CornerRadius::ZERO,
+                border,
+            );
         }
 
         // Botones de herramienta dentro del Viewport (esquina superior
