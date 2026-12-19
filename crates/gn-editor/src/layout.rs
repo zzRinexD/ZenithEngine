@@ -42,7 +42,7 @@ pub const MENU_HEIGHT_FRACTION: f32 = 1.0 / 24.0;
 pub const MENU_MIN_HEIGHT: f32 = 30.0;
 /// Separación entre paneles vecinos, en puntos de egui (la mitad se
 /// recorta de cada lado): deja aire para los bordes redondeados.
-pub const PANEL_GAP: f32 = 4.0;
+pub const PANEL_GAP: f32 = 8.0;
 /// Alto de la barra de estado inferior (telemetría), en puntos.
 pub const STATUS_HEIGHT: f32 = 22.0;
 
