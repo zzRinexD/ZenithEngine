@@ -41,6 +41,9 @@ pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x
 /// Fondo de la cápsula de controles de simulación de la barra superior.
 pub const CONTROL_BAR_BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0E, 0x10);
 
+/// Marco del Viewport del área central (la pestaña Cámara no lo lleva).
+pub const VIEWPORT_BORDER: egui::Color32 = egui::Color32::from_rgb(0x59, 0xA8, 0xFD);
+
 /// Borde de la cápsula de controles de simulación.
 pub const CONTROL_BAR_BORDER: egui::Color32 = egui::Color32::from_rgb(0x17, 0x17, 0x19);
 

@@ -7770,6 +7770,15 @@ impl EditorApp {
         ui.painter()
             .circle_filled(origin, 2.0, crate::theme::TEXT_MUTED);
 
+        // Marco semirredondeado del Viewport (solo esta pestaña: la vista
+        // de cámara no lo lleva).
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.5, crate::theme::VIEWPORT_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
         // Botones de herramienta dentro del Viewport (esquina superior
         // izquierda, en vertical): al final, por encima de la imagen y del
         // overlay del gizmo. W/E/R siguen cambiando la herramienta.
