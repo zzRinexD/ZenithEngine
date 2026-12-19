@@ -360,13 +360,13 @@ enum InspectorEdit {
 
 /// Altura de una fila de la Jerarquía en puntos (5d): cómoda para
 /// leer y para acertar con el cursor, sin ser una lista de líneas.
-const HIERARCHY_ROW_HEIGHT: f32 = 24.0;
+const HIERARCHY_ROW_HEIGHT: f32 = 20.0;
 
 /// Tamaño inicial pedido al crear la ventana (puntos de egui).
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 
 /// Indentación por nivel de profundidad en la Jerarquía (5d).
-const HIERARCHY_INDENT: f32 = 16.0;
+const HIERARCHY_INDENT: f32 = 12.0;
 
 /// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
 #[derive(Debug, Clone)]
@@ -468,8 +468,8 @@ fn paint_hierarchy_row(
     let indent = row.depth as f32 * HIERARCHY_INDENT;
     let arrow_rect = row.has_children.then(|| {
         egui::Rect::from_min_size(
-            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 9.0),
-            egui::vec2(18.0, 18.0),
+            egui::pos2(rect.min.x + indent + 1.0, rect.center().y - 8.0),
+            egui::vec2(16.0, 16.0),
         )
     });
     if let Some(arrow) = arrow_rect {
@@ -485,7 +485,7 @@ fn paint_hierarchy_row(
         );
     }
     let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.min.x + indent + 21.0, rect.center().y - 8.0),
+        egui::pos2(rect.min.x + indent + 17.0, rect.center().y - 8.0),
         egui::vec2(16.0, 16.0),
     );
     draw_hierarchy_icon(painter, icon_rect, row.kind);
@@ -494,8 +494,8 @@ fn paint_hierarchy_row(
     } else {
         crate::theme::TEXT_NORMAL
     };
-    let row_font = egui::FontId::proportional(14.0);
-    let text_x = icon_rect.max.x + 6.0;
+    let row_font = egui::FontId::proportional(12.5);
+    let text_x = icon_rect.max.x + 4.0;
     if let Some(label) = label {
         let display = fit_row_label(ui, label, &row_font, rect.max.x - text_x - 6.0);
         painter.text(
@@ -2570,8 +2570,8 @@ impl EditorApp {
             );
         }
         let world_arrow = egui::Rect::from_min_size(
-            egui::pos2(world_rect.min.x + 1.0, world_rect.center().y - 9.0),
-            egui::vec2(18.0, 18.0),
+            egui::pos2(world_rect.min.x + 1.0, world_rect.center().y - 8.0),
+            egui::vec2(16.0, 16.0),
         );
         draw_hierarchy_arrow(
             ui.painter(),
@@ -2580,10 +2580,10 @@ impl EditorApp {
             crate::theme::TEXT_NORMAL,
         );
         ui.painter().text(
-            egui::pos2(world_rect.min.x + 24.0, world_rect.center().y),
+            egui::pos2(world_rect.min.x + 21.0, world_rect.center().y),
             egui::Align2::LEFT_CENTER,
             i18n.t(TextKey::WorldRoot),
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(12.5),
             crate::theme::TEXT_NORMAL,
         );
         if world_response.clicked() {
@@ -15561,7 +15561,7 @@ mod tests {
             "Mundo va encima de todas las filas: {world_rect:?} vs {cube_row:?}"
         );
         assert!(
-            (cube_row.icon_rect.left() - (world_rect.left() + HIERARCHY_INDENT + 21.0)).abs()
+            (cube_row.icon_rect.left() - (world_rect.left() + HIERARCHY_INDENT + 17.0)).abs()
                 <= 1.0,
             "las entidades cuelgan de Mundo (un nivel de sangría): {:?} vs {world_rect:?}",
             cube_row.icon_rect
