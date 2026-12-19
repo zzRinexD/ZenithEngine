@@ -244,6 +244,135 @@ impl From<CameraFile> for crate::CameraComponent {
     }
 }
 
+/// Forma del collider serializada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColliderShapeFile {
+    #[default]
+    Box,
+    Sphere,
+    Capsule,
+    Mesh,
+}
+
+/// Collider serializado de una entidad (componente Collider).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColliderFile {
+    #[serde(default)]
+    pub shape: ColliderShapeFile,
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+    #[serde(default)]
+    pub restitution: f32,
+    #[serde(default)]
+    pub is_trigger: bool,
+}
+
+fn default_friction() -> f32 {
+    0.5
+}
+
+impl From<crate::Collider> for ColliderFile {
+    fn from(collider: crate::Collider) -> Self {
+        Self {
+            shape: match collider.shape {
+                crate::ColliderShape::Box => ColliderShapeFile::Box,
+                crate::ColliderShape::Sphere => ColliderShapeFile::Sphere,
+                crate::ColliderShape::Capsule => ColliderShapeFile::Capsule,
+                crate::ColliderShape::Mesh => ColliderShapeFile::Mesh,
+            },
+            friction: collider.friction,
+            restitution: collider.restitution,
+            is_trigger: collider.is_trigger,
+        }
+    }
+}
+
+impl From<ColliderFile> for crate::Collider {
+    fn from(collider: ColliderFile) -> Self {
+        Self {
+            shape: match collider.shape {
+                ColliderShapeFile::Box => crate::ColliderShape::Box,
+                ColliderShapeFile::Sphere => crate::ColliderShape::Sphere,
+                ColliderShapeFile::Capsule => crate::ColliderShape::Capsule,
+                ColliderShapeFile::Mesh => crate::ColliderShape::Mesh,
+            },
+            friction: collider.friction,
+            restitution: collider.restitution,
+            is_trigger: collider.is_trigger,
+        }
+    }
+}
+
+/// Tipo de cuerpo serializado del componente Physics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyTypeFile {
+    #[default]
+    Dynamic,
+    Static,
+    Kinematic,
+}
+
+/// Physics serializado de una entidad (dinámica del cuerpo rígido).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsFile {
+    #[serde(default)]
+    pub body_type: BodyTypeFile,
+    #[serde(default = "default_mass")]
+    pub mass: f32,
+    #[serde(default = "default_true")]
+    pub use_gravity: bool,
+    #[serde(default)]
+    pub pushable: bool,
+    #[serde(default = "default_freeze_rotation")]
+    pub freeze_rotation: [bool; 3],
+}
+
+fn default_mass() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_freeze_rotation() -> [bool; 3] {
+    [false; 3]
+}
+
+impl From<crate::Physics> for PhysicsFile {
+    fn from(physics: crate::Physics) -> Self {
+        Self {
+            body_type: match physics.body_type {
+                crate::BodyType::Dynamic => BodyTypeFile::Dynamic,
+                crate::BodyType::Static => BodyTypeFile::Static,
+                crate::BodyType::Kinematic => BodyTypeFile::Kinematic,
+            },
+            mass: physics.mass,
+            use_gravity: physics.use_gravity,
+            pushable: physics.pushable,
+            freeze_rotation: physics.freeze_rotation,
+        }
+    }
+}
+
+impl From<PhysicsFile> for crate::Physics {
+    fn from(physics: PhysicsFile) -> Self {
+        Self {
+            body_type: match physics.body_type {
+                BodyTypeFile::Dynamic => crate::BodyType::Dynamic,
+                BodyTypeFile::Static => crate::BodyType::Static,
+                BodyTypeFile::Kinematic => crate::BodyType::Kinematic,
+            },
+            mass: physics.mass.max(0.01),
+            use_gravity: physics.use_gravity,
+            pushable: physics.pushable,
+            freeze_rotation: physics.freeze_rotation,
+        }
+    }
+}
+
 /// Una entidad del archivo. `id` es el índice de entidad de origen y solo
 /// se usa dentro del archivo (`parent` referencia ids del propio archivo).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +401,12 @@ pub struct EntityFile {
     /// Cámara (componente Camera), si la tiene.
     #[serde(default)]
     pub camera: Option<CameraFile>,
+    /// Collider (forma de colisión), si lo tiene.
+    #[serde(default)]
+    pub collider: Option<ColliderFile>,
+    /// Physics (dinámica del cuerpo rígido), si lo tiene.
+    #[serde(default)]
+    pub physics: Option<PhysicsFile>,
 }
 
 /// Contenido completo de un archivo de escena.
@@ -362,6 +497,8 @@ impl World {
                 casts_shadow: light.casts_shadow,
             }),
             camera: self.camera_of(entity).map(CameraFile::from),
+            collider: self.collider_of(entity).map(ColliderFile::from),
+            physics: self.physics_of(entity).map(PhysicsFile::from),
         }
     }
 
@@ -419,6 +556,12 @@ impl World {
             }
             if let Some(camera) = file.camera {
                 world.insert(entity, crate::CameraComponent::from(camera))?;
+            }
+            if let Some(collider) = file.collider {
+                world.insert(entity, crate::Collider::from(collider))?;
+            }
+            if let Some(physics) = file.physics {
+                world.insert(entity, crate::Physics::from(physics))?;
             }
         }
         // Jerarquía en el orden del archivo: `set_parent` añade al final de la
@@ -496,6 +639,31 @@ mod tests {
             )
             .unwrap();
         world.insert(parent, MeshSource::Cube).unwrap();
+        // Collider y Physics con valores no por defecto: deben sobrevivir al
+        // viaje a .zen y volver.
+        world
+            .insert(
+                parent,
+                crate::Collider {
+                    shape: crate::ColliderShape::Sphere,
+                    friction: 0.25,
+                    restitution: 0.8,
+                    is_trigger: true,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                parent,
+                crate::Physics {
+                    body_type: crate::BodyType::Kinematic,
+                    mass: 2.5,
+                    use_gravity: false,
+                    pushable: true,
+                    freeze_rotation: [true, false, true],
+                },
+            )
+            .unwrap();
 
         let first = world.spawn();
         world.insert(first, Name("Primer hijo".into())).unwrap();
@@ -622,6 +790,12 @@ mod tests {
             loaded.directional_light_of(light),
             world.directional_light_of(original_light)
         );
+        // Collider y Physics del padre sobreviven al viaje.
+        assert_eq!(
+            loaded.collider_of(parent),
+            world.collider_of(original_parent)
+        );
+        assert_eq!(loaded.physics_of(parent), world.physics_of(original_parent));
 
         // Las globales recalculadas coinciden.
         for name in ["Padre", "Primer hijo", "Segundo hijo", "Nieto", "Sol"] {
@@ -756,6 +930,8 @@ mod tests {
                     texture: None,
                     camera: None,
                     light: None,
+                    collider: None,
+                    physics: None,
                 },
                 EntityFile {
                     id: 0,
@@ -769,6 +945,8 @@ mod tests {
                     texture: None,
                     camera: None,
                     light: None,
+                    collider: None,
+                    physics: None,
                 },
             ],
         };
@@ -793,6 +971,8 @@ mod tests {
                 texture: None,
                 camera: None,
                 light: None,
+                collider: None,
+                physics: None,
             }],
         };
         let error = load_error(&scene);
@@ -813,6 +993,8 @@ mod tests {
             texture: None,
             camera: None,
             light: None,
+            collider: None,
+            physics: None,
         };
         let scene = SceneFile {
             version: SCENE_VERSION,

@@ -26,20 +26,23 @@ se atienden siempre; al recuperar el foco se renderiza de inmediato. CLI
 siguiente frame puede ser enorme; con física (Rapier, paso fijo) debe limitarse
 el dt (p. ej. máx 0.1 s) para no acumular pasos atrasados.
 
-## 2. Física con Rapier detrás de `gn-physics`
+## 2. Física con Rapier detrás de `gn-physics` (HECHO, integración inicial)
 
 Wrapper propio que **no expone tipos de Rapier** (igual que `gn-scene` con hecs,
-D44). Contrato:
+D44): `crates/gn-physics` sobre `rapier3d` 0.36. Contrato:
 
-- **Paso fijo** (`fixed_step`, p. ej. 1/60 s) con acumulador; la lógica avanza a
-  paso fijo y el render **interpola** entre el estado previo y el actual usando
-  el alfa del acumulador (evita judder y determinismo).
-- API: `Physics::step(dt)`, `spawn_body(...)`, `set_transform(...)`, y lectura de
-  `GlobalTransform` para las entidades de `gn-scene`.
-- Test: con `dt` variable, la simulación a paso fijo produce el mismo resultado
-  que a `dt` fijo (determinismo); la interpolación es monótona entre estados.
+- **HECHO**: paso fijo (1/60 s) con acumulador en el Modo Play del editor
+  (`fixed_update`); la simulación se construye desde el snapshot efímero al
+  arrancar y se destruye al parar. Componentes `Collider` y `Physics` en
+  `gn-scene` (serializados en `.zen`, editables en el Inspector con historial)
+  y escena por defecto lista para caer con F5.
+- **PENDIENTE**: interpolación del render entre el estado previo y el actual con
+  el alfa del acumulador (hoy se dibuja el último paso: con 60 Hz fijos y frames
+  variables puede haber judder).
+- **PENDIENTE**: eventos de colisión/trigger y scripts sobre el paso fijo.
 
-No se añade Rapier como dependencia hasta que exista la fase de física.
+Rapier ya está integrado como dependencia de `gn-physics` (Rust puro, sin
+compilador C/C++).
 
 ## 3. Timestamp queries de GPU para el overlay
 
