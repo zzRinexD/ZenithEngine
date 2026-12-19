@@ -3983,6 +3983,33 @@ impl EditorApp {
         }
     }
 
+    /// Alterna el Modo Play desde el botón o F5: al arrancar, la ventana
+    /// lleva el nombre del proyecto o de la escena; al parar, el título
+    /// normal del editor.
+    fn toggle_play(&mut self, ctx: &egui::Context) {
+        if self.play.is_some() {
+            self.stop_play();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                self.i18n.t(TextKey::AppTitle).to_string(),
+            ));
+        } else if self.start_play() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.play_window_title()));
+        }
+    }
+
+    /// Título de ventana mientras se juega: el nombre del proyecto abierto o,
+    /// sin proyecto, el de la escena.
+    fn play_window_title(&self) -> String {
+        if let Some(project) = &self.project {
+            return project.name().to_string();
+        }
+        self.scene_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.i18n.t(TextKey::AppTitle).to_string())
+    }
+
     /// Abrir proyecto del menú: elige la carpeta con el diálogo nativo y
     /// la abre (con el aviso de cambios sin guardar si hace falta).
     fn open_project(&mut self) {
@@ -6581,8 +6608,17 @@ impl EditorApp {
             ui.painter()
                 .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
-        // 60 FPS mientras se juega.
-        ui.ctx().request_repaint();
+        // 60 FPS con la ventana activa; en segundo plano se baja a 15 FPS
+        // para no robar CPU/GPU mientras el usuario juega.
+        let focused = ui
+            .ctx()
+            .input(|input| input.viewport().focused.unwrap_or(input.focused));
+        if focused {
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f32(1.0 / 15.0));
+        }
         if stop {
             self.stop_play();
         }
@@ -7566,11 +7602,7 @@ impl EditorApp {
         // F5 arranca o detiene el Modo Play desde cualquier punto (también
         // con la ventana de juego abierta en P2, cuando se implemente).
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
-            if self.play.is_some() {
-                self.stop_play();
-            } else {
-                self.start_play();
-            }
+            self.toggle_play(ui.ctx());
         }
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
@@ -7679,11 +7711,29 @@ impl EditorApp {
             None => {}
         }
         if toggle_play {
-            if self.play.is_some() {
-                self.stop_play();
-            } else {
-                self.start_play();
-            }
+            self.toggle_play(ui.ctx());
+        }
+        // Plan B del Modo Play (P2): eframe+wgpu no soporta crear ventanas
+        // nativas adicionales (multi-viewport solo en la integración glow),
+        // así que el juego ocupa toda la ventana del editor: sin paneles,
+        // con la barra superior para poder parar.
+        if self.play.is_some() {
+            let area = ui.available_rect_before_wrap();
+            ui.painter().rect(
+                area,
+                egui::CornerRadius::same(crate::theme::PANEL_RADIUS),
+                crate::theme::VIEWPORT_FRAME_BG,
+                egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area.shrink(8.0))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| self.viewport_panel(ui),
+            );
+            self.shown_panels = None;
+            return;
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
         // espera aquí a que el usuario decida.
@@ -17146,5 +17196,36 @@ mod tests {
         assert!(app.play.is_some(), "F5 arranca el modo play");
         press_f5(&mut app, 0.1);
         assert!(app.play.is_none(), "F5 lo detiene");
+    }
+    /// En Modo Play los paneles del editor se ocultan y el juego ocupa la
+    /// ventana (Plan B del multi-viewport, no soportado por eframe+wgpu).
+    #[test]
+    fn play_hides_the_editor_panels() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        assert!(app.start_play());
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            time: Some(0.0),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+        output.textures_delta.clear();
+        let texts = output_texts(&output);
+        assert!(texts.iter().any(|text| text == "En ejecución"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Detener"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "Jerarquía"),
+            "sin paneles: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "Explorador"),
+            "sin paneles: {texts:?}"
+        );
     }
 }
