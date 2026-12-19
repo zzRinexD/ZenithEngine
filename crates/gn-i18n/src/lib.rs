@@ -114,6 +114,12 @@ pub enum TextKey {
     Playing,
     /// Aviso al intentar iniciar el Modo Play sin cámara activa.
     NoActiveCameraForPlay,
+    /// Botón de pausar la simulación.
+    Pause,
+    /// Botón de reanudar la simulación pausada.
+    Resume,
+    /// Botón de avanzar un paso fijo.
+    Step,
     /// Aviso de que el modelo elegido no trae textura embebida.
     NoEmbeddedTexture,
     /// Botón rápido para usar la textura base del modelo de la malla.
@@ -200,7 +206,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 76] = [
+    pub const ALL: [TextKey; 79] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -239,6 +245,9 @@ impl TextKey {
         TextKey::StopPlay,
         TextKey::Playing,
         TextKey::NoActiveCameraForPlay,
+        TextKey::Pause,
+        TextKey::Resume,
+        TextKey::Step,
         TextKey::NoEmbeddedTexture,
         TextKey::UseModelTexture,
         TextKey::LightColor,
@@ -357,6 +366,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::NoActiveCameraForPlay => {
             "Necesitas una cámara activa con Transform para iniciar el Modo Play"
         }
+        TextKey::Pause => "Pausar",
+        TextKey::Resume => "Reanudar",
+        TextKey::Step => "Avanzar un paso",
         TextKey::NoEmbeddedTexture => "El modelo no tiene textura embebida",
         TextKey::UseModelTexture => "Usar textura del modelo",
         TextKey::LightColor => "Color",
