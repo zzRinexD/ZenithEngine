@@ -1164,7 +1164,7 @@ fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut eg
         rect,
         egui::CornerRadius::same(6),
         crate::theme::CONTROL_BAR_BG,
-        egui::Stroke::new(1.0, crate::theme::CONTROL_BAR_BORDER),
+        egui::Stroke::new(2.0, crate::theme::CONTROL_BAR_BORDER),
         egui::StrokeKind::Inside,
     );
     let color = if response.hovered() {
@@ -8070,7 +8070,7 @@ impl EditorApp {
             group_rect,
             egui::CornerRadius::same(6),
             crate::theme::CONTROL_BAR_BG,
-            egui::Stroke::new(1.0, crate::theme::CONTROL_BAR_BORDER),
+            egui::Stroke::new(2.0, crate::theme::CONTROL_BAR_BORDER),
             egui::StrokeKind::Inside,
         );
         let mut play_ui = ui.new_child(
