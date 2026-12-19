@@ -7949,9 +7949,6 @@ impl EditorApp {
                         ui.close();
                     }
                 });
-                if play_button(ui, self.play.is_some(), self.i18n).clicked() {
-                    toggle_play = true;
-                }
                 if let Some(notice) = &self.play_notice {
                     ui.label(
                         egui::RichText::new(notice)
@@ -7968,6 +7965,16 @@ impl EditorApp {
                 }
             },
         );
+        // Botón de ejecutar centrado en la barra (como en Prowl).
+        let play_rect = egui::Rect::from_center_size(menu_rect.center(), egui::vec2(26.0, 20.0));
+        let mut play_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(play_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        if play_button(&mut play_ui, self.play.is_some(), self.i18n).clicked() {
+            toggle_play = true;
+        }
         // La acción se aplica fuera del menú: el diálogo nativo bloquea
         // la pasada mientras está abierto.
         match file_action {
