@@ -7774,7 +7774,7 @@ impl EditorApp {
         // de cámara no lo lleva).
         ui.painter().rect_stroke(
             rect,
-            egui::CornerRadius::same(6),
+            egui::CornerRadius::same(2),
             egui::Stroke::new(2.0, crate::theme::VIEWPORT_BORDER),
             egui::StrokeKind::Inside,
         );
