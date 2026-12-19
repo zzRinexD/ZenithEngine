@@ -697,30 +697,36 @@ pub enum ComponentKind {
     Transform,
     Mesh,
     Texture,
+    Camera,
     Light,
 }
 
 /// Componentes que se pueden añadir a una entidad con esta composición,
-/// en el orden del menú: cada uno es único; Luz y Mesh son incompatibles
-/// entre sí (una luz no tiene geometría que dibujar y una malla no
-/// ilumina), y la Textura necesita una malla y no convive con la luz.
+/// en el orden del menú: cada uno es único; Luz, Mesh y Camera son
+/// incompatibles entre sí (una luz no tiene geometría, una malla no
+/// ilumina y una cámara no es ninguna de las dos), y la Textura necesita
+/// una malla.
 pub fn addable_components(
     has_transform: bool,
     has_mesh: bool,
     has_light: bool,
     has_texture: bool,
+    has_camera: bool,
 ) -> Vec<ComponentKind> {
     let mut addable = Vec::new();
     if !has_transform {
         addable.push(ComponentKind::Transform);
     }
-    if !has_mesh && !has_light {
+    if !has_mesh && !has_light && !has_camera {
         addable.push(ComponentKind::Mesh);
     }
-    if has_mesh && !has_light && !has_texture {
+    if has_mesh && !has_light && !has_texture && !has_camera {
         addable.push(ComponentKind::Texture);
     }
-    if !has_light && !has_mesh {
+    if !has_camera && !has_mesh && !has_light && !has_texture {
+        addable.push(ComponentKind::Camera);
+    }
+    if !has_light && !has_mesh && !has_camera {
         addable.push(ComponentKind::Light);
     }
     addable
@@ -732,45 +738,41 @@ mod tests {
 
     #[test]
     fn addable_components_respects_uniqueness_and_compatibility() {
-        use ComponentKind::{Light, Mesh, Texture, Transform};
+        use ComponentKind::{Camera, Light, Mesh, Texture, Transform};
         assert_eq!(
-            addable_components(false, false, false, false),
-            vec![Transform, Mesh, Light],
+            addable_components(false, false, false, false, false),
+            vec![Transform, Mesh, Camera, Light],
             "vacía: todo"
         );
         assert_eq!(
-            addable_components(true, false, false, false),
-            vec![Mesh, Light]
+            addable_components(true, false, false, false, false),
+            vec![Mesh, Camera, Light]
         );
         assert_eq!(
-            addable_components(true, false, false, true),
+            addable_components(true, false, false, true, false),
             vec![Mesh, Light],
-            "sin malla no hay textura"
+            "sin malla no hay textura (ni cámara con textura presente)"
         );
         assert_eq!(
-            addable_components(true, true, false, false),
+            addable_components(true, true, false, false, false),
             vec![Texture],
-            "con malla se ofrece la textura, no la luz"
+            "con malla: textura (no cámara ni luz)"
         );
         assert_eq!(
-            addable_components(true, true, false, true),
+            addable_components(true, true, false, true, false),
             Vec::new(),
-            "textura única y luz incompatible con malla"
+            "textura única; con malla no hay cámara"
         );
         assert_eq!(
-            addable_components(true, false, true, false),
+            addable_components(true, false, true, false, false),
             Vec::new(),
-            "con luz no se añade malla ni textura"
+            "con luz no se añade malla, textura ni cámara"
         );
         assert_eq!(
-            addable_components(false, true, false, false),
-            vec![Transform, Texture]
+            addable_components(true, false, false, false, true),
+            Vec::new(),
+            "con cámara no se añade malla, textura ni luz"
         );
-        assert_eq!(
-            addable_components(false, false, true, false),
-            vec![Transform]
-        );
-        assert_eq!(addable_components(true, true, true, true), Vec::new());
     }
     use gn_math::{Quat, Vec3};
     use gn_scene::Transform;

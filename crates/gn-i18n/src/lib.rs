@@ -50,6 +50,8 @@ pub enum TextKey {
     DemoCapsule,
     /// Nombre de la entidad vacía creable (sin componentes).
     DemoEmpty,
+    /// Nombre de la cámara creable desde la Jerarquía.
+    DemoCamera,
     /// Nombre de la entidad luz de la escena de demostración.
     DemoLight,
     /// Nombre de la segunda luz (contraluz) con `--second-light` (4e etapa 2).
@@ -84,6 +86,24 @@ pub enum TextKey {
     ComponentLight,
     /// Nombre del componente de textura en el Inspector.
     ComponentTexture,
+    /// Nombre del componente de cámara en el Inspector.
+    ComponentCamera,
+    /// Etiqueta de la proyección de la cámara.
+    Projection,
+    /// Proyección en perspectiva.
+    Perspective,
+    /// Proyección ortográfica.
+    Orthographic,
+    /// Campo de visión vertical (grados).
+    FieldOfView,
+    /// Altura visible del mundo con proyección ortográfica.
+    OrthographicSize,
+    /// Plano cercano de recorte.
+    NearPlane,
+    /// Plano lejano de recorte.
+    FarPlane,
+    /// Marca de cámara principal.
+    MainCamera,
     /// Aviso de que el modelo elegido no trae textura embebida.
     NoEmbeddedTexture,
     /// Botón rápido para usar la textura base del modelo de la malla.
@@ -166,7 +186,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 59] = [
+    pub const ALL: [TextKey; 69] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -177,6 +197,7 @@ impl TextKey {
         TextKey::DemoPlane,
         TextKey::DemoCube,
         TextKey::DemoEmpty,
+        TextKey::DemoCamera,
         TextKey::DemoLight,
         TextKey::Position,
         TextKey::AxisX,
@@ -190,6 +211,15 @@ impl TextKey {
         TextKey::ComponentMaterial,
         TextKey::ComponentLight,
         TextKey::ComponentTexture,
+        TextKey::ComponentCamera,
+        TextKey::Projection,
+        TextKey::Perspective,
+        TextKey::Orthographic,
+        TextKey::FieldOfView,
+        TextKey::OrthographicSize,
+        TextKey::NearPlane,
+        TextKey::FarPlane,
+        TextKey::MainCamera,
         TextKey::NoEmbeddedTexture,
         TextKey::UseModelTexture,
         TextKey::LightColor,
@@ -271,6 +301,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoSphere => "Esfera",
         TextKey::DemoCapsule => "Cápsula",
         TextKey::DemoEmpty => "Entidad vacía",
+        TextKey::DemoCamera => "Cámara",
         TextKey::DemoLight => "Luz direccional",
         TextKey::DemoLightSecondary => "Contraluz",
         TextKey::DemoParent => "Padre",
@@ -289,6 +320,15 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Unassigned => "Ninguno",
         TextKey::ComponentLight => "Luz",
         TextKey::ComponentTexture => "Textura",
+        TextKey::ComponentCamera => "Cámara",
+        TextKey::Projection => "Proyección",
+        TextKey::Perspective => "Perspectiva",
+        TextKey::Orthographic => "Ortográfica",
+        TextKey::FieldOfView => "Campo de visión",
+        TextKey::OrthographicSize => "Tamaño ortográfico",
+        TextKey::NearPlane => "Plano cercano",
+        TextKey::FarPlane => "Plano lejano",
+        TextKey::MainCamera => "Principal",
         TextKey::NoEmbeddedTexture => "El modelo no tiene textura embebida",
         TextKey::UseModelTexture => "Usar textura del modelo",
         TextKey::LightColor => "Color",

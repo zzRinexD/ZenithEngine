@@ -111,6 +111,82 @@ impl Default for DirectionalLight {
     }
 }
 
+/// Proyección del componente cámara.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraProjection {
+    /// Perspectiva con campo de visión vertical en grados.
+    Perspective { fov_degrees: f32 },
+    /// Ortográfica con la altura visible del mundo.
+    Orthographic { size: f32 },
+}
+
+/// Componente cámara: cómo ve la escena su entidad. La posición y la
+/// orientación vienen del `Transform` (la escala se ignora). Es
+/// exclusivo con malla, textura y luz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraComponent {
+    pub projection: CameraProjection,
+    /// Plano cercano de recorte.
+    pub near: f32,
+    /// Plano lejano de recorte.
+    pub far: f32,
+    /// ¿Marcada como cámara principal? Con varias, manda la primera
+    /// marcada; sin ninguna, la primera con Transform.
+    pub is_main: bool,
+}
+
+impl Default for CameraComponent {
+    fn default() -> Self {
+        Self {
+            projection: CameraProjection::Perspective { fov_degrees: 60.0 },
+            near: 0.1,
+            far: 1000.0,
+            is_main: false,
+        }
+    }
+}
+
+impl CameraComponent {
+    /// Matriz vista-proyección para `aspect` a partir de la matriz
+    /// global de la entidad (la vista es su inversa sin escala).
+    ///
+    /// Reverse-Z de Vulkan (near→1, far→0) en la convención única del
+    /// motor (D47, NDC Y-up y profundidad [0,1]): se usan las
+    /// proyecciones de glam con los planos de recorte intercambiados,
+    /// que es exactamente el mapeo inverso de profundidad (sin escribir
+    /// matrices propias).
+    pub fn view_projection(&self, global: &Mat4, aspect: f32) -> Mat4 {
+        let (_, rotation, translation) = global.to_scale_rotation_translation();
+        let view = Mat4::from_rotation_translation(rotation, translation).inverse();
+        let near = self.near.max(1e-4);
+        let far = self.far.max(near + 1e-4);
+        let aspect = aspect.max(1e-4);
+        let projection = match self.projection {
+            CameraProjection::Perspective { fov_degrees } => {
+                gn_math::camera::rh::proj::directx::perspective(
+                    fov_degrees.clamp(10.0, 150.0).to_radians(),
+                    aspect,
+                    far,
+                    near,
+                )
+            }
+            CameraProjection::Orthographic { size } => {
+                let half_height = size.max(0.01) * 0.5;
+                let half_width = half_height * aspect;
+                gn_math::camera::rh::proj::directx::orthographic(
+                    -half_width,
+                    half_width,
+                    -half_height,
+                    half_height,
+                    far,
+                    near,
+                )
+            }
+        };
+        projection * view
+    }
+}
+
 /// Qué propiedades del `Transform` tienen sentido para una entidad
 /// según sus componentes (5e): la posición y la rotación casi siempre;
 /// la escala no para una luz direccional (una luz no tiene tamaño, el
@@ -685,7 +761,8 @@ impl World {
         Some(TransformProperties {
             position: true,
             rotation: true,
-            scale: self.directional_light_of(entity).is_none(),
+            // Ni una luz ni una cámara tienen tamaño: su escala no se edita.
+            scale: self.directional_light_of(entity).is_none() && self.camera_of(entity).is_none(),
         })
     }
 
@@ -730,6 +807,33 @@ impl World {
     /// camino de varias luces es `directional_lights`.
     pub fn directional_light(&self) -> Option<LightData> {
         self.directional_lights().into_iter().next()
+    }
+
+    /// Cámara de la entidad, si la tiene.
+    pub fn camera_of(&self, entity: Entity) -> Option<CameraComponent> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&CameraComponent>(handle)
+            .ok()
+            .map(|camera| *camera)
+    }
+
+    /// Cámara activa para la vista previa: la primera marcada como
+    /// principal que tenga Transform; si ninguna lo está, la primera
+    /// cámara con Transform. Una cámara sin Transform no puede ver nada.
+    pub fn active_camera(&self) -> Option<Entity> {
+        let candidates: Vec<Entity> = self
+            .entities()
+            .into_iter()
+            .filter(|entity| {
+                self.camera_of(*entity).is_some() && self.transform_of(*entity).is_some()
+            })
+            .collect();
+        candidates
+            .iter()
+            .copied()
+            .find(|entity| self.camera_of(*entity).is_some_and(|camera| camera.is_main))
+            .or_else(|| candidates.first().copied())
     }
     /// Número de entidades vivas.
     pub fn len(&self) -> usize {
@@ -1483,5 +1587,88 @@ mod editor_api_tests {
                 .abs_diff_eq(Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)), 1e-6),
             "sin Transform vuelve a la identidad"
         );
+    }
+    #[test]
+    fn camera_view_projection_is_reverse_z_and_ignores_scale() {
+        use crate::{CameraComponent, CameraProjection};
+        let camera = CameraComponent {
+            projection: CameraProjection::Perspective { fov_degrees: 60.0 },
+            near: 0.1,
+            far: 100.0,
+            is_main: false,
+        };
+        let view_proj = camera.view_projection(&Mat4::IDENTITY, 16.0 / 9.0);
+        let depth = |z: f32| {
+            let clip = view_proj * Vec4::new(0.0, 0.0, z, 1.0);
+            clip.z / clip.w
+        };
+        assert!(
+            (depth(-0.1) - 1.0).abs() < 1e-3,
+            "near → 1: {}",
+            depth(-0.1)
+        );
+        assert!(depth(-100.0).abs() < 1e-3, "far → 0: {}", depth(-100.0));
+        assert!(depth(-1.0) > depth(-10.0), "más cerca = más profundidad");
+
+        // La escala del Transform no afecta a la vista de la cámara.
+        let scaled = Mat4::from_scale(Vec3::splat(10.0));
+        assert_eq!(
+            camera.view_projection(&Mat4::IDENTITY, 1.0),
+            camera.view_projection(&scaled, 1.0),
+            "la escala se ignora"
+        );
+    }
+
+    #[test]
+    fn orthographic_camera_maps_size_to_the_vertical_range() {
+        use crate::{CameraComponent, CameraProjection};
+        let camera = CameraComponent {
+            projection: CameraProjection::Orthographic { size: 10.0 },
+            near: 0.1,
+            far: 100.0,
+            is_main: false,
+        };
+        let view_proj = camera.view_projection(&Mat4::IDENTITY, 1.0);
+        let ndc_y = |y: f32| {
+            let clip = view_proj * Vec4::new(0.0, y, -1.0, 1.0);
+            clip.y / clip.w
+        };
+        assert!(
+            (ndc_y(5.0) - 1.0).abs() < 1e-4,
+            "media altura visible arriba"
+        );
+        assert!((ndc_y(-5.0) + 1.0).abs() < 1e-4, "y abajo");
+    }
+
+    #[test]
+    fn active_camera_prefers_main_then_first_with_transform() {
+        use crate::CameraComponent;
+        let mut world = World::new();
+        let first = world.spawn();
+        world.insert(first, CameraComponent::default()).unwrap();
+        let main = world.spawn();
+        world
+            .insert(
+                main,
+                CameraComponent {
+                    is_main: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let no_transform = world.spawn_empty();
+        world
+            .insert(no_transform, CameraComponent::default())
+            .unwrap();
+        assert_eq!(world.active_camera(), Some(main), "la principal manda");
+
+        // Sin ninguna principal: la primera con Transform (por índice).
+        world.insert(main, CameraComponent::default()).unwrap();
+        assert_eq!(world.active_camera(), Some(first));
+
+        // Sin cámaras con Transform no hay cámara activa.
+        world.remove_transform(first);
+        world.remove_transform(main);
+        assert_eq!(world.active_camera(), None);
     }
 }
