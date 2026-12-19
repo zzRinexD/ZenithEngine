@@ -1094,35 +1094,103 @@ fn draw_hierarchy_icon(
 /// seminegrita y color atenuado sobre el fondo del panel, con un
 /// separador sutil debajo. Los títulos grandes de egui competían con
 /// el contenido; esto es una etiqueta de sección, no un titular.
-/// Texto de título de panel (5f): seminegrita de 11 pt y color atenuado.
-fn panel_title_text(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .font(egui::FontId::new(
-                11.0,
-                egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
-            ))
-            .color(crate::theme::TEXT_MUTED),
+/// Cabecera de panel con forma de pestaña: fondo de superficie, icono de
+/// acento, título en seminegrita y una acción opcional a la derecha.
+fn panel_tab_header(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        },
+        crate::theme::SURFACE_BG,
     );
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 13.0, rect.center().y),
+        egui::vec2(8.0, 8.0),
+    );
+    ui.painter()
+        .rect_filled(icon, egui::CornerRadius::same(2), crate::theme::ACCENT);
+    ui.painter().text(
+        egui::pos2(icon.right() + 7.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::new(
+            11.5,
+            egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into()),
+        ),
+        crate::theme::TEXT_NORMAL,
+    );
+    action(ui, rect);
+    ui.add_space(4.0);
 }
 
 fn panel_title(ui: &mut egui::Ui, text: &str) {
-    panel_title_text(ui, text);
-    ui.add_space(2.0);
-    ui.separator();
-    ui.add_space(4.0);
+    panel_tab_header(ui, text, |_, _| {});
 }
 
 /// Igual que [`panel_title`] pero con una acción alineada a la derecha
-/// en la misma fila (el botón + del Inspector).
+/// de la pestaña (el botón + del Inspector).
 fn panel_title_with_action(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        panel_title_text(ui, text);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), action);
+    panel_tab_header(ui, text, |ui, rect| {
+        let action_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 28.0, rect.top()),
+            egui::pos2(rect.right() - 4.0, rect.bottom()),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(action_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        action(&mut child);
     });
-    ui.add_space(2.0);
-    ui.separator();
-    ui.add_space(4.0);
+}
+
+/// Interruptor tipo píldora (checkbox moderno): pista redondeada y bola,
+/// en acento cuando está activo. Devuelve la respuesta del click.
+fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, text: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+    }
+    let track = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::vec2(24.0, 13.0),
+    );
+    let fill = if *value {
+        crate::theme::ACCENT
+    } else {
+        crate::theme::FIELD_BG
+    };
+    ui.painter()
+        .rect_filled(track, egui::CornerRadius::same(7), fill);
+    let knob_x = if *value {
+        track.right() - 6.5
+    } else {
+        track.left() + 6.5
+    };
+    ui.painter().circle_filled(
+        egui::pos2(knob_x, track.center().y),
+        4.5,
+        if *value {
+            crate::theme::SELECTION_TEXT
+        } else {
+            crate::theme::TEXT_MUTED
+        },
+    );
+    ui.painter().text(
+        egui::pos2(track.right() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.5),
+        crate::theme::TEXT_NORMAL,
+    );
+    response
 }
 
 /// Pestaña del área central con forma de pestaña de navegador: fondo de
@@ -3367,9 +3435,7 @@ impl EditorApp {
                         1.0,
                         0.002..=100000.0,
                     );
-                    if ui
-                        .checkbox(&mut edited.is_main, i18n.t(TextKey::MainCamera))
-                        .clicked()
+                    if toggle_switch(ui, &mut edited.is_main, i18n.t(TextKey::MainCamera)).clicked()
                     {
                         commit = true;
                     }
@@ -3530,7 +3596,8 @@ impl EditorApp {
                     if changed {
                         edit = Some(InspectorEdit::LightIntensity(intensity));
                     }
-                    let checkbox = ui.checkbox(&mut casts_shadow, i18n.t(TextKey::ShadowCasting));
+                    let checkbox =
+                        toggle_switch(ui, &mut casts_shadow, i18n.t(TextKey::ShadowCasting));
                     shadow_rect = Some(checkbox.rect);
                     if checkbox.clicked() {
                         edit = Some(InspectorEdit::LightShadow(casts_shadow));
