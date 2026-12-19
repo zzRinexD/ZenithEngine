@@ -1806,10 +1806,44 @@ fn draw_light_marker(
 /// cuerpo (si se pintó) y qué botones de la cabecera se pulsaron.
 struct SectionResult<R> {
     body: Option<R>,
-    /// Botón opcional de la cabecera («Restablecer»).
+    /// Botón opcional de la cabecera (icono de restablecer).
     button: bool,
+    /// Rect del icono de restablecer en la última pasada (tests de UI).
+    button_rect: Option<egui::Rect>,
     /// Botón ⋮ de eliminar el componente.
     remove: bool,
+}
+
+/// Icono de restablecer: flecha circular en sentido horario (arco de
+/// ~300° con punta triangular tangente). Se pinta a mano para no
+/// depender de que la fuente tenga el glifo.
+fn draw_reset_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    let radius = 5.0;
+    let start = -std::f32::consts::FRAC_PI_2 + 0.35;
+    let sweep = std::f32::consts::TAU - 0.8;
+    let steps = 24;
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|step| {
+            let angle = start + sweep * step as f32 / steps as f32;
+            center + egui::vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(1.4, color)));
+    // Punta en el extremo del arco, tangente al círculo (sentido horario).
+    let end_angle = start + sweep;
+    let end = center + egui::vec2(end_angle.cos(), end_angle.sin()) * radius;
+    let dir = egui::vec2(-end_angle.sin(), end_angle.cos());
+    let normal = egui::vec2(-dir.y, dir.x);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            end + dir * 4.0,
+            end - dir * 1.0 + normal * 2.5,
+            end - dir * 1.0 - normal * 2.5,
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 fn collapsible_section<R>(
@@ -1827,6 +1861,7 @@ fn collapsible_section<R>(
         true,
     );
     let mut reset_clicked = false;
+    let mut reset_rect = None;
     let mut remove_clicked = false;
     // Con wrap: en paneles estrechos (150 pt) el botón de la derecha
     // baja a su propia línea en vez de desbordar (5f ajuste).
@@ -1909,10 +1944,19 @@ fn collapsible_section<R>(
                                 remove_clicked = true;
                             }
                         }
-                        if let Some(label) = reset_label
-                            && ui.small_button(label).clicked()
-                        {
-                            reset_clicked = true;
+                        if let Some(label) = reset_label {
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            let color = if response.hovered() {
+                                crate::theme::TEXT_NORMAL
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            };
+                            draw_reset_icon(ui.painter(), rect, color);
+                            reset_rect = Some(rect);
+                            if response.on_hover_text(label).clicked() {
+                                reset_clicked = true;
+                            }
                         }
                     });
                 }
@@ -1923,6 +1967,7 @@ fn collapsible_section<R>(
     SectionResult {
         body: body_response.map(|response| response.inner),
         button: reset_clicked,
+        button_rect: reset_rect,
         remove: remove_clicked,
     }
 }
@@ -2411,6 +2456,10 @@ pub struct EditorApp {
     /// Rects del conmutador Local/Global en la última pasada (tests de UI).
     #[allow(dead_code)]
     space_toggle_rects: Vec<(TransformSpace, egui::Rect)>,
+    /// Rect del icono de restablecer del Transform en la última pasada
+    /// (tests de UI).
+    #[allow(dead_code)]
+    reset_button_rect: Option<egui::Rect>,
     /// Rects de las pestañas Global/Local del Viewport en la última
     /// pasada (tests de UI), por espacio.
     #[allow(dead_code)]
@@ -3248,6 +3297,7 @@ impl EditorApp {
             );
             let transform_edit = section.body;
             let reset_clicked = section.button;
+            self.reset_button_rect = section.button_rect;
             if section.remove {
                 return Some((
                     entity,
@@ -4059,6 +4109,7 @@ impl EditorApp {
             transform_row_layout: None,
             transform_space: TransformSpace::Global,
             space_toggle_rects: Vec::new(),
+            reset_button_rect: None,
             space_tabs_rects: Vec::new(),
             light_row_layout: None,
             color_picker: crate::color_picker::ColorPickerState::default(),
@@ -13945,22 +13996,13 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let mut time = 0.0;
-        let mut output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
-        for _ in 0..3 {
-            output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
         }
-        let reset_text = I18n::spanish().t(TextKey::Reset);
-        let center = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::epaint::Shape::Text(text) if text.galley.text() == reset_text => {
-                    Some(text.pos + text.galley.size() / 2.0)
-                }
-                _ => None,
-            })
-            .next()
-            .expect("el botón Restablecer debe pintarse");
+        let center = app
+            .reset_button_rect
+            .expect("el icono de restablecer debe pintarse")
+            .center();
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
