@@ -2154,7 +2154,10 @@ fn vec3_field(
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(clip)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    // Arriba: el clip ocupa todo el alto restante del panel
+                    // y centrar el contenido lo dibujaba al fondo, lejos
+                    // de su fila.
+                    .layout(egui::Layout::left_to_right(egui::Align::Min)),
             );
             child.set_clip_rect(clip);
             // Caja y texto más pequeños que el cuerpo: la fila respira.
@@ -2185,8 +2188,10 @@ fn vec3_field(
                     .update_while_editing(false)
                     .min_size(egui::vec2(field_width, 0.0)),
             );
-            let rect =
-                egui::Rect::from_min_size(start, egui::vec2(field_width, response.rect.height()));
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(start.x, response.rect.min.y),
+                egui::vec2(field_width, response.rect.height()),
+            );
             ui.advance_cursor_after_rect(rect);
             rects.push(rect);
             response
@@ -16472,6 +16477,20 @@ mod tests {
                 // (y siempre el mismo modo para las tres filas, que es lo
                 // que comprueban las alineaciones de arriba).
                 assert_ne!(mode, RowLayout::Inline, "{w}x{h}: no cabe en línea");
+            }
+            if mode == RowLayout::Inline {
+                // Las filas van una tras otra: la separación vertical
+                // entre filas es el alto del campo más el espaciado, no
+                // la mitad. Un campo centrado en el alto restante del
+                // panel se dibuja lejos de su fila (pasó y se vio en la
+                // captura).
+                let row_gap = cube_rects[3].min.y - cube_rects[0].min.y;
+                let expected_gap =
+                    cube_rects[0].height() + crate::theme::style().spacing.item_spacing.y;
+                assert!(
+                    (row_gap - expected_gap).abs() <= 1.0,
+                    "{w}x{h}: las filas deben ir seguidas: hueco {row_gap} vs {expected_gap}"
+                );
             }
 
             // La luz: mismo Transform sin la fila Escala, en los mismos
