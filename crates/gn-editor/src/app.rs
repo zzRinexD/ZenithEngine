@@ -5923,16 +5923,17 @@ impl EditorApp {
     }
 
     /// Origen global del gizmo para la selección actual (5c, 5e): las
-    /// entidades con algo visible en el mundo 3D —malla o luz
-    /// direccional— y con posición en sus propiedades del Transform.
+    /// entidades con algo visible en el mundo 3D —malla, luz direccional
+    /// o cámara— y con posición en sus propiedades del Transform.
     /// La luz tiene gizmo de Mover y Rotar anclado en su posición
     /// global; el de Escalar lo descarta `gizmo_scale_segments` por sus
-    /// propiedades. Una entidad vacía (sin malla ni luz) sigue sin
-    /// gizmo, como hasta hoy.
+    /// propiedades (igual que la cámara). Una entidad vacía (sin malla,
+    /// luz ni cámara) sigue sin gizmo.
     fn gizmo_origin(&self) -> Option<gn_scene::Entity> {
         let entity = self.selection.selected()?;
         if self.world.mesh_renderer_of(entity).is_none()
             && self.world.directional_light_of(entity).is_none()
+            && self.world.camera_of(entity).is_none()
         {
             return None;
         }
@@ -16739,6 +16740,27 @@ mod tests {
             quads[0][2].y - quads[0][0].y,
             10.0,
             "el tamaño es la altura visible"
+        );
+    }
+    /// Una cámara seleccionada tiene gizmo de Mover en el Viewport (como
+    /// la malla o la luz), pero no manijas de Escalar.
+    #[test]
+    fn camera_entity_has_a_move_gizmo_but_no_scale_handles() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let camera = app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.selection.select(Some(camera));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = app.gizmo_view(rect);
+
+        app.tool = crate::gizmo::GizmoTool::Move;
+        assert!(
+            !app.gizmo_segments(&view).is_empty(),
+            "la cámara seleccionada tiene gizmo de mover"
+        );
+        app.tool = crate::gizmo::GizmoTool::Scale;
+        assert!(
+            app.gizmo_scale_segments(&view).is_empty(),
+            "una cámara no tiene tamaño que escalar"
         );
     }
 }
