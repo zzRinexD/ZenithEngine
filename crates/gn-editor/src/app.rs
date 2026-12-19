@@ -1848,10 +1848,44 @@ fn draw_reset_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
     ));
 }
 
+/// Icono de la cabecera de una sección del Inspector: cuadrado de color
+/// (componente genérico, como hasta ahora) o cruz de flechas (Transform,
+/// que es lo que la sección mueve y lo que se ve en la referencia).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionIcon {
+    Square,
+    Move,
+}
+
+/// Icono de mover de la cabecera del Transform: cruz de cuatro flechas
+/// dentro del rect asignado, pintada a mano (sin glifos de fuente).
+fn draw_move_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    let reach = rect.width() * 0.5 - 1.0;
+    let stroke = egui::Stroke::new(1.3, color);
+    for dir in [
+        egui::vec2(1.0, 0.0),
+        egui::vec2(-1.0, 0.0),
+        egui::vec2(0.0, 1.0),
+        egui::vec2(0.0, -1.0),
+    ] {
+        let tip = center + dir * reach;
+        painter.line_segment([center, tip - dir * 2.0], stroke);
+        let base = tip - dir * 3.0;
+        let perp = egui::vec2(-dir.y, dir.x) * 1.6;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + perp, base - perp],
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+}
+
 fn collapsible_section<R>(
     ui: &mut egui::Ui,
     salt: &str,
     icon_color: egui::Color32,
+    icon: SectionIcon,
     title: &str,
     reset_label: Option<&str>,
     removable: bool,
@@ -1905,11 +1939,16 @@ fn collapsible_section<R>(
                 ));
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    icon_rect.shrink(1.0),
-                    egui::CornerRadius::same(2),
-                    icon_color,
-                );
+                match icon {
+                    SectionIcon::Square => {
+                        ui.painter().rect_filled(
+                            icon_rect.shrink(1.0),
+                            egui::CornerRadius::same(2),
+                            icon_color,
+                        );
+                    }
+                    SectionIcon::Move => draw_move_icon(ui.painter(), icon_rect, icon_color),
+                }
                 // Color explícito: el `.strong()` sin color resuelve al
                 // color fuerte de los visuales, que en este tema es el fg del
                 // widget activo (texto oscuro sobre el acento de selección,
@@ -1986,19 +2025,13 @@ struct FieldOutcome {
     ended: bool,
 }
 
-/// Ancho en pantalla que ocupa un texto del Inspector con las
-/// fuentes reales (4e revisión): la decisión de apilar o no una
-/// fila se toma contra esto, no contra un umbral fijo, porque un
+/// Ancho en pantalla que ocupa un texto del Inspector con la fuente
+/// real con la que se pinta (4e revisión): la decisión de apilar o no
+/// una fila se toma contra esto, no contra un umbral fijo, porque un
 /// `DragValue` pide el ancho de SU texto y puede desbordar el panel
 /// si el campo es más estrecho que el valor (medido: el campo de
 /// Intensidad con 12345.678 salía con 173 pt de rect).
-fn editor_text_width(ui: &egui::Ui, text: &str) -> f32 {
-    let font = ui
-        .style()
-        .text_styles
-        .get(&egui::TextStyle::Body)
-        .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(13.5));
+fn editor_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     ui.ctx().fonts_mut(|fonts| {
         fonts
             .layout_job(egui::text::LayoutJob::simple(
@@ -2054,16 +2087,27 @@ const INSPECTOR_ROW_FONT: f32 = 11.5;
 /// campos) de una fila X/Y/Z.
 const INSPECTOR_ROW_GAP: f32 = 4.0;
 
+/// Separación vertical entre filas X/Y/Z: la disposición en línea es
+/// más baja que la de etiqueta arriba, así que la sección respira con
+/// un hueco mayor para no perder legibilidad.
+const INSPECTOR_ROW_SPACING_Y: f32 = 10.0;
+
 /// Ancho mínimo de la caja de un campo X/Y/Z para que la fila siga
 /// siendo usable: por debajo de esto se pasa a etiqueta arriba o se
 /// apila. La caja incluye la letra del eje, sus márgenes y la
-/// separación (unos 20 pt), así que 56 deja ~36 para el valor: cabe un
-/// número corto con signo y decimales. Igual que antes, un valor muy
+/// separación (unos 27 pt), así que 44 deja ~17 para el valor: cabe un
+/// número corto y, si no, se recorta. Igual que antes, un valor muy
 /// largo se recorta DENTRO de su campo: el ancho lo decide la sección,
 /// nunca los valores. Es fijo a propósito: el Transform de una luz (sin
 /// Escala) y el de una malla deben verse exactamente iguales al mismo
 /// tamaño de ventana.
-const MIN_FIELD_WIDTH: f32 = 56.0;
+const MIN_FIELD_WIDTH: f32 = 44.0;
+
+/// Ancho máximo de una caja X/Y/Z en la disposición en línea: los
+/// campos se quedan compactos a la derecha y el espacio sobrante se lo
+/// lleva la etiqueta (antes se estiraban a todo el ancho y la fila
+/// parecía una tabla).
+const MAX_FIELD_WIDTH: f32 = 64.0;
 
 /// Decisión pura de la disposición de un grupo de filas: con el
 /// ancho disponible y la etiqueta ya medidos, elige el modo más
@@ -2092,7 +2136,9 @@ fn decide_row_layout(
     };
     let mode = previous.unwrap_or(candidate);
     let field_width = match mode {
-        RowLayout::Inline => inline_field,
+        // Compacto: más allá de MAX_FIELD_WIDTH el sobrante es de la
+        // etiqueta, que empuja los campos a la derecha.
+        RowLayout::Inline => inline_field.min(MAX_FIELD_WIDTH),
         RowLayout::LabelAbove => label_above_field,
         RowLayout::Stacked => stacked_field,
     };
@@ -2102,17 +2148,19 @@ fn decide_row_layout(
 /// Mide la etiqueta más ancha del grupo y decide su disposición
 /// compartida. -16: el área de scroll reserva su scrollbar y el ancho
 /// disponible la sobreestima (medido: el último campo asomaba ~8 pt
-/// por la derecha del interior).
+/// por la derecha del interior). `label_font` es la fuente con la que
+/// se pintan las etiquetas de ese grupo: se mide con la misma.
 fn row_group_layout(
     ui: &egui::Ui,
     i18n: I18n,
     labels: &[TextKey],
     previous: Option<RowLayout>,
+    label_font: egui::FontId,
 ) -> RowGroupLayout {
     let available = (ui.available_width() - 16.0).max(0.0);
     let label_width = labels
         .iter()
-        .map(|&label| editor_text_width(ui, i18n.t(label)))
+        .map(|&label| editor_text_width(ui, i18n.t(label), label_font.clone()))
         .fold(0.0f32, f32::max);
     let (mode, field_width) = decide_row_layout(available, label_width, previous);
     RowGroupLayout {
@@ -2262,8 +2310,16 @@ fn vec3_edit_row(
             // en fracciones de punto (medido: 155.5/156.2/156.6).
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
+                // Etiqueta a la izquierda y campos compactos pegados a la
+                // derecha: la etiqueta absorbe el ancho sobrante de la fila
+                // (los campos ya no se estiran a todo el ancho). Se reserva
+                // lo mismo que la decisión (-16, scrollbar): el último
+                // campo no asoma por la derecha.
+                let row_width = (ui.available_width() - 16.0).max(0.0);
+                let label_width = (row_width - 3.0 * layout.field_width - 3.0 * INSPECTOR_ROW_GAP)
+                    .max(layout.label_width);
                 ui.add_sized(
-                    [layout.label_width, 0.0],
+                    [label_width, 0.0],
                     egui::Label::new(
                         egui::RichText::new(i18n.t(label))
                             .color(crate::theme::TEXT_MUTED)
@@ -3148,11 +3204,15 @@ impl EditorApp {
                 ui,
                 "inspector_transform",
                 crate::theme::ACCENT_TEXT,
+                SectionIcon::Move,
                 i18n.t(TextKey::ComponentTransform),
                 Some(i18n.t(TextKey::Reset)),
                 true,
                 |ui| {
                     let mut edit = None;
+                    // Filas en línea más bajas que las apiladas: un hueco
+                    // vertical mayor entre ellas para que la sección respire.
+                    ui.spacing_mut().item_spacing.y = INSPECTOR_ROW_SPACING_Y;
                     // El conmutador solo tiene sentido si la entidad puede
                     // arrastrar hijos: sin hijos, campos normales.
                     self.space_toggle_rects.clear();
@@ -3196,7 +3256,13 @@ impl EditorApp {
                     } else {
                         None
                     };
-                    let layout = row_group_layout(ui, i18n, &group_labels, previous);
+                    let layout = row_group_layout(
+                        ui,
+                        i18n,
+                        &group_labels,
+                        previous,
+                        egui::FontId::proportional(INSPECTOR_ROW_FONT),
+                    );
                     self.transform_row_layout = Some(layout.mode);
                     if props.position {
                         let (changed, started, ended) = vec3_edit_row(
@@ -3387,6 +3453,7 @@ impl EditorApp {
                 ui,
                 "inspector_mesh",
                 crate::theme::TEXT_MUTED,
+                SectionIcon::Square,
                 i18n.t(TextKey::ComponentMesh),
                 None,
                 true,
@@ -3501,6 +3568,7 @@ impl EditorApp {
                 ui,
                 "inspector_texture",
                 crate::theme::FILE_IMAGE,
+                SectionIcon::Square,
                 i18n.t(TextKey::ComponentTexture),
                 None,
                 true,
@@ -3607,6 +3675,7 @@ impl EditorApp {
                 ui,
                 "inspector_camera",
                 crate::theme::ACCENT_TEXT,
+                SectionIcon::Square,
                 i18n.t(TextKey::ComponentCamera),
                 None,
                 true,
@@ -3754,6 +3823,7 @@ impl EditorApp {
                 ui,
                 "inspector_light",
                 crate::theme::SUN_YELLOW,
+                SectionIcon::Square,
                 i18n.t(TextKey::ComponentLight),
                 None,
                 true,
@@ -3769,12 +3839,20 @@ impl EditorApp {
                     };
                     // Una sola rejilla para Color e Intensidad: columna de
                     // etiqueta común (la más ancha de las dos) y el mismo
-                    // ancho de campo para R/G/B e Intensidad.
+                    // ancho de campo para R/G/B e Intensidad. Sus etiquetas se
+                    // pintan con la fuente del cuerpo: con esa se miden.
+                    let body_font = ui
+                        .style()
+                        .text_styles
+                        .get(&egui::TextStyle::Body)
+                        .cloned()
+                        .unwrap_or_else(|| egui::FontId::proportional(13.5));
                     let layout = row_group_layout(
                         ui,
                         i18n,
                         &[TextKey::LightColor, TextKey::LightIntensity],
                         previous,
+                        body_font,
                     );
                     self.light_row_layout = Some(layout.mode);
                     // Color con selector flotante (swatch + popup HEX/HSV):
@@ -16389,14 +16467,15 @@ mod tests {
     /// modo se congela.
     #[test]
     fn decide_row_layout_ignores_values_and_is_sticky() {
-        // Con etiqueta de 60 pt y MIN_FIELD_WIDTH = 56 (la letra del eje
-        // va dentro de la caja, así que solo cuentan los huecos entre
-        // campos, INSPECTOR_ROW_GAP = 4 pt):
-        //   300 disponibles -> en línea: (300-60-12)/3 = 76
-        //   200 disponibles -> etiqueta arriba: en línea 42.7 < 56,
+        // Con etiqueta de 60 pt, MIN_FIELD_WIDTH = 44 y MAX_FIELD_WIDTH = 64
+        // (la letra del eje va dentro de la caja, así que solo cuentan los
+        // huecos entre campos, INSPECTOR_ROW_GAP = 4 pt):
+        //   300 disponibles -> en línea: (300-60-12)/3 = 76, topado a 64
+        //   200 disponibles -> etiqueta arriba: en línea 42.7 < 44,
         //                       etiqueta arriba (200-8)/3 = 64
-        //   140 disponibles -> apilado: etiqueta arriba 44 < 56
-        let inline_width = (300.0 - 60.0 - 12.0) / 3.0;
+        //   140 disponibles -> etiqueta arriba: (140-8)/3 = 44 >= 44
+        //   120 disponibles -> apilado: etiqueta arriba 37.3 < 44
+        let inline_width = 64.0;
         let label_above_width = (200.0 - 8.0) / 3.0;
         let (mode, field) = decide_row_layout(300.0, 60.0, None);
         assert_eq!(mode, RowLayout::Inline);
@@ -16410,9 +16489,11 @@ mod tests {
             (field - label_above_width).abs() < 1e-4,
             "{field} vs {label_above_width}"
         );
-        let (mode, field) = decide_row_layout(140.0, 60.0, None);
+        let (mode, _field) = decide_row_layout(140.0, 60.0, None);
+        assert_eq!(mode, RowLayout::LabelAbove);
+        let (mode, field) = decide_row_layout(120.0, 60.0, None);
         assert_eq!(mode, RowLayout::Stacked);
-        assert!((field - 140.0).abs() < 1e-4);
+        assert!((field - 120.0).abs() < 1e-4);
         // Congelado: aunque el ancho pida apilar, se mantiene el modo
         // que había al empezar la interacción.
         let (mode, field) = decide_row_layout(140.0, 60.0, Some(RowLayout::Inline));
@@ -16485,8 +16566,7 @@ mod tests {
                 // panel se dibuja lejos de su fila (pasó y se vio en la
                 // captura).
                 let row_gap = cube_rects[3].min.y - cube_rects[0].min.y;
-                let expected_gap =
-                    cube_rects[0].height() + crate::theme::style().spacing.item_spacing.y;
+                let expected_gap = cube_rects[0].height() + INSPECTOR_ROW_SPACING_Y;
                 assert!(
                     (row_gap - expected_gap).abs() <= 1.0,
                     "{w}x{h}: las filas deben ir seguidas: hueco {row_gap} vs {expected_gap}"
