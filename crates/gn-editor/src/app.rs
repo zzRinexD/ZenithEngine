@@ -1375,7 +1375,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
                 egui::pos2(center.x - 3.5, center.y + 5.0),
                 egui::pos2(center.x + 5.0, center.y),
             ],
-            crate::theme::ACCENT_TEXT,
+            crate::theme::PLAY_GREEN,
             egui::Stroke::NONE,
         ));
     }
