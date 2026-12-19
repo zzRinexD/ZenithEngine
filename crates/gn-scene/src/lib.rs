@@ -120,6 +120,85 @@ pub enum CameraProjection {
     Orthographic { size: f32 },
 }
 
+/// Forma de un `Collider`. La forma es UNITARIA (cubo 1x1x1, esfera de
+/// diámetro 1, cápsula de diámetro 1, malla de la entidad): el tamaño
+/// real sale de multiplicarla por la escala del Transform, sin campos
+/// redundantes de radio, alto o tamaño.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColliderShape {
+    /// Caja: cubo unitario.
+    #[default]
+    Box,
+    /// Esfera: diámetro unitario (escalada por eje puede ser un elipsoide).
+    Sphere,
+    /// Cápsula: diámetro unitario y eje vertical.
+    Capsule,
+    /// Malla de la entidad (trimesh o envolvente convexa de sus vértices).
+    Mesh,
+}
+
+/// Componente Collider (forma de colisión): sin `Physics`, la entidad es
+/// un obstáculo estático fijo. Exige `Transform`; no va con luz ni
+/// cámara.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Collider {
+    pub shape: ColliderShape,
+    pub friction: f32,
+    /// Rebote: 0 = no rebota, 1 = rebote perfecto.
+    pub restitution: f32,
+    /// Disparador: detecta solapamiento sin bloquear el paso.
+    pub is_trigger: bool,
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self {
+            shape: ColliderShape::Box,
+            friction: 0.5,
+            restitution: 0.0,
+            is_trigger: false,
+        }
+    }
+}
+
+/// Tipo de cuerpo rígido del componente `Physics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BodyType {
+    /// Lo mueve la simulación (gravedad, choques).
+    #[default]
+    Dynamic,
+    /// Nunca se mueve: paredes y suelo.
+    Static,
+    /// Lo mueve el juego (scripts) y empuja a los demás sin recibir.
+    Kinematic,
+}
+
+/// Componente Physics (dinámica del cuerpo rígido): acompaña a un
+/// `Collider` y exige `Transform`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Physics {
+    pub body_type: BodyType,
+    /// Masa en kg (mínimo 0.01).
+    pub mass: f32,
+    pub use_gravity: bool,
+    /// ¿Pueden empujarlo otros cuerpos? Si no, resiste empujones.
+    pub pushable: bool,
+    /// Bloqueo de rotación por eje: X, Y, Z.
+    pub freeze_rotation: [bool; 3],
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Self {
+            body_type: BodyType::Dynamic,
+            mass: 1.0,
+            use_gravity: true,
+            pushable: false,
+            freeze_rotation: [false; 3],
+        }
+    }
+}
+
 /// Componente cámara: cómo ve la escena su entidad. La posición y la
 /// orientación vienen del `Transform` (la escala se ignora). Es
 /// exclusivo con malla, textura y luz.
@@ -823,6 +902,21 @@ impl World {
             .get::<&CameraComponent>(handle)
             .ok()
             .map(|camera| *camera)
+    }
+
+    /// Collider de la entidad, si lo tiene.
+    pub fn collider_of(&self, entity: Entity) -> Option<Collider> {
+        let handle = self.he(entity).ok()?;
+        self.inner.get::<&Collider>(handle).ok().map(|shape| *shape)
+    }
+
+    /// Componente Physics de la entidad, si lo tiene.
+    pub fn physics_of(&self, entity: Entity) -> Option<Physics> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&Physics>(handle)
+            .ok()
+            .map(|physics| *physics)
     }
 
     /// Cámara activa para la vista previa: la primera marcada como

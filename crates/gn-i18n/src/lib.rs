@@ -93,6 +93,42 @@ pub enum TextKey {
     ComponentTexture,
     /// Nombre del componente de cámara en el Inspector.
     ComponentCamera,
+    /// Nombre del componente Collider en el Inspector.
+    ComponentCollider,
+    /// Nombre del componente Physics en el Inspector.
+    ComponentPhysics,
+    /// Etiqueta de la forma del collider.
+    ColliderShape,
+    /// Forma caja del collider.
+    ShapeBox,
+    /// Forma esfera del collider.
+    ShapeSphere,
+    /// Forma cápsula del collider.
+    ShapeCapsule,
+    /// Forma malla del collider.
+    ShapeMesh,
+    /// Fricción del collider.
+    Friction,
+    /// Rebote del collider.
+    Restitution,
+    /// Marca de disparador del collider.
+    IsTrigger,
+    /// Tipo de cuerpo rígido del componente Physics.
+    BodyType,
+    /// Cuerpo dinámico.
+    BodyDynamic,
+    /// Cuerpo estático.
+    BodyStatic,
+    /// Cuerpo cinemático.
+    BodyKinematic,
+    /// Masa del cuerpo en kg.
+    Mass,
+    /// Usar la gravedad del mundo.
+    UseGravity,
+    /// ¿Se puede empujar el cuerpo?
+    Pushable,
+    /// Bloqueo de rotación por eje.
+    FreezeRotation,
     /// Etiqueta de la proyección de la cámara.
     Projection,
     /// Proyección en perspectiva.
@@ -211,7 +247,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 81] = [
+    pub const ALL: [TextKey; 99] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -239,6 +275,24 @@ impl TextKey {
         TextKey::ComponentLight,
         TextKey::ComponentTexture,
         TextKey::ComponentCamera,
+        TextKey::ComponentCollider,
+        TextKey::ComponentPhysics,
+        TextKey::ColliderShape,
+        TextKey::ShapeBox,
+        TextKey::ShapeSphere,
+        TextKey::ShapeCapsule,
+        TextKey::ShapeMesh,
+        TextKey::Friction,
+        TextKey::Restitution,
+        TextKey::IsTrigger,
+        TextKey::BodyType,
+        TextKey::BodyDynamic,
+        TextKey::BodyStatic,
+        TextKey::BodyKinematic,
+        TextKey::Mass,
+        TextKey::UseGravity,
+        TextKey::Pushable,
+        TextKey::FreezeRotation,
         TextKey::Projection,
         TextKey::Perspective,
         TextKey::Orthographic,
@@ -360,6 +414,24 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentLight => "Luz",
         TextKey::ComponentTexture => "Textura",
         TextKey::ComponentCamera => "Cámara",
+        TextKey::ComponentCollider => "Collider",
+        TextKey::ComponentPhysics => "Physics",
+        TextKey::ColliderShape => "Forma",
+        TextKey::ShapeBox => "Caja",
+        TextKey::ShapeSphere => "Esfera",
+        TextKey::ShapeCapsule => "Cápsula",
+        TextKey::ShapeMesh => "Malla",
+        TextKey::Friction => "Fricción",
+        TextKey::Restitution => "Rebote",
+        TextKey::IsTrigger => "Es disparador",
+        TextKey::BodyType => "Tipo de cuerpo",
+        TextKey::BodyDynamic => "Dinámico",
+        TextKey::BodyStatic => "Estático",
+        TextKey::BodyKinematic => "Cinemático",
+        TextKey::Mass => "Masa",
+        TextKey::UseGravity => "Usar gravedad",
+        TextKey::Pushable => "Es empujable",
+        TextKey::FreezeRotation => "Bloquear rotación",
         TextKey::Projection => "Proyección",
         TextKey::Perspective => "Perspectiva",
         TextKey::Orthographic => "Ortográfica",

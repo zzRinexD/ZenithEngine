@@ -39,8 +39,8 @@ use std::{collections::HashMap, collections::VecDeque, fmt};
 
 use gn_math::Mat4;
 use gn_scene::{
-    CameraComponent, Children, DirectionalLight, Entity, MeshRenderer, MeshSource, Name,
-    TextureSource, Transform, World,
+    CameraComponent, Children, Collider, DirectionalLight, Entity, MeshRenderer, MeshSource, Name,
+    Physics, TextureSource, Transform, World,
 };
 
 use crate::inspector::{
@@ -188,6 +188,10 @@ pub struct EntitySnapshot {
     pub camera: Option<CameraComponent>,
     /// Luz direccional, si la tiene.
     pub light: Option<DirectionalLight>,
+    /// Collider (forma de colisión), si lo tiene.
+    pub collider: Option<Collider>,
+    /// Physics (dinámica del cuerpo), si lo tiene.
+    pub physics: Option<Physics>,
     /// Padre por clave estable, si lo tiene.
     pub parent: Option<StableEntityId>,
     /// Hijos por clave estable, en su orden.
@@ -208,6 +212,8 @@ pub struct EntityComponents {
     pub texture: Option<TextureSource>,
     pub camera: Option<CameraComponent>,
     pub light: Option<DirectionalLight>,
+    pub collider: Option<Collider>,
+    pub physics: Option<Physics>,
 }
 
 impl EntityComponents {
@@ -220,6 +226,8 @@ impl EntityComponents {
             texture: world.texture_source_of(entity),
             camera: world.camera_of(entity),
             light: world.directional_light_of(entity),
+            collider: world.collider_of(entity),
+            physics: world.physics_of(entity),
         }
     }
 
@@ -262,6 +270,18 @@ impl EntityComponents {
                 let _ = world.insert(entity, light);
             }
             None => world.remove::<DirectionalLight>(entity),
+        }
+        match self.collider {
+            Some(collider) => {
+                let _ = world.insert(entity, collider);
+            }
+            None => world.remove::<Collider>(entity),
+        }
+        match self.physics {
+            Some(physics) => {
+                let _ = world.insert(entity, physics);
+            }
+            None => world.remove::<Physics>(entity),
         }
         world.propagate();
     }
@@ -833,6 +853,12 @@ fn restore_snapshots(
         }
         if let Some(light) = snapshot.light {
             let _ = world.insert(entity, light);
+        }
+        if let Some(collider) = snapshot.collider {
+            let _ = world.insert(entity, collider);
+        }
+        if let Some(physics) = snapshot.physics {
+            let _ = world.insert(entity, physics);
         }
         registry.register(entity, snapshot.id);
         created.push(entity);
@@ -1642,6 +1668,8 @@ mod tests {
             texture: None,
             camera: None,
             light,
+            collider: None,
+            physics: None,
             parent: parent.map(StableEntityId),
             children: children.iter().map(|c| StableEntityId(*c)).collect(),
             siblings: siblings.iter().map(|s| StableEntityId(*s)).collect(),

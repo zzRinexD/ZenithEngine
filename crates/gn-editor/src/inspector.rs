@@ -701,19 +701,25 @@ pub enum ComponentKind {
     Texture,
     Camera,
     Light,
+    Collider,
+    Physics,
 }
 
 /// Componentes que se pueden añadir a una entidad con esta composición,
 /// en el orden del menú: cada uno es único; Luz, Mesh y Camera son
 /// incompatibles entre sí (una luz no tiene geometría, una malla no
 /// ilumina y una cámara no es ninguna de las dos), y la Textura necesita
-/// una malla.
+/// una malla. Collider exige Transform y no va con luz ni cámara;
+/// Physics exige Transform (y se lleva con Collider).
+#[allow(clippy::too_many_arguments)] // composición de la entidad, campo a campo
 pub fn addable_components(
     has_transform: bool,
     has_mesh: bool,
     has_light: bool,
     has_texture: bool,
     has_camera: bool,
+    has_collider: bool,
+    has_physics: bool,
 ) -> Vec<ComponentKind> {
     let mut addable = Vec::new();
     if !has_transform {
@@ -731,6 +737,12 @@ pub fn addable_components(
     if !has_light && !has_mesh && !has_camera {
         addable.push(ComponentKind::Light);
     }
+    if has_transform && !has_light && !has_camera && !has_collider {
+        addable.push(ComponentKind::Collider);
+    }
+    if has_transform && !has_physics {
+        addable.push(ComponentKind::Physics);
+    }
     addable
 }
 
@@ -740,40 +752,46 @@ mod tests {
 
     #[test]
     fn addable_components_respects_uniqueness_and_compatibility() {
-        use ComponentKind::{Camera, Light, Mesh, Texture, Transform};
+        use ComponentKind::{Camera, Collider, Light, Mesh, Physics, Texture, Transform};
+        // Firma: (transform, mesh, light, texture, camera, collider, physics).
         assert_eq!(
-            addable_components(false, false, false, false, false),
+            addable_components(false, false, false, false, false, false, false),
             vec![Transform, Mesh, Camera, Light],
-            "vacía: todo"
+            "vacía: todo lo que no exige Transform (Collider y Physics lo exigen)"
         );
         assert_eq!(
-            addable_components(true, false, false, false, false),
-            vec![Mesh, Camera, Light]
+            addable_components(true, false, false, false, false, false, false),
+            vec![Mesh, Camera, Light, Collider, Physics]
         );
         assert_eq!(
-            addable_components(true, false, false, true, false),
-            vec![Mesh, Light],
+            addable_components(true, false, false, true, false, false, false),
+            vec![Mesh, Light, Collider, Physics],
             "sin malla no hay textura (ni cámara con textura presente)"
         );
         assert_eq!(
-            addable_components(true, true, false, false, false),
-            vec![Texture],
+            addable_components(true, true, false, false, false, false, false),
+            vec![Texture, Collider, Physics],
             "con malla: textura (no cámara ni luz)"
         );
         assert_eq!(
-            addable_components(true, true, false, true, false),
-            Vec::new(),
+            addable_components(true, true, false, true, false, false, false),
+            vec![Collider, Physics],
             "textura única; con malla no hay cámara"
         );
         assert_eq!(
-            addable_components(true, false, true, false, false),
+            addable_components(true, true, false, true, false, true, true),
             Vec::new(),
-            "con luz no se añade malla, textura ni cámara"
+            "collider y physics también son únicos"
         );
         assert_eq!(
-            addable_components(true, false, false, false, true),
-            Vec::new(),
-            "con cámara no se añade malla, textura ni luz"
+            addable_components(true, false, true, false, false, false, false),
+            vec![Physics],
+            "con luz no se añade malla, textura, cámara ni collider; Physics solo exige Transform"
+        );
+        assert_eq!(
+            addable_components(true, false, false, false, true, false, false),
+            vec![Physics],
+            "con cámara no se añade malla, textura, luz ni collider"
         );
     }
     use gn_math::{Quat, Vec3};

@@ -11,7 +11,8 @@ use gn_core::{
 use gn_i18n::{I18n, TextKey};
 use gn_math::Vec3;
 use gn_scene::{
-    CameraComponent, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Transform, World,
+    CameraComponent, Collider, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Physics,
+    Transform, World,
 };
 
 /// Entidades de la escena demo, para referenciarlas desde la Jerarquía.
@@ -43,14 +44,26 @@ pub fn build_demo_scene(
 ) -> (World, DemoEntities) {
     let mut world = World::new();
 
-    // 1. Plano en el origen. La rejilla del mundo vive en Y=-0.1, así que
-    // el plano ya no necesita el margen de 2 cm de D83 para no pelear en
-    // profundidad con ella.
+    // 1. Plano en el origen, como suelo estático: Collider de caja y sin
+    // Physics. La malla del plano es UNITARIA (1x1 en gn-rhi) y su escala
+    // estándar es 10x10 de suelo con 0.2 de grosor: así el collider (caja
+    // unitaria por la escala) cubre el plano visible y su superficie
+    // queda en y = 0.1. La rejilla del mundo vive en Y=-0.1, así que el
+    // plano no pelea en profundidad con ella.
     let plane = world.spawn();
     world
         .insert(plane, Name(i18n.t(TextKey::DemoPlane).to_string()))
         .ok();
-    world.insert(plane, Transform::default()).ok();
+    world
+        .insert(
+            plane,
+            Transform {
+                scale: Vec3::new(10.0, 0.2, 10.0),
+                ..Default::default()
+            },
+        )
+        .ok();
+    world.insert(plane, Collider::default()).ok();
     world
         .insert(
             plane,
@@ -76,6 +89,8 @@ pub fn build_demo_scene(
             },
         )
         .ok();
+    world.insert(cube, Collider::default()).ok();
+    world.insert(cube, Physics::default()).ok();
     world
         .insert(
             cube,
@@ -87,7 +102,8 @@ pub fn build_demo_scene(
         .ok();
     world.insert(cube, MeshSource::Cube).ok();
 
-    // 3. Cubo 2 al lado del primero.
+    // 3. Cubo 2 al lado del primero, elevado para que al pulsar Play caiga
+    // y choque con el suelo al instante.
     let cube2 = world.spawn();
     world
         .insert(cube2, Name(i18n.t(TextKey::DemoCubeSecond).to_string()))
@@ -96,11 +112,13 @@ pub fn build_demo_scene(
         .insert(
             cube2,
             Transform {
-                translation: Vec3::new(2.0, 0.5, -1.0),
+                translation: Vec3::new(2.0, 3.0, -1.0),
                 ..Default::default()
             },
         )
         .ok();
+    world.insert(cube2, Collider::default()).ok();
+    world.insert(cube2, Physics::default()).ok();
     world
         .insert(
             cube2,
@@ -223,15 +241,23 @@ mod tests {
             build_demo_scene(i18n, stale_mesh.clone(), stale_mesh, stale_material);
         let local = |entity| world.transform_of(entity).expect("transform");
 
-        // Plano en el origen, sin rotación, escala 1.
+        // Plano en el origen, sin rotación, con la escala estándar del
+        // plano (10x10 de suelo, 0.2 de grosor) y Collider de caja.
         let plane = local(entities.plane);
         assert_eq!(plane.translation, Vec3::ZERO);
         assert_eq!(plane.rotation, gn_math::Quat::IDENTITY);
-        assert_eq!(plane.scale, Vec3::ONE);
+        assert_eq!(plane.scale, Vec3::new(10.0, 0.2, 10.0));
+        assert!(world.collider_of(entities.plane).is_some());
+        assert!(
+            world.physics_of(entities.plane).is_none(),
+            "el plano es suelo estático fijo: Collider sin Physics"
+        );
 
-        // Cubos apoyados sobre el plano, uno al lado del otro.
+        // Cubos apoyados sobre el plano, uno al lado del otro; el segundo
+        // elevado para caer al pulsar Play. Ambos con Collider y Physics
+        // dinámico.
         assert_eq!(local(entities.cube).translation, Vec3::new(0.0, 0.5, 0.0));
-        assert_eq!(local(entities.cube2).translation, Vec3::new(2.0, 0.5, -1.0));
+        assert_eq!(local(entities.cube2).translation, Vec3::new(2.0, 3.0, -1.0));
         for cube in [entities.cube, entities.cube2] {
             let transform = local(cube);
             assert_eq!(transform.rotation, gn_math::Quat::IDENTITY);
@@ -240,6 +266,12 @@ mod tests {
                 world.mesh_source_of(cube),
                 Some(MeshSource::Cube),
                 "el cubo tiene malla de cubo"
+            );
+            assert!(world.collider_of(cube).is_some(), "el cubo tiene Collider");
+            assert_eq!(
+                world.physics_of(cube).map(|physics| physics.body_type),
+                Some(gn_scene::BodyType::Dynamic),
+                "el cubo es un cuerpo dinámico"
             );
         }
 

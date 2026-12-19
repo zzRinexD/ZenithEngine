@@ -202,6 +202,9 @@ const FIXED_STEP: f32 = 1.0 / 60.0;
 struct PlayMode {
     /// Copia efímera de la escena.
     world: gn_scene::World,
+    /// Simulación física del snapshot (Rapier): se crea al arrancar y se
+    /// destruye con el PlayMode al parar.
+    physics: Option<gn_physics::PhysicsSimulation>,
     /// Pestaña abierta al pulsar Play (se restaura al parar).
     previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
@@ -217,6 +220,7 @@ impl PlayMode {
     fn new(world: gn_scene::World) -> Self {
         Self {
             world,
+            physics: None,
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
             paused: false,
@@ -244,9 +248,13 @@ impl PlayMode {
         }
     }
 
-    /// Un paso fijo de simulación: aquí se conectarán física (Rapier) y
-    /// scripts en los siguientes hitos.
+    /// Un paso fijo de simulación: aquí se conectan la física (Rapier) y
+    /// los scripts en los siguientes hitos. La física avanza el snapshot
+    /// efímero y devuelve las poses a sus Transforms.
     fn fixed_update(&mut self) {
+        if let Some(physics) = &mut self.physics {
+            physics.step(&mut self.world, FIXED_STEP);
+        }
         self.fixed_steps += 1;
     }
 
@@ -354,6 +362,10 @@ enum InspectorEdit {
     LightIntensity(f32),
     /// Casilla «Proyecta sombra» de la luz (4e etapa 2).
     LightShadow(bool),
+    /// Collider editado en el Inspector (un comando por interacción).
+    SetCollider(gn_scene::Collider),
+    /// Physics editado en el Inspector (un comando por interacción).
+    SetPhysics(gn_scene::Physics),
     /// Limpiar la matriz padre-inversa de la entidad seleccionada.
     ClearParentInverse,
 }
@@ -1454,6 +1466,32 @@ fn step_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
     response.on_hover_text(i18n.t(TextKey::Step))
 }
 
+/// Fila «etiqueta + DragValue» del Inspector: devuelve si la interacción
+/// se confirmó (soltar el arrastre, confirmar el texto o cambiar sin
+/// arrastrar), para agruparla en un solo comando de historial.
+fn numeric_inspector_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    let mut committed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let response = ui.add(
+            egui::DragValue::new(value)
+                .speed(speed)
+                .range(range)
+                .update_while_editing(false),
+        );
+        committed = response.drag_stopped()
+            || response.lost_focus()
+            || (response.changed() && !response.dragged());
+    });
+    committed
+}
+
 /// Texto de un componente en el menú del + del Inspector.
 fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
     use crate::inspector::ComponentKind;
@@ -1463,6 +1501,8 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
         ComponentKind::Texture => TextKey::ComponentTexture,
         ComponentKind::Camera => TextKey::ComponentCamera,
         ComponentKind::Light => TextKey::ComponentLight,
+        ComponentKind::Collider => TextKey::ComponentCollider,
+        ComponentKind::Physics => TextKey::ComponentPhysics,
     }
 }
 
@@ -3113,6 +3153,8 @@ impl EditorApp {
                     self.world.directional_light_of(entity).is_some(),
                     self.world.texture_source_of(entity).is_some(),
                     self.world.camera_of(entity).is_some(),
+                    self.world.collider_of(entity).is_some(),
+                    self.world.physics_of(entity).is_some(),
                 );
                 panel_title_with_action(
                     ui,
@@ -3733,30 +3775,9 @@ impl EditorApp {
                     });
                     // Un comando por interacción: al soltar el arrastre, al
                     // confirmar el texto o al cambiar sin arrastrar.
-                    let numeric = |ui: &mut egui::Ui,
-                                   label: &str,
-                                   value: &mut f32,
-                                   speed: f32,
-                                   range: std::ops::RangeInclusive<f32>|
-                     -> bool {
-                        let mut committed = false;
-                        ui.horizontal(|ui| {
-                            ui.label(label);
-                            let response = ui.add(
-                                egui::DragValue::new(value)
-                                    .speed(speed)
-                                    .range(range)
-                                    .update_while_editing(false),
-                            );
-                            committed = response.drag_stopped()
-                                || response.lost_focus()
-                                || (response.changed() && !response.dragged());
-                        });
-                        committed
-                    };
                     match &mut edited.projection {
                         gn_scene::CameraProjection::Perspective { fov_degrees } => {
-                            commit |= numeric(
+                            commit |= numeric_inspector_row(
                                 ui,
                                 i18n.t(TextKey::FieldOfView),
                                 fov_degrees,
@@ -3765,7 +3786,7 @@ impl EditorApp {
                             );
                         }
                         gn_scene::CameraProjection::Orthographic { size } => {
-                            commit |= numeric(
+                            commit |= numeric_inspector_row(
                                 ui,
                                 i18n.t(TextKey::OrthographicSize),
                                 size,
@@ -3774,14 +3795,14 @@ impl EditorApp {
                             );
                         }
                     }
-                    commit |= numeric(
+                    commit |= numeric_inspector_row(
                         ui,
                         i18n.t(TextKey::NearPlane),
                         &mut edited.near,
                         0.01,
                         0.001..=1000.0,
                     );
-                    commit |= numeric(
+                    commit |= numeric_inspector_row(
                         ui,
                         i18n.t(TextKey::FarPlane),
                         &mut edited.far,
@@ -3990,6 +4011,167 @@ impl EditorApp {
             }
         }
 
+        if let Some(collider) = self.world.collider_of(entity) {
+            let i18n = self.i18n;
+            let mut edited = collider;
+            let mut commit = false;
+            let section = collapsible_section(
+                ui,
+                "inspector_collider",
+                crate::theme::AXIS_Y,
+                SectionIcon::Square,
+                i18n.t(TextKey::ComponentCollider),
+                None,
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::ColliderShape));
+                        egui::ComboBox::from_id_salt("collider_shape")
+                            .selected_text(match edited.shape {
+                                gn_scene::ColliderShape::Box => i18n.t(TextKey::ShapeBox),
+                                gn_scene::ColliderShape::Sphere => i18n.t(TextKey::ShapeSphere),
+                                gn_scene::ColliderShape::Capsule => i18n.t(TextKey::ShapeCapsule),
+                                gn_scene::ColliderShape::Mesh => i18n.t(TextKey::ShapeMesh),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (shape, key) in [
+                                    (gn_scene::ColliderShape::Box, TextKey::ShapeBox),
+                                    (gn_scene::ColliderShape::Sphere, TextKey::ShapeSphere),
+                                    (gn_scene::ColliderShape::Capsule, TextKey::ShapeCapsule),
+                                    (gn_scene::ColliderShape::Mesh, TextKey::ShapeMesh),
+                                ] {
+                                    if ui
+                                        .selectable_label(edited.shape == shape, i18n.t(key))
+                                        .clicked()
+                                        && edited.shape != shape
+                                    {
+                                        edited.shape = shape;
+                                        commit = true;
+                                    }
+                                }
+                            });
+                    });
+                    // El tamaño sale del Transform: aquí solo las
+                    // propiedades del material del collider.
+                    commit |= numeric_inspector_row(
+                        ui,
+                        i18n.t(TextKey::Friction),
+                        &mut edited.friction,
+                        0.01,
+                        0.0..=10.0,
+                    );
+                    commit |= numeric_inspector_row(
+                        ui,
+                        i18n.t(TextKey::Restitution),
+                        &mut edited.restitution,
+                        0.01,
+                        0.0..=1.0,
+                    );
+                    if toggle_switch(ui, &mut edited.is_trigger, i18n.t(TextKey::IsTrigger))
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    commit.then_some(edited)
+                },
+            );
+            if let Some(collider) = section.body.flatten() {
+                return Some((entity, InspectorEdit::SetCollider(collider)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Collider),
+                ));
+            }
+        }
+
+        if let Some(physics) = self.world.physics_of(entity) {
+            let i18n = self.i18n;
+            let mut edited = physics;
+            let mut commit = false;
+            let section = collapsible_section(
+                ui,
+                "inspector_physics",
+                crate::theme::ACCENT_TEXT,
+                SectionIcon::Square,
+                i18n.t(TextKey::ComponentPhysics),
+                None,
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::BodyType));
+                        egui::ComboBox::from_id_salt("physics_body_type")
+                            .selected_text(match edited.body_type {
+                                gn_scene::BodyType::Dynamic => i18n.t(TextKey::BodyDynamic),
+                                gn_scene::BodyType::Static => i18n.t(TextKey::BodyStatic),
+                                gn_scene::BodyType::Kinematic => i18n.t(TextKey::BodyKinematic),
+                            })
+                            .show_ui(ui, |ui| {
+                                for (body_type, key) in [
+                                    (gn_scene::BodyType::Dynamic, TextKey::BodyDynamic),
+                                    (gn_scene::BodyType::Static, TextKey::BodyStatic),
+                                    (gn_scene::BodyType::Kinematic, TextKey::BodyKinematic),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            edited.body_type == body_type,
+                                            i18n.t(key),
+                                        )
+                                        .clicked()
+                                        && edited.body_type != body_type
+                                    {
+                                        edited.body_type = body_type;
+                                        commit = true;
+                                    }
+                                }
+                            });
+                    });
+                    commit |= numeric_inspector_row(
+                        ui,
+                        i18n.t(TextKey::Mass),
+                        &mut edited.mass,
+                        0.1,
+                        0.01..=100000.0,
+                    );
+                    if toggle_switch(ui, &mut edited.use_gravity, i18n.t(TextKey::UseGravity))
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if toggle_switch(ui, &mut edited.pushable, i18n.t(TextKey::Pushable)).clicked()
+                    {
+                        commit = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::FreezeRotation));
+                        for (axis, key) in [
+                            (0, TextKey::AxisX),
+                            (1, TextKey::AxisY),
+                            (2, TextKey::AxisZ),
+                        ] {
+                            if ui
+                                .checkbox(&mut edited.freeze_rotation[axis], i18n.t(key))
+                                .changed()
+                            {
+                                commit = true;
+                            }
+                        }
+                    });
+                    commit.then_some(edited)
+                },
+            );
+            if let Some(physics) = section.body.flatten() {
+                return Some((entity, InspectorEdit::SetPhysics(physics)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Physics),
+                ));
+            }
+        }
+
         None
     }
 
@@ -4036,7 +4218,7 @@ impl EditorApp {
         // de sombras sigue siendo 4c.6.
         renderer.set_shadows_enabled(true);
 
-        let Some((vertices, indices)) = plane_mesh(10.0, 10.0, 1.0, 1.0) else {
+        let Some((vertices, indices)) = plane_mesh(1.0, 1.0, 1.0, 1.0) else {
             return Err(gn_rhi::RhiError::MissingRequirement(
                 "plane_mesh: tamaño o teselado inválidos para el plano de la demo".into(),
             ));
@@ -4442,6 +4624,88 @@ impl EditorApp {
         Ok(())
     }
 
+    /// Mallas de colisión en CPU de las entidades con Collider de forma
+    /// Malla: la malla de su componente Mesh, resuelta con las mismas
+    /// rutas que el renderer (primitivas de gn-rhi, modelos glTF del
+    /// proyecto).
+    fn collision_meshes(
+        &mut self,
+        world: &gn_scene::World,
+    ) -> std::collections::HashMap<gn_scene::Entity, gn_physics::CollisionMesh> {
+        let mut meshes = std::collections::HashMap::new();
+        for entity in world.entities() {
+            let Some(collider) = world.collider_of(entity) else {
+                continue;
+            };
+            if collider.shape != gn_scene::ColliderShape::Mesh {
+                continue;
+            }
+            let Some(source) = world.mesh_source_of(entity) else {
+                continue;
+            };
+            if let Some(mesh) = self.collision_mesh_for(&source) {
+                meshes.insert(entity, mesh);
+            }
+        }
+        meshes
+    }
+
+    /// Vértices e índices en CPU de una fuente de malla, para el collider
+    /// de forma Malla (la escala la aplica gn-physics).
+    fn collision_mesh_for(
+        &mut self,
+        source: &gn_scene::MeshSource,
+    ) -> Option<gn_physics::CollisionMesh> {
+        let (vertices, indices): (Vec<[f32; 3]>, Vec<u32>) = match source {
+            gn_scene::MeshSource::Unassigned => return None,
+            gn_scene::MeshSource::Cube => (
+                gn_rhi::cube_vertices()
+                    .iter()
+                    .map(|vertex| vertex.position)
+                    .collect(),
+                gn_rhi::cube_indices()
+                    .iter()
+                    .map(|index| u32::from(*index))
+                    .collect(),
+            ),
+            gn_scene::MeshSource::Plane => {
+                let (vertices, indices) = gn_rhi::plane_mesh(1.0, 1.0, 1.0, 1.0)?;
+                (
+                    vertices.iter().map(|vertex| vertex.position).collect(),
+                    indices.iter().map(|index| u32::from(*index)).collect(),
+                )
+            }
+            gn_scene::MeshSource::Sphere => {
+                let (vertices, indices) = gn_rhi::sphere_mesh(0.5, 24, 16)?;
+                (
+                    vertices.iter().map(|vertex| vertex.position).collect(),
+                    indices,
+                )
+            }
+            gn_scene::MeshSource::Capsule => {
+                let (vertices, indices) = gn_rhi::capsule_mesh(0.25, 0.25, 24, 8)?;
+                (
+                    vertices.iter().map(|vertex| vertex.position).collect(),
+                    indices,
+                )
+            }
+            gn_scene::MeshSource::Model(relative) => {
+                let path = match &self.project {
+                    Some(project) => project.absolute(std::path::Path::new(relative)),
+                    None => std::path::PathBuf::from(relative),
+                };
+                let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache).ok()?;
+                let (positions, _, _, indices) = merge_primitives(&model);
+                (positions, indices)
+            }
+        };
+        let indices = indices
+            .chunks_exact(3)
+            .map(|triangle| [triangle[0], triangle[1], triangle[2]])
+            .collect();
+        Some(gn_physics::CollisionMesh { vertices, indices })
+    }
+
     /// Arranca el Modo Play sobre una copia efímera de la escena: el mundo
     /// del editor y el archivo no se tocan. Sin cámara activa con
     /// Transform no arranca y deja el aviso. Devuelve si está en marcha.
@@ -4465,12 +4729,20 @@ impl EditorApp {
             self.play_notice = Some(err);
             return false;
         }
+        // Mallas de colisión en CPU de los colliders de forma Malla (los
+        // modelos se cargan con la caché del editor; las primitivas, de
+        // sus generadores).
+        let collision_meshes = self.collision_meshes(&world);
         info!("play: modo iniciado ({} entidades)", world.entities().len());
         let previous_tab = self.central_tab;
         // La simulación se ve en la pestaña Cámara (se restaura al parar).
         self.central_tab = CentralTab::Camera;
         self.viewport_dirty = true;
         let mut play = PlayMode::new(world);
+        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
+            &play.world,
+            &collision_meshes,
+        ));
         play.previous_tab = previous_tab;
         self.play = Some(play);
         self.play_notice = None;
@@ -6030,6 +6302,8 @@ impl EditorApp {
             texture: None,
             camera: None,
             light: None,
+            collider: None,
+            physics: None,
             parent: parent_id,
             children: Vec::new(),
             siblings,
@@ -6131,9 +6405,16 @@ impl EditorApp {
             ),
         };
         let name = self.unique_entity_name(self.i18n.t(base_key));
-        // Una entidad vacía nace sin Transform; el resto en (0, 0.5, 0).
+        // Una entidad vacía nace sin Transform; el plano con la escala
+        // estándar de su malla unitaria (10x10 de suelo) y el resto en
+        // (0, 0.5, 0) sin escala.
         let transform = match kind {
             CreateKind::Empty => None,
+            CreateKind::Plane => Some(gn_scene::Transform {
+                translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
+                scale: gn_math::Vec3::new(10.0, 0.2, 10.0),
+                ..Default::default()
+            }),
             _ => Some(gn_scene::Transform {
                 translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
                 ..Default::default()
@@ -6148,6 +6429,8 @@ impl EditorApp {
             texture: None,
             camera: (kind == CreateKind::Camera).then(gn_scene::CameraComponent::default),
             light,
+            collider: None,
+            physics: None,
             parent: None,
             children: Vec::new(),
             siblings: Vec::new(),
@@ -6195,6 +6478,8 @@ impl EditorApp {
             texture: self.world.texture_source_of(entity),
             camera: self.world.camera_of(entity),
             light: self.world.directional_light_of(entity),
+            collider: self.world.collider_of(entity),
+            physics: self.world.physics_of(entity),
             parent: parent_id,
             children: children
                 .into_iter()
@@ -6385,6 +6670,8 @@ impl EditorApp {
                 self.apply_texture_source_change(entity, texture)?
             }
             InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
+            InspectorEdit::SetCollider(collider) => self.apply_collider_change(entity, collider)?,
+            InspectorEdit::SetPhysics(physics) => self.apply_physics_change(entity, physics)?,
         };
         if changed
             && self.inspector_before.is_none()
@@ -6447,6 +6734,12 @@ impl EditorApp {
             ComponentKind::Camera => {
                 after.camera = add.then(gn_scene::CameraComponent::default);
             }
+            ComponentKind::Collider => {
+                after.collider = add.then(gn_scene::Collider::default);
+            }
+            ComponentKind::Physics => {
+                after.physics = add.then(gn_scene::Physics::default);
+            }
         }
         Ok(self.commit_components_change(entity, before, after))
     }
@@ -6461,6 +6754,32 @@ impl EditorApp {
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let mut after = before.clone();
         after.camera = Some(camera);
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica un cambio del Collider como un comando del historial (un
+    /// paso por interacción confirmada).
+    fn apply_collider_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        collider: gn_scene::Collider,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.collider = Some(collider);
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica un cambio del Physics como un comando del historial (un
+    /// paso por interacción confirmada).
+    fn apply_physics_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        physics: gn_scene::Physics,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.physics = Some(physics);
         Ok(self.commit_components_change(entity, before, after))
     }
 
@@ -9413,6 +9732,126 @@ mod tests {
             .redo(&mut app.world, &mut app.registry)
             .expect("rehacer Transform");
         assert!(app.world.transform_of(empty).is_some());
+
+        // Collider y Physics: se añaden, se editan y se deshacen igual.
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Collider, true)
+                .expect("añadir Collider")
+        );
+        assert!(app.world.collider_of(empty).is_some(), "Collider añadido");
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Physics, true)
+                .expect("añadir Physics")
+        );
+        assert!(app.world.physics_of(empty).is_some(), "Physics añadido");
+        let collider = app.world.collider_of(empty).expect("collider");
+        assert!(
+            app.apply_collider_change(
+                empty,
+                gn_scene::Collider {
+                    friction: 0.9,
+                    ..collider
+                }
+            )
+            .expect("editar fricción")
+        );
+        assert_eq!(
+            app.world
+                .collider_of(empty)
+                .map(|collider| collider.friction),
+            Some(0.9)
+        );
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer la edición");
+        assert_eq!(app.world.collider_of(empty), Some(collider));
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer Physics");
+        assert!(app.world.physics_of(empty).is_none());
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer Collider");
+        assert!(app.world.collider_of(empty).is_none());
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer Collider");
+        assert!(app.world.collider_of(empty).is_some());
+    }
+
+    /// Modo Play: el Cubo 2 elevado en la escena por defecto cae por la
+    /// gravedad y se apoya en el suelo del plano, sin atravesarlo.
+    #[test]
+    fn play_physics_makes_the_elevated_cube_fall() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena por defecto arranca");
+        let cube2 = app
+            .play
+            .as_ref()
+            .expect("modo play")
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.play
+                    .as_ref()
+                    .expect("modo play")
+                    .world
+                    .name_of(*entity)
+                    .as_deref()
+                    == Some(app.i18n.t(TextKey::DemoCubeSecond))
+            })
+            .expect("Cubo 2 en el snapshot");
+        let before = app
+            .play
+            .as_ref()
+            .expect("modo play")
+            .world
+            .transform_of(cube2)
+            .expect("transform del Cubo 2")
+            .translation
+            .y;
+        assert!((before - 3.0).abs() < 1e-3, "arranca elevado: {before}");
+        // Dos segundos de simulación a paso fijo.
+        for _ in 0..120 {
+            app.play.as_mut().expect("modo play").fixed_update();
+        }
+        let after = app
+            .play
+            .as_ref()
+            .expect("modo play")
+            .world
+            .transform_of(cube2)
+            .expect("transform tras caer")
+            .translation
+            .y;
+        assert!(after < 1.0, "el cubo elevado cae: {before} -> {after}");
+        assert!(
+            after > 0.4,
+            "y se apoya en el suelo del plano sin atravesarlo: {after}"
+        );
+        // El mundo del editor no se ha tocado.
+        let editor_cube2 = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCubeSecond))
+            })
+            .expect("Cubo 2 del editor");
+        assert!(
+            (app.world
+                .transform_of(editor_cube2)
+                .expect("transform del editor")
+                .translation
+                .y
+                - 3.0)
+                .abs()
+                < 1e-3,
+            "el snapshot es una copia: el editor no cae"
+        );
+        app.stop_play();
+        assert!(app.play.is_none());
     }
 
     /// El componente Mesh vacío sobrevive a guardar/cargar como "none".
@@ -9868,7 +10307,7 @@ mod tests {
     /// sobre el plano en el render del Viewport. Comprueba píxeles
     /// oscurecidos en la huella esperada (franja junto a las bases, hacia la
     /// izquierda y el frente; medido con la escena por defecto actual a
-    /// 800x600: bbox (298,283)-(560,342)) frente al mismo render con las
+    /// 800x600: bbox (298,235)-(463,371)) frente al mismo render con las
     /// sombras apagadas a propósito, y ninguno aclarado. Con el flag apagado
     /// en la construcción (el arreglo provisional de D81) no hay ningún
     /// píxel oscurecido y este test falla. Los tiempos por render se
@@ -9948,7 +10387,7 @@ mod tests {
             "activar las sombras solo oscurece: aclarados={brightened}"
         );
         assert!(
-            min_x >= 270 && max_x <= 590 && min_y >= 255 && max_y <= 370,
+            min_x >= 270 && max_x <= 490 && min_y >= 210 && max_y <= 395,
             "las sombras deben caer junto a las bases de los cubos, hacia la izquierda y el frente: bbox=({min_x},{min_y})-({max_x},{max_y})"
         );
         gn_log::assert_clean("test demo_scene_viewport_shows_cube_shadow");
@@ -10637,6 +11076,8 @@ mod tests {
                     app.apply_texture_source_change(entity, texture)
                 }
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
+                InspectorEdit::SetCollider(collider) => app.apply_collider_change(entity, collider),
+                InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
             };
             assert!(
                 result.is_ok(),
@@ -10781,6 +11222,8 @@ mod tests {
                     app.apply_texture_source_change(entity, texture)
                 }
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
+                InspectorEdit::SetCollider(collider) => app.apply_collider_change(entity, collider),
+                InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
             };
             let _ = result;
         }
@@ -16886,7 +17329,12 @@ mod tests {
                 "{text}: nace en (0, 0.5, 0)"
             );
             assert_eq!(transform.rotation, gn_math::Quat::IDENTITY);
-            assert_eq!(transform.scale, gn_math::Vec3::ONE);
+            let expected_scale = if text == "Plano" {
+                gn_math::Vec3::new(10.0, 0.2, 10.0)
+            } else {
+                gn_math::Vec3::ONE
+            };
+            assert_eq!(transform.scale, expected_scale, "{text}: escala");
             assert!(
                 app.world.mesh_renderer_of(entity).is_some(),
                 "{text}: con malla"

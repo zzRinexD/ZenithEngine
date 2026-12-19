@@ -37,6 +37,9 @@ bytemuck = { version = "1.23", features = ["derive"] }
 # ECS: gn-scene envuelve hecs y no expone sus tipos (D44)
 hecs = "0.10"
 
+# Física: Rapier 3D detrás de gn-physics, que no expone sus tipos (Rust puro)
+rapier3d = "0.36"
+
 # Carga de glTF en CPU (gn-assets). Sin features por defecto; solo import + imágenes.
 gltf = { version = "1", default-features = false, features = ["names", "utils", "extensions"] }
 
@@ -59,3 +62,4 @@ gn-scene = { path = "crates/gn-scene" }
 gn-assets = { path = "crates/gn-assets" }
 gn-editor = { path = "crates/gn-editor" }
 gn-i18n = { path = "crates/gn-i18n" }
+gn-physics = { path = "crates/gn-physics" }
