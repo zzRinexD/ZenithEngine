@@ -180,7 +180,9 @@ pub fn style() -> egui::Style {
         ..Default::default()
     };
     let visuals = &mut style.visuals;
-    visuals.panel_fill = PANEL_BG;
+    // El fondo de la ventana es la base; las tarjetas de panel se pintan
+    // encima con PANEL_BG.
+    visuals.panel_fill = BASE_BG;
     visuals.window_fill = BASE_BG;
     visuals.extreme_bg_color = BASE_BG;
     visuals.selection.bg_fill = ACCENT;
