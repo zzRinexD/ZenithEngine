@@ -1109,9 +1109,65 @@ fn draw_hierarchy_icon(
 /// seminegrita y color atenuado sobre el fondo del panel, con un
 /// separador sutil debajo. Los títulos grandes de egui competían con
 /// el contenido; esto es una etiqueta de sección, no un titular.
+/// Icono de cabecera de panel (dibujado con el painter, sin glifos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelIcon {
+    Hierarchy,
+    Components,
+    Explorer,
+}
+
+fn draw_panel_icon(painter: &egui::Painter, rect: egui::Rect, icon: PanelIcon) {
+    let color = crate::theme::ACCENT;
+    let c = rect.center();
+    let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+    match icon {
+        PanelIcon::Hierarchy => {
+            // Nodo raíz con dos hijos conectados: el árbol de la escena.
+            for (dx, dy) in [(0.0, -4.0), (-3.5, 4.0), (3.5, 4.0)] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(at(dx, dy), egui::vec2(2.5, 2.5)),
+                    egui::CornerRadius::same(1),
+                    color,
+                );
+            }
+            let line = egui::Stroke::new(1.0, color);
+            painter.line_segment([at(0.0, -2.75), at(0.0, 0.0)], line);
+            painter.line_segment([at(-3.5, 0.0), at(3.5, 0.0)], line);
+            painter.line_segment([at(-3.5, 0.0), at(-3.5, 2.75)], line);
+            painter.line_segment([at(3.5, 0.0), at(3.5, 2.75)], line);
+        }
+        PanelIcon::Components => {
+            // Deslizadores: tres raíles con su bola.
+            for (dy, knob) in [(-4.0, 2.5), (0.0, -2.0), (4.0, 1.0)] {
+                painter.line_segment([at(-5.0, dy), at(5.0, dy)], egui::Stroke::new(1.25, color));
+                painter.circle_filled(at(knob, dy), 1.6, color);
+            }
+        }
+        PanelIcon::Explorer => {
+            // Carpeta con su pestaña.
+            painter.rect_filled(
+                egui::Rect::from_min_size(at(-5.0, -4.5), egui::vec2(5.0, 2.5)),
+                egui::CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(at(-5.5, -2.5), at(5.5, 4.5)),
+                egui::CornerRadius::same(2),
+                color,
+            );
+        }
+    }
+}
+
 /// Cabecera de panel con forma de pestaña: fondo de superficie, icono de
 /// acento, título en seminegrita y una acción opcional a la derecha.
-fn panel_tab_header(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+fn panel_tab_header(
+    ui: &mut egui::Ui,
+    text: &str,
+    icon: PanelIcon,
+    action: impl FnOnce(&mut egui::Ui, egui::Rect),
+) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
     ui.painter().rect_filled(
@@ -1124,14 +1180,13 @@ fn panel_tab_header(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui
         },
         crate::theme::SURFACE_BG,
     );
-    let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 13.0, rect.center().y),
-        egui::vec2(8.0, 8.0),
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::vec2(12.0, 12.0),
     );
-    ui.painter()
-        .rect_filled(icon, egui::CornerRadius::same(2), crate::theme::ACCENT);
+    draw_panel_icon(ui.painter(), icon_rect, icon);
     ui.painter().text(
-        egui::pos2(icon.right() + 7.0, rect.center().y),
+        egui::pos2(icon_rect.right() + 7.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::new(
@@ -1144,8 +1199,8 @@ fn panel_tab_header(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui
     ui.add_space(4.0);
 }
 
-fn panel_title(ui: &mut egui::Ui, text: &str) {
-    panel_tab_header(ui, text, |_, _| {});
+fn panel_title(ui: &mut egui::Ui, text: &str, icon: PanelIcon) {
+    panel_tab_header(ui, text, icon, |_, _| {});
 }
 
 /// Botón de menú con la MISMA cápsula que el grupo de controles de
@@ -1184,8 +1239,13 @@ fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut eg
 
 /// Igual que [`panel_title`] pero con una acción alineada a la derecha
 /// de la pestaña (el botón + del Inspector).
-fn panel_title_with_action(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui)) {
-    panel_tab_header(ui, text, |ui, rect| {
+fn panel_title_with_action(
+    ui: &mut egui::Ui,
+    text: &str,
+    icon: PanelIcon,
+    action: impl FnOnce(&mut egui::Ui),
+) {
+    panel_tab_header(ui, text, icon, |ui, rect| {
         let action_rect = egui::Rect::from_min_max(
             egui::pos2(rect.right() - 28.0, rect.top()),
             egui::pos2(rect.right() - 4.0, rect.bottom()),
@@ -2462,7 +2522,7 @@ impl EditorApp {
         if self.play.is_some() {
             ui.disable();
         }
-        panel_title(ui, self.i18n.t(TextKey::Hierarchy));
+        panel_title(ui, self.i18n.t(TextKey::Hierarchy), PanelIcon::Hierarchy);
         let unnamed = self.i18n.t(TextKey::UnnamedEntity);
         // Todo cuelga de la raíz virtual «Mundo»: un nivel más de
         // sangría y nada si el Mundo está plegado.
@@ -2895,22 +2955,27 @@ impl EditorApp {
                     self.world.texture_source_of(entity).is_some(),
                     self.world.camera_of(entity).is_some(),
                 );
-                panel_title_with_action(ui, self.i18n.t(TextKey::Components), |ui| {
-                    // Siempre presente (aunque no haya nada que añadir) para
-                    // que la altura de la fila no dependa de la selección.
-                    ui.add_enabled_ui(!addable.is_empty(), |ui| {
-                        ui.menu_button("+", |ui| {
-                            for kind in &addable {
-                                if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
-                                    pending_add = Some(*kind);
-                                    ui.close();
+                panel_title_with_action(
+                    ui,
+                    self.i18n.t(TextKey::Components),
+                    PanelIcon::Components,
+                    |ui| {
+                        // Siempre presente (aunque no haya nada que añadir) para
+                        // que la altura de la fila no dependa de la selección.
+                        ui.add_enabled_ui(!addable.is_empty(), |ui| {
+                            ui.menu_button("+", |ui| {
+                                for kind in &addable {
+                                    if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
+                                        pending_add = Some(*kind);
+                                        ui.close();
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-                });
+                    },
+                );
             }
-            None => panel_title(ui, self.i18n.t(TextKey::Components)),
+            None => panel_title(ui, self.i18n.t(TextKey::Components), PanelIcon::Components),
         }
         let Some(entity) = self.selection.selected() else {
             ui.label(self.i18n.t(TextKey::NoSelection));
@@ -4603,7 +4668,7 @@ impl EditorApp {
         if self.play.is_some() {
             ui.disable();
         }
-        panel_title(ui, self.i18n.t(TextKey::Explorer));
+        panel_title(ui, self.i18n.t(TextKey::Explorer), PanelIcon::Explorer);
         let Some(root_name) = self.explorer_tree.as_ref().map(|tree| tree.name.clone()) else {
             ui.label(
                 egui::RichText::new(self.i18n.t(TextKey::ExplorerPlaceholder))
