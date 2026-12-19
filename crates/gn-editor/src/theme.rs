@@ -18,19 +18,28 @@ use eframe::egui;
 
 /// Fondo base de la interfaz (#121212): paneles y, como texto, el
 /// contraste sobre el acento (abajo).
-pub const BASE_BG: egui::Color32 = egui::Color32::from_rgb(18, 18, 18);
+pub const BASE_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
 /// Fondo de los paneles (Jerarquía, Componentes, Explorador).
-pub const PANEL_BG: egui::Color32 = BASE_BG;
+pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1D, 0x22);
 /// Fondo del marco alrededor del Viewport (una capa más oscura).
-pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(10, 10, 10);
+pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
 /// Fondo de la barra de menú superior (un tono por encima del panel).
-pub const MENU_BG: egui::Color32 = egui::Color32::from_rgb(28, 28, 28);
+pub const MENU_BG: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1D, 0x22);
 /// Fondo de los campos de edición y widgets inactivos.
-pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(31, 31, 31);
+pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
+
+/// Superficies elevadas (widgets inactivos, tarjetas del Explorador).
+pub const SURFACE_BG: egui::Color32 = egui::Color32::from_rgb(0x25, 0x28, 0x30);
+
+/// Borde sutil de las superficies elevadas.
+pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x40);
+
+/// Fondo de las cabeceras de componentes del Inspector.
+pub const COMPONENT_HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x23, 0x26, 0x2E);
 /// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
-pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(42, 42, 42);
+pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x32, 0x3C);
 /// Único color de acento (#3B82F6): selección, activo y hover marcado.
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x7F, 0xFF);
 /// Acento cuando se usa como texto sobre fondo oscuro.
 pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(127, 176, 255);
 /// Frustum de la cámara seleccionada en el Viewport: azul claro brillante.
@@ -151,14 +160,14 @@ pub fn style() -> egui::Style {
     };
     let visuals = &mut style.visuals;
     visuals.panel_fill = PANEL_BG;
-    visuals.window_fill = PANEL_BG;
-    visuals.extreme_bg_color = VIEWPORT_FRAME_BG;
+    visuals.window_fill = BASE_BG;
+    visuals.extreme_bg_color = BASE_BG;
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = egui::Stroke::new(1.0, SELECTION_TEXT);
     visuals.hyperlink_color = ACCENT_TEXT;
 
-    let stroke = egui::Stroke::new(1.0, BORDER);
-    let radius = egui::CornerRadius::same(4);
+    let stroke = egui::Stroke::new(1.0, SURFACE_BORDER);
+    let radius = egui::CornerRadius::same(5);
     let widget = |bg_fill: egui::Color32, weak: egui::Color32, fg: egui::Color32| {
         egui::style::WidgetVisuals {
             bg_fill,
@@ -169,8 +178,8 @@ pub fn style() -> egui::Style {
             expansion: 0.0,
         }
     };
-    visuals.widgets.noninteractive = widget(FIELD_BG, egui::Color32::TRANSPARENT, TEXT_NORMAL);
-    visuals.widgets.inactive = widget(FIELD_BG, FIELD_BG, TEXT_NORMAL);
+    visuals.widgets.noninteractive = widget(PANEL_BG, egui::Color32::TRANSPARENT, TEXT_NORMAL);
+    visuals.widgets.inactive = widget(SURFACE_BG, SURFACE_BG, TEXT_NORMAL);
     visuals.widgets.hovered = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);
     visuals.widgets.active = widget(ACCENT, ACCENT, SELECTION_TEXT);
     visuals.widgets.open = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);

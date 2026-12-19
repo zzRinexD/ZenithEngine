@@ -1575,79 +1575,95 @@ fn collapsible_section<R>(
     let mut remove_clicked = false;
     // Con wrap: en paneles estrechos (150 pt) el botón de la derecha
     // baja a su propia línea en vez de desbordar (5f ajuste).
-    let header = ui.horizontal_wrapped(|ui| {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-        if response.clicked() {
-            state.toggle(ui);
-        }
-        let openness = state.openness(ui.ctx());
-        let center = rect.center();
-        let radius = 5.0;
-        let base = [
-            egui::vec2(-radius * 0.6, -radius),
-            egui::vec2(-radius * 0.6, radius),
-            egui::vec2(radius, 0.0),
-        ];
-        let angle = openness * std::f32::consts::FRAC_PI_2;
-        let (sin, cos) = angle.sin_cos();
-        let points: Vec<egui::Pos2> = base
-            .iter()
-            .map(|point| {
-                center + egui::vec2(point.x * cos - point.y * sin, point.x * sin + point.y * cos)
+    let header = egui::Frame::new()
+        .fill(crate::theme::COMPONENT_HEADER_BG)
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(4, 2))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                if response.clicked() {
+                    state.toggle(ui);
+                }
+                let openness = state.openness(ui.ctx());
+                let center = rect.center();
+                let radius = 5.0;
+                let base = [
+                    egui::vec2(-radius * 0.6, -radius),
+                    egui::vec2(-radius * 0.6, radius),
+                    egui::vec2(radius, 0.0),
+                ];
+                let angle = openness * std::f32::consts::FRAC_PI_2;
+                let (sin, cos) = angle.sin_cos();
+                let points: Vec<egui::Pos2> = base
+                    .iter()
+                    .map(|point| {
+                        center
+                            + egui::vec2(
+                                point.x * cos - point.y * sin,
+                                point.x * sin + point.y * cos,
+                            )
+                    })
+                    .collect();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    points,
+                    crate::theme::TEXT_NORMAL,
+                    egui::Stroke::NONE,
+                ));
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    icon_rect.shrink(1.0),
+                    egui::CornerRadius::same(2),
+                    icon_color,
+                );
+                // Color explícito: el `.strong()` sin color resuelve al
+                // color fuerte de los visuales, que en este tema es el fg del
+                // widget activo (texto oscuro sobre el acento de selección,
+                // #121212) — invisible sobre el fondo del panel. Medido por
+                // contraste en el test de cabeceras (4e revisión punto 2).
+                ui.label(
+                    egui::RichText::new(title)
+                        .strong()
+                        .color(crate::theme::TEXT_NORMAL),
+                );
+                if reset_label.is_some() || removable {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if removable {
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            let color = if response.hovered() {
+                                crate::theme::TEXT_NORMAL
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            };
+                            // Tres puntos verticales (⋮) pintados: nada de glifos
+                            // que la fuente pudiera no tener.
+                            for step in 0..3 {
+                                ui.painter().circle_filled(
+                                    egui::pos2(
+                                        rect.center().x,
+                                        rect.center().y - 4.0 + step as f32 * 4.0,
+                                    ),
+                                    1.3,
+                                    color,
+                                );
+                            }
+                            if response.clicked() {
+                                remove_clicked = true;
+                            }
+                        }
+                        if let Some(label) = reset_label
+                            && ui.small_button(label).clicked()
+                        {
+                            reset_clicked = true;
+                        }
+                    });
+                }
             })
-            .collect();
-        ui.painter().add(egui::Shape::convex_polygon(
-            points,
-            crate::theme::TEXT_NORMAL,
-            egui::Stroke::NONE,
-        ));
-        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-        ui.painter().rect_filled(
-            icon_rect.shrink(1.0),
-            egui::CornerRadius::same(2),
-            icon_color,
-        );
-        // Color explícito: el `.strong()` sin color resuelve al
-        // color fuerte de los visuales, que en este tema es el fg del
-        // widget activo (texto oscuro sobre el acento de selección,
-        // #121212) — invisible sobre el fondo del panel. Medido por
-        // contraste en el test de cabeceras (4e revisión punto 2).
-        ui.label(
-            egui::RichText::new(title)
-                .strong()
-                .color(crate::theme::TEXT_NORMAL),
-        );
-        if reset_label.is_some() || removable {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if removable {
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                    let color = if response.hovered() {
-                        crate::theme::TEXT_NORMAL
-                    } else {
-                        crate::theme::TEXT_MUTED
-                    };
-                    // Tres puntos verticales (⋮) pintados: nada de glifos
-                    // que la fuente pudiera no tener.
-                    for step in 0..3 {
-                        ui.painter().circle_filled(
-                            egui::pos2(rect.center().x, rect.center().y - 4.0 + step as f32 * 4.0),
-                            1.3,
-                            color,
-                        );
-                    }
-                    if response.clicked() {
-                        remove_clicked = true;
-                    }
-                }
-                if let Some(label) = reset_label
-                    && ui.small_button(label).clicked()
-                {
-                    reset_clicked = true;
-                }
-            });
-        }
-    });
+        })
+        .inner;
     let body_response = state.show_body_indented(&header.response, ui, body);
     SectionResult {
         body: body_response.map(|response| response.inner),
@@ -7835,7 +7851,7 @@ impl EditorApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(layout.hierarchy.shrink(10.0))
+                .max_rect(layout.hierarchy.shrink(8.0))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| self.hierarchy_panel(ui),
         );
@@ -7846,7 +7862,7 @@ impl EditorApp {
         let edit_request = ui
             .scope_builder(
                 egui::UiBuilder::new()
-                    .max_rect(layout.components.shrink(10.0))
+                    .max_rect(layout.components.shrink(8.0))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| self.inspector_panel(ui),
             )
@@ -7869,7 +7885,7 @@ impl EditorApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(layout.explorer.shrink(10.0))
+                .max_rect(layout.explorer.shrink(8.0))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| self.explorer_panel(ui),
         );
