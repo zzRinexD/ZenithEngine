@@ -58,7 +58,10 @@ fn axis(coord: f32, w: f32, spacing: f32, weight: f32) -> vec2f {
     // (∫ smoothstep = mitad del ancho). Antes se usaba la cobertura entera
     // (1) y el velo del horizonte salía al doble de su media verdadera.
     let coverage = clamp(0.75 * w / spacing, 0.0, 0.5);
-    let tint = coverage * weight * (1.0 - sharp);
+    // El tinte se desvanece cuando la celda es diminuta (horizonte): si no,
+    // la media acumulada pinta una banda gruesa y clara sobre el suelo.
+    let horizon_fade = smoothstep(0.02, 0.30, p);
+    let tint = coverage * weight * (1.0 - sharp) * horizon_fade;
     return vec2f(line, tint);
 }
 
@@ -117,9 +120,9 @@ fn fs_main(input: VSOut) -> FSOut {
     let w = vec2f(wx, wz);
 
     // De grueso a fino: cada nivel aporta sus líneas y su tinte por separado.
-    let coarse = level(world.xz, w, 100.0, 0.5, vec3f(0.75));
-    let major = level(world.xz, w, 10.0, 0.6, vec3f(0.65));
-    let minor = level(world.xz, w, 1.0, 0.35, vec3f(0.45));
+    let coarse = level(world.xz, w, 100.0, 0.38, vec3f(0.75));
+    let major = level(world.xz, w, 10.0, 0.45, vec3f(0.65));
+    let minor = level(world.xz, w, 1.0, 0.28, vec3f(0.45));
 
     // Línea más fuerte de cualquier nivel y tinte más fuerte de cualquier
     // nivel. Componer la línea SOBRE el tinte (no elegir un único nivel) es
