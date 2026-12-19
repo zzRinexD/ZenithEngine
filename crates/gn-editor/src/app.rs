@@ -8052,10 +8052,11 @@ impl EditorApp {
             menu_rect.center(),
             egui::vec2(3.0 * 26.0 + 2.0 * 8.0 + 16.0, 24.0),
         );
-        // Cápsula compartida detrás de los tres controles de simulación.
+        // Cápsula compartida detrás de los tres controles de simulación,
+        // con esquinas semirredondeadas (no una píldora completa).
         ui.painter().rect(
             group_rect,
-            egui::CornerRadius::same(12),
+            egui::CornerRadius::same(6),
             crate::theme::SURFACE_BG,
             egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
             egui::StrokeKind::Inside,
