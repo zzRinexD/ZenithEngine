@@ -7770,14 +7770,20 @@ impl EditorApp {
         ui.painter()
             .circle_filled(origin, 2.0, crate::theme::TEXT_MUTED);
 
-        // Marco semirredondeado del Viewport (solo esta pestaña: la vista
-        // de cámara no lo lleva).
-        ui.painter().rect_stroke(
-            rect,
-            egui::CornerRadius::same(2),
-            egui::Stroke::new(2.0, crate::theme::VIEWPORT_BORDER),
-            egui::StrokeKind::Inside,
-        );
+        // Marco del Viewport pixel-exacto (solo esta pestaña: la vista de
+        // cámara no lo lleva): cuatro lados rellenos sobre los bordes del
+        // rect, sin antialiasing ni huecos en las esquinas.
+        let frame_width = 2.0;
+        let border = crate::theme::VIEWPORT_BORDER;
+        for side in [
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + frame_width)),
+            egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - frame_width), rect.max),
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + frame_width, rect.max.y)),
+            egui::Rect::from_min_max(egui::pos2(rect.max.x - frame_width, rect.min.y), rect.max),
+        ] {
+            ui.painter()
+                .rect_filled(side, egui::CornerRadius::ZERO, border);
+        }
 
         // Botones de herramienta dentro del Viewport (esquina superior
         // izquierda, en vertical): al final, por encima de la imagen y del
