@@ -8057,7 +8057,7 @@ impl EditorApp {
         ui.painter().rect(
             group_rect,
             egui::CornerRadius::same(6),
-            crate::theme::SURFACE_BG,
+            crate::theme::CONTROL_BAR_BG,
             egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
             egui::StrokeKind::Inside,
         );

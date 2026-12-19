@@ -38,6 +38,9 @@ pub const SURFACE_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x18, 0x1B);
 /// Borde sutil de las superficies elevadas.
 pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x40);
 
+/// Fondo de la cápsula de controles de simulación de la barra superior.
+pub const CONTROL_BAR_BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0E, 0x10);
+
 /// Fondo de la barra de estado inferior.
 pub const STATUS_BAR_BG: egui::Color32 = egui::Color32::from_rgb(0x15, 0x17, 0x1B);
 
