@@ -41,17 +41,27 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
             + up * (input.ndc.y / camera.proj[1][1])
     );
 
-    // Cielo con gradiente atmosférico: azul claro en el horizonte que
-    // oscurece hacia el cenit, y una transición ancha y suave en el
-    // horizonte (sin corte). El suelo se oscurece hacia abajo, que da la
-    // sensación de profundidad.
-    let sky_horizon = vec3f(0.62, 0.76, 0.95);
-    let sky_zenith = vec3f(0.28, 0.48, 0.86);
-    let sky = mix(sky_horizon, sky_zenith, smoothstep(0.0, 0.8, direction.y));
-    let ground_near = vec3f(0.32);
-    let ground_far = vec3f(0.12);
-    let ground = mix(ground_near, ground_far, clamp(-direction.y, 0.0, 1.0));
-    let line = mix(vec3f(1.0), sky, smoothstep(0.0, 0.18, direction.y));
+    // Atmósfera de la paleta exacta: cenit #4E79AB, horizonte #9AA0A2 y
+    // hemisferio inferior #848E91. La paleta se da en sRGB y el destino
+    // es _SRGB, así que se convierte a lineal antes de escribir.
+    let sky_zenith = srgb_hex(0x4E, 0x79, 0xAB);
+    let horizon_color = srgb_hex(0x9A, 0xA0, 0xA2);
+    let ground = srgb_hex(0x84, 0x8E, 0x91);
+    // Gradiente atmosférico del cielo y transición ancha en el horizonte.
+    let sky = mix(horizon_color, sky_zenith, smoothstep(0.0, 0.8, direction.y));
+    let line = mix(horizon_color, sky, smoothstep(0.0, 0.18, direction.y));
     let horizon = smoothstep(-0.10, 0.10, direction.y);
     return vec4f(mix(ground, line, horizon), 1.0);
+}
+
+// sRGB (0..1) a lineal: el color visible pedido es el hex.
+fn srgb_to_linear(color: vec3f) -> vec3f {
+    let low = color / 12.92;
+    let high = pow((color + vec3f(0.055)) / 1.055, vec3f(2.4));
+    return select(low, high, color > vec3f(0.04045));
+}
+
+// Color de la paleta (componentes 0..255) a lineal.
+fn srgb_hex(red: f32, green: f32, blue: f32) -> vec3f {
+    return srgb_to_linear(vec3f(red, green, blue) / 255.0);
 }

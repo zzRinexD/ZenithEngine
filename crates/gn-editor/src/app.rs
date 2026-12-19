@@ -4539,6 +4539,12 @@ impl EditorApp {
                 egui::vec2(tree_width, available.y),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    // Zona interna del panel: un tono propio bajo el árbol.
+                    ui.painter().rect_filled(
+                        ui.max_rect(),
+                        egui::CornerRadius::same(3),
+                        crate::theme::INNER_BG,
+                    );
                     egui::ScrollArea::vertical()
                         .id_salt("explorer_tree_scroll")
                         .auto_shrink([false, false])
