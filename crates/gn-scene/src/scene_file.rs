@@ -190,6 +190,60 @@ fn default_scale() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+/// Proyección serializada del componente cámara.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProjectionFile {
+    Perspective { fov_degrees: f32 },
+    Orthographic { size: f32 },
+}
+
+/// Cámara serializada de una entidad (componente Camera).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraFile {
+    pub projection: ProjectionFile,
+    pub near: f32,
+    pub far: f32,
+    #[serde(default)]
+    pub is_main: bool,
+}
+
+impl From<crate::CameraComponent> for CameraFile {
+    fn from(camera: crate::CameraComponent) -> Self {
+        Self {
+            projection: match camera.projection {
+                crate::CameraProjection::Perspective { fov_degrees } => {
+                    ProjectionFile::Perspective { fov_degrees }
+                }
+                crate::CameraProjection::Orthographic { size } => {
+                    ProjectionFile::Orthographic { size }
+                }
+            },
+            near: camera.near,
+            far: camera.far,
+            is_main: camera.is_main,
+        }
+    }
+}
+
+impl From<CameraFile> for crate::CameraComponent {
+    fn from(camera: CameraFile) -> Self {
+        Self {
+            projection: match camera.projection {
+                ProjectionFile::Perspective { fov_degrees } => {
+                    crate::CameraProjection::Perspective { fov_degrees }
+                }
+                ProjectionFile::Orthographic { size } => {
+                    crate::CameraProjection::Orthographic { size }
+                }
+            },
+            near: camera.near,
+            far: camera.far,
+            is_main: camera.is_main,
+        }
+    }
+}
+
 /// Una entidad del archivo. `id` es el índice de entidad de origen y solo
 /// se usa dentro del archivo (`parent` referencia ids del propio archivo).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +269,9 @@ pub struct EntityFile {
     pub texture: Option<TextureSource>,
     #[serde(default)]
     pub light: Option<LightFile>,
+    /// Cámara (componente Camera), si la tiene.
+    #[serde(default)]
+    pub camera: Option<CameraFile>,
 }
 
 /// Contenido completo de un archivo de escena.
@@ -304,6 +361,7 @@ impl World {
                 intensity: light.intensity,
                 casts_shadow: light.casts_shadow,
             }),
+            camera: self.camera_of(entity).map(CameraFile::from),
         }
     }
 
@@ -358,6 +416,9 @@ impl World {
                         casts_shadow: light.casts_shadow,
                     },
                 )?;
+            }
+            if let Some(camera) = file.camera {
+                world.insert(entity, crate::CameraComponent::from(camera))?;
             }
         }
         // Jerarquía en el orden del archivo: `set_parent` añade al final de la
@@ -693,6 +754,7 @@ mod tests {
                     parent_inverse: None,
                     mesh: None,
                     texture: None,
+                    camera: None,
                     light: None,
                 },
                 EntityFile {
@@ -705,6 +767,7 @@ mod tests {
                     parent_inverse: None,
                     mesh: None,
                     texture: None,
+                    camera: None,
                     light: None,
                 },
             ],
@@ -728,6 +791,7 @@ mod tests {
                 parent_inverse: None,
                 mesh: None,
                 texture: None,
+                camera: None,
                 light: None,
             }],
         };
@@ -747,6 +811,7 @@ mod tests {
             parent_inverse: None,
             mesh: None,
             texture: None,
+            camera: None,
             light: None,
         };
         let scene = SceneFile {
@@ -755,5 +820,21 @@ mod tests {
             entities: vec![entity(0, 1), entity(1, 0)],
         };
         assert_eq!(load_error(&scene), SceneError::Cycle);
+    }
+    #[test]
+    fn scene_roundtrips_the_camera_component() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        let camera = crate::CameraComponent {
+            projection: crate::CameraProjection::Orthographic { size: 12.5 },
+            near: 0.2,
+            far: 500.0,
+            is_main: true,
+        };
+        world.insert(entity, camera).unwrap();
+        let scene = world.to_scene(None);
+        let parsed = SceneFile::from_json(&scene.to_json().unwrap()).unwrap();
+        let loaded = World::from_scene(&parsed).unwrap();
+        assert_eq!(loaded.camera_of(loaded.entities()[0]), Some(camera));
     }
 }

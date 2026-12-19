@@ -139,6 +139,8 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
 enum CreateKind {
     /// Entidad sin componentes (ni Transform ni malla).
     Empty,
+    /// Cámara: Transform + componente Camera.
+    Camera,
     Cube,
     Sphere,
     Capsule,
@@ -152,6 +154,7 @@ impl CreateKind {
     fn mesh_source(self) -> Option<gn_scene::MeshSource> {
         match self {
             CreateKind::Empty => None,
+            CreateKind::Camera => None,
             CreateKind::Cube => Some(gn_scene::MeshSource::Cube),
             CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
             CreateKind::Capsule => Some(gn_scene::MeshSource::Capsule),
@@ -231,6 +234,7 @@ fn hierarchy_create_menu(
         }
     };
     item(ui, CreateKind::Empty, TextKey::DemoEmpty);
+    item(ui, CreateKind::Camera, TextKey::DemoCamera);
     item(ui, CreateKind::Cube, TextKey::DemoCube);
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
     item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
@@ -269,6 +273,8 @@ enum InspectorEdit {
     /// Textura elegida en el componente Texture (selector o soltando un
     /// archivo del Explorador).
     SetTextureSource(gn_scene::TextureSource),
+    /// Propiedades de la cámara editadas (un comando por interacción).
+    SetCamera(gn_scene::CameraComponent),
     /// Color completo de la luz desde el selector flotante.
     LightColorAll([f32; 3]),
     /// Intensidad de la luz (4e etapa 2).
@@ -986,6 +992,7 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
         ComponentKind::Transform => TextKey::ComponentTransform,
         ComponentKind::Mesh => TextKey::ComponentMesh,
         ComponentKind::Texture => TextKey::ComponentTexture,
+        ComponentKind::Camera => TextKey::ComponentCamera,
         ComponentKind::Light => TextKey::ComponentLight,
     }
 }
@@ -2445,6 +2452,7 @@ impl EditorApp {
                         || self.world.mesh_renderer_of(entity).is_some(),
                     self.world.directional_light_of(entity).is_some(),
                     self.world.texture_source_of(entity).is_some(),
+                    self.world.camera_of(entity).is_some(),
                 );
                 panel_title_with_action(ui, self.i18n.t(TextKey::Components), |ui| {
                     // Siempre presente (aunque no haya nada que añadir) para
@@ -2977,6 +2985,146 @@ impl EditorApp {
                 return Some((
                     entity,
                     InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Texture),
+                ));
+            }
+        }
+
+        if let Some(camera) = self.world.camera_of(entity) {
+            let i18n = self.i18n;
+            let mut edited = camera;
+            let mut commit = false;
+            let section = collapsible_section(
+                ui,
+                "inspector_camera",
+                crate::theme::ACCENT_TEXT,
+                i18n.t(TextKey::ComponentCamera),
+                None,
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::Projection));
+                        egui::ComboBox::from_id_salt("camera_projection")
+                            .selected_text(match edited.projection {
+                                gn_scene::CameraProjection::Perspective { .. } => {
+                                    i18n.t(TextKey::Perspective)
+                                }
+                                gn_scene::CameraProjection::Orthographic { .. } => {
+                                    i18n.t(TextKey::Orthographic)
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        matches!(
+                                            edited.projection,
+                                            gn_scene::CameraProjection::Perspective { .. }
+                                        ),
+                                        i18n.t(TextKey::Perspective),
+                                    )
+                                    .clicked()
+                                    && !matches!(
+                                        edited.projection,
+                                        gn_scene::CameraProjection::Perspective { .. }
+                                    )
+                                {
+                                    edited.projection = gn_scene::CameraProjection::Perspective {
+                                        fov_degrees: 60.0,
+                                    };
+                                    commit = true;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(
+                                            edited.projection,
+                                            gn_scene::CameraProjection::Orthographic { .. }
+                                        ),
+                                        i18n.t(TextKey::Orthographic),
+                                    )
+                                    .clicked()
+                                    && !matches!(
+                                        edited.projection,
+                                        gn_scene::CameraProjection::Orthographic { .. }
+                                    )
+                                {
+                                    edited.projection =
+                                        gn_scene::CameraProjection::Orthographic { size: 10.0 };
+                                    commit = true;
+                                }
+                            });
+                    });
+                    // Un comando por interacción: al soltar el arrastre, al
+                    // confirmar el texto o al cambiar sin arrastrar.
+                    let numeric = |ui: &mut egui::Ui,
+                                   label: &str,
+                                   value: &mut f32,
+                                   speed: f32,
+                                   range: std::ops::RangeInclusive<f32>|
+                     -> bool {
+                        let mut committed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            let response = ui.add(
+                                egui::DragValue::new(value)
+                                    .speed(speed)
+                                    .range(range)
+                                    .update_while_editing(false),
+                            );
+                            committed = response.drag_stopped()
+                                || response.lost_focus()
+                                || (response.changed() && !response.dragged());
+                        });
+                        committed
+                    };
+                    match &mut edited.projection {
+                        gn_scene::CameraProjection::Perspective { fov_degrees } => {
+                            commit |= numeric(
+                                ui,
+                                i18n.t(TextKey::FieldOfView),
+                                fov_degrees,
+                                1.0,
+                                10.0..=150.0,
+                            );
+                        }
+                        gn_scene::CameraProjection::Orthographic { size } => {
+                            commit |= numeric(
+                                ui,
+                                i18n.t(TextKey::OrthographicSize),
+                                size,
+                                0.1,
+                                0.1..=1000.0,
+                            );
+                        }
+                    }
+                    commit |= numeric(
+                        ui,
+                        i18n.t(TextKey::NearPlane),
+                        &mut edited.near,
+                        0.01,
+                        0.001..=1000.0,
+                    );
+                    commit |= numeric(
+                        ui,
+                        i18n.t(TextKey::FarPlane),
+                        &mut edited.far,
+                        1.0,
+                        0.002..=100000.0,
+                    );
+                    if ui
+                        .checkbox(&mut edited.is_main, i18n.t(TextKey::MainCamera))
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    commit.then_some(edited)
+                },
+            );
+            if let Some(camera) = section.body.flatten() {
+                return Some((entity, InspectorEdit::SetCamera(camera)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Camera),
                 ));
             }
         }
@@ -4817,6 +4965,9 @@ impl EditorApp {
             CreateKind::Empty => Err(gn_rhi::RhiError::MissingRequirement(
                 "una entidad vacía no tiene malla".into(),
             )),
+            CreateKind::Camera => Err(gn_rhi::RhiError::MissingRequirement(
+                "una cámara no tiene malla".into(),
+            )),
         }
     }
 
@@ -5017,6 +5168,7 @@ impl EditorApp {
             mesh: Some(gn_scene::MeshRenderer { mesh, material }),
             mesh_source: Some(gn_scene::MeshSource::Model(display)),
             texture: None,
+            camera: None,
             light: None,
             parent: parent_id,
             children: Vec::new(),
@@ -5107,6 +5259,7 @@ impl EditorApp {
                 )
             }
             CreateKind::Empty => (None, None, TextKey::DemoEmpty),
+            CreateKind::Camera => (None, None, TextKey::DemoCamera),
             CreateKind::Light => (
                 None,
                 Some(gn_scene::DirectionalLight {
@@ -5133,6 +5286,7 @@ impl EditorApp {
             mesh,
             mesh_source: kind.mesh_source(),
             texture: None,
+            camera: (kind == CreateKind::Camera).then(gn_scene::CameraComponent::default),
             light,
             parent: None,
             children: Vec::new(),
@@ -5179,6 +5333,7 @@ impl EditorApp {
             mesh: self.world.mesh_renderer_of(entity),
             mesh_source: self.world.mesh_source_of(entity),
             texture: self.world.texture_source_of(entity),
+            camera: self.world.camera_of(entity),
             light: self.world.directional_light_of(entity),
             parent: parent_id,
             children: children
@@ -5369,6 +5524,7 @@ impl EditorApp {
             InspectorEdit::SetTextureSource(texture) => {
                 self.apply_texture_source_change(entity, texture)?
             }
+            InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
         };
         if changed
             && self.inspector_before.is_none()
@@ -5428,7 +5584,23 @@ impl EditorApp {
             ComponentKind::Light => {
                 after.light = add.then(gn_scene::DirectionalLight::default);
             }
+            ComponentKind::Camera => {
+                after.camera = add.then(gn_scene::CameraComponent::default);
+            }
         }
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica un cambio de propiedades de la cámara como un comando del
+    /// historial (un paso por interacción confirmada).
+    fn apply_camera_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        camera: gn_scene::CameraComponent,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.camera = Some(camera);
         Ok(self.commit_components_change(entity, before, after))
     }
 
@@ -9106,6 +9278,7 @@ mod tests {
                 InspectorEdit::SetTextureSource(texture) => {
                     app.apply_texture_source_change(entity, texture)
                 }
+                InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
             };
             assert!(
                 result.is_ok(),
@@ -9247,6 +9420,7 @@ mod tests {
                 InspectorEdit::SetTextureSource(texture) => {
                     app.apply_texture_source_change(entity, texture)
                 }
+                InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
             };
             let _ = result;
         }
@@ -16201,5 +16375,71 @@ mod tests {
         );
         assert_eq!(app.world.mesh_renderer_of(cube), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Crear una Cámara desde la Jerarquía nace con Transform y Camera,
+    /// sin malla ni luz, y es deshacible.
+    #[test]
+    fn creating_a_camera_adds_transform_and_camera_component() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app
+            .execute_create_kind(CreateKind::Camera)
+            .expect("crear cámara");
+        assert!(app.world.transform_of(entity).is_some(), "con Transform");
+        assert!(app.world.camera_of(entity).is_some(), "con Camera");
+        assert_eq!(app.world.mesh_renderer_of(entity), None);
+        assert_eq!(app.world.directional_light_of(entity), None);
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert!(!app.world.contains(entity));
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer");
+    }
+
+    /// Añadir y quitar el componente Camera desde el Inspector es un
+    /// comando deshacible.
+    #[test]
+    fn camera_component_add_and_remove_are_undoable() {
+        use crate::inspector::ComponentKind;
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let empty = app.execute_create_kind(CreateKind::Empty).expect("vacía");
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Camera, true)
+                .expect("añadir cámara")
+        );
+        assert!(app.world.camera_of(empty).is_some());
+        assert!(
+            app.apply_component_change(empty, ComponentKind::Camera, false)
+                .expect("quitar cámara")
+        );
+        assert!(app.world.camera_of(empty).is_none());
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer quitar");
+        assert!(app.world.camera_of(empty).is_some());
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer añadir");
+        assert!(app.world.camera_of(empty).is_none());
+    }
+
+    /// Editar una propiedad de la cámara pasa por el historial.
+    #[test]
+    fn camera_property_edits_go_through_history() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let before = app.world.camera_of(entity).expect("cámara");
+        let after = gn_scene::CameraComponent {
+            projection: gn_scene::CameraProjection::Orthographic { size: 25.0 },
+            is_main: true,
+            ..before
+        };
+        assert!(app.apply_camera_change(entity, after).expect("editar"));
+        assert_eq!(app.world.camera_of(entity), Some(after));
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(app.world.camera_of(entity), Some(before));
     }
 }
