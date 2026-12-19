@@ -602,27 +602,29 @@ fn paint_explorer_card(
     renaming: bool,
 ) -> (egui::Rect, egui::Rect) {
     let painter = ui.painter();
-    if is_selected {
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::same(4),
-            ui.visuals().selection.bg_fill,
-        );
+    // Cada entrada es una tarjeta redondeada (no un icono flotando en el
+    // panel): fondo propio, azul al seleccionar y borde sutil.
+    let background = if is_selected {
+        crate::theme::ACCENT
     } else if hovered {
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::same(4),
-            ui.visuals().widgets.hovered.weak_bg_fill,
-        );
-    }
-    if is_current {
-        painter.rect_stroke(
-            rect,
-            egui::CornerRadius::same(4),
-            egui::Stroke::new(1.0, crate::theme::ACCENT),
-            egui::StrokeKind::Inside,
-        );
-    }
+        crate::theme::HOVER_BG
+    } else {
+        crate::theme::EXPLORER_CARD_BG
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(6), background);
+    let border = if is_selected {
+        egui::Stroke::new(1.5, crate::theme::ACCENT_TEXT)
+    } else if is_current {
+        egui::Stroke::new(1.0, crate::theme::ACCENT)
+    } else {
+        egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER)
+    };
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(6),
+        border,
+        egui::StrokeKind::Inside,
+    );
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.top() + 6.0 + icon_size / 2.0),
         egui::vec2(icon_size, icon_size),
@@ -4655,6 +4657,22 @@ impl EditorApp {
             );
         });
 
+        // Contador discreto de lo que muestra la carpeta actual, abajo a
+        // la izquierda del panel.
+        let count = entries.len();
+        let noun = if count == 1 {
+            i18n.t(TextKey::ElementOne)
+        } else {
+            i18n.t(TextKey::ElementMany)
+        };
+        ui.painter().text(
+            egui::pos2(panel_rect.left() + 8.0, panel_rect.bottom() - 6.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{count} {noun}"),
+            egui::FontId::proportional(11.0),
+            crate::theme::TEXT_MUTED,
+        );
+
         // Zona válida para soltar archivos externos: borde y aviso.
         if external_hover && pointer_pos.is_some_and(|pos| panel_rect.contains(pos)) {
             ui.painter().rect_stroke(
@@ -4821,6 +4839,10 @@ impl EditorApp {
         };
         if renaming_here && let Some(renaming) = self.explorer.renaming_mut() {
             actions.finish_rename = explorer_rename_field(ui, renaming, text_rect);
+        }
+        if card {
+            // El nombre puede venir recortado con «…»: el completo, al pasar.
+            response.clone().on_hover_text(&row.name);
         }
         if let Some(moved) = explorer_dnd(ui, &response, rect, &row.path, is_folder) {
             actions.move_to = Some(moved);
@@ -8132,6 +8154,10 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == "tex.png"),
             "sin entrar en la carpeta no se ve su contenido: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "3 elementos"),
+            "contador discreto de la carpeta actual: {texts:?}"
         );
 
         // Navegar a assets muestra su contenido en la cuadrícula.
