@@ -8050,11 +8050,19 @@ impl EditorApp {
         let paused = self.play.as_ref().is_some_and(|play| play.paused);
         let group_rect = egui::Rect::from_center_size(
             menu_rect.center(),
-            egui::vec2(3.0 * 26.0 + 2.0 * 8.0, 20.0),
+            egui::vec2(3.0 * 26.0 + 2.0 * 8.0 + 16.0, 24.0),
+        );
+        // Cápsula compartida detrás de los tres controles de simulación.
+        ui.painter().rect(
+            group_rect,
+            egui::CornerRadius::same(12),
+            crate::theme::SURFACE_BG,
+            egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
+            egui::StrokeKind::Inside,
         );
         let mut play_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(group_rect)
+                .max_rect(group_rect.shrink2(egui::vec2(8.0, 2.0)))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         play_ui.spacing_mut().item_spacing.x = 8.0;
