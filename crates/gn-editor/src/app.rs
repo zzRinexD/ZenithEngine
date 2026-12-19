@@ -7780,18 +7780,20 @@ impl EditorApp {
         let frame = egui::Rect::from_min_max(egui::pos2(rect.min.x - 1.0, rect.min.y), rect.max);
         ui.painter().rect_stroke(
             frame,
-            egui::CornerRadius::same(2),
+            egui::CornerRadius::same(4),
             egui::Stroke::new(frame_width, border),
             egui::StrokeKind::Inside,
         );
+        // Cierre de esquina de 2x2: tapa el hueco del arco sin comerse el
+        // redondeado (que ahora sí se nota).
         for (corner, offset) in [
             (frame.left_top(), egui::vec2(0.0, 0.0)),
-            (frame.right_top(), egui::vec2(-1.0, 0.0)),
-            (frame.left_bottom(), egui::vec2(0.0, -1.0)),
-            (frame.right_bottom(), egui::vec2(-1.0, -1.0)),
+            (frame.right_top(), egui::vec2(-2.0, 0.0)),
+            (frame.left_bottom(), egui::vec2(0.0, -2.0)),
+            (frame.right_bottom(), egui::vec2(-2.0, -2.0)),
         ] {
             ui.painter().rect_filled(
-                egui::Rect::from_min_size(corner + offset, egui::vec2(1.0, 1.0)),
+                egui::Rect::from_min_size(corner + offset, egui::vec2(2.0, 2.0)),
                 egui::CornerRadius::ZERO,
                 border,
             );
