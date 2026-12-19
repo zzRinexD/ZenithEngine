@@ -18,18 +18,22 @@ use eframe::egui;
 
 /// Fondo base de la interfaz (#121212): paneles y, como texto, el
 /// contraste sobre el acento (abajo).
-pub const BASE_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
+pub const BASE_BG: egui::Color32 = egui::Color32::from_rgb(0x11, 0x11, 0x13);
 /// Fondo de los paneles (Jerarquía, Componentes, Explorador).
-pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1D, 0x22);
+pub const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x14, 0x17);
+
+/// Zonas internas dentro de un mismo panel (árbol del Explorador,
+/// contenedores internos): un paso por encima de la base.
+pub const INNER_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x12, 0x15);
 /// Fondo del marco alrededor del Viewport (una capa más oscura).
-pub const VIEWPORT_FRAME_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
+pub const VIEWPORT_FRAME_BG: egui::Color32 = INNER_BG;
 /// Fondo de la barra de menú superior (un tono por encima del panel).
-pub const MENU_BG: egui::Color32 = egui::Color32::from_rgb(0x1B, 0x1D, 0x22);
+pub const MENU_BG: egui::Color32 = PANEL_BG;
 /// Fondo de los campos de edición y widgets inactivos.
-pub const FIELD_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x13, 0x16);
+pub const FIELD_BG: egui::Color32 = BASE_BG;
 
 /// Superficies elevadas (widgets inactivos, tarjetas del Explorador).
-pub const SURFACE_BG: egui::Color32 = egui::Color32::from_rgb(0x25, 0x28, 0x30);
+pub const SURFACE_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x18, 0x1B);
 
 /// Borde sutil de las superficies elevadas.
 pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x40);
@@ -38,14 +42,18 @@ pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x
 pub const STATUS_BAR_BG: egui::Color32 = egui::Color32::from_rgb(0x15, 0x17, 0x1B);
 
 /// Fondo de las tarjetas de archivo del Explorador.
-pub const EXPLORER_CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x22, 0x25, 0x2C);
+pub const EXPLORER_CARD_BG: egui::Color32 = SURFACE_BG;
 
 /// Fondo de las cabeceras de componentes del Inspector.
-pub const COMPONENT_HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x23, 0x26, 0x2E);
+pub const COMPONENT_HEADER_BG: egui::Color32 = SURFACE_BG;
 /// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
-pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x32, 0x3C);
+pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x20, 0x24);
 /// Único color de acento (#3B82F6): selección, activo y hover marcado.
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x7F, 0xFF);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x37, 0x77, 0xDF);
+
+/// Acento secundario: hover suave, resaltados secundarios y bordes
+/// activos (nunca como fondo de texto, que no daría contraste).
+pub const ACCENT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0x4E, 0x79, 0xAB);
 /// Acento cuando se usa como texto sobre fondo oscuro.
 pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(127, 176, 255);
 /// Frustum de la cámara seleccionada en el Viewport: azul claro brillante.
@@ -55,10 +63,11 @@ pub const TEXT_NORMAL: egui::Color32 = egui::Color32::from_rgb(237, 237, 237);
 /// Texto secundario (títulos de panel, marcadores): una versión
 /// atenuada del texto normal, todavía legible sobre el fondo de panel.
 pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(154, 154, 154);
-/// Texto sobre el acento (fila seleccionada, botón activo): oscuro,
-/// porque el blanco sobre #3B82F6 solo da ≈3.1:1 y el oscuro ≈4.9:1
-/// (el umbral del test no baja; ver el test de contraste).
-pub const SELECTION_TEXT: egui::Color32 = BASE_BG;
+/// Texto sobre el acento (fila seleccionada, botón activo): negro.
+/// Con el acento exacto #3777DF ni el blanco ni el gris oscuro llegan
+/// al 4.5:1 del test; el negro es lo que más se acerca posible (el
+/// umbral del test no baja; ver el test de contraste).
+pub const SELECTION_TEXT: egui::Color32 = egui::Color32::BLACK;
 /// Tinte identidad al pintar la textura del Viewport (sin oscurecerla).
 pub const TEXTURE_TINT: egui::Color32 = egui::Color32::WHITE;
 /// Separadores y bordes sutiles.
@@ -187,6 +196,8 @@ pub fn style() -> egui::Style {
     visuals.widgets.noninteractive = widget(PANEL_BG, egui::Color32::TRANSPARENT, TEXT_NORMAL);
     visuals.widgets.inactive = widget(SURFACE_BG, SURFACE_BG, TEXT_NORMAL);
     visuals.widgets.hovered = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);
+    // Borde activo con el acento secundario (hover y resaltados).
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_SECONDARY);
     visuals.widgets.active = widget(ACCENT, ACCENT, SELECTION_TEXT);
     visuals.widgets.open = widget(HOVER_BG, HOVER_BG, TEXT_NORMAL);
 
