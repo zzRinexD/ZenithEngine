@@ -1119,15 +1119,21 @@ fn axes_with_no_grid_are_oriented_and_inside_frame() {
 
 #[test]
 fn grid_origin_row_matches_formula() {
-    // Fila esperada del origen desde FOV/pitch (fórmula explícita), cámara
-    // por defecto (0,2,6), yaw 0. Requiere ±3 px. Con y=4 la fila es estricta.
+    // Fila esperada del origen de la rejilla desde FOV/pitch (fórmula
+    // explícita), cámara por defecto (0,2,6), yaw 0. Requiere ±3 px. Con y=4
+    // la fila es estricta.
     let fov = 1.2_f32;
     let height = 600_f32;
     let h = 1.0 / (0.5 * fov).tan();
+    // Altura del plano de la rejilla (grid.wgsl): el eje X rojo que se mide
+    // vive en esa altura, no en Y=0.
+    let grid_y = -0.1_f32;
     let expected_row = |eye_y: f32, pitch: f32| -> f32 {
-        // d = origen - ojo = (0, -eye_y, -6). up=(0,cos p,sin p), fwd=(0,sin p,-cos p)
-        let view_y = -eye_y * pitch.cos() - 6.0 * pitch.sin();
-        let view_z = -eye_y * pitch.sin() + 6.0 * pitch.cos();
+        // d = origen de la rejilla - ojo = (0, grid_y - eye_y, -6).
+        // up=(0,cos p,sin p), fwd=(0,sin p,-cos p)
+        let d_y = grid_y - eye_y;
+        let view_y = d_y * pitch.cos() - 6.0 * pitch.sin();
+        let view_z = d_y * pitch.sin() + 6.0 * pitch.cos();
         let ndc_y = h * view_y / view_z;
         (0.5 - ndc_y * 0.5) * height
     };
