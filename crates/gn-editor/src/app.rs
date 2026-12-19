@@ -8287,7 +8287,7 @@ impl EditorApp {
         let font = egui::FontId::proportional(11.0);
         let dt = ui.ctx().input(|input| input.stable_dt).max(1e-4);
         let right = format!(
-            "{:.0} FPS ({:.1} ms)  ·  Zenith Engine {}  ·  Vulkan",
+            "UI {:.0} FPS ({:.1} ms)  ·  Zenith Engine {}  ·  Vulkan",
             (1.0 / dt).min(999.0),
             dt * 1000.0,
             env!("CARGO_PKG_VERSION"),
