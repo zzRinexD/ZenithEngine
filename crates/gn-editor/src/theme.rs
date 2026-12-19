@@ -34,6 +34,9 @@ pub const SURFACE_BG: egui::Color32 = egui::Color32::from_rgb(0x25, 0x28, 0x30);
 /// Borde sutil de las superficies elevadas.
 pub const SURFACE_BORDER: egui::Color32 = egui::Color32::from_rgb(0x32, 0x36, 0x40);
 
+/// Fondo de las tarjetas de archivo del Explorador.
+pub const EXPLORER_CARD_BG: egui::Color32 = egui::Color32::from_rgb(0x22, 0x25, 0x2C);
+
 /// Fondo de las cabeceras de componentes del Inspector.
 pub const COMPONENT_HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x23, 0x26, 0x2E);
 /// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
