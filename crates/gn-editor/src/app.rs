@@ -1133,6 +1133,36 @@ fn panel_title(ui: &mut egui::Ui, text: &str) {
     panel_tab_header(ui, text, |_, _| {});
 }
 
+/// Botón de menú plano (sin cápsula): texto sobre el fondo de la barra que
+/// abre un menú desplegable. El resaltado solo aparece al pasar el cursor.
+fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    let font = egui::FontId::proportional(13.0);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font.clone(), crate::theme::TEXT_NORMAL);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 16.0, 20.0),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), crate::theme::HOVER_BG);
+    }
+    let color = if response.hovered() {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        color,
+    );
+    egui::Popup::menu(&response).show(|ui| contents(ui));
+}
+
 /// Igual que [`panel_title`] pero con una acción alineada a la derecha
 /// de la pestaña (el botón + del Inspector).
 fn panel_title_with_action(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&mut egui::Ui)) {
@@ -1247,13 +1277,11 @@ fn central_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response 
 /// pintados, sin glifos de fuente. Devuelve la respuesta del click.
 fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::click());
-    let background = if response.hovered() {
-        crate::theme::HOVER_BG
-    } else {
-        crate::theme::FIELD_BG
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(3), background);
+    // Plano sobre la barra: solo se resalta al pasar el cursor.
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), crate::theme::HOVER_BG);
+    }
     let center = rect.center();
     if playing {
         ui.painter().rect_filled(
@@ -7865,8 +7893,8 @@ impl EditorApp {
         // Fondos y bordes por región: cada panel es una tarjeta
         // redondeada con su marco (#EDEDED, revisión de interfaz).
         let corner = egui::CornerRadius::same(crate::theme::PANEL_RADIUS);
+        // La barra de menú no lleva tarjeta: vive sobre el fondo de la ventana.
         for (rect, color) in [
-            (layout.menu, crate::theme::MENU_BG),
             (layout.hierarchy, crate::theme::PANEL_BG),
             (layout.components, crate::theme::PANEL_BG),
             (layout.explorer, crate::theme::PANEL_BG),
@@ -7903,7 +7931,7 @@ impl EditorApp {
                 .max_rect(menu_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                ui.menu_button(self.i18n.t(TextKey::FileMenu), |ui| {
+                flat_menu_button(ui, self.i18n.t(TextKey::FileMenu), |ui| {
                     if ui.button(self.i18n.t(TextKey::SaveScene)).clicked() {
                         file_action = Some(FileAction::Save);
                         ui.close();
