@@ -8269,13 +8269,6 @@ impl EditorApp {
         // Barra de estado inferior: mensaje/ruta a la izquierda y
         // telemetría (FPS, motor y backend) a la derecha.
         let status = layout.status;
-        ui.painter().rect(
-            status,
-            egui::CornerRadius::same(3),
-            crate::theme::STATUS_BAR_BG,
-            egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
-            egui::StrokeKind::Inside,
-        );
         let font = egui::FontId::proportional(11.0);
         let dt = ui.ctx().input(|input| input.stable_dt).max(1e-4);
         let right = format!(
