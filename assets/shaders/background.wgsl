@@ -47,10 +47,11 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
     let sky_zenith = srgb_hex(0x4E, 0x79, 0xAB);
     let horizon_color = srgb_hex(0x9A, 0xA0, 0xA2);
     let ground = srgb_hex(0x84, 0x8E, 0x91);
-    // Gradiente atmosférico del cielo y transición ancha en el horizonte.
+    // Gradiente atmosférico del cielo y transición estrecha en el
+    // horizonte: una línea fina, no una banda ancha.
     let sky = mix(horizon_color, sky_zenith, smoothstep(0.0, 0.8, direction.y));
-    let line = mix(horizon_color, sky, smoothstep(0.0, 0.18, direction.y));
-    let horizon = smoothstep(-0.10, 0.10, direction.y);
+    let line = mix(horizon_color, sky, smoothstep(0.0, 0.06, direction.y));
+    let horizon = smoothstep(-0.04, 0.04, direction.y);
     return vec4f(mix(ground, line, horizon), 1.0);
 }
 
