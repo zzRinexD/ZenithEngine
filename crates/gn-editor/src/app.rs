@@ -202,6 +202,8 @@ const FIXED_STEP: f32 = 1.0 / 60.0;
 struct PlayMode {
     /// Copia efímera de la escena.
     world: gn_scene::World,
+    /// Pestaña abierta al pulsar Play (se restaura al parar).
+    previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
     accumulator: f32,
     /// Segundos simulados desde el inicio.
@@ -214,6 +216,7 @@ impl PlayMode {
     fn new(world: gn_scene::World) -> Self {
         Self {
             world,
+            previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
             elapsed: 0.0,
             fixed_steps: 0,
@@ -3970,7 +3973,12 @@ impl EditorApp {
             return false;
         }
         info!("play: modo iniciado ({} entidades)", world.entities().len());
-        self.play = Some(PlayMode::new(world));
+        let previous_tab = self.central_tab;
+        // La simulación se ve en la pestaña Cámara (se restaura al parar).
+        self.central_tab = CentralTab::Camera;
+        let mut play = PlayMode::new(world);
+        play.previous_tab = previous_tab;
+        self.play = Some(play);
         self.play_notice = None;
         true
     }
@@ -3978,7 +3986,8 @@ impl EditorApp {
     /// Detiene el Modo Play: el mundo efímero se destruye y el editor queda
     /// exactamente como estaba (el mundo original nunca se tocó).
     fn stop_play(&mut self) {
-        if self.play.take().is_some() {
+        if let Some(play) = self.play.take() {
+            self.central_tab = play.previous_tab;
             info!("play: modo detenido");
         }
     }
@@ -6111,6 +6120,11 @@ impl EditorApp {
     /// propiedades (igual que la cámara). Una entidad vacía (sin malla,
     /// luz ni cámara) sigue sin gizmo.
     fn gizmo_origin(&self) -> Option<gn_scene::Entity> {
+        // En Modo Play no hay gizmo de transformación: el Viewport es de
+        // inspección de la copia efímera.
+        if self.play.is_some() {
+            return None;
+        }
         let entity = self.selection.selected()?;
         if self.world.mesh_renderer_of(entity).is_none()
             && self.world.directional_light_of(entity).is_none()
@@ -6140,6 +6154,12 @@ impl EditorApp {
         }
     }
 
+    /// Mundo que se está inspeccionando: la copia efímera del Modo Play si
+    /// está activo, o el mundo del editor.
+    fn inspected_world(&self) -> &gn_scene::World {
+        self.play.as_ref().map_or(&self.world, |play| &play.world)
+    }
+
     /// Marcadores en pantalla de las luces del mundo para esta vista
     /// (5e): uno por entidad con `DirectionalLight`, siguiendo su
     /// posición y dirección globales.
@@ -6147,7 +6167,7 @@ impl EditorApp {
         &self,
         view: &crate::gizmo::GizmoView,
     ) -> Vec<(gn_scene::Entity, crate::gizmo::LightMarker)> {
-        crate::gizmo::light_markers(&self.world, view)
+        crate::gizmo::light_markers(self.inspected_world(), view)
     }
 
     /// Segmentos del gizmo de Mover en pantalla para la selección actual.
@@ -6431,6 +6451,10 @@ impl EditorApp {
     /// Resuelve un click en el Viewport con el pass de picking (D84) y
     /// actualiza la selección. Click en el fondo deselecciona.
     fn pick_at(&mut self, ctx: &egui::Context, rect: egui::Rect, pos: egui::Pos2) {
+        // En Modo Play el Viewport es solo inspección: no se selecciona.
+        if self.play.is_some() {
+            return;
+        }
         let (width, height) = self.viewport_size;
         if width == 0 || height == 0 {
             return;
@@ -6550,7 +6574,7 @@ impl EditorApp {
     /// si no hay cámara activa. Sin gizmos, herramientas ni navegación.
     fn camera_preview_panel(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
-        if self.world.active_camera().is_none() {
+        if self.inspected_world().active_camera().is_none() {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -6565,64 +6589,15 @@ impl EditorApp {
         let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
         // Se re-renderiza en cada frame con actividad: así nunca se queda
         // una imagen vieja tras editar la cámara o la escena.
-        self.render_camera_preview(ui.ctx(), width, height);
-        if let Some(texture) = &self.viewport_texture {
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
-        }
-    }
-
-    /// Vista de juego (P1: maximizada dentro del editor): render limpio de
-    /// la escena efímera desde su cámara activa a 60 FPS, con parada por
-    /// botón o Escape.
-    fn play_panel(&mut self, ui: &mut egui::Ui) {
-        if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.toggle_play(ui.ctx());
-            return;
-        }
-        let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
-        if let Some(play) = &mut self.play {
-            play.update(dt);
-        }
-        let mut stop = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(self.i18n.t(TextKey::Playing)).color(crate::theme::ACCENT_TEXT),
-            );
-            let elapsed = self.play.as_ref().map_or(0.0, |play| play.elapsed);
-            ui.label(
-                egui::RichText::new(format!("{elapsed:.1}s"))
-                    .color(crate::theme::TEXT_MUTED)
-                    .size(12.0),
-            );
-            if ui.button(self.i18n.t(TextKey::StopPlay)).clicked() {
-                stop = true;
-            }
-        });
-        let rect = ui.available_rect_before_wrap();
-        let pixels_per_point = ui.ctx().pixels_per_point();
-        let width = ((rect.width() * pixels_per_point) as u32).clamp(1, 4096);
-        let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
-        self.render_play_view(ui.ctx(), width, height);
-        if let Some(texture) = &self.viewport_texture {
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
-        }
-        // 60 FPS con la ventana activa; en segundo plano se baja a 15 FPS
-        // para no robar CPU/GPU mientras el usuario juega.
-        let focused = ui
-            .ctx()
-            .input(|input| input.viewport().focused.unwrap_or(input.focused));
-        if focused {
-            ui.ctx().request_repaint();
+        if self.play.is_some() {
+            self.render_play_view(ui.ctx(), width, height);
         } else {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f32(1.0 / 15.0));
+            self.render_camera_preview(ui.ctx(), width, height);
         }
-        if stop {
-            self.toggle_play(ui.ctx());
+        if let Some(texture) = &self.viewport_texture {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
     }
 
@@ -6674,22 +6649,46 @@ impl EditorApp {
     }
 
     fn render_viewport(&mut self, ctx: &egui::Context, width: u32, height: u32) {
-        let items: &[PickItem] = Self::pick_items_cached(&self.world, &mut self.pick_items_cache);
+        // Con el Modo Play activo la pestaña Viewport inspecciona la COPIA
+        // efímera desde la cámara libre (solo lectura): nunca el mundo del
+        // editor, que está congelado.
+        let playing = self.play.is_some();
+        let lights = directional_lights_for_renderer(self.inspected_world());
+        let snapshot_items: Vec<DrawItem>;
+        let draw_items: &[DrawItem] = if let Some(play) = &self.play {
+            snapshot_items = play
+                .world
+                .instances()
+                .into_iter()
+                .map(|(model, mesh, material)| DrawItem {
+                    mesh,
+                    material,
+                    model,
+                })
+                .collect();
+            &snapshot_items
+        } else {
+            &self.draw_items
+        };
+        let items: &[PickItem] = if playing {
+            &[]
+        } else {
+            Self::pick_items_cached(&self.world, &mut self.pick_items_cache)
+        };
+        let outline = if playing {
+            None
+        } else {
+            crate::outline::outline_spec(&self.world, self.selection, items)
+        };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        // 4e etapa 2: todas las luces del mundo, con su sombra.
-        let lights = directional_lights_for_renderer(&self.world);
         renderer.set_lights(&lights, 0.15);
-        // D87: el contorno se compone en GPU dentro del render (escena +
-        // picking + composición); sin selección recogible es el render
-        // offscreen de siempre.
-        let outline = crate::outline::outline_spec(&self.world, self.selection, items);
         match renderer.render_offscreen_with_outline(
             width,
             height,
             &self.camera,
-            &self.draw_items,
+            draw_items,
             outline,
         ) {
             Ok(image) => {
@@ -6710,10 +6709,9 @@ impl EditorApp {
     /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // En Modo Play el área central es la vista de juego: sin pestañas,
-        // herramientas ni gizmos.
-        if self.play.is_some() {
-            self.play_panel(ui);
+        // Escape sale del Modo Play (como F5 y el botón Stop).
+        if self.play.is_some() && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.toggle_play(ui.ctx());
             return;
         }
         // Pestañas del área central (estilo navegador): Viewport libre o
@@ -6734,6 +6732,29 @@ impl EditorApp {
             }
         });
         ui.separator();
+        // Estado del Modo Play sobre las pestañas: la simulación corre en
+        // la pestaña Cámara y se puede parar desde aquí.
+        if self.play.is_some() {
+            let mut stop = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(self.i18n.t(TextKey::Playing))
+                        .color(crate::theme::ACCENT_TEXT),
+                );
+                let elapsed = self.play.as_ref().map_or(0.0, |play| play.elapsed);
+                ui.label(
+                    egui::RichText::new(format!("{elapsed:.1}s"))
+                        .color(crate::theme::TEXT_MUTED)
+                        .size(12.0),
+                );
+                if ui.button(self.i18n.t(TextKey::StopPlay)).clicked() {
+                    stop = true;
+                }
+            });
+            if stop {
+                self.toggle_play(ui.ctx());
+            }
+        }
         if self.central_tab == CentralTab::Camera {
             self.camera_preview_panel(ui);
             return;
@@ -7353,10 +7374,11 @@ impl EditorApp {
         // hacia dónde miran mientras se edita.
         let aspect = rect.width() / rect.height().max(1.0);
         let mut frustum_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
-        for entity in self.world.entities() {
+        let inspected = self.inspected_world();
+        for entity in inspected.entities() {
             let (Some(camera), Some(global)) = (
-                self.world.camera_of(entity),
-                self.world.global_transform_of(entity),
+                inspected.camera_of(entity),
+                inspected.global_transform_of(entity),
             ) else {
                 continue;
             };
@@ -7715,27 +7737,11 @@ impl EditorApp {
         if toggle_play {
             self.toggle_play(ui.ctx());
         }
-        // Plan B del Modo Play (P2): eframe+wgpu no soporta crear ventanas
-        // nativas adicionales (multi-viewport solo en la integración glow),
-        // así que el juego ocupa toda la ventana del editor: sin paneles,
-        // con la barra superior para poder parar.
-        if self.play.is_some() {
-            let area = ui.available_rect_before_wrap();
-            ui.painter().rect(
-                area,
-                egui::CornerRadius::same(crate::theme::PANEL_RADIUS),
-                crate::theme::VIEWPORT_FRAME_BG,
-                egui::Stroke::new(1.0, crate::theme::PANEL_BORDER),
-                egui::StrokeKind::Inside,
-            );
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(area.shrink(8.0))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| self.viewport_panel(ui),
-            );
-            self.shown_panels = None;
-            return;
+        // Avance de la simulación del Modo Play (una vez por frame): el
+        // mundo efímero se actualiza con dt real y pasos fijos.
+        if let Some(play) = &mut self.play {
+            let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+            play.update(dt);
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
         // espera aquí a que el usuario decida.
@@ -7819,6 +7825,18 @@ impl EditorApp {
             |ui| self.viewport_panel(ui),
         );
 
+        // El Modo Play pide 60 FPS con foco y 15 en segundo plano.
+        if self.play.is_some() {
+            let focused = ui
+                .ctx()
+                .input(|input| input.viewport().focused.unwrap_or(input.focused));
+            if focused {
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f32(1.0 / 15.0));
+            }
+        }
         self.shown_panels = Some(layout);
     }
 }
@@ -17199,14 +17217,20 @@ mod tests {
         press_f5(&mut app, 0.1);
         assert!(app.play.is_none(), "F5 lo detiene");
     }
-    /// En Modo Play los paneles del editor se ocultan y el juego ocupa la
-    /// ventana (Plan B del multi-viewport, no soportado por eframe+wgpu).
+    /// En Modo Play los paneles siguen visibles: la simulación se ve en la
+    /// pestaña Cámara del área central.
     #[test]
-    fn play_hides_the_editor_panels() {
+    fn play_keeps_the_panels_and_switches_to_the_camera_tab() {
         gn_log::init();
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.central_tab = CentralTab::Viewport;
         assert!(app.start_play());
+        assert_eq!(
+            app.central_tab,
+            CentralTab::Camera,
+            "se cambia a la pestaña Cámara"
+        );
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             time: Some(0.0),
@@ -17222,12 +17246,12 @@ mod tests {
         assert!(texts.iter().any(|text| text == "En ejecución"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "Detener"), "{texts:?}");
         assert!(
-            !texts.iter().any(|text| text == "Jerarquía"),
-            "sin paneles: {texts:?}"
+            texts.iter().any(|text| text == "Jerarquía"),
+            "los paneles siguen: {texts:?}"
         );
         assert!(
-            !texts.iter().any(|text| text == "Explorador"),
-            "sin paneles: {texts:?}"
+            texts.iter().any(|text| text == "Explorador"),
+            "los paneles siguen: {texts:?}"
         );
     }
     /// Al parar (botón o Esc) el editor recupera sus paneles y la escena
@@ -17254,6 +17278,11 @@ mod tests {
         };
         let _ = frame(&mut app, 0.0);
         app.stop_play();
+        assert_eq!(
+            app.central_tab,
+            CentralTab::Viewport,
+            "se restaura la pestaña previa"
+        );
         let texts = frame(&mut app, 0.1);
         assert!(
             texts.iter().any(|text| text == "Jerarquía"),
