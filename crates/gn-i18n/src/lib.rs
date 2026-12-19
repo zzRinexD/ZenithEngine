@@ -44,6 +44,11 @@ pub enum TextKey {
     DemoPlane,
     /// Nombre de la entidad cubo de la escena de demostración.
     DemoCube,
+    /// Nombre del segundo cubo de la escena por defecto.
+    DemoCubeSecond,
+    /// Nombre de la primitiva cubo en menús y desplegables (crear entidad,
+    /// fuente de malla): el mismo en cualquier escena.
+    PrimitiveCube,
     /// Nombre de la esfera creable desde la Jerarquía (5h).
     DemoSphere,
     /// Nombre de la cápsula creable desde la Jerarquía (5h).
@@ -206,7 +211,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 79] = [
+    pub const ALL: [TextKey; 81] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -216,6 +221,8 @@ impl TextKey {
         TextKey::NoSelection,
         TextKey::DemoPlane,
         TextKey::DemoCube,
+        TextKey::DemoCubeSecond,
+        TextKey::PrimitiveCube,
         TextKey::DemoEmpty,
         TextKey::DemoCamera,
         TextKey::DemoLight,
@@ -327,7 +334,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ExplorerPlaceholder => "Sin archivos todavía",
         TextKey::NoSelection => "Nada seleccionado",
         TextKey::DemoPlane => "Plano",
-        TextKey::DemoCube => "Cubo",
+        TextKey::DemoCube => "Cubo 1",
+        TextKey::DemoCubeSecond => "Cubo 2",
+        TextKey::PrimitiveCube => "Cubo",
         TextKey::DemoSphere => "Esfera",
         TextKey::DemoCapsule => "Cápsula",
         TextKey::DemoEmpty => "Entidad vacía",

@@ -308,7 +308,7 @@ fn hierarchy_create_menu(
     };
     item(ui, CreateKind::Empty, TextKey::DemoEmpty);
     item(ui, CreateKind::Camera, TextKey::DemoCamera);
-    item(ui, CreateKind::Cube, TextKey::DemoCube);
+    item(ui, CreateKind::Cube, TextKey::PrimitiveCube);
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
     item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
     item(ui, CreateKind::Plane, TextKey::DemoPlane);
@@ -1470,7 +1470,7 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
 /// «Ninguno» o el nombre del archivo del modelo.
 fn mesh_source_label(i18n: I18n, source: &gn_scene::MeshSource) -> String {
     match source {
-        gn_scene::MeshSource::Cube => i18n.t(TextKey::DemoCube).to_string(),
+        gn_scene::MeshSource::Cube => i18n.t(TextKey::PrimitiveCube).to_string(),
         gn_scene::MeshSource::Sphere => i18n.t(TextKey::DemoSphere).to_string(),
         gn_scene::MeshSource::Capsule => i18n.t(TextKey::DemoCapsule).to_string(),
         gn_scene::MeshSource::Plane => i18n.t(TextKey::DemoPlane).to_string(),
@@ -3478,7 +3478,7 @@ impl EditorApp {
                                 chosen = Some(gn_scene::MeshSource::Unassigned);
                             }
                             for (key, primitive) in [
-                                (TextKey::DemoCube, gn_scene::MeshSource::Cube),
+                                (TextKey::PrimitiveCube, gn_scene::MeshSource::Cube),
                                 (TextKey::DemoSphere, gn_scene::MeshSource::Sphere),
                                 (TextKey::DemoCapsule, gn_scene::MeshSource::Capsule),
                                 (TextKey::DemoPlane, gn_scene::MeshSource::Plane),
@@ -4587,7 +4587,8 @@ impl EditorApp {
     }
 
     /// Crea un proyecto en `dir` (nombre = nombre de la carpeta), lo abre
-    /// y crea/abre su escena principal.
+    /// y crea/abre su escena principal, que nace con la escena por
+    /// defecto del editor (no vacía).
     fn create_project_in(&mut self, dir: &std::path::Path) {
         let name = dir
             .file_name()
@@ -4601,13 +4602,64 @@ impl EditorApp {
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.rescan_explorer();
                 let scenes = std::path::Path::new("scenes");
-                if let Some(scene) = self.create_scene_named(scenes, "principal") {
+                if let Some(scene) = self.create_default_scene_named(scenes, "principal") {
                     if let Err(err) = self.load_scene_from(&scene) {
                         error!("proyecto: no se pudo abrir la escena principal: {err}");
                     }
                 }
             }
             Err(err) => error!("proyecto: no se pudo crear en {}: {err}", dir.display()),
+        }
+    }
+
+    /// Mundo de la escena por defecto del editor (las cinco entidades de
+    /// `build_demo_scene`) con los handles reales del renderer abierto.
+    /// Es el mismo mundo que arranca sin proyecto, para que una escena
+    /// nueva y el arranque en blanco no puedan divergir.
+    fn default_scene_world(&self) -> Option<gn_scene::World> {
+        let renderer = self.renderer.as_ref()?;
+        let (world, _) = crate::scene::build_demo_scene(
+            self.i18n,
+            self.plane_mesh_handle.clone(),
+            renderer.cube_mesh(),
+            renderer.default_material(),
+        );
+        Some(world)
+    }
+
+    /// Crea en `dir_relative` del proyecto una escena con la escena por
+    /// defecto (las cinco entidades iniciales) y devuelve su ruta
+    /// absoluta (no cambia la escena abierta).
+    fn create_default_scene_named(
+        &mut self,
+        dir_relative: &std::path::Path,
+        base: &str,
+    ) -> Option<std::path::PathBuf> {
+        let project = self.project.as_ref()?;
+        let dir = project.absolute(dir_relative);
+        let path = crate::project::unique_scene_path(&dir, base);
+        let Some(world) = self.default_scene_world() else {
+            error!("proyecto: no hay renderer para montar la escena por defecto");
+            return None;
+        };
+        let json = match world.to_scene(None).to_json() {
+            Ok(json) => json,
+            Err(err) => {
+                error!("proyecto: no se pudo serializar la escena por defecto: {err}");
+                return None;
+            }
+        };
+        match crate::scene_io::write_scene(&path, &json) {
+            Ok(()) => {
+                info!("explorador: creada {}", path.display());
+                self.explorer.expand(dir_relative);
+                self.rescan_explorer();
+                Some(path)
+            }
+            Err(err) => {
+                error!("explorador: no se pudo crear la escena: {err}");
+                None
+            }
         }
     }
 
@@ -6039,7 +6091,7 @@ impl EditorApp {
                         material,
                     }),
                     None,
-                    TextKey::DemoCube,
+                    TextKey::PrimitiveCube,
                 )
             }
             CreateKind::Sphere | CreateKind::Capsule | CreateKind::Plane => {
@@ -9429,7 +9481,7 @@ mod tests {
             let (_, texts) = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
             seen = texts.into_iter().map(|(label, _)| label).collect();
         }
-        assert!(seen.iter().any(|text| text == "Cubo"), "{seen:?}");
+        assert!(seen.iter().any(|text| text == "Cubo 1"), "{seen:?}");
         assert!(
             !seen.iter().any(|text| text.contains("Material")),
             "sin textos muertos: {seen:?}"
@@ -9616,6 +9668,20 @@ mod tests {
             Some(dir.join("scenes/principal.zen").as_path()),
             "la escena principal queda abierta"
         );
+        // La escena principal nace con la escena por defecto del editor
+        // (cinco entidades, cámara principal incluida), no vacía.
+        assert_eq!(
+            app.world.entities().len(),
+            5,
+            "la escena principal es la escena por defecto"
+        );
+        let main_camera = app.world.active_camera().expect("cámara principal");
+        assert!(
+            app.world
+                .camera_of(main_camera)
+                .is_some_and(|camera| camera.is_main),
+            "la cámara de la escena por defecto está marcada como principal"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9750,14 +9816,13 @@ mod tests {
     }
 
     /// 5c.1 (regresión): el editor tal como se construye en la app real
-    /// (`EditorApp::new`, sin tocar el flag) proyecta la sombra del cubo
+    /// (`EditorApp::new`, sin tocar el flag) proyecta la sombra de los cubos
     /// sobre el plano en el render del Viewport. Comprueba píxeles
-    /// oscurecidos en la huella esperada (franja corta junto a la base,
-    /// hacia la derecha y el frente; a 800x600 la sonda de diagnóstico
-    /// midió la caja (364,299)-(470,327) con 1235 píxeles a más de 10 de
-    /// diferencia) frente al mismo render con las sombras apagadas a
-    /// propósito, y ninguno aclarado. Con el flag apagado en la
-    /// construcción (el arreglo provisional de D81) no hay ningún
+    /// oscurecidos en la huella esperada (franja junto a las bases, hacia la
+    /// izquierda y el frente; medido con la escena por defecto actual a
+    /// 800x600: bbox (298,283)-(560,342)) frente al mismo render con las
+    /// sombras apagadas a propósito, y ninguno aclarado. Con el flag apagado
+    /// en la construcción (el arreglo provisional de D81) no hay ningún
     /// píxel oscurecido y este test falla. Los tiempos por render se
     /// imprimen para la medición de coste debug/release (mismo tamaño
     /// en las dos pasadas).
@@ -9835,8 +9900,8 @@ mod tests {
             "activar las sombras solo oscurece: aclarados={brightened}"
         );
         assert!(
-            min_x >= 330 && max_x <= 500 && min_y >= 280 && max_y <= 350,
-            "la sombra debe caer junto a la base del cubo, a la derecha y el frente: bbox=({min_x},{min_y})-({max_x},{max_y})"
+            min_x >= 270 && max_x <= 590 && min_y >= 255 && max_y <= 370,
+            "las sombras deben caer junto a las bases de los cubos, hacia la izquierda y el frente: bbox=({min_x},{min_y})-({max_x},{max_y})"
         );
         gn_log::assert_clean("test demo_scene_viewport_shows_cube_shadow");
     }
@@ -9853,7 +9918,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
 
@@ -9914,7 +9981,7 @@ mod tests {
                 .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
                 .unwrap_or_else(|| panic!("la escena demo tiene {name}"))
         };
-        let cube = find_by_name(&app, "Cubo");
+        let cube = find_by_name(&app, app.i18n.t(TextKey::DemoCube));
         let plane = find_by_name(&app, "Plano");
         let light = find_by_name(&app, "Luz direccional");
 
@@ -9972,7 +10039,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
         let cube_color =
@@ -10055,7 +10124,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
         app.camera.position *= 8.0;
@@ -10118,7 +10189,7 @@ mod tests {
                 .find(|entity| app.world.name_of(*entity).as_deref() == Some(name))
                 .expect("entidad de la demo")
         };
-        let cube = find_by_name(&app, "Cubo");
+        let cube = find_by_name(&app, app.i18n.t(TextKey::DemoCube));
         let plane = find_by_name(&app, "Plano");
         let cube_color =
             crate::selection::pick_color_for(&app.world, cube).expect("color del cubo");
@@ -10199,7 +10270,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         let plane = app
             .world
@@ -10236,11 +10309,12 @@ mod tests {
             "antes de mover, el centro debe ser el cubo"
         );
 
-        // Mover +2 en X por la misma operación que usa el Inspector.
-        assert!(app.apply_position_edit(cube, 0, 2.0).unwrap());
+        // Mover -2 en X por la misma operación que usa el Inspector (al
+        // lado contrario del Cubo 2, que si no tapa el punto nuevo).
+        assert!(app.apply_position_edit(cube, 0, -2.0).unwrap());
         assert_eq!(
             crate::inspector::position_of(&app.world, cube),
-            Some([2.0, 0.5, 0.0])
+            Some([-2.0, 0.5, 0.0])
         );
         assert_eq!(
             app.selection.selected(),
@@ -10291,8 +10365,8 @@ mod tests {
             "en la posición nueva se recoge el cubo"
         );
         assert!(
-            new_x > old_center.0,
-            "el cubo debe haberse desplazado a la derecha: {new_x} vs {}",
+            new_x < old_center.0,
+            "el cubo debe haberse desplazado a la izquierda: {new_x} vs {}",
             old_center.0
         );
 
@@ -10316,7 +10390,7 @@ mod tests {
         assert!(app.apply_position_edit(cube, 0, f32::NAN).is_err());
         assert_eq!(
             crate::inspector::position_of(&app.world, cube),
-            Some([2.0, 0.5, 0.0])
+            Some([-2.0, 0.5, 0.0])
         );
         gn_log::assert_clean("test moving_cube_updates_render_picking_and_outline");
     }
@@ -10333,7 +10407,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
         let cube_color =
@@ -10535,7 +10611,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
         let before = crate::inspector::position_of(&app.world, cube).expect("posición del cubo");
@@ -10677,7 +10755,9 @@ mod tests {
             .world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo");
         app.selection.select(Some(cube));
 
@@ -10796,7 +10876,9 @@ mod tests {
         app.world
             .entities()
             .into_iter()
-            .find(|entity| app.world.name_of(*entity).as_deref() == Some("Cubo"))
+            .find(|entity| {
+                app.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+            })
             .expect("la escena demo tiene un Cubo")
     }
 
@@ -11606,7 +11688,7 @@ mod tests {
         gn_log::reset_validation_errors();
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
-        let cube = find_demo(&app, "Cubo");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
         let plane = find_demo(&app, "Plano");
         let light = find_demo(&app, "Luz direccional");
         let cube_before = app.world.transform_of(cube).expect("transform del cubo");
@@ -11688,7 +11770,7 @@ mod tests {
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let light = find_demo(&app, "Luz direccional");
-        let cube = find_demo(&app, "Cubo");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
         let light_before = app.world.transform_of(light).expect("transform de la luz");
 
         let ctx = egui::Context::default();
@@ -11985,7 +12067,7 @@ mod tests {
         gn_log::reset_validation_errors();
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
-        let cube = find_demo(&app, "Cubo");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
         let plane = find_demo(&app, "Plano");
         let light = find_demo(&app, "Luz direccional");
 
@@ -12319,7 +12401,7 @@ mod tests {
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let light = find_demo(&app, "Luz direccional");
-        let cube = find_demo(&app, "Cubo");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
         let cube_origin =
             crate::inspector::global_position_of(&app.world, cube).expect("origen del cubo");
         let light_before = app.world.transform_of(light).expect("transform de la luz");
@@ -12616,23 +12698,35 @@ mod tests {
         let view = app.gizmo_view(rect);
         let origin =
             crate::inspector::global_position_of(&app.world, light).expect("origen de la luz");
-        // Anillo Y (yaw): con la luz descentrada a la derecha, el rayo
-        // lleva componente X y el anillo X usa el método exacto por
-        // plano, donde el ángulo apenas cambia hasta el centro
-        // (medido); el anillo Z giraría la luz hacia arriba y la
-        // sombra saldría del plano. El Y gira en horizontal: la
-        // componente hacia abajo se conserva y la sombra se desplaza
-        // sobre el plano, que es lo que este test exige.
+        // Anillo Y (yaw): se agarra el punto del anillo Y más alejado
+        // en pantalla de los otros dos anillos, para que el hover no
+        // sea ambiguo con la orientación actual de la luz (el punto
+        // inferior, que servía con la orientación anterior, ahora cae
+        // sobre el anillo X). El Y gira en horizontal: la componente
+        // hacia abajo se conserva y la sombra se desplaza sobre el
+        // plano, que es lo que este test exige.
         let rings = view.ring_segments(origin);
-        let x_ring = rings.iter().find(|ring| ring.axis == 1).expect("anillo Y");
-        let (grab_index, _) = x_ring
+        let y_ring = rings.iter().find(|ring| ring.axis == 1).expect("anillo Y");
+        let others: Vec<gn_math::Vec2> = rings
+            .iter()
+            .filter(|ring| ring.axis != 1)
+            .flat_map(|ring| ring.points.iter().copied())
+            .collect();
+        let (grab_index, _) = y_ring
             .points
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).expect("y finita"))
-            .expect("punto inferior del anillo Y");
+            .map(|(index, point)| {
+                let nearest = others
+                    .iter()
+                    .map(|other| (*point - *other).length())
+                    .fold(f32::INFINITY, f32::min);
+                (index, nearest)
+            })
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).expect("distancias finitas"))
+            .expect("punto despejado del anillo Y");
         let to_pos = |point: gn_math::Vec2| egui::pos2(point.x, point.y);
-        let grab = to_pos(x_ring.points[grab_index]);
+        let grab = to_pos(y_ring.points[grab_index]);
         let modifiers = egui::Modifiers::default();
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
@@ -12655,8 +12749,8 @@ mod tests {
         );
         let mut last = grab;
         for step in 1..=6 {
-            let index = (grab_index + step * 2) % x_ring.points.len();
-            last = to_pos(x_ring.points[index]);
+            let index = (grab_index + step * 2) % y_ring.points.len();
+            last = to_pos(y_ring.points[index]);
             frame(vec![egui::Event::PointerMoved(last)], &mut app);
         }
         frame(vec![press(last, false)], &mut app);
@@ -14729,7 +14823,8 @@ mod tests {
             app.world
                 .entities()
                 .into_iter()
-                .any(|entity| app.world.name_of(entity).as_deref() == Some("Cubo")),
+                .any(|entity| app.world.name_of(entity).as_deref()
+                    == Some(app.i18n.t(TextKey::DemoCube))),
             "deshacer devuelve el Cubo"
         );
 
@@ -15005,7 +15100,7 @@ mod tests {
         frame(history_key_events(egui::Key::Z, false), &mut app);
         assert_eq!(
             app.world.name_of(cube).as_deref(),
-            Some("Cubo"),
+            Some(app.i18n.t(TextKey::DemoCube)),
             "deshacer devuelve el nombre"
         );
 
@@ -15018,7 +15113,10 @@ mod tests {
         frame(vec![egui::Event::Text("Otra".into())], &mut app);
         frame(vec![key(egui::Key::Escape, true)], &mut app);
         assert!(app.renaming.is_none(), "Escape cierra el modo");
-        assert_eq!(app.world.name_of(cube).as_deref(), Some("Cubo"));
+        assert_eq!(
+            app.world.name_of(cube).as_deref(),
+            Some(app.i18n.t(TextKey::DemoCube))
+        );
         assert_eq!(app.history.undo_len(), 0, "cancelar no registra comando");
         gn_log::assert_clean(
             "test renaming_a_hierarchy_row_works_by_double_click_and_f2_and_is_undoable",
@@ -16719,7 +16817,7 @@ mod tests {
             panels_frame(&ctx, &mut app, Vec::new(), &mut time);
         }
         for (text, expected_name) in [
-            ("Cubo", "Cubo 2"),
+            ("Cubo", "Cubo"),
             ("Esfera", "Esfera"),
             ("Cápsula", "Cápsula"),
             ("Plano", "Plano 2"),
@@ -17686,7 +17784,8 @@ mod tests {
             .expect("deshacer");
         assert_eq!(app.world.camera_of(entity), Some(before));
     }
-    /// La pestaña Cámara muestra el aviso sin cámara y renderiza con una.
+    /// La pestaña Cámara renderiza con la cámara principal de la escena
+    /// por defecto y muestra el aviso cuando la escena no tiene ninguna.
     #[test]
     fn camera_tab_shows_the_message_or_renders_the_active_camera() {
         gn_log::init();
@@ -17708,20 +17807,22 @@ mod tests {
             output_texts(&output)
         };
         app.central_tab = CentralTab::Camera;
+        let renders = app.viewport_renders;
+        let _ = frame(&mut app);
+        assert!(
+            app.viewport_renders > renders,
+            "la cámara principal por defecto renderiza su vista"
+        );
+
+        // Sin cámara en la escena vuelve el aviso.
+        let camera = app.world.active_camera().expect("cámara por defecto");
+        app.execute_delete_entity(camera);
         let texts = frame(&mut app);
         assert!(
             texts
                 .iter()
                 .any(|text| text == "No hay ninguna cámara activa en la escena"),
             "{texts:?}"
-        );
-
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
-        let renders = app.viewport_renders;
-        let _ = frame(&mut app);
-        assert!(
-            app.viewport_renders > renders,
-            "la cámara activa renderiza su vista"
         );
     }
     /// El recorte contra el plano cercano de la cámara del editor deja
@@ -17853,19 +17954,24 @@ mod tests {
             "una cámara no tiene tamaño que escalar"
         );
     }
-    /// Sin cámara activa no arranca y deja el aviso; con ella sí.
+    /// La escena por defecto ya trae cámara principal; sin ninguna no
+    /// arranca el Modo Play y deja el aviso.
     #[test]
     fn play_requires_an_active_camera() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(
+            app.start_play(),
+            "la escena por defecto trae cámara principal"
+        );
+        app.stop_play();
+        let camera = app.world.active_camera().expect("cámara por defecto");
+        app.execute_delete_entity(camera);
         assert!(!app.start_play(), "sin cámara no arranca");
         assert!(app.play.is_none());
         assert_eq!(
             app.play_notice.as_deref(),
             Some("Necesitas una cámara activa con Transform para iniciar el Modo Play")
         );
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
-        assert!(app.start_play(), "con cámara arranca");
-        assert!(app.play_notice.is_none(), "el aviso se limpia");
     }
 
     /// El snapshot del Modo Play es una copia: mutarlo no toca el mundo del
