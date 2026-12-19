@@ -8077,12 +8077,25 @@ impl EditorApp {
         // redondeada con su marco (#EDEDED, revisión de interfaz).
         let corner = egui::CornerRadius::same(crate::theme::PANEL_RADIUS);
         // La barra de menú no lleva tarjeta: vive sobre el fondo de la ventana.
-        for (rect, color) in [
+        let cards = [
             (layout.hierarchy, crate::theme::PANEL_BG),
             (layout.components, crate::theme::PANEL_BG),
             (layout.explorer, crate::theme::PANEL_BG),
             (layout.viewport, crate::theme::VIEWPORT_FRAME_BG),
-        ] {
+        ];
+        // Sombra proyectada con la primitiva nativa de egui (luz desde
+        // arriba-izquierda: se proyecta abajo-derecha). Se pintan TODAS las
+        // sombras antes que las tarjetas para que ninguna tape la de otra.
+        let shadow = egui::epaint::Shadow {
+            offset: [4, 6],
+            blur: 14,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(110),
+        };
+        for (rect, _) in cards {
+            ui.painter().add(shadow.as_shape(rect, corner));
+        }
+        for (rect, color) in cards {
             ui.painter().rect(
                 rect,
                 corner,
