@@ -8101,16 +8101,6 @@ impl EditorApp {
         let mut toggle_play = false;
         let mut toggle_pause = false;
         let mut step_once = false;
-        // Ruta de la escena actual junto al menú: relativa al proyecto si lo
-        // hay, o solo el nombre del archivo si la escena vive fuera.
-        let scene_label: Option<String> =
-            self.scene_path.as_ref().map(|scene| match &self.project {
-                Some(project) => project.relative(scene).display().to_string(),
-                None => scene
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            });
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(menu_rect)
@@ -8134,20 +8124,6 @@ impl EditorApp {
                         ui.close();
                     }
                 });
-                if let Some(notice) = &self.play_notice {
-                    ui.label(
-                        egui::RichText::new(notice)
-                            .color(crate::theme::ERROR_TEXT)
-                            .size(12.0),
-                    );
-                }
-                if let Some(label) = &scene_label {
-                    ui.label(
-                        egui::RichText::new(label)
-                            .color(crate::theme::TEXT_MUTED)
-                            .size(12.0),
-                    );
-                }
             },
         );
         // Grupo de controles de simulación centrado (como en Prowl):
