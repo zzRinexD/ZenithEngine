@@ -12679,8 +12679,9 @@ mod tests {
                 output = Some(frame);
             }
             let output = output.expect("alguna pasada de paneles");
-            // Los cinco paneles (menú + 4 regiones) llevan su marco
-            // redondeado en el color del tema.
+            // Los cuatro paneles de contenido (sin menú ni barra de
+            // estado, que van sin cápsula) llevan su marco redondeado en
+            // el color del tema.
             let bordered = output
                 .shapes
                 .iter()
@@ -12693,8 +12694,8 @@ mod tests {
                 })
                 .count();
             assert!(
-                bordered >= 5,
-                "{w}x{h}: los 5 paneles deben llevar su marco: {bordered} bordes"
+                bordered >= 4,
+                "{w}x{h}: los 4 paneles deben llevar su marco: {bordered} bordes"
             );
             let expected = crate::layout::panel_layout(egui::vec2(w, h));
             let actual = app
