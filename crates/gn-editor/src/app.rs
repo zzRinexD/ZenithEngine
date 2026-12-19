@@ -8023,20 +8023,20 @@ impl EditorApp {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 flat_menu_button(ui, self.i18n.t(TextKey::FileMenu), |ui| {
-                    if ui.button(self.i18n.t(TextKey::SaveScene)).clicked() {
-                        file_action = Some(FileAction::Save);
-                        ui.close();
-                    }
-                    if ui.button(self.i18n.t(TextKey::OpenScene)).clicked() {
-                        file_action = Some(FileAction::Open);
+                    if ui.button(self.i18n.t(TextKey::NewProject)).clicked() {
+                        file_action = Some(FileAction::NewProject);
                         ui.close();
                     }
                     if ui.button(self.i18n.t(TextKey::OpenProject)).clicked() {
                         file_action = Some(FileAction::OpenProject);
                         ui.close();
                     }
-                    if ui.button(self.i18n.t(TextKey::NewProject)).clicked() {
-                        file_action = Some(FileAction::NewProject);
+                    if ui.button(self.i18n.t(TextKey::SaveScene)).clicked() {
+                        file_action = Some(FileAction::Save);
+                        ui.close();
+                    }
+                    if ui.button(self.i18n.t(TextKey::OpenScene)).clicked() {
+                        file_action = Some(FileAction::Open);
                         ui.close();
                     }
                 });
