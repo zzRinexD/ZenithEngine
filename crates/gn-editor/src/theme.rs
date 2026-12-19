@@ -33,6 +33,8 @@ pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(42, 42, 42);
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
 /// Acento cuando se usa como texto sobre fondo oscuro.
 pub const ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(127, 176, 255);
+/// Frustum de la cámara seleccionada en el Viewport: azul claro brillante.
+pub const CAMERA_FRUSTUM: egui::Color32 = egui::Color32::from_rgb(190, 220, 255);
 /// Texto normal sobre los fondos del tema (#EDEDED).
 pub const TEXT_NORMAL: egui::Color32 = egui::Color32::from_rgb(237, 237, 237);
 /// Texto secundario (títulos de panel, marcadores): una versión
