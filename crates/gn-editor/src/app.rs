@@ -7775,10 +7775,18 @@ impl EditorApp {
         // rect, sin antialiasing ni huecos en las esquinas.
         let frame_width = 2.0;
         let border = crate::theme::VIEWPORT_BORDER;
+        // El lado izquierdo va 1 px más afuera (el derecho se queda donde está).
+        let left = rect.min.x - 1.0;
         for side in [
-            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + frame_width)),
-            egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - frame_width), rect.max),
-            egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + frame_width, rect.max.y)),
+            egui::Rect::from_min_max(
+                egui::pos2(left, rect.min.y),
+                egui::pos2(rect.max.x, rect.min.y + frame_width),
+            ),
+            egui::Rect::from_min_max(egui::pos2(left, rect.max.y - frame_width), rect.max),
+            egui::Rect::from_min_max(
+                egui::pos2(left, rect.min.y),
+                egui::pos2(left + frame_width, rect.max.y),
+            ),
             egui::Rect::from_min_max(egui::pos2(rect.max.x - frame_width, rect.min.y), rect.max),
         ] {
             ui.painter()
