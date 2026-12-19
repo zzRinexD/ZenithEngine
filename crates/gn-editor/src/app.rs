@@ -194,6 +194,56 @@ enum CentralTab {
     Camera,
 }
 
+/// Paso fijo de la simulación del Modo Play (base para física y scripts).
+const FIXED_STEP: f32 = 1.0 / 60.0;
+
+/// Modo Play activo: un mundo de simulación efímero clonado de la escena.
+/// El mundo del editor no se toca: al parar se descarta esta copia.
+struct PlayMode {
+    /// Copia efímera de la escena.
+    world: gn_scene::World,
+    /// Acumulador del bucle de paso fijo.
+    accumulator: f32,
+    /// Segundos simulados desde el inicio.
+    elapsed: f32,
+    /// Pasos fijos ejecutados (tests y profiler futuro).
+    fixed_steps: u64,
+}
+
+impl PlayMode {
+    fn new(world: gn_scene::World) -> Self {
+        Self {
+            world,
+            accumulator: 0.0,
+            elapsed: 0.0,
+            fixed_steps: 0,
+        }
+    }
+
+    /// Avanza el bucle: `update` por frame y `fixed_update` a paso fijo
+    /// con acumulador (determinista para la física futura). Si va muy
+    /// retrasado se descarta el exceso en vez de acumular pasos.
+    fn update(&mut self, dt: f32) {
+        self.elapsed += dt;
+        self.accumulator += dt;
+        let mut steps = 0;
+        while self.accumulator >= FIXED_STEP && steps < 8 {
+            self.fixed_update();
+            self.accumulator -= FIXED_STEP;
+            steps += 1;
+        }
+        if steps == 8 {
+            self.accumulator = 0.0;
+        }
+    }
+
+    /// Un paso fijo de simulación: aquí se conectarán física (Rapier) y
+    /// scripts en los siguientes hitos.
+    fn fixed_update(&mut self) {
+        self.fixed_steps += 1;
+    }
+}
+
 /// Acción que sustituye la escena actual: con cambios sin guardar se
 /// queda pendiente hasta elegir Guardar, Descartar o Cancelar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1073,6 +1123,42 @@ fn central_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response 
         color,
     );
     response
+}
+
+/// Botón de Play/Stop de la barra superior: triángulo (▶) o cuadrado (■)
+/// pintados, sin glifos de fuente. Devuelve la respuesta del click.
+fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::click());
+    let background = if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        crate::theme::FIELD_BG
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(3), background);
+    let center = rect.center();
+    if playing {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(center, egui::vec2(8.0, 8.0)),
+            egui::CornerRadius::same(1),
+            crate::theme::SELECTION_HIDDEN,
+        );
+    } else {
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - 3.5, center.y - 5.0),
+                egui::pos2(center.x - 3.5, center.y + 5.0),
+                egui::pos2(center.x + 5.0, center.y),
+            ],
+            crate::theme::ACCENT_TEXT,
+            egui::Stroke::NONE,
+        ));
+    }
+    response.on_hover_text(if playing {
+        i18n.t(TextKey::StopPlay)
+    } else {
+        i18n.t(TextKey::Play)
+    })
 }
 
 /// Texto de un componente en el menú del + del Inspector.
@@ -2051,6 +2137,10 @@ pub struct EditorApp {
     scene_path: Option<std::path::PathBuf>,
     /// Pestaña activa del área central (Viewport libre o vista de cámara).
     central_tab: CentralTab,
+    /// Modo Play activo (mundo efímero en ejecución), si lo hay.
+    play: Option<PlayMode>,
+    /// Último aviso del Modo Play (sin cámara activa, error de snapshot).
+    play_notice: Option<String>,
     frames: u64,
     exit_after_frames: Option<u64>,
 }
@@ -2118,6 +2208,11 @@ impl EditorApp {
     /// queda oculta, su fila ancestro plegada lo marca
     /// (`selected_hidden`) y la selección se conserva.
     fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
+        // En Modo Play la edición está congelada: el panel se ve pero no
+        // responde.
+        if self.play.is_some() {
+            ui.disable();
+        }
         panel_title(ui, self.i18n.t(TextKey::Hierarchy));
         let unnamed = self.i18n.t(TextKey::UnnamedEntity);
         // Todo cuelga de la raíz virtual «Mundo»: un nivel más de
@@ -2525,6 +2620,11 @@ impl EditorApp {
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
     /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
     fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
+        // En Modo Play la edición está congelada: el panel se ve pero no
+        // responde.
+        if self.play.is_some() {
+            ui.disable();
+        }
         // 5g: red de cierre de la interacción anterior si el
         // anfitrión no la cerró en su frame (p. ej. al perder el
         // foco sin edición en el frame del cierre).
@@ -3639,6 +3739,8 @@ impl EditorApp {
             pending_switch: None,
             scene_path: None,
             central_tab: CentralTab::Viewport,
+            play: None,
+            play_notice: None,
             frames: 0,
             exit_after_frames,
         })
@@ -3757,6 +3859,34 @@ impl EditorApp {
         let text = crate::scene_io::read_scene(path)?;
         let scene = gn_scene::SceneFile::from_json(&text).map_err(|error| error.to_string())?;
         let mut world = gn_scene::World::from_scene(&scene).map_err(|error| error.to_string())?;
+        self.resolve_scene_world(&mut world)?;
+        self.world = world;
+        if let Some(pose) = scene.camera {
+            self.camera = crate::scene_io::camera_from_pose(pose);
+        }
+        // Nada de la sesión anterior sobrevive: selección, historial,
+        // registro de identidad estable, renombrado y arrastres.
+        self.selection = Selection::new();
+        self.history = crate::history::History::new();
+        self.registry = crate::history::StableRegistry::new();
+        self.hierarchy_state = crate::hierarchy::HierarchyState::default();
+        self.renaming = None;
+        self.color_picker = crate::color_picker::ColorPickerState::default();
+        self.inspector_before = None;
+        self.inspector_light_before = None;
+        self.gizmo_drag = None;
+        self.scene_path = Some(path.to_path_buf());
+        self.refresh_after_transform_edit(true);
+        // La escena recién cargada es el punto de partida del aviso.
+        self.saved_world_json = self.world_json();
+        info!("escena: cargada desde {}", path.display());
+        Ok(())
+    }
+
+    /// Resuelve los recursos vivos (mallas y texturas) de un mundo recién
+    /// deserializado con las cachés del editor, sin tocar su estado. Lo
+    /// comparten cargar escena y el snapshot del Modo Play.
+    fn resolve_scene_world(&mut self, world: &mut gn_scene::World) -> Result<(), String> {
         // La malla guardada es semántica: se pide el handle vivo al
         // renderer (y el material por defecto, el único que existe).
         let material = self
@@ -3813,27 +3943,44 @@ impl EditorApp {
             }
         }
         world.propagate();
-        self.world = world;
-        if let Some(pose) = scene.camera {
-            self.camera = crate::scene_io::camera_from_pose(pose);
-        }
-        // Nada de la sesión anterior sobrevive: selección, historial,
-        // registro de identidad estable, renombrado y arrastres.
-        self.selection = Selection::new();
-        self.history = crate::history::History::new();
-        self.registry = crate::history::StableRegistry::new();
-        self.hierarchy_state = crate::hierarchy::HierarchyState::default();
-        self.renaming = None;
-        self.color_picker = crate::color_picker::ColorPickerState::default();
-        self.inspector_before = None;
-        self.inspector_light_before = None;
-        self.gizmo_drag = None;
-        self.scene_path = Some(path.to_path_buf());
-        self.refresh_after_transform_edit(true);
-        // La escena recién cargada es el punto de partida del aviso.
-        self.saved_world_json = self.world_json();
-        info!("escena: cargada desde {}", path.display());
         Ok(())
+    }
+
+    /// Arranca el Modo Play sobre una copia efímera de la escena: el mundo
+    /// del editor y el archivo no se tocan. Sin cámara activa con
+    /// Transform no arranca y deja el aviso. Devuelve si está en marcha.
+    fn start_play(&mut self) -> bool {
+        if self.play.is_some() {
+            return true;
+        }
+        if self.world.active_camera().is_none() {
+            self.play_notice = Some(self.i18n.t(TextKey::NoActiveCameraForPlay).to_string());
+            return false;
+        }
+        let scene = self.world.to_scene(None);
+        let mut world = match gn_scene::World::from_scene(&scene) {
+            Ok(world) => world,
+            Err(err) => {
+                self.play_notice = Some(err.to_string());
+                return false;
+            }
+        };
+        if let Err(err) = self.resolve_scene_world(&mut world) {
+            self.play_notice = Some(err);
+            return false;
+        }
+        info!("play: modo iniciado ({} entidades)", world.entities().len());
+        self.play = Some(PlayMode::new(world));
+        self.play_notice = None;
+        true
+    }
+
+    /// Detiene el Modo Play: el mundo efímero se destruye y el editor queda
+    /// exactamente como estaba (el mundo original nunca se tocó).
+    fn stop_play(&mut self) {
+        if self.play.take().is_some() {
+            info!("play: modo detenido");
+        }
     }
 
     /// Abrir proyecto del menú: elige la carpeta con el diálogo nativo y
@@ -4163,6 +4310,11 @@ impl EditorApp {
     /// zoom), árbol de carpetas a la izquierda y contenido (cuadrícula o
     /// lista) a la derecha. Sin proyecto muestra el marcador de siempre.
     fn explorer_panel(&mut self, ui: &mut egui::Ui) {
+        // En Modo Play la edición está congelada: el panel se ve pero no
+        // responde.
+        if self.play.is_some() {
+            ui.disable();
+        }
         panel_title(ui, self.i18n.t(TextKey::Explorer));
         let Some(root_name) = self.explorer_tree.as_ref().map(|tree| tree.name.clone()) else {
             ui.label(
@@ -4188,7 +4340,7 @@ impl EditorApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        if !dropped_paths.is_empty() {
+        if !dropped_paths.is_empty() && self.play.is_none() {
             let target = pointer_pos
                 .and_then(|pos| {
                     self.explorer_layout
@@ -6392,6 +6544,97 @@ impl EditorApp {
         }
     }
 
+    /// Vista de juego (P1: maximizada dentro del editor): render limpio de
+    /// la escena efímera desde su cámara activa a 60 FPS, con parada por
+    /// botón o Escape.
+    fn play_panel(&mut self, ui: &mut egui::Ui) {
+        if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.stop_play();
+            return;
+        }
+        let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+        if let Some(play) = &mut self.play {
+            play.update(dt);
+        }
+        let mut stop = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(self.i18n.t(TextKey::Playing)).color(crate::theme::ACCENT_TEXT),
+            );
+            let elapsed = self.play.as_ref().map_or(0.0, |play| play.elapsed);
+            ui.label(
+                egui::RichText::new(format!("{elapsed:.1}s"))
+                    .color(crate::theme::TEXT_MUTED)
+                    .size(12.0),
+            );
+            if ui.button(self.i18n.t(TextKey::StopPlay)).clicked() {
+                stop = true;
+            }
+        });
+        let rect = ui.available_rect_before_wrap();
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let width = ((rect.width() * pixels_per_point) as u32).clamp(1, 4096);
+        let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
+        self.render_play_view(ui.ctx(), width, height);
+        if let Some(texture) = &self.viewport_texture {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
+        }
+        // 60 FPS mientras se juega.
+        ui.ctx().request_repaint();
+        if stop {
+            self.stop_play();
+        }
+    }
+
+    /// Render limpio del mundo efímero desde su cámara activa (sin
+    /// rejilla, ejes, gizmos ni contornos). Comparte las cachés del editor,
+    /// así que arrancar el Modo Play no duplica memoria de video.
+    fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        let Some(play) = &self.play else {
+            return;
+        };
+        let Some(entity) = play.world.active_camera() else {
+            return;
+        };
+        let (Some(camera), Some(global)) = (
+            play.world.camera_of(entity),
+            play.world.global_transform_of(entity),
+        ) else {
+            return;
+        };
+        let aspect = width as f32 / height.max(1) as f32;
+        let (view, projection) = camera.view_and_projection(&global, aspect);
+        let eye = global.to_scale_rotation_translation().2;
+        let lights = directional_lights_for_renderer(&play.world);
+        let draw_items: Vec<DrawItem> = play
+            .world
+            .instances()
+            .into_iter()
+            .map(|(model, mesh, material)| DrawItem {
+                mesh,
+                material,
+                model,
+            })
+            .collect();
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        renderer.set_lights(&lights, 0.15);
+        match renderer.render_offscreen_from_matrices(
+            width,
+            height,
+            view,
+            projection,
+            eye,
+            &draw_items,
+        ) {
+            Ok(image) => self.set_viewport_image(ctx, width, height, &image),
+            Err(err) => error!("play: no se pudo renderizar: {err}"),
+        }
+    }
+
     fn render_viewport(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let items: &[PickItem] = Self::pick_items_cached(&self.world, &mut self.pick_items_cache);
         let Some(renderer) = self.renderer.as_mut() else {
@@ -6429,6 +6672,12 @@ impl EditorApp {
     /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // En Modo Play el área central es la vista de juego: sin pestañas,
+        // herramientas ni gizmos.
+        if self.play.is_some() {
+            self.play_panel(ui);
+            return;
+        }
         // Pestañas del área central (estilo navegador): Viewport libre o
         // vista previa de la cámara de la escena.
         ui.horizontal(|ui| {
@@ -7314,6 +7563,15 @@ impl EditorApp {
     /// `shown_panels` para el test de UI. Extraído de `ui()` para
     /// poder ejecutar la disposición real sin ventana.
     fn editor_panels(&mut self, ui: &mut egui::Ui) {
+        // F5 arranca o detiene el Modo Play desde cualquier punto (también
+        // con la ventana de juego abierta en P2, cuando se implemente).
+        if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
+            if self.play.is_some() {
+                self.stop_play();
+            } else {
+                self.start_play();
+            }
+        }
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
         }
@@ -7356,6 +7614,7 @@ impl EditorApp {
             egui::pos2(layout.menu.right() - 10.0, layout.menu.bottom() - 2.0),
         );
         let mut file_action: Option<FileAction> = None;
+        let mut toggle_play = false;
         // Ruta de la escena actual junto al menú: relativa al proyecto si lo
         // hay, o solo el nombre del archivo si la escena vive fuera.
         let scene_label: Option<String> =
@@ -7389,6 +7648,16 @@ impl EditorApp {
                         ui.close();
                     }
                 });
+                if play_button(ui, self.play.is_some(), self.i18n).clicked() {
+                    toggle_play = true;
+                }
+                if let Some(notice) = &self.play_notice {
+                    ui.label(
+                        egui::RichText::new(notice)
+                            .color(crate::theme::ERROR_TEXT)
+                            .size(12.0),
+                    );
+                }
                 if let Some(label) = &scene_label {
                     ui.label(
                         egui::RichText::new(label)
@@ -7408,6 +7677,13 @@ impl EditorApp {
             Some(FileAction::OpenProject) => self.open_project(),
             Some(FileAction::NewProject) => self.new_project(),
             None => {}
+        }
+        if toggle_play {
+            if self.play.is_some() {
+                self.stop_play();
+            } else {
+                self.start_play();
+            }
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
         // espera aquí a que el usuario decida.
@@ -16762,5 +17038,113 @@ mod tests {
             app.gizmo_scale_segments(&view).is_empty(),
             "una cámara no tiene tamaño que escalar"
         );
+    }
+    /// Sin cámara activa no arranca y deja el aviso; con ella sí.
+    #[test]
+    fn play_requires_an_active_camera() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(!app.start_play(), "sin cámara no arranca");
+        assert!(app.play.is_none());
+        assert_eq!(
+            app.play_notice.as_deref(),
+            Some("Necesitas una cámara activa con Transform para iniciar el Modo Play")
+        );
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        assert!(app.start_play(), "con cámara arranca");
+        assert!(app.play_notice.is_none(), "el aviso se limpia");
+    }
+
+    /// El snapshot del Modo Play es una copia: mutarlo no toca el mundo del
+    /// editor, y al parar se descarta.
+    #[test]
+    fn play_snapshot_is_isolated_from_the_editor_world() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
+        let before = app.world.transform_of(cube).expect("transform del cubo");
+        assert!(app.start_play(), "arranca con cámara");
+
+        let play_cube = {
+            let play = app.play.as_ref().expect("modo play");
+            play.world
+                .entities()
+                .into_iter()
+                .find(|entity| {
+                    play.world.name_of(*entity).as_deref() == Some(app.i18n.t(TextKey::DemoCube))
+                })
+                .expect("cubo en el snapshot")
+        };
+        {
+            let play = app.play.as_mut().expect("modo play");
+            let transform = play.world.transform_of(play_cube).expect("transform");
+            play.world
+                .insert(
+                    play_cube,
+                    gn_scene::Transform {
+                        translation: transform.translation + gn_math::Vec3::X,
+                        ..transform
+                    },
+                )
+                .expect("mutar el snapshot");
+        }
+        app.stop_play();
+        assert!(app.play.is_none(), "el mundo efímero se descarta");
+        assert_eq!(
+            app.world.transform_of(cube),
+            Some(before),
+            "el editor queda exactamente como estaba"
+        );
+    }
+
+    /// Bucle de simulación: paso fijo con acumulador, determinista y con
+    /// el exceso acotado.
+    #[test]
+    fn play_loop_advances_fixed_steps_deterministically() {
+        let mut a = PlayMode::new(gn_scene::World::new());
+        let mut b = PlayMode::new(gn_scene::World::new());
+        for dt in [0.016, 0.02, 0.033, 0.1] {
+            a.update(dt);
+            b.update(dt);
+        }
+        assert_eq!(a.fixed_steps, b.fixed_steps, "misma entrada, mismo paso");
+        assert!(a.fixed_steps > 0, "avanza con el tiempo");
+        assert!((a.elapsed - 0.169).abs() < 1e-4);
+
+        // Un frame gigante no acumula pasos atrasados sin fin.
+        let mut c = PlayMode::new(gn_scene::World::new());
+        c.update(5.0);
+        assert_eq!(c.fixed_steps, 8, "se acota a 8 pasos");
+        assert_eq!(c.accumulator, 0.0, "el exceso se descarta");
+    }
+
+    /// F5 arranca el Modo Play y otra pulsación lo detiene.
+    #[test]
+    fn f5_starts_and_stops_play_mode() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let ctx = egui::Context::default();
+        let mut press_f5 = |app: &mut EditorApp, time: f64| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+        };
+        press_f5(&mut app, 0.0);
+        assert!(app.play.is_some(), "F5 arranca el modo play");
+        press_f5(&mut app, 0.1);
+        assert!(app.play.is_none(), "F5 lo detiene");
     }
 }
