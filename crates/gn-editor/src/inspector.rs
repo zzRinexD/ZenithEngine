@@ -42,22 +42,24 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-/// Formato de un valor del Inspector (5f etapa 2): tres decimales
-/// significativos a lo sumo, sin ceros finales innecesarios y nunca
-/// «-0.0» (ni «-0»): un valor interno de −0.0, o tan pequeño que al
-/// redondear a tres decimales queda en cero, se muestra como «0.0».
-/// Es solo presentación: el valor guardado no cambia.
+/// Formato de un valor del Inspector (5f etapa 2, revisión de
+/// interfaz): tres decimales significativos a lo sumo, sin ceros
+/// finales innecesarios y sin punto decimal en los enteros («1», no
+/// «1.0»), pero conservando los decimales reales («1.1»). Nunca «-0»:
+/// un valor interno de −0.0, o tan pequeño que al redondear a tres
+/// decimales queda en cero, se muestra como «0». Es solo presentación:
+/// el valor guardado no cambia.
 pub fn format_editor_value(value: f64) -> String {
     let rounded = (value * 1000.0).round() / 1000.0;
     if rounded == 0.0 {
-        return "0.0".to_string();
+        return "0".to_string();
     }
     let mut text = format!("{rounded:.3}");
     while text.ends_with('0') {
         text.pop();
     }
     if text.ends_with('.') {
-        text.push('0');
+        text.pop();
     }
     text
 }
@@ -1436,20 +1438,30 @@ mod tests {
 
     #[test]
     fn format_editor_value_never_shows_negative_zero() {
-        assert_eq!(format_editor_value(-0.0), "0.0");
-        assert_eq!(format_editor_value(0.0), "0.0");
+        assert_eq!(format_editor_value(-0.0), "0");
+        assert_eq!(format_editor_value(0.0), "0");
         assert_eq!(
             format_editor_value(-0.0004),
-            "0.0",
+            "0",
             "redondea a cero a 3 decimales"
         );
-        assert_eq!(format_editor_value(0.0004), "0.0");
+        assert_eq!(format_editor_value(0.0004), "0");
         assert_eq!(format_editor_value(1.5), "1.5");
-        assert_eq!(format_editor_value(2.0), "2.0");
+        assert_eq!(
+            format_editor_value(2.0),
+            "2",
+            "los enteros van sin decimales"
+        );
+        assert_eq!(
+            format_editor_value(1.1),
+            "1.1",
+            "los decimales reales se quedan"
+        );
+        assert_eq!(format_editor_value(10.0), "10");
         assert_eq!(format_editor_value(-63.4354), "-63.435");
         assert_eq!(format_editor_value(-1.25), "-1.25");
         assert!(!format_editor_value(-0.0).starts_with('-'));
-        assert_ne!(format_editor_value(-0.0001), "-0.0");
+        assert_ne!(format_editor_value(-0.0001), "-0");
     }
 
     #[test]
