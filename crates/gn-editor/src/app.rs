@@ -8285,13 +8285,7 @@ impl EditorApp {
         // telemetría (FPS, motor y backend) a la derecha.
         let status = layout.status;
         let font = egui::FontId::proportional(11.0);
-        let dt = ui.ctx().input(|input| input.stable_dt).max(1e-4);
-        let right = format!(
-            "UI {:.0} FPS ({:.1} ms)  ·  Zenith Engine {}  ·  Vulkan",
-            (1.0 / dt).min(999.0),
-            dt * 1000.0,
-            env!("CARGO_PKG_VERSION"),
-        );
+        let right = format!("Zenith Engine {}  ·  Vulkan", env!("CARGO_PKG_VERSION"));
         ui.painter().text(
             egui::pos2(status.right() - 8.0, status.center().y),
             egui::Align2::RIGHT_CENTER,
@@ -17872,9 +17866,9 @@ mod tests {
         output.textures_delta.clear();
         let texts = output_texts(&output);
         assert!(
-            texts.iter().any(|text| text.contains("FPS")
-                && text.contains("Vulkan")
-                && text.contains("Zenith Engine")),
+            texts
+                .iter()
+                .any(|text| text.contains("Vulkan") && text.contains("Zenith Engine")),
             "{texts:?}"
         );
     }
