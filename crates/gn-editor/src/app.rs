@@ -206,6 +206,9 @@ struct PlayMode {
     previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
     accumulator: f32,
+    /// ¿Simulación en pausa? El tiempo se congela pero la escena se
+    /// sigue pudiendo inspeccionar.
+    paused: bool,
     /// Pasos fijos ejecutados (tests y profiler futuro).
     fixed_steps: u64,
 }
@@ -216,6 +219,7 @@ impl PlayMode {
             world,
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
+            paused: false,
             fixed_steps: 0,
         }
     }
@@ -224,6 +228,10 @@ impl PlayMode {
     /// con acumulador (determinista para la física futura). Si va muy
     /// retrasado se descarta el exceso en vez de acumular pasos.
     fn update(&mut self, dt: f32) {
+        if self.paused {
+            // En pausa el reloj de simulación no corre.
+            return;
+        }
         self.accumulator += dt;
         let mut steps = 0;
         while self.accumulator >= FIXED_STEP && steps < 8 {
@@ -240,6 +248,13 @@ impl PlayMode {
     /// scripts en los siguientes hitos.
     fn fixed_update(&mut self) {
         self.fixed_steps += 1;
+    }
+
+    /// Avanza exactamente un paso fijo (1/60 s) y queda en pausa: el
+    /// botón de paso inspecciona la simulación fotograma a fotograma.
+    fn step(&mut self) {
+        self.paused = true;
+        self.fixed_update();
     }
 }
 
@@ -1305,6 +1320,74 @@ fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
     } else {
         i18n.t(TextKey::Play)
     })
+}
+
+/// Botón pintado de pausa (dos barras): solo activo en Modo Play; en
+/// pausa se resalta con el acento.
+fn pause_button(ui: &mut egui::Ui, playing: bool, paused: bool, i18n: I18n) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::click());
+    if playing && paused {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), crate::theme::ACCENT);
+    } else if playing && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), crate::theme::HOVER_BG);
+    }
+    let color = if !playing {
+        crate::theme::TEXT_MUTED.gamma_multiply(0.4)
+    } else if paused {
+        crate::theme::SELECTION_TEXT
+    } else {
+        crate::theme::TEXT_NORMAL
+    };
+    for offset in [-3.0, 3.0] {
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(
+                rect.center() + egui::vec2(offset, 0.0),
+                egui::vec2(3.0, 10.0),
+            ),
+            egui::CornerRadius::same(1),
+            color,
+        );
+    }
+    response.on_hover_text(if paused {
+        i18n.t(TextKey::Resume)
+    } else {
+        i18n.t(TextKey::Pause)
+    })
+}
+
+/// Botón pintado de avanzar un paso (triángulo + barra final): solo
+/// activo en Modo Play.
+fn step_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 20.0), egui::Sense::click());
+    if playing && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(3), crate::theme::HOVER_BG);
+    }
+    let color = if playing {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED.gamma_multiply(0.4)
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(rect.center().x - 6.0, rect.center().y - 5.0),
+            egui::pos2(rect.center().x - 6.0, rect.center().y + 5.0),
+            egui::pos2(rect.center().x + 1.0, rect.center().y),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(rect.center().x + 4.0, rect.center().y),
+            egui::vec2(2.5, 10.0),
+        ),
+        egui::CornerRadius::same(1),
+        color,
+    );
+    response.on_hover_text(i18n.t(TextKey::Step))
 }
 
 /// Texto de un componente en el menú del + del Inspector.
@@ -7861,6 +7944,12 @@ impl EditorApp {
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
             self.toggle_play(ui.ctx());
         }
+        // F6 alterna la pausa del Modo Play (sin pisar F5 ni Esc).
+        if ui.ctx().input(|input| input.key_pressed(egui::Key::F6))
+            && let Some(play) = &mut self.play
+        {
+            play.paused = !play.paused;
+        }
         if self.selection.validate(&self.world) {
             debug!("selección: limpiada (entidad ya no existe)");
         }
@@ -7904,6 +7993,8 @@ impl EditorApp {
         );
         let mut file_action: Option<FileAction> = None;
         let mut toggle_play = false;
+        let mut toggle_pause = false;
+        let mut step_once = false;
         // Ruta de la escena actual junto al menú: relativa al proyecto si lo
         // hay, o solo el nombre del archivo si la escena vive fuera.
         let scene_label: Option<String> =
@@ -7953,15 +8044,28 @@ impl EditorApp {
                 }
             },
         );
-        // Botón de ejecutar centrado en la barra (como en Prowl).
-        let play_rect = egui::Rect::from_center_size(menu_rect.center(), egui::vec2(26.0, 20.0));
+        // Grupo de controles de simulación centrado (como en Prowl):
+        // ejecutar/parar, pausa y avanzar un paso.
+        let playing = self.play.is_some();
+        let paused = self.play.as_ref().is_some_and(|play| play.paused);
+        let group_rect = egui::Rect::from_center_size(
+            menu_rect.center(),
+            egui::vec2(3.0 * 26.0 + 2.0 * 8.0, 20.0),
+        );
         let mut play_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(play_rect)
+                .max_rect(group_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        if play_button(&mut play_ui, self.play.is_some(), self.i18n).clicked() {
+        play_ui.spacing_mut().item_spacing.x = 8.0;
+        if play_button(&mut play_ui, playing, self.i18n).clicked() {
             toggle_play = true;
+        }
+        if pause_button(&mut play_ui, playing, paused, self.i18n).clicked() && playing {
+            toggle_pause = true;
+        }
+        if step_button(&mut play_ui, playing, self.i18n).clicked() && playing {
+            step_once = true;
         }
         // La acción se aplica fuera del menú: el diálogo nativo bloquea
         // la pasada mientras está abierto.
@@ -7976,6 +8080,12 @@ impl EditorApp {
         }
         if toggle_play {
             self.toggle_play(ui.ctx());
+        }
+        if toggle_pause && let Some(play) = &mut self.play {
+            play.paused = !play.paused;
+        }
+        if step_once && let Some(play) = &mut self.play {
+            play.step();
         }
         // Avance de la simulación del Modo Play (una vez por frame): el
         // mundo efímero se actualiza con dt real y pasos fijos.
@@ -17717,5 +17827,23 @@ mod tests {
             "X al fondo tras girar: {:?}",
             axes[0]
         );
+    }
+    /// En pausa el bucle no avanza; step da exactamente un paso fijo y
+    /// mantiene la pausa.
+    #[test]
+    fn play_pause_freezes_the_loop_and_step_advances_one() {
+        let mut play = PlayMode::new(gn_scene::World::new());
+        play.paused = true;
+        play.update(1.0);
+        assert_eq!(play.fixed_steps, 0, "en pausa no hay pasos");
+        assert_eq!(play.accumulator, 0.0, "ni se acumula tiempo");
+        play.step();
+        assert_eq!(play.fixed_steps, 1, "step da un paso exacto");
+        assert!(play.paused, "step mantiene la pausa");
+        play.update(1.0);
+        assert_eq!(play.fixed_steps, 1, "sigue en pausa tras step");
+        play.paused = false;
+        play.update(0.1);
+        assert!(play.fixed_steps > 1, "al reanudar vuelve a avanzar");
     }
 }
