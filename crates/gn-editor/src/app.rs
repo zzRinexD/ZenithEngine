@@ -907,32 +907,34 @@ fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBu
 /// Esquinas (plano cercano y lejano) del frustum visual de una cámara
 /// para el Viewport: la forma real (perspectiva u ortográfica) con
 /// profundidades acotadas para que el dibujo quepa en pantalla.
-fn camera_frustum_quads(
+/// Esquinas del frustum real de la cámara (plano cercano en 0-3, lejano en
+/// 4-7) invirtiendo la MISMA view_projection que renderiza la pestaña
+/// Cámara: fuente única de verdad, sin trigonometría paralela que pueda
+/// desfasarse de eje, apertura o aspecto.
+fn camera_frustum_corners(
     camera: &gn_scene::CameraComponent,
     global: &gn_math::Mat4,
     aspect: f32,
     near_depth: f32,
     far_depth: f32,
-) -> [[gn_math::Vec3; 4]; 2] {
-    let quad = |depth: f32| {
-        let (half_w, half_h) = match camera.projection {
-            gn_scene::CameraProjection::Perspective { fov_degrees } => {
-                let half_h = (fov_degrees.clamp(10.0, 150.0).to_radians() * 0.5).tan() * depth;
-                (half_h * aspect, half_h)
-            }
-            gn_scene::CameraProjection::Orthographic { size } => {
-                let half_h = size.max(0.01) * 0.5;
-                (half_h * aspect, half_h)
-            }
-        };
-        [
-            global.transform_point3(gn_math::Vec3::new(-half_w, -half_h, -depth)),
-            global.transform_point3(gn_math::Vec3::new(half_w, -half_h, -depth)),
-            global.transform_point3(gn_math::Vec3::new(half_w, half_h, -depth)),
-            global.transform_point3(gn_math::Vec3::new(-half_w, half_h, -depth)),
-        ]
+) -> [gn_math::Vec3; 8] {
+    let shaped = gn_scene::CameraComponent {
+        near: near_depth,
+        far: far_depth,
+        ..*camera
     };
-    [quad(near_depth), quad(far_depth)]
+    let inverse = shaped.view_projection(global, aspect).inverse();
+    let mut corners = [gn_math::Vec3::ZERO; 8];
+    let mut index = 0;
+    // NDC de Vulkan reverse-Z: cerca en z=1, lejos en z=0, x/y en [-1,1].
+    for z in [1.0f32, 0.0] {
+        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let point = inverse * gn_math::Vec4::new(x, y, z, 1.0);
+            corners[index] = point.truncate() / point.w;
+            index += 1;
+        }
+    }
+    corners
 }
 
 /// Distancia máxima a la que se dibuja el frustum de una cámara
@@ -7417,8 +7419,7 @@ impl EditorApp {
             } else {
                 (0.4, 2.0)
             };
-            let quads = camera_frustum_quads(&camera, &global, aspect, near_depth, far_depth);
-            let corners: Vec<gn_math::Vec3> = quads.iter().flatten().copied().collect();
+            let corners = camera_frustum_corners(&camera, &global, aspect, near_depth, far_depth);
             let edges = [
                 (0, 1),
                 (1, 2),
@@ -7437,9 +7438,9 @@ impl EditorApp {
                 .iter()
                 .map(|(a, b)| (corners[*a], corners[*b]))
                 .collect();
-            // Triángulo de «arriba» sobre la arista superior del plano cercano.
-            let up = global
-                .transform_vector3(gn_math::Vec3::Y)
+            // Triángulo de «arriba»: la dirección se deriva del propio
+            // frustum (centro de la arista superior menos el de la inferior).
+            let up = ((corners[2] + corners[3]) * 0.5 - (corners[0] + corners[1]) * 0.5)
                 .normalize_or_zero();
             let base_mid = (corners[2] + corners[3]) * 0.5;
             let half_height = (corners[3] - corners[0]).length() * 0.5;
@@ -17147,35 +17148,79 @@ mod tests {
             "el corte cae en el plano: {to:?}"
         );
     }
-    /// El frustum visual crece con la profundidad en perspectiva y
-    /// mantiene el tamaño en ortográfica.
+    /// El frustum derivado de view_projection crece con la profundidad en
+    /// perspectiva y mantiene el tamaño en ortográfica.
     #[test]
     fn camera_frustum_shape_follows_projection() {
         use gn_scene::{CameraComponent, CameraProjection};
+        let width = |corners: &[gn_math::Vec3; 8], offset: usize| {
+            (corners[offset + 1].x - corners[offset].x).abs()
+        };
         let perspective = CameraComponent::default();
-        let quads = camera_frustum_quads(&perspective, &gn_math::Mat4::IDENTITY, 2.0, 0.4, 2.0);
-        let width = |quad: &[gn_math::Vec3; 4]| (quad[1].x - quad[0].x).abs();
+        let corners = camera_frustum_corners(&perspective, &gn_math::Mat4::IDENTITY, 2.0, 0.4, 2.0);
         assert!(
-            width(&quads[1]) > width(&quads[0]),
+            width(&corners, 4) > width(&corners, 0),
             "en perspectiva el plano lejano es más ancho"
         );
-        assert!(quads[0][0].z < 0.0, "la cámara mira hacia -Z");
+        assert!(corners[0].z < 0.0, "la cámara mira hacia -Z");
 
         let orthographic = CameraComponent {
             projection: CameraProjection::Orthographic { size: 10.0 },
             ..CameraComponent::default()
         };
-        let quads = camera_frustum_quads(&orthographic, &gn_math::Mat4::IDENTITY, 1.0, 0.4, 2.0);
-        assert_eq!(
-            width(&quads[0]),
-            width(&quads[1]),
+        let corners =
+            camera_frustum_corners(&orthographic, &gn_math::Mat4::IDENTITY, 1.0, 0.4, 2.0);
+        assert!(
+            (width(&corners, 4) - width(&corners, 0)).abs() < 1e-4,
             "ortográfica: mismo ancho a las dos profundidades"
         );
-        assert_eq!(
-            quads[0][2].y - quads[0][0].y,
-            10.0,
+        assert!(
+            (corners[2].y - corners[0].y - 10.0).abs() < 1e-4,
             "el tamaño es la altura visible"
         );
+    }
+
+    /// Las 8 esquinas (y el centro) del frustum calculado proyectan dentro
+    /// del NDC válido al multiplicarlas por la misma view_projection: el
+    /// dibujo coincide con lo que renderiza la pestaña Cámara.
+    #[test]
+    fn frustum_corners_project_inside_the_ndc_range() {
+        use gn_scene::{CameraComponent, CameraProjection};
+        for projection in [
+            CameraProjection::Perspective { fov_degrees: 60.0 },
+            CameraProjection::Orthographic { size: 10.0 },
+        ] {
+            let camera = CameraComponent {
+                projection,
+                near: 0.1,
+                far: 100.0,
+                is_main: false,
+            };
+            let global = gn_math::Mat4::from_rotation_translation(
+                gn_math::Quat::from_rotation_y(0.7),
+                gn_math::Vec3::new(1.0, 2.0, -3.0),
+            );
+            let aspect = 16.0 / 9.0;
+            let corners = camera_frustum_corners(&camera, &global, aspect, camera.near, camera.far);
+            let vp = camera.view_projection(&global, aspect);
+            let mut points: Vec<gn_math::Vec3> = corners.to_vec();
+            points.push(
+                corners
+                    .iter()
+                    .fold(gn_math::Vec3::ZERO, |sum, corner| sum + *corner)
+                    / 8.0,
+            );
+            for point in points {
+                let clip = vp * gn_math::Vec4::new(point.x, point.y, point.z, 1.0);
+                let ndc = clip.truncate() / clip.w;
+                assert!((-1.0 - 1e-4..=1.0 + 1e-4).contains(&ndc.x), "{ndc:?}");
+                assert!((-1.0 - 1e-4..=1.0 + 1e-4).contains(&ndc.y), "{ndc:?}");
+                assert!(
+                    (-1e-4..=1.0 + 1e-4).contains(&ndc.z),
+                    "reverse-Z: z entre 0 (lejos) y 1 (cerca): {ndc:?}"
+                );
+            }
+        }
     }
     /// Una cámara seleccionada tiene gizmo de Mover en el Viewport (como
     /// la malla o la luz), pero no manijas de Escalar.
