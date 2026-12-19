@@ -8086,11 +8086,13 @@ impl EditorApp {
         // Sombra proyectada con la primitiva nativa de egui (luz desde
         // arriba-izquierda: se proyecta abajo-derecha). Se pintan TODAS las
         // sombras antes que las tarjetas para que ninguna tape la de otra.
+        // Sobre un fondo casi negro la sombra necesita mucha opacidad para
+        // verse: negro al ~78 % con blur amplio.
         let shadow = egui::epaint::Shadow {
-            offset: [4, 6],
-            blur: 14,
+            offset: [5, 7],
+            blur: 18,
             spread: 0,
-            color: egui::Color32::from_black_alpha(110),
+            color: egui::Color32::from_black_alpha(200),
         };
         for (rect, _) in cards {
             ui.painter().add(shadow.as_shape(rect, corner));
