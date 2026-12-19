@@ -1821,7 +1821,9 @@ fn draw_reset_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
     let center = rect.center();
     let radius = 5.0;
     let start = -std::f32::consts::FRAC_PI_2 + 0.35;
-    let sweep = std::f32::consts::TAU - 0.8;
+    // Hueco amplio entre cola y punta: con un arco casi cerrado la
+    // flecha se tocaba a sí misma.
+    let sweep = std::f32::consts::TAU - 1.3;
     let steps = 24;
     let points: Vec<egui::Pos2> = (0..=steps)
         .map(|step| {
@@ -1837,9 +1839,9 @@ fn draw_reset_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
     let normal = egui::vec2(-dir.y, dir.x);
     painter.add(egui::Shape::convex_polygon(
         vec![
-            end + dir * 4.0,
-            end - dir * 1.0 + normal * 2.5,
-            end - dir * 1.0 - normal * 2.5,
+            end + dir * 3.5,
+            end - dir * 1.0 + normal * 2.2,
+            end - dir * 1.0 - normal * 2.2,
         ],
         color,
         egui::Stroke::NONE,
@@ -2044,6 +2046,14 @@ struct RowGroupLayout {
     field_width: f32,
 }
 
+/// Letra de las filas X/Y/Z del Inspector (etiqueta y valor): más
+/// pequeña que el cuerpo para que la sección respire.
+const INSPECTOR_ROW_FONT: f32 = 11.5;
+
+/// Separación horizontal entre la etiqueta y los campos (y entre los
+/// campos) de una fila X/Y/Z.
+const INSPECTOR_ROW_GAP: f32 = 4.0;
+
 /// Ancho mínimo de la caja de un campo X/Y/Z para que la fila siga
 /// siendo usable: por debajo de esto se pasa a etiqueta arriba o se
 /// apila. La caja incluye la letra del eje, sus márgenes y la
@@ -2067,11 +2077,11 @@ fn decide_row_layout(
     label_width: f32,
     previous: Option<RowLayout>,
 ) -> (RowLayout, f32) {
-    // Huecos: 2 pt entre campos (3 huecos con la etiqueta delante, 2
-    // sin ella). La letra del eje va DENTRO de la caja del campo
-    // (estilo Prowl), así que no reserva ancho aparte.
-    let inline_field = ((available - label_width - 3.0 * 2.0) / 3.0).max(20.0);
-    let label_above_field = ((available - 2.0 * 2.0) / 3.0).max(20.0);
+    // Huecos de INSPECTOR_ROW_GAP entre campos (3 con la etiqueta
+    // delante, 2 sin ella). La letra del eje va DENTRO de la caja del
+    // campo (estilo Prowl), así que no reserva ancho aparte.
+    let inline_field = ((available - label_width - 3.0 * INSPECTOR_ROW_GAP) / 3.0).max(20.0);
+    let label_above_field = ((available - 2.0 * INSPECTOR_ROW_GAP) / 3.0).max(20.0);
     let stacked_field = available.max(20.0);
     let candidate = if inline_field >= MIN_FIELD_WIDTH {
         RowLayout::Inline
@@ -2130,17 +2140,6 @@ fn vec3_field(
     rects: &mut Vec<egui::Rect>,
 ) -> FieldOutcome {
     let key = axis_label;
-    // Alto natural del DragValue: alto de su fuente (Button) más el
-    // relleno vertical del botón. Fijarlo permite reservar el rect
-    // exacto y recortar el texto largo sin desalinear la fila.
-    let text_style = ui.style().drag_value_text_style.clone();
-    let font = ui
-        .style()
-        .text_styles
-        .get(&text_style)
-        .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(13.0));
-    let height = ui.text_style_height(&text_style) + 2.0 * ui.spacing().button_padding.y;
     let response = ui
         .scope(|ui| {
             ui.set_width(field_width);
@@ -2150,20 +2149,27 @@ fn vec3_field(
             // fila mide siempre lo que decidió la disposición, con
             // cualquier valor.
             let start = ui.cursor().min;
-            let rect = egui::Rect::from_min_size(start, egui::vec2(field_width, height));
+            let clip =
+                egui::Rect::from_min_size(start, egui::vec2(field_width, ui.available_height()));
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(rect)
+                    .max_rect(clip)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            child.set_clip_rect(rect);
+            child.set_clip_rect(clip);
+            // Caja y texto más pequeños que el cuerpo: la fila respira.
+            child.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+            child.style_mut().text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::proportional(INSPECTOR_ROW_FONT),
+            );
             let response = child.add_sized(
-                [field_width, height],
+                [field_width, 0.0],
                 egui::DragValue::new(value)
                     .prefix(
                         egui::RichText::new(format!("{} ", i18n.t(key)))
                             .color(axis_color(axis))
-                            .font(font.clone()),
+                            .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
                     )
                     .speed(0.1)
                     .max_decimals(3)
@@ -2177,8 +2183,10 @@ fn vec3_field(
                     // egui descarta el texto por obsoleto,
                     // cancelando la edición al primer carácter.
                     .update_while_editing(false)
-                    .min_size(egui::vec2(field_width, height)),
+                    .min_size(egui::vec2(field_width, 0.0)),
             );
+            let rect =
+                egui::Rect::from_min_size(start, egui::vec2(field_width, response.rect.height()));
             ui.advance_cursor_after_rect(rect);
             rects.push(rect);
             response
@@ -2248,11 +2256,13 @@ fn vec3_edit_row(
             // egui, los tops de una misma fila salían a distinta altura
             // en fracciones de punto (medido: 155.5/156.2/156.6).
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
                 ui.add_sized(
                     [layout.label_width, 0.0],
                     egui::Label::new(
-                        egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED),
+                        egui::RichText::new(i18n.t(label))
+                            .color(crate::theme::TEXT_MUTED)
+                            .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
                     ),
                 );
                 for (axis, value) in values.iter_mut().enumerate() {
@@ -2279,10 +2289,14 @@ fn vec3_edit_row(
             let mut started = false;
             let mut ended = false;
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.label(egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED));
+                ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
+                ui.label(
+                    egui::RichText::new(i18n.t(label))
+                        .color(crate::theme::TEXT_MUTED)
+                        .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
+                );
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
                     for (axis, value) in values.iter_mut().enumerate() {
                         let outcome = vec3_field(
                             ui,
@@ -2308,11 +2322,15 @@ fn vec3_edit_row(
             let mut started = false;
             let mut ended = false;
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.label(egui::RichText::new(i18n.t(label)).color(crate::theme::TEXT_MUTED));
+                ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
+                ui.label(
+                    egui::RichText::new(i18n.t(label))
+                        .color(crate::theme::TEXT_MUTED)
+                        .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
+                );
                 for (axis, value) in values.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
                         let outcome = vec3_field(
                             ui,
                             i18n,
@@ -16368,13 +16386,13 @@ mod tests {
     fn decide_row_layout_ignores_values_and_is_sticky() {
         // Con etiqueta de 60 pt y MIN_FIELD_WIDTH = 56 (la letra del eje
         // va dentro de la caja, así que solo cuentan los huecos entre
-        // campos, 2 pt):
-        //   300 disponibles -> en línea: (300-60-6)/3 = 78
-        //   200 disponibles -> etiqueta arriba: en línea 44.7 < 56,
-        //                       etiqueta arriba (200-4)/3 = 65.3
-        //   140 disponibles -> apilado: etiqueta arriba 45.3 < 56
-        let inline_width = (300.0 - 60.0 - 6.0) / 3.0;
-        let label_above_width = (200.0 - 4.0) / 3.0;
+        // campos, INSPECTOR_ROW_GAP = 4 pt):
+        //   300 disponibles -> en línea: (300-60-12)/3 = 76
+        //   200 disponibles -> etiqueta arriba: en línea 42.7 < 56,
+        //                       etiqueta arriba (200-8)/3 = 64
+        //   140 disponibles -> apilado: etiqueta arriba 44 < 56
+        let inline_width = (300.0 - 60.0 - 12.0) / 3.0;
+        let label_above_width = (200.0 - 8.0) / 3.0;
         let (mode, field) = decide_row_layout(300.0, 60.0, None);
         assert_eq!(mode, RowLayout::Inline);
         assert!(
@@ -16394,7 +16412,7 @@ mod tests {
         // que había al empezar la interacción.
         let (mode, field) = decide_row_layout(140.0, 60.0, Some(RowLayout::Inline));
         assert_eq!(mode, RowLayout::Inline);
-        assert!((field - (140.0 - 60.0 - 6.0) / 3.0).abs() < 1e-4);
+        assert!((field - (140.0 - 60.0 - 12.0) / 3.0).abs() < 1e-4);
     }
 
     /// Revisión de interfaz: las filas X/Y/Z del Transform comparten una
