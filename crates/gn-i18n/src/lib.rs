@@ -104,6 +104,8 @@ pub enum TextKey {
     FarPlane,
     /// Marca de cámara principal.
     MainCamera,
+    /// Aviso de la pestaña Cámara sin cámara activa en la escena.
+    NoActiveCamera,
     /// Aviso de que el modelo elegido no trae textura embebida.
     NoEmbeddedTexture,
     /// Botón rápido para usar la textura base del modelo de la malla.
@@ -186,7 +188,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 69] = [
+    pub const ALL: [TextKey; 70] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -220,6 +222,7 @@ impl TextKey {
         TextKey::NearPlane,
         TextKey::FarPlane,
         TextKey::MainCamera,
+        TextKey::NoActiveCamera,
         TextKey::NoEmbeddedTexture,
         TextKey::UseModelTexture,
         TextKey::LightColor,
@@ -329,6 +332,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::NearPlane => "Plano cercano",
         TextKey::FarPlane => "Plano lejano",
         TextKey::MainCamera => "Principal",
+        TextKey::NoActiveCamera => "No hay ninguna cámara activa en la escena",
         TextKey::NoEmbeddedTexture => "El modelo no tiene textura embebida",
         TextKey::UseModelTexture => "Usar textura del modelo",
         TextKey::LightColor => "Color",

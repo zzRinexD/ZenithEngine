@@ -185,6 +185,15 @@ enum FileAction {
     NewProject,
 }
 
+/// Pestaña del área central: el Viewport libre del editor o la vista
+/// previa de la cámara de la escena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CentralTab {
+    #[default]
+    Viewport,
+    Camera,
+}
+
 /// Acción que sustituye la escena actual: con cambios sin guardar se
 /// queda pendiente hasta elegir Guardar, Descartar o Cancelar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -983,6 +992,56 @@ fn panel_title_with_action(ui: &mut egui::Ui, text: &str, action: impl FnOnce(&m
     ui.add_space(2.0);
     ui.separator();
     ui.add_space(4.0);
+}
+
+/// Pestaña del área central con forma de pestaña de navegador: fondo de
+/// panel con subrayado de acento cuando está activa; texto atenuado si no.
+fn central_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font.clone(), crate::theme::TEXT_NORMAL);
+    let size = egui::vec2(galley.size().x + 24.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let background = if selected {
+        crate::theme::PANEL_BG
+    } else if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        background,
+    );
+    if selected {
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 6.0, rect.bottom()),
+                egui::pos2(rect.right() - 6.0, rect.bottom()),
+            ],
+            egui::Stroke::new(2.0, crate::theme::ACCENT),
+        );
+    }
+    let color = if selected {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        color,
+    );
+    response
 }
 
 /// Texto de un componente en el menú del + del Inspector.
@@ -1959,6 +2018,8 @@ pub struct EditorApp {
     /// Ruta del archivo de escena guardado o abierto por última vez:
     /// Guardar vuelve a escribir ahí sin diálogo.
     scene_path: Option<std::path::PathBuf>,
+    /// Pestaña activa del área central (Viewport libre o vista de cámara).
+    central_tab: CentralTab,
     frames: u64,
     exit_after_frames: Option<u64>,
 }
@@ -3546,6 +3607,7 @@ impl EditorApp {
             saved_world_json,
             pending_switch: None,
             scene_path: None,
+            central_tab: CentralTab::Viewport,
             frames: 0,
             exit_after_frames,
         })
@@ -6212,6 +6274,92 @@ impl EditorApp {
 
     /// Re-renderiza el viewport a píxeles y actualiza la textura de egui.
     /// Sin cambios no se llama: el editor no repinta una imagen quieta.
+    /// Sube la imagen renderizada a la textura de egui del área central
+    /// (compartida por el Viewport y la vista de cámara).
+    fn set_viewport_image(
+        &mut self,
+        ctx: &egui::Context,
+        width: u32,
+        height: u32,
+        image: &gn_rhi::CapturedImage,
+    ) {
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            &image.rgba,
+        );
+        if texture_recreate_needed(self.texture_size, (width, height)) {
+            self.viewport_texture =
+                Some(ctx.load_texture("viewport", color, egui::TextureOptions::LINEAR));
+            self.texture_size = (width, height);
+            debug!("viewport: textura recreada {}x{}", width, height);
+        } else if let Some(texture) = &mut self.viewport_texture {
+            texture.set(color, egui::TextureOptions::LINEAR);
+        }
+        self.viewport_size = (width, height);
+        self.viewport_renders += 1;
+    }
+
+    /// Vista previa de la cámara activa: escena limpia (sin rejilla, ejes
+    /// ni contorno), con su Transform y su proyección. Sin cámara activa
+    /// no se toca Vulkan.
+    fn render_camera_preview(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        let Some(entity) = self.world.active_camera() else {
+            return;
+        };
+        let (Some(camera), Some(global)) = (
+            self.world.camera_of(entity),
+            self.world.global_transform_of(entity),
+        ) else {
+            return;
+        };
+        let aspect = width as f32 / height.max(1) as f32;
+        let (view, projection) = camera.view_and_projection(&global, aspect);
+        let eye = global.to_scale_rotation_translation().2;
+        let lights = directional_lights_for_renderer(&self.world);
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        renderer.set_lights(&lights, 0.15);
+        match renderer.render_offscreen_from_matrices(
+            width,
+            height,
+            view,
+            projection,
+            eye,
+            &self.draw_items,
+        ) {
+            Ok(image) => self.set_viewport_image(ctx, width, height, &image),
+            Err(err) => error!("vista de cámara: no se pudo renderizar: {err}"),
+        }
+    }
+
+    /// Pestaña Cámara: la textura de la vista previa o el aviso centrado
+    /// si no hay cámara activa. Sin gizmos, herramientas ni navegación.
+    fn camera_preview_panel(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        if self.world.active_camera().is_none() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                self.i18n.t(TextKey::NoActiveCamera),
+                egui::FontId::proportional(14.0),
+                crate::theme::TEXT_MUTED,
+            );
+            return;
+        }
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let width = ((rect.width() * pixels_per_point) as u32).clamp(1, 4096);
+        let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
+        // Se re-renderiza en cada frame con actividad: así nunca se queda
+        // una imagen vieja tras editar la cámara o la escena.
+        self.render_camera_preview(ui.ctx(), width, height);
+        if let Some(texture) = &self.viewport_texture {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
+        }
+    }
+
     fn render_viewport(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let items: &[PickItem] = Self::pick_items_cached(&self.world, &mut self.pick_items_cache);
         let Some(renderer) = self.renderer.as_mut() else {
@@ -6232,21 +6380,8 @@ impl EditorApp {
             outline,
         ) {
             Ok(image) => {
-                let color = egui::ColorImage::from_rgba_unmultiplied(
-                    [width as usize, height as usize],
-                    &image.rgba,
-                );
-                if texture_recreate_needed(self.texture_size, (width, height)) {
-                    self.viewport_texture =
-                        Some(ctx.load_texture("viewport", color, egui::TextureOptions::LINEAR));
-                    self.texture_size = (width, height);
-                    debug!("viewport: textura recreada {}x{}", width, height);
-                } else if let Some(texture) = &mut self.viewport_texture {
-                    texture.set(color, egui::TextureOptions::LINEAR);
-                }
-                self.viewport_size = (width, height);
+                self.set_viewport_image(ctx, width, height, &image);
                 self.viewport_dirty = false;
-                self.viewport_renders += 1;
                 debug!(
                     "viewport: render {} {}x{}",
                     self.viewport_renders, width, height
@@ -6262,7 +6397,28 @@ impl EditorApp {
     /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        panel_title(ui, self.i18n.t(TextKey::Viewport));
+        // Pestañas del área central (estilo navegador): Viewport libre o
+        // vista previa de la cámara de la escena.
+        ui.horizontal(|ui| {
+            for (tab, key) in [
+                (CentralTab::Viewport, TextKey::Viewport),
+                (CentralTab::Camera, TextKey::DemoCamera),
+            ] {
+                if central_tab(ui, self.i18n.t(key), self.central_tab == tab).clicked()
+                    && self.central_tab != tab
+                {
+                    self.central_tab = tab;
+                    // El contenido cambia: repintar la textura.
+                    self.viewport_dirty = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        ui.separator();
+        if self.central_tab == CentralTab::Camera {
+            self.camera_preview_panel(ui);
+            return;
+        }
         // 5c: selector de herramienta del gizmo (también W/E/R si el
         // Viewport tiene el foco). Sus textos salen de gn-i18n. 5e:
         // con una luz seleccionada, Escalar se deshabilita (una luz no
@@ -16441,5 +16597,43 @@ mod tests {
             .undo(&mut app.world, &mut app.registry)
             .expect("deshacer");
         assert_eq!(app.world.camera_of(entity), Some(before));
+    }
+    /// La pestaña Cámara muestra el aviso sin cámara y renderiza con una.
+    #[test]
+    fn camera_tab_shows_the_message_or_renders_the_active_camera() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let ctx = egui::Context::default();
+        let mut time = 0.0f64;
+        let mut frame = |app: &mut EditorApp| {
+            time += 0.016;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output_texts(&output)
+        };
+        app.central_tab = CentralTab::Camera;
+        let texts = frame(&mut app);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "No hay ninguna cámara activa en la escena"),
+            "{texts:?}"
+        );
+
+        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let renders = app.viewport_renders;
+        let _ = frame(&mut app);
+        assert!(
+            app.viewport_renders > renders,
+            "la cámara activa renderiza su vista"
+        );
     }
 }

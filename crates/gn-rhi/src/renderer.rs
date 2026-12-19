@@ -47,12 +47,6 @@ fn camera_proj(aspect: f32, near: f32) -> Mat4 {
     gn_core::reverse_z_perspective(FOV_Y, aspect, near)
 }
 
-/// `view_proj` de la cámara: la usan el UBO y el dibujo de la rejilla (que
-/// necesita su inversa para reconstruir el rayo de cada píxel).
-fn camera_view_proj(view: Mat4, aspect: f32, near: f32) -> Mat4 {
-    camera_proj(aspect, near) * view
-}
-
 /// Deja un mapa de sombras en `SHADER_READ_ONLY_OPTIMAL` y con el fondo (1.0)
 /// escrito, para que el descriptor sea válido ya en el primer frame, también
 /// con `--no-light`/`--no-shadows`, donde no se graba el pase (D75).
@@ -1623,18 +1617,15 @@ impl Renderer {
     /// activas y la matriz de la luz calculada (sin aplicar ese filtro).
     fn frame_uniform(
         &self,
-        camera: &Camera,
+        view_matrix: Mat4,
+        proj: Mat4,
+        eye: Vec3,
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
-        aspect: f32,
         frame: usize,
     ) -> (CameraUniform, Vec<ShadowSlotPlan>, bool) {
-        // Cámara libre (o fija en captura) desde gn-core. UBO por frame en vuelo.
-        let view_matrix = camera.view();
-        // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport positivo
-        // + front_face CCW. `--no-helpers` NO cambia la proyección; solo apaga
-        // rejilla y gizmo.
-        let proj = camera_proj(aspect, self.near);
+        // Vista y proyección ya resueltas por el llamador (cámara libre del
+        // editor o cámara de la escena). UBO por frame en vuelo.
         let view_proj = proj * view_matrix;
 
         // Caja de la escena dibujada y matriz de la luz (D75): la MISMA para el
@@ -1725,7 +1716,7 @@ impl Renderer {
             view: view_matrix.to_cols_array(),
             proj: proj.to_cols_array(),
             view_proj: view_proj.to_cols_array(),
-            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
             lights_dir,
             lights_color,
             ambient_intensity: [
@@ -1783,8 +1774,13 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = self.extent.width as f32 / self.extent.height as f32;
+        // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport
+        // positivo + front_face CCW.
+        let view = camera.view();
+        let proj = camera_proj(aspect, self.near);
+        let view_proj = proj * view;
         let (uniform, shadow_plans, shadows_on) =
-            self.frame_uniform(camera, draw_items, &valid_items, aspect, frame);
+            self.frame_uniform(view, proj, camera.position, draw_items, &valid_items, frame);
         self.ensure_shadow_maps(shadow_plans.len())?;
         // Solo regraban los slots cuya huella cambió en este frame.
         let mut shadow_lights: Vec<(usize, Mat4)> = if shadows_on {
@@ -1889,7 +1885,8 @@ impl Renderer {
                 shadow_readback.as_ref(),
                 &shadow_lights,
                 row_pitch,
-                camera,
+                view_proj,
+                true,
                 draw_items,
                 &valid_items,
             )?;
@@ -2026,6 +2023,48 @@ impl Renderer {
         draw_items: &[DrawItem],
         outline: Option<OutlineSpec<'_>>,
     ) -> Result<CapturedImage> {
+        let aspect = width as f32 / height.max(1) as f32;
+        let view = camera.view();
+        let proj = camera_proj(aspect, self.near);
+        self.render_offscreen_matrices(
+            width,
+            height,
+            view,
+            proj,
+            camera.position,
+            draw_items,
+            outline,
+            true,
+        )
+    }
+
+    /// Renderiza la escena con matrices explícitas de vista y proyección y
+    /// sin los elementos del editor (rejilla ni ejes): vista previa de la
+    /// cámara del juego. Sombras y luces siguen el camino normal.
+    pub fn render_offscreen_from_matrices(
+        &mut self,
+        width: u32,
+        height: u32,
+        view: Mat4,
+        proj: Mat4,
+        eye: Vec3,
+        draw_items: &[DrawItem],
+    ) -> Result<CapturedImage> {
+        self.render_offscreen_matrices(width, height, view, proj, eye, draw_items, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_offscreen_matrices(
+        &mut self,
+        width: u32,
+        height: u32,
+        view: Mat4,
+        proj: Mat4,
+        eye: Vec3,
+        draw_items: &[DrawItem],
+        outline: Option<OutlineSpec<'_>>,
+        show_helpers: bool,
+    ) -> Result<CapturedImage> {
         if width == 0 || height == 0 {
             return Err(RhiError::MissingRequirement(format!(
                 "render_offscreen con tamaño {width}x{height}: el viewport necesita un tamaño mayor que cero"
@@ -2044,9 +2083,8 @@ impl Renderer {
         let valid_items = self.resolve_items(draw_items);
         let frame = self.frame_index;
 
-        let aspect = width as f32 / height as f32;
         let (uniform, shadow_plans, shadows_on) =
-            self.frame_uniform(camera, draw_items, &valid_items, aspect, frame);
+            self.frame_uniform(view, proj, eye, draw_items, &valid_items, frame);
         self.ensure_shadow_maps(shadow_plans.len())?;
         // Solo regraban los slots cuya huella cambió en este frame.
         let shadow_lights: Vec<(usize, Mat4)> = if shadows_on {
@@ -2104,7 +2142,8 @@ impl Renderer {
                 None,
                 &shadow_lights,
                 row_pitch,
-                camera,
+                proj * view,
+                show_helpers,
                 draw_items,
                 &valid_items,
             )?;
@@ -2427,7 +2466,16 @@ impl Renderer {
         let frame = self.frame_index;
 
         let aspect = width as f32 / height as f32;
-        let (uniform, _, _) = self.frame_uniform(camera, &draw_items, &valid_items, aspect, frame);
+        let view = camera.view();
+        let proj = camera_proj(aspect, self.near);
+        let (uniform, _, _) = self.frame_uniform(
+            view,
+            proj,
+            camera.position,
+            &draw_items,
+            &valid_items,
+            frame,
+        );
         self.allocator.write_bytes(
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
@@ -3135,7 +3183,8 @@ impl Renderer {
         shadow_readback: Option<&GpuBuffer>,
         shadow_lights: &[(usize, Mat4)],
         row_pitch: u32,
-        camera: &Camera,
+        view_proj: Mat4,
+        show_helpers: bool,
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
     ) -> Result<()> {
@@ -3323,14 +3372,9 @@ impl Renderer {
                 device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
             }
 
-            if !self.no_helpers {
+            if show_helpers && !self.no_helpers {
                 if !self.no_grid {
-                    self.draw_grid(
-                        command_buffer,
-                        camera,
-                        self.descriptor_sets[frame],
-                        extent.width as f32 / extent.height as f32,
-                    );
+                    self.draw_grid(command_buffer, view_proj, self.descriptor_sets[frame]);
                 }
                 self.draw_lines(command_buffer, self.descriptor_sets[frame]);
             }
@@ -3654,12 +3698,11 @@ impl Renderer {
     fn draw_grid(
         &self,
         command_buffer: vk::CommandBuffer,
-        camera: &Camera,
+        view_proj: Mat4,
         descriptor_set: vk::DescriptorSet,
-        aspect: f32,
     ) {
         let device = &self.ctx.device;
-        let inv_view_proj = camera_view_proj(camera.view(), aspect, self.near).inverse();
+        let inv_view_proj = view_proj.inverse();
         let bytes: &[u8] = unsafe {
             slice::from_raw_parts(
                 &inv_view_proj as *const Mat4 as *const u8,

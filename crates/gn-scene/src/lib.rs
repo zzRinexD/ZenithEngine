@@ -156,6 +156,13 @@ impl CameraComponent {
     /// que es exactamente el mapeo inverso de profundidad (sin escribir
     /// matrices propias).
     pub fn view_projection(&self, global: &Mat4, aspect: f32) -> Mat4 {
+        let (view, projection) = self.view_and_projection(global, aspect);
+        projection * view
+    }
+
+    /// Vista y proyección por separado (el renderer las usa en su UBO de
+    /// cámara): la vista es la inversa sin escala de `global`.
+    pub fn view_and_projection(&self, global: &Mat4, aspect: f32) -> (Mat4, Mat4) {
         let (_, rotation, translation) = global.to_scale_rotation_translation();
         let view = Mat4::from_rotation_translation(rotation, translation).inverse();
         let near = self.near.max(1e-4);
@@ -183,7 +190,7 @@ impl CameraComponent {
                 )
             }
         };
-        projection * view
+        (view, projection)
     }
 }
 
