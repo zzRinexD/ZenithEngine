@@ -855,6 +855,37 @@ fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBu
     entry.children.iter().find_map(first_scene)
 }
 
+/// Esquinas (plano cercano y lejano) del frustum visual de una cámara
+/// para el Viewport: la forma real (perspectiva u ortográfica) con
+/// profundidades acotadas para que el dibujo quepa en pantalla.
+fn camera_frustum_quads(
+    camera: &gn_scene::CameraComponent,
+    global: &gn_math::Mat4,
+    aspect: f32,
+) -> [[gn_math::Vec3; 4]; 2] {
+    let near_depth = 0.4f32;
+    let far_depth = 2.0f32;
+    let quad = |depth: f32| {
+        let (half_w, half_h) = match camera.projection {
+            gn_scene::CameraProjection::Perspective { fov_degrees } => {
+                let half_h = (fov_degrees.clamp(10.0, 150.0).to_radians() * 0.5).tan() * depth;
+                (half_h * aspect, half_h)
+            }
+            gn_scene::CameraProjection::Orthographic { size } => {
+                let half_h = size.max(0.01) * 0.5;
+                (half_h * aspect, half_h)
+            }
+        };
+        [
+            global.transform_point3(gn_math::Vec3::new(-half_w, -half_h, -depth)),
+            global.transform_point3(gn_math::Vec3::new(half_w, -half_h, -depth)),
+            global.transform_point3(gn_math::Vec3::new(half_w, half_h, -depth)),
+            global.transform_point3(gn_math::Vec3::new(-half_w, half_h, -depth)),
+        ]
+    };
+    [quad(near_depth), quad(far_depth)]
+}
+
 /// Fusiona las primitivas de un modelo en una sola malla (los índices se
 /// desplazan por primitiva): una entidad del editor = una malla, como
 /// pide el formato de escena. Se conservan todos los vértices.
@@ -7030,11 +7061,49 @@ impl EditorApp {
         let rings_to_draw = self.gizmo_rings(&view);
         let scale_to_draw = self.gizmo_scale_segments(&view);
         let markers_to_draw = self.light_markers(&view);
+        // Frustum wireframe de las cámaras de la escena: dónde están y
+        // hacia dónde miran mientras se edita.
+        let aspect = rect.width() / rect.height().max(1.0);
+        let mut frustum_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
+        for entity in self.world.entities() {
+            let (Some(camera), Some(global)) = (
+                self.world.camera_of(entity),
+                self.world.global_transform_of(entity),
+            ) else {
+                continue;
+            };
+            let quads = camera_frustum_quads(&camera, &global, aspect);
+            let mut points: [Option<egui::Pos2>; 8] = [None; 8];
+            for (index, corner) in quads.iter().flatten().enumerate() {
+                points[index] = view
+                    .project(*corner)
+                    .map(|point| egui::pos2(point.x, point.y));
+            }
+            for (a, b) in [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ] {
+                if let (Some(from), Some(to)) = (points[a], points[b]) {
+                    frustum_segments.push((from, to));
+                }
+            }
+        }
         let selected_entity = self.selection.selected();
         if !markers_to_draw.is_empty()
             || !draw_segments.is_empty()
             || !rings_to_draw.is_empty()
             || !scale_to_draw.is_empty()
+            || !frustum_segments.is_empty()
         {
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(rect);
@@ -7043,6 +7112,12 @@ impl EditorApp {
                     crate::gizmo::hit_light_marker(marker, gn_math::Vec2::new(pos.x, pos.y))
                 });
                 draw_light_marker(&painter, marker, selected_entity == Some(*entity), hovered);
+            }
+            for (from, to) in &frustum_segments {
+                painter.line_segment(
+                    [*from, *to],
+                    egui::Stroke::new(1.0, crate::theme::ACCENT_TEXT),
+                );
             }
             let active_axis =
                 self.gizmo_drag
@@ -16634,6 +16709,36 @@ mod tests {
         assert!(
             app.viewport_renders > renders,
             "la cámara activa renderiza su vista"
+        );
+    }
+    /// El frustum visual crece con la profundidad en perspectiva y
+    /// mantiene el tamaño en ortográfica.
+    #[test]
+    fn camera_frustum_shape_follows_projection() {
+        use gn_scene::{CameraComponent, CameraProjection};
+        let perspective = CameraComponent::default();
+        let quads = camera_frustum_quads(&perspective, &gn_math::Mat4::IDENTITY, 2.0);
+        let width = |quad: &[gn_math::Vec3; 4]| (quad[1].x - quad[0].x).abs();
+        assert!(
+            width(&quads[1]) > width(&quads[0]),
+            "en perspectiva el plano lejano es más ancho"
+        );
+        assert!(quads[0][0].z < 0.0, "la cámara mira hacia -Z");
+
+        let orthographic = CameraComponent {
+            projection: CameraProjection::Orthographic { size: 10.0 },
+            ..CameraComponent::default()
+        };
+        let quads = camera_frustum_quads(&orthographic, &gn_math::Mat4::IDENTITY, 1.0);
+        assert_eq!(
+            width(&quads[0]),
+            width(&quads[1]),
+            "ortográfica: mismo ancho a las dos profundidades"
+        );
+        assert_eq!(
+            quads[0][2].y - quads[0][0].y,
+            10.0,
+            "el tamaño es la altura visible"
         );
     }
 }
