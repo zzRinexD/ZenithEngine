@@ -897,6 +897,16 @@ fn draw_explorer_icon(
     }
 }
 
+/// Dirección en pantalla (x derecha, y abajo) y profundidad en espacio
+/// vista de los ejes del mundo, para el gizmo de orientación del Viewport.
+fn axis_screen_dirs(camera: &gn_core::Camera) -> [(gn_math::Vec2, f32); 3] {
+    let view = camera.view();
+    [gn_math::Vec3::X, gn_math::Vec3::Y, gn_math::Vec3::Z].map(|axis| {
+        let in_view = view.transform_vector3(axis);
+        (gn_math::Vec2::new(in_view.x, -in_view.y), in_view.z)
+    })
+}
+
 /// Primera escena (`.zen`) del árbol del Explorador en profundidad:
 /// la escena principal de reserva cuando no existe `scenes/principal.zen`.
 fn first_scene(entry: &crate::project::ProjectEntry) -> Option<std::path::PathBuf> {
@@ -7543,6 +7553,46 @@ impl EditorApp {
                 active_axis,
             );
         }
+
+        // Gizmo de orientación XYZ (esquina superior derecha): los ejes del
+        // mundo vistos desde la cámara libre actual, girando con ella.
+        let origin = egui::pos2(rect.right() - 46.0, rect.top() + 46.0);
+        let axes = axis_screen_dirs(&self.camera);
+        // De lejos a cerca: los ejes que apuntan al espectador quedan encima.
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|a, b| {
+            axes[*a]
+                .1
+                .partial_cmp(&axes[*b].1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for index in order {
+            let (direction, depth) = axes[index];
+            let color = match index {
+                0 => crate::theme::AXIS_X,
+                1 => crate::theme::AXIS_Y,
+                _ => crate::theme::AXIS_Z,
+            };
+            // Atenuado respecto a los ejes puros (el gizmo de orientación
+            // es referencia, no interacción) y más si apunta hacia atrás.
+            let color = if depth < 0.0 {
+                color.gamma_multiply(0.35)
+            } else {
+                color.gamma_multiply(0.65)
+            };
+            let end = origin + egui::vec2(direction.x, direction.y) * 16.0;
+            ui.painter()
+                .line_segment([origin, end], egui::Stroke::new(1.5, color));
+            ui.painter().text(
+                end,
+                egui::Align2::CENTER_CENTER,
+                ["X", "Y", "Z"][index],
+                egui::FontId::proportional(10.0),
+                color,
+            );
+        }
+        ui.painter()
+            .circle_filled(origin, 2.0, crate::theme::TEXT_MUTED);
 
         // Botones de herramienta dentro del Viewport (esquina superior
         // izquierda, en vertical): al final, por encima de la imagen y del
@@ -17535,6 +17585,37 @@ mod tests {
         assert!(
             texts.iter().any(|text| text == "GameDitor"),
             "mensaje por defecto a la izquierda: {texts:?}"
+        );
+    }
+    /// El gizmo de orientación proyecta los ejes del mundo según la
+    /// cámara: mirando a -Z, X va a la derecha, Y arriba y Z al espectador.
+    #[test]
+    fn orientation_axes_follow_the_camera() {
+        let camera = gn_core::Camera::new(gn_math::Vec3::ZERO, 0.0, 0.0);
+        let axes = axis_screen_dirs(&camera);
+        assert!(
+            (axes[0].0 - gn_math::Vec2::new(1.0, 0.0)).length() < 1e-5,
+            "X a la derecha: {:?}",
+            axes[0]
+        );
+        assert!(
+            (axes[1].0 - gn_math::Vec2::new(0.0, -1.0)).length() < 1e-5,
+            "Y arriba en pantalla: {:?}",
+            axes[1]
+        );
+        assert!(
+            axes[2].0.length() < 1e-5 && axes[2].1 > 0.9,
+            "Z hacia el espectador: {:?}",
+            axes[2]
+        );
+
+        // Girando 90° de yaw, X pasa a apuntar al fondo (sin longitud en pantalla).
+        let camera = gn_core::Camera::new(gn_math::Vec3::ZERO, std::f32::consts::FRAC_PI_2, 0.0);
+        let axes = axis_screen_dirs(&camera);
+        assert!(
+            axes[0].0.length() < 1e-3,
+            "X al fondo tras girar: {:?}",
+            axes[0]
         );
     }
 }

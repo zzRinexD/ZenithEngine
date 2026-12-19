@@ -49,9 +49,9 @@ fn line_mask(coord: f32, spacing: f32, w: f32) -> f32 {
 // cada familia se resuelve por separado. Devuelve (línea, tinte).
 fn axis(coord: f32, w: f32, spacing: f32, weight: f32) -> vec2f {
     let p = spacing / max(w, 1e-5); // píxeles por celda
-    // Nítido hasta que la celda mide ~3 px; se apaga hacia 1,2 px, mucho
-    // después de donde el ojo ya no distingue líneas.
-    let sharp = smoothstep(1.2, 3.0, p);
+    // Nítido con la celda de sobra; se apaga de forma gradual hacia lo
+    // sub-píxel para fundirse con el horizonte sin corte brusco.
+    let sharp = smoothstep(0.8, 4.0, p);
     let line = line_mask(coord, spacing, w) * weight * sharp;
     // Promedio real de la máscara en la celda: el perfil smoothstep de ~1.5 px
     // aporta 0,75·w/spacing sin saturar y 0,5 cuando las líneas ya se solapan

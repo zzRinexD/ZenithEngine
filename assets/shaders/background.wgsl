@@ -41,14 +41,17 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
             + up * (input.ndc.y / camera.proj[1][1])
     );
 
-    // Cielo arriba, suelo gris abajo. En el horizonte, una línea FINA que
-    // pasa de blanco al azul del cielo (y el suelo se oscurece hacia abajo,
-    // que da la sensación de profundidad).
-    let sky = vec3f(0.39, 0.58, 0.93);
+    // Cielo con gradiente atmosférico: azul claro en el horizonte que
+    // oscurece hacia el cenit, y una transición ancha y suave en el
+    // horizonte (sin corte). El suelo se oscurece hacia abajo, que da la
+    // sensación de profundidad.
+    let sky_horizon = vec3f(0.62, 0.76, 0.95);
+    let sky_zenith = vec3f(0.28, 0.48, 0.86);
+    let sky = mix(sky_horizon, sky_zenith, smoothstep(0.0, 0.8, direction.y));
     let ground_near = vec3f(0.32);
     let ground_far = vec3f(0.12);
     let ground = mix(ground_near, ground_far, clamp(-direction.y, 0.0, 1.0));
-    let line = mix(vec3f(1.0), sky, smoothstep(0.0, 0.10, direction.y));
-    let horizon = smoothstep(-0.03, 0.03, direction.y);
+    let line = mix(vec3f(1.0), sky, smoothstep(0.0, 0.18, direction.y));
+    let horizon = smoothstep(-0.10, 0.10, direction.y);
     return vec4f(mix(ground, line, horizon), 1.0);
 }
