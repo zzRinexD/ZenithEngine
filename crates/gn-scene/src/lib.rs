@@ -135,11 +135,17 @@ pub enum ColliderShape {
     Capsule,
     /// Malla de la entidad (trimesh o envolvente convexa de sus vértices).
     Mesh,
+    /// Plano finito: quad acotado en su plano local Y=0 (normal +Y),
+    /// escalable en X y Z con el Transform. En Rapier es una losa fina:
+    /// funciona en cuerpos estáticos, dinámicos y cinemáticos.
+    Plane,
 }
 
 /// Componente Collider (forma de colisión): sin `Physics`, la entidad es
 /// un obstáculo estático fijo. Exige `Transform`; no va con luz ni
-/// cámara.
+/// cámara. Lleva además una transformación LOCAL propia (desplazamiento,
+/// rotación y escala respecto a la entidad) para centrar o ajustar la
+/// colisión sin tocar la malla visual.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Collider {
     pub shape: ColliderShape,
@@ -148,6 +154,13 @@ pub struct Collider {
     pub restitution: f32,
     /// Disparador: detecta solapamiento sin bloquear el paso.
     pub is_trigger: bool,
+    /// Desplazamiento local respecto al Transform de la entidad.
+    pub offset: Vec3,
+    /// Rotación local en grados Euler `[X, Y, Z]` (orden YXZ, como el
+    /// Inspector del Transform).
+    pub rotation: [f32; 3],
+    /// Multiplicador de tamaño local de la colisión.
+    pub scale: Vec3,
 }
 
 impl Default for Collider {
@@ -157,7 +170,52 @@ impl Default for Collider {
             friction: 0.5,
             restitution: 0.0,
             is_trigger: false,
+            offset: Vec3::ZERO,
+            rotation: [0.0; 3],
+            scale: Vec3::ONE,
         }
+    }
+}
+
+impl Collider {
+    /// Rotación local como cuaternión (grados Euler YXZ, el mismo
+    /// formato que muestra el Inspector).
+    pub fn local_rotation(&self) -> Quat {
+        Quat::from_euler(
+            gn_math::EulerRot::YXZ,
+            self.rotation[1].to_radians(),
+            self.rotation[0].to_radians(),
+            self.rotation[2].to_radians(),
+        )
+    }
+
+    /// Matriz local de la colisión respecto a la entidad (offset,
+    /// rotación y escala del Collider).
+    pub fn local_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.local_rotation(), self.offset)
+    }
+
+    /// Escala métrica de la forma (1.0 = 1 metro): la del propio
+    /// Collider, sin la escala de la entidad. Excepción: la forma Malla,
+    /// cuyos vértices son los del modelo visual, que sí lleva la escala
+    /// global de la entidad.
+    pub fn effective_scale(&self, entity_global_scale: Vec3) -> Vec3 {
+        match self.shape {
+            ColliderShape::Mesh => entity_global_scale * self.scale,
+            _ => self.scale,
+        }
+    }
+
+    /// Matriz de dibujo del contorno en espacio mundo: rotación y
+    /// traslación de la entidad, offset en metros rotado por ella (sin
+    /// escalar) y rotación y escala métrica del collider.
+    pub fn wireframe_matrix(&self, entity_global: Mat4) -> Mat4 {
+        let (entity_scale, entity_rotation, entity_translation) =
+            entity_global.to_scale_rotation_translation();
+        Mat4::from_rotation_translation(entity_rotation, entity_translation)
+            * Mat4::from_translation(self.offset)
+            * Mat4::from_quat(self.local_rotation())
+            * Mat4::from_scale(self.effective_scale(entity_scale))
     }
 }
 
@@ -1567,6 +1625,59 @@ mod editor_api_tests {
         assert!(world.name_of(child).is_none());
         assert!(world.transform_of(child).is_none());
         assert_eq!(world.entities(), vec![lone]);
+    }
+
+    /// La transformación local del Collider se combina con la de la
+    /// entidad: el offset desplaza, la rotación orienta y la escala
+    /// multiplica (la efectiva es global × local).
+    #[test]
+    fn collider_local_transform_combines_with_the_entity() {
+        let collider = Collider {
+            offset: Vec3::new(1.0, 0.0, 0.0),
+            rotation: [0.0, 90.0, 0.0],
+            scale: Vec3::new(1.0, 2.0, 1.0),
+            ..Default::default()
+        };
+        let point = collider.local_matrix().transform_point3(Vec3::X);
+        assert!(
+            (point - Vec3::new(1.0, 0.0, -1.0)).length() < 1e-5,
+            "offset y rotación YXZ aplicados: {point:?}"
+        );
+        assert_eq!(
+            collider.effective_scale(Vec3::splat(2.0)),
+            Vec3::new(1.0, 2.0, 1.0),
+            "la escala del collider es métrica: no la multiplica la de la entidad"
+        );
+        // La excepción es la forma Malla: sus vértices son los del modelo
+        // visual, que sí está escalado.
+        let mesh_collider = Collider {
+            shape: ColliderShape::Mesh,
+            ..collider
+        };
+        assert_eq!(
+            mesh_collider.effective_scale(Vec3::splat(2.0)),
+            Vec3::new(2.0, 4.0, 2.0)
+        );
+        // El offset va en metros: la escala de la entidad no lo multiplica,
+        // pero su rotación sí lo orienta.
+        let offset_collider = Collider {
+            offset: Vec3::X,
+            ..Default::default()
+        };
+        let point = offset_collider
+            .wireframe_matrix(gn_math::Mat4::from_scale(Vec3::splat(10.0)))
+            .transform_point3(Vec3::ZERO);
+        assert!(
+            (point - Vec3::X).length() < 1e-5,
+            "con escala 10 el offset sigue siendo 1: {point:?}"
+        );
+        let point = offset_collider
+            .wireframe_matrix(gn_math::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2))
+            .transform_point3(Vec3::ZERO);
+        assert!(
+            (point - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5,
+            "la rotación de la entidad orienta el offset: {point:?}"
+        );
     }
 
     #[test]

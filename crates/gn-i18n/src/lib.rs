@@ -107,6 +107,12 @@ pub enum TextKey {
     ShapeCapsule,
     /// Forma malla del collider.
     ShapeMesh,
+    /// Forma plano (semiespacio infinito) del collider.
+    ShapePlane,
+    /// Subsección de transformación local del collider.
+    ColliderTransform,
+    /// Desplazamiento local del collider.
+    ColliderOffset,
     /// Fricción del collider.
     Friction,
     /// Rebote del collider.
@@ -253,7 +259,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 102] = [
+    pub const ALL: [TextKey; 105] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -288,6 +294,9 @@ impl TextKey {
         TextKey::ShapeSphere,
         TextKey::ShapeCapsule,
         TextKey::ShapeMesh,
+        TextKey::ShapePlane,
+        TextKey::ColliderTransform,
+        TextKey::ColliderOffset,
         TextKey::Friction,
         TextKey::Restitution,
         TextKey::IsTrigger,
@@ -430,6 +439,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ShapeSphere => "Esfera",
         TextKey::ShapeCapsule => "Cápsula",
         TextKey::ShapeMesh => "Malla",
+        TextKey::ShapePlane => "Plano",
+        TextKey::ColliderTransform => "Transformación local",
+        TextKey::ColliderOffset => "Desplazamiento",
         TextKey::Friction => "Fricción",
         TextKey::Restitution => "Rebote",
         TextKey::IsTrigger => "Es disparador",

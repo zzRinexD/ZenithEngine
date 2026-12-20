@@ -1013,13 +1013,62 @@ fn clip_segment_to_view(
     }
 }
 
+/// Máximo de aristas dibujadas del contorno de una malla de colisión:
+/// un modelo con miles de triángulos no puede inundar el Viewport.
+const MAX_COLLISION_EDGES: usize = 4000;
+
+/// Clave de caché de una fuente de malla (para no recargar su malla de
+/// colisión en cada frame del contorno).
+fn mesh_cache_key(source: &gn_scene::MeshSource) -> Option<String> {
+    match source {
+        gn_scene::MeshSource::Unassigned => None,
+        gn_scene::MeshSource::Cube => Some("cube".into()),
+        gn_scene::MeshSource::Sphere => Some("sphere".into()),
+        gn_scene::MeshSource::Capsule => Some("capsule".into()),
+        gn_scene::MeshSource::Plane => Some("plane".into()),
+        gn_scene::MeshSource::Model(path) => Some(format!("model:{path}")),
+    }
+}
+
+/// Aristas únicas (espacio local) de una malla de colisión para su
+/// contorno wireframe: índice menor primero, sin repetir las aristas
+/// compartidas entre triángulos y con tope.
+fn collision_mesh_edges(mesh: &gn_physics::CollisionMesh) -> Vec<(gn_math::Vec3, gn_math::Vec3)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut edges = Vec::new();
+    for triangle in &mesh.indices {
+        for (a, b) in [
+            (triangle[0], triangle[1]),
+            (triangle[1], triangle[2]),
+            (triangle[2], triangle[0]),
+        ] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if !seen.insert(key) {
+                continue;
+            }
+            let (Some(from), Some(to)) =
+                (mesh.vertices.get(a as usize), mesh.vertices.get(b as usize))
+            else {
+                continue;
+            };
+            edges.push((gn_math::Vec3::from(*from), gn_math::Vec3::from(*to)));
+            if edges.len() >= MAX_COLLISION_EDGES {
+                return edges;
+            }
+        }
+    }
+    edges
+}
+
 /// Segmentos en mundo del contorno de una forma de colisión con la
 /// matriz global dada: caja (las 12 aristas), esfera (3 círculos
 /// ortogonales, elipsoide si la escala no es uniforme), cápsula (círculos
-/// superior e inferior unidos por cuatro líneas) o malla (su caja
-/// envolvente simplificada, la del Transform). La forma es unitaria y la
-/// matriz incluye la escala, salvo en la cápsula, que deriva sus medidas
-/// de la escala descompuesta (como el collider real de gn-physics).
+/// superior e inferior unidos por cuatro líneas), plano (rejilla en su
+/// plano local y flecha de la normal) o malla (su caja envolvente
+/// simplificada, la del Transform; el Viewport dibuja sus aristas reales
+/// cuando tiene los datos). La forma es unitaria y la matriz incluye la
+/// escala, salvo en la cápsula, que deriva sus medidas de la escala
+/// descompuesta (como el collider real de gn-physics).
 fn collider_wireframe(
     shape: gn_scene::ColliderShape,
     global: gn_math::Mat4,
@@ -1091,6 +1140,32 @@ fn collider_wireframe(
                     pose.transform_point3(gn_math::Vec3::new(dx, -half_height, dz)),
                 ));
             }
+        }
+        ColliderShape::Plane => {
+            // Cuadrado de referencia en el plano local Y=0 (rejilla 5x5)
+            // más una flecha corta en +Y, la normal del semiespacio (el
+            // sólido queda por debajo). La rejilla se escala con el
+            // Transform; la flecha usa solo rotación y una longitud fija
+            // para verse siempre.
+            const LINES: usize = 5;
+            for index in 0..LINES {
+                let t = index as f32 / (LINES - 1) as f32 - 0.5;
+                segments.push((
+                    global.transform_point3(gn_math::Vec3::new(-0.5, 0.0, t)),
+                    global.transform_point3(gn_math::Vec3::new(0.5, 0.0, t)),
+                ));
+                segments.push((
+                    global.transform_point3(gn_math::Vec3::new(t, 0.0, -0.5)),
+                    global.transform_point3(gn_math::Vec3::new(t, 0.0, 0.5)),
+                ));
+            }
+            let (_, rotation, translation) = global.to_scale_rotation_translation();
+            let normal = rotation * gn_math::Vec3::Y;
+            let tip = translation + normal;
+            segments.push((translation, tip));
+            let side = rotation * gn_math::Vec3::X * 0.15;
+            segments.push((tip, tip - normal * 0.3 + side));
+            segments.push((tip, tip - normal * 0.3 - side));
         }
     }
     segments
@@ -1627,6 +1702,65 @@ fn numeric_inspector_row(
             || (response.changed() && !response.dragged());
     });
     committed
+}
+
+/// Fila X/Y/Z del Inspector para la transformación local de un Collider:
+/// misma mecánica que las filas del Transform (etiqueta a ancho fijo
+/// compartido, cajas exactas con `vec3_field` y recorte dentro de su
+/// caja). `enabled_axes` deshabilita ejes sueltos (la escala Y de un
+/// Plano). Devuelve (cambió, empezó, terminó) para aplicar en vivo y
+/// agrupar la interacción en un solo comando de historial.
+fn collider_vec3_row(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    label: TextKey,
+    values: &mut [f32; 3],
+    enabled_axes: [bool; 3],
+    label_width: f32,
+    field_width: f32,
+    rects: &mut Vec<egui::Rect>,
+) -> (bool, bool, bool) {
+    let mut changed = false;
+    let mut started = false;
+    let mut ended = false;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
+        // Etiqueta a la izquierda de su columna fija (como el Transform).
+        let font = egui::FontId::proportional(INSPECTOR_ROW_FONT);
+        let galley = ui.painter().layout_no_wrap(
+            i18n.t(label).to_string(),
+            font.clone(),
+            crate::theme::TEXT_MUTED,
+        );
+        let (label_rect, _) = ui.allocate_exact_size(
+            egui::vec2(label_width, galley.size().y),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            label_rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            i18n.t(label),
+            font,
+            crate::theme::TEXT_MUTED,
+        );
+        for (axis, value) in values.iter_mut().enumerate() {
+            ui.add_enabled_ui(enabled_axes[axis], |ui| {
+                let outcome = vec3_field(
+                    ui,
+                    i18n,
+                    axis,
+                    [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ][axis],
+                    value,
+                    field_width,
+                    rects,
+                );
+                changed |= outcome.edit.is_some();
+                started |= outcome.started;
+                ended |= outcome.ended;
+            });
+        }
+    });
+    (changed, started, ended)
 }
 
 /// Texto de un componente en el menú del + del Inspector.
@@ -2702,6 +2836,11 @@ pub struct EditorApp {
     /// tecleo) y cierre al terminar, un comando por interacción.
     inspector_light_before: Option<(gn_scene::Entity, crate::inspector::LightProperties)>,
     inspector_light_end_pending: bool,
+    /// Igual para la transformación local del Collider: foto del collider al
+    /// empezar el arrastre o el tecleo y cierre al terminar, un comando por
+    /// interacción (los valores intermedios se aplican en vivo).
+    inspector_collider_before: Option<(gn_scene::Entity, gn_scene::Collider)>,
+    inspector_collider_end_pending: bool,
     /// Disposición compartida de las filas X/Y/Z del Transform en el
     /// Inspector: una sola para Posición, Rotación y Escala,
     /// congelada mientras se interactúa con cualquiera de ellas.
@@ -2782,9 +2921,20 @@ pub struct EditorApp {
     scene_path: Option<std::path::PathBuf>,
     /// Pestaña activa del área central (Viewport libre o vista de cámara).
     central_tab: CentralTab,
+    /// Rectángulos de los campos X/Y/Z de la transformación local del
+    /// Collider en la última pasada (tests de alineación).
+    #[allow(dead_code)]
+    collider_field_rects: Vec<egui::Rect>,
+    /// Rect del botón Restablecer de la transformación local del Collider
+    /// en la última pasada (tests de alineación).
+    #[allow(dead_code)]
+    collider_reset_rect: Option<egui::Rect>,
     /// Opción del engranaje: dibujar el contorno de las formas de
     /// colisión en el Viewport.
     show_colliders: bool,
+    /// Aristas locales por fuente de malla, para el contorno de los
+    /// colliders de forma Malla (no se recargan en cada frame).
+    collision_edges_cache: std::collections::HashMap<String, Vec<(gn_math::Vec3, gn_math::Vec3)>>,
     /// Modo Play activo (mundo efímero en ejecución), si lo hay.
     play: Option<PlayMode>,
     /// Último aviso del Modo Play (sin cámara activa, error de snapshot).
@@ -3281,6 +3431,9 @@ impl EditorApp {
         }
         if self.inspector_light_end_pending {
             self.finish_light_interaction();
+        }
+        if self.inspector_collider_end_pending {
+            self.finish_collider_interaction();
         }
         self.inspector_field_rects.clear();
         let mut pending_add: Option<crate::inspector::ComponentKind> = None;
@@ -4172,6 +4325,7 @@ impl EditorApp {
                                 gn_scene::ColliderShape::Sphere => i18n.t(TextKey::ShapeSphere),
                                 gn_scene::ColliderShape::Capsule => i18n.t(TextKey::ShapeCapsule),
                                 gn_scene::ColliderShape::Mesh => i18n.t(TextKey::ShapeMesh),
+                                gn_scene::ColliderShape::Plane => i18n.t(TextKey::ShapePlane),
                             })
                             .show_ui(ui, |ui| {
                                 for (shape, key) in [
@@ -4179,6 +4333,7 @@ impl EditorApp {
                                     (gn_scene::ColliderShape::Sphere, TextKey::ShapeSphere),
                                     (gn_scene::ColliderShape::Capsule, TextKey::ShapeCapsule),
                                     (gn_scene::ColliderShape::Mesh, TextKey::ShapeMesh),
+                                    (gn_scene::ColliderShape::Plane, TextKey::ShapePlane),
                                 ] {
                                     if ui
                                         .selectable_label(edited.shape == shape, i18n.t(key))
@@ -4212,7 +4367,103 @@ impl EditorApp {
                     {
                         commit = true;
                     }
-                    commit.then_some(edited)
+                    // Transformación local de la colisión respecto a la
+                    // entidad (centrar un modelo descentrado, ajustar el
+                    // tamaño sin deformar la malla visual).
+                    ui.add_space(4.0);
+                    let mut offset = edited.offset.to_array();
+                    let mut rotation = edited.rotation;
+                    let mut scale = edited.scale.to_array();
+                    let mut collider_rects: Vec<egui::Rect> = Vec::new();
+                    let mut collider_reset: Option<egui::Rect> = None;
+                    let mut row_changed = false;
+                    let mut row_started = false;
+                    let mut row_ended = false;
+                    ui.collapsing(i18n.t(TextKey::ColliderTransform), |ui| {
+                        // Mismo reparto que las filas del Transform: una
+                        // etiqueta a ancho fijo (la más larga) y tres cajas
+                        // iguales que caben en el ancho del panel.
+                        let available = (ui.available_width() - 16.0).max(0.0);
+                        let label_width =
+                            [TextKey::ColliderOffset, TextKey::Rotation, TextKey::Scale]
+                                .iter()
+                                .map(|key| {
+                                    editor_text_width(
+                                        ui,
+                                        i18n.t(*key),
+                                        egui::FontId::proportional(INSPECTOR_ROW_FONT),
+                                    )
+                                })
+                                .fold(0.0f32, f32::max);
+                        let field_width =
+                            ((available - label_width - 3.0 * INSPECTOR_ROW_GAP) / 3.0).max(20.0);
+                        for (label, values, enabled_axes) in [
+                            (TextKey::ColliderOffset, &mut offset, [true; 3]),
+                            (TextKey::Rotation, &mut rotation, [true; 3]),
+                            // El plano es finito: se escala en X y Z; su
+                            // grosor (Y) es fijo.
+                            (
+                                TextKey::Scale,
+                                &mut scale,
+                                if edited.shape == gn_scene::ColliderShape::Plane {
+                                    [true, false, true]
+                                } else {
+                                    [true; 3]
+                                },
+                            ),
+                        ] {
+                            let (changed, started, ended) = collider_vec3_row(
+                                ui,
+                                i18n,
+                                label,
+                                values,
+                                enabled_axes,
+                                label_width,
+                                field_width,
+                                &mut collider_rects,
+                            );
+                            row_changed |= changed;
+                            row_started |= started;
+                            row_ended |= ended;
+                        }
+                        // Restablecer alineado al borde derecho, pegado a
+                        // la última fila: un contenedor de alto explícito
+                        // (un `with_layout` suelto consumiría todo el alto
+                        // restante de la subsección).
+                        ui.add_space(4.0);
+                        let reset = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 20.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| ui.small_button(i18n.t(TextKey::Reset)),
+                            )
+                            .inner;
+                        collider_reset = Some(reset.rect);
+                        if reset.clicked() {
+                            offset = [0.0; 3];
+                            rotation = [0.0; 3];
+                            scale = [1.0; 3];
+                            commit = true;
+                        }
+                    });
+                    self.collider_field_rects = collider_rects;
+                    self.collider_reset_rect = collider_reset;
+                    edited.offset = gn_math::Vec3::from(offset);
+                    edited.rotation = rotation;
+                    edited.scale = gn_math::Vec3::from(scale);
+                    // Los valores intermedios del arrastre se aplican en vivo
+                    // (el contorno gira ya), y el comando se registra al
+                    // terminar la interacción: un solo paso de historial.
+                    if row_started
+                        && self.inspector_collider_before.is_none()
+                        && let Some(current) = self.world.collider_of(entity)
+                    {
+                        self.inspector_collider_before = Some((entity, current));
+                    }
+                    if row_ended && self.inspector_collider_before.is_some() {
+                        self.inspector_collider_end_pending = true;
+                    }
+                    (row_changed || commit).then_some(edited)
                 },
             );
             if let Some(collider) = section.body.flatten() {
@@ -4529,6 +4780,8 @@ impl EditorApp {
             inspector_end_pending: false,
             inspector_light_before: None,
             inspector_light_end_pending: false,
+            inspector_collider_before: None,
+            inspector_collider_end_pending: false,
             transform_row_layout: None,
             transform_space: TransformSpace::Global,
             space_toggle_rects: Vec::new(),
@@ -4558,6 +4811,9 @@ impl EditorApp {
             scene_path: None,
             central_tab: CentralTab::Viewport,
             show_colliders: false,
+            collider_field_rects: Vec::new(),
+            collider_reset_rect: None,
+            collision_edges_cache: std::collections::HashMap::new(),
             play: None,
             play_notice: None,
             frames: 0,
@@ -4693,6 +4949,7 @@ impl EditorApp {
         self.color_picker = crate::color_picker::ColorPickerState::default();
         self.inspector_before = None;
         self.inspector_light_before = None;
+        self.inspector_collider_before = None;
         self.gizmo_drag = None;
         self.scene_path = Some(path.to_path_buf());
         self.refresh_after_transform_edit(true);
@@ -4845,6 +5102,27 @@ impl EditorApp {
             .map(|triangle| [triangle[0], triangle[1], triangle[2]])
             .collect();
         Some(gn_physics::CollisionMesh { vertices, indices })
+    }
+
+    /// Aristas locales del contorno de la malla de colisión de `source`,
+    /// con caché por fuente: el contorno de la forma Malla se resuelve
+    /// una vez y luego solo se transforma.
+    fn collision_edges_for(
+        &mut self,
+        source: &gn_scene::MeshSource,
+    ) -> Vec<(gn_math::Vec3, gn_math::Vec3)> {
+        let Some(key) = mesh_cache_key(source) else {
+            return Vec::new();
+        };
+        if let Some(edges) = self.collision_edges_cache.get(&key) {
+            return edges.clone();
+        }
+        let Some(mesh) = self.collision_mesh_for(source) else {
+            return Vec::new();
+        };
+        let edges = collision_mesh_edges(&mesh);
+        self.collision_edges_cache.insert(key, edges.clone());
+        edges
     }
 
     /// Arranca el Modo Play sobre una copia efímera de la escena: el mundo
@@ -6784,6 +7062,7 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let before = self.world.transform_of(entity);
         let before_light = crate::inspector::light_properties_of(&self.world, entity);
+        let before_collider = self.world.collider_of(entity);
         let changed = match edit {
             InspectorEdit::Position(axis, value) => {
                 self.apply_position_edit(entity, axis, value)?
@@ -6815,7 +7094,7 @@ impl EditorApp {
                 self.apply_texture_source_change(entity, texture)?
             }
             InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
-            InspectorEdit::SetCollider(collider) => self.apply_collider_change(entity, collider)?,
+            InspectorEdit::SetCollider(collider) => self.apply_collider_live(entity, collider)?,
             InspectorEdit::SetPhysics(physics) => self.apply_physics_change(entity, physics)?,
         };
         if changed
@@ -6829,6 +7108,12 @@ impl EditorApp {
             && let Some(before) = before_light
         {
             self.record_light_change(entity, before);
+        }
+        if changed
+            && self.inspector_collider_before.is_none()
+            && let Some(before) = before_collider
+        {
+            self.record_collider_change(entity, before);
         }
         Ok(changed)
     }
@@ -6913,6 +7198,54 @@ impl EditorApp {
         let mut after = before.clone();
         after.collider = Some(collider);
         Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica el Collider en vivo (arrastre o tecleo en curso) sin tocar el
+    /// historial: el comando se registra al terminar la interacción con la
+    /// foto inicial (`record_collider_change`).
+    fn apply_collider_live(
+        &mut self,
+        entity: gn_scene::Entity,
+        collider: gn_scene::Collider,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let changed = self.world.collider_of(entity) != Some(collider);
+        if changed {
+            let _ = self.world.insert(entity, collider);
+            self.refresh_after_transform_edit(true);
+        }
+        Ok(changed)
+    }
+
+    /// Registra en el historial el cambio del Collider entre la foto
+    /// `before` y la actual: un comando por interacción completa.
+    fn record_collider_change(&mut self, entity: gn_scene::Entity, before: gn_scene::Collider) {
+        let Some(after) = self.world.collider_of(entity) else {
+            return;
+        };
+        let mut before_components = crate::history::EntityComponents::of(&self.world, entity);
+        before_components.collider = Some(before);
+        let mut after_components = before_components.clone();
+        after_components.collider = Some(after);
+        let id = self.stable_id_for(entity);
+        if let Some(command) =
+            crate::history::Command::set_components(id, before_components, after_components)
+            && self.history.push(command)
+        {
+            info!(
+                "historial: collider actualizado en {} ({} para deshacer)",
+                self.world.name_of(entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
+        }
+    }
+
+    /// Cierra la interacción en curso con los campos del Collider: foto
+    /// inicial contra la actual, un comando.
+    fn finish_collider_interaction(&mut self) {
+        self.inspector_collider_end_pending = false;
+        if let Some((entity, before)) = self.inspector_collider_before.take() {
+            self.record_collider_change(entity, before);
+        }
     }
 
     /// Aplica un cambio del Physics como un comando del historial (un
@@ -8494,8 +8827,14 @@ impl EditorApp {
         }
         // Contorno de las formas de colisión (opción del engranaje):
         // verde suave y con el mismo recorte seguro contra el plano
-        // cercano que el frustum.
-        let mut collider_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
+        // cercano que el frustum. Primero se apunta qué dibujar mientras el
+        // mundo está prestado; después se resuelven las mallas (forma Malla)
+        // con las cachés del editor.
+        let mut colliders_to_draw: Vec<(
+            gn_scene::ColliderShape,
+            gn_math::Mat4,
+            Option<gn_scene::MeshSource>,
+        )> = Vec::new();
         if self.show_colliders {
             for entity in inspected.entities() {
                 let Some(collider) = inspected.collider_of(entity) else {
@@ -8504,15 +8843,36 @@ impl EditorApp {
                 let Some(global) = inspected.global_transform_of(entity) else {
                     continue;
                 };
-                for (a, b) in collider_wireframe(collider.shape, global) {
-                    let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b)
-                    else {
-                        continue;
-                    };
-                    if let (Some(from), Some(to)) = (view.project(a), view.project(b)) {
-                        collider_segments
-                            .push((egui::pos2(from.x, from.y), egui::pos2(to.x, to.y)));
-                    }
+                let source = (collider.shape == gn_scene::ColliderShape::Mesh)
+                    .then(|| inspected.mesh_source_of(entity))
+                    .flatten();
+                // El contorno se dibuja con la transformación combinada:
+                // rotación/traslación de la entidad, offset en metros rotado
+                // por ella y escala métrica del collider (sin la escala de la
+                // entidad salvo en Malla), así se mueve y estira con el
+                // Inspector.
+                colliders_to_draw.push((collider.shape, collider.wireframe_matrix(global), source));
+            }
+        }
+        let mut collider_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
+        for (shape, global, source) in colliders_to_draw {
+            let wireframe: Vec<(gn_math::Vec3, gn_math::Vec3)> = match (shape, &source) {
+                // Malla: sus aristas reales, escaladas por la global.
+                (gn_scene::ColliderShape::Mesh, Some(source)) => self
+                    .collision_edges_for(source)
+                    .into_iter()
+                    .map(|(a, b)| (global.transform_point3(a), global.transform_point3(b)))
+                    .collect(),
+                // Caja, esfera, cápsula (y malla sin datos): geometría
+                // analítica de la forma unitaria.
+                (shape, _) => collider_wireframe(shape, global),
+            };
+            for (a, b) in wireframe {
+                let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b) else {
+                    continue;
+                };
+                if let (Some(from), Some(to)) = (view.project(a), view.project(b)) {
+                    collider_segments.push((egui::pos2(from.x, from.y), egui::pos2(to.x, to.y)));
                 }
             }
         }
@@ -9038,6 +9398,9 @@ impl EditorApp {
         }
         if self.inspector_light_end_pending {
             self.finish_light_interaction();
+        }
+        if self.inspector_collider_end_pending {
+            self.finish_collider_interaction();
         }
 
         ui.scope_builder(
@@ -18576,6 +18939,18 @@ mod tests {
 
         let mesh = collider_wireframe(ColliderShape::Mesh, gn_math::Mat4::IDENTITY);
         assert_eq!(mesh, boxed, "la malla se dibuja como su caja envolvente");
+
+        // Plano: rejilla en Y=0 y flecha de la normal hacia +Y local.
+        let plane = collider_wireframe(ColliderShape::Plane, gn_math::Mat4::IDENTITY);
+        assert_eq!(plane.len(), 2 * 5 + 3, "rejilla 5x5 más la flecha");
+        assert!(
+            plane.iter().all(|(a, b)| a.y >= -1e-5 && b.y >= -1e-5),
+            "todo el contorno del plano queda en o sobre Y=0"
+        );
+        assert!(
+            plane.iter().any(|(_, b)| b.y > 0.9),
+            "la flecha de la normal llega a +Y: {plane:?}"
+        );
     }
 
     /// El engranaje pinta el contorno de colisiones en el Viewport: con la
@@ -18617,6 +18992,300 @@ mod tests {
         app.show_colliders = false;
         let without = frame(&mut app);
         assert_eq!(green_lines(&without), 0, "desactivada no se pinta nada");
+    }
+
+    /// Las aristas del contorno de una malla se deduplican: una arista
+    /// compartida por dos triángulos se dibuja una sola vez.
+    #[test]
+    fn collision_mesh_edges_are_unique() {
+        let cube = gn_physics::CollisionMesh {
+            vertices: vec![
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+            indices: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [3, 7, 6],
+                [3, 6, 2],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+        };
+        let edges = collision_mesh_edges(&cube);
+        // 12 aristas del cubo + 6 diagonales de cara (una por cara).
+        assert_eq!(edges.len(), 18);
+        let diagonal = edges
+            .iter()
+            .filter(|(a, b)| {
+                let corner = gn_math::Vec3::new(-0.5, -0.5, -0.5);
+                let opposite = gn_math::Vec3::new(0.5, 0.5, -0.5);
+                (*a == corner && *b == opposite) || (*a == opposite && *b == corner)
+            })
+            .count();
+        assert_eq!(diagonal, 1, "la diagonal compartida no se repite");
+    }
+
+    /// La transformación local del Collider se pinta con las columnas
+    /// X/Y/Z alineadas entre sus tres filas y todas las cajas dentro del
+    /// panel: la etiqueta larga «Desplazamiento» no empuja la Z fuera.
+    #[test]
+    fn collider_local_transform_rows_align_and_fit_in_the_panel() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        // Ventana alta: la tarjeta del Collider queda visible entera.
+        let mut frame =
+            |app: &mut EditorApp, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+                time += 0.016;
+                let input = egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 1200.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inspector_panel(ui));
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) => Some((
+                            text.galley.text().to_string(),
+                            egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        )),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        let texts = frame(&mut app, Vec::new());
+        let header = texts
+            .iter()
+            .find(|(text, _)| text == "Transformación local")
+            .map(|(_, rect)| rect.center())
+            .expect("cabecera de la subsección en el Inspector");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(header)]);
+        frame(&mut app, vec![press(header, true)]);
+        frame(&mut app, vec![press(header, false)]);
+        for _ in 0..2 {
+            frame(&mut app, Vec::new());
+        }
+        // Último frame: etiquetas pintadas y rects de la pasada.
+        let texts = frame(&mut app, Vec::new());
+        let rects = app.collider_field_rects.clone();
+        assert_eq!(rects.len(), 9, "tres filas de tres campos: {rects:?}");
+        for column in 0..3 {
+            let first = rects[column];
+            for row in 1..3 {
+                let rect = rects[row * 3 + column];
+                assert!(
+                    (rect.left() - first.left()).abs() <= 1.0,
+                    "columna {column} fila {row} desalineada en x: {rect:?} vs {first:?}"
+                );
+                assert!(
+                    (rect.width() - first.width()).abs() <= 1.0,
+                    "columna {column} fila {row} con otro ancho: {rect:?} vs {first:?}"
+                );
+            }
+        }
+        for rect in &rects {
+            assert!(
+                rect.min.x >= 2.0 && rect.max.x <= 300.0 - 2.0,
+                "la caja {rect:?} debe caber completa en el panel de 300 pt"
+            );
+        }
+        // Etiquetas alineadas a la izquierda de su columna (no centradas):
+        // las tres empiezan en la misma x. Se toma la ÚLTIMA aparición de
+        // cada texto porque el Transform de arriba repite «Rotación» y
+        // «Escala».
+        let label_left = |text: &str| {
+            texts
+                .iter()
+                .rev()
+                .find(|(painted, _)| painted == text)
+                .map(|(_, rect)| rect.left())
+                .unwrap_or_else(|| panic!("etiqueta {text} pintada"))
+        };
+        let left = label_left("Desplazamiento");
+        for text in ["Rotación", "Escala"] {
+            assert!(
+                (label_left(text) - left).abs() <= 1.0,
+                "la etiqueta {text} debe alinearse a la izquierda con las demás ({left})"
+            );
+        }
+        // El botón Restablecer, pegado bajo la fila Escala (4-6 pt) y
+        // dentro del panel.
+        let reset = app.collider_reset_rect.expect("botón Restablecer");
+        let scale_bottom = rects[6..9]
+            .iter()
+            .map(|rect| rect.max.y)
+            .fold(0.0f32, f32::max);
+        assert!(
+            reset.top() >= scale_bottom - 1.0,
+            "el botón va debajo de la fila Escala: {reset:?} vs {scale_bottom}"
+        );
+        assert!(
+            reset.top() - scale_bottom <= 12.0,
+            "el botón queda pegado a la última fila: hueco {}",
+            reset.top() - scale_bottom
+        );
+        assert!(reset.right() <= 300.0 - 2.0, "el botón cabe: {reset:?}");
+    }
+
+    /// Arrastrar el campo X de la Rotación local del Collider en el
+    /// Inspector llega al mundo (antes los grados no se aplicaban a la
+    /// forma ni al contorno).
+    #[test]
+    fn dragging_the_collider_rotation_field_changes_the_world() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let cube = find_cube(&app);
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        // Ventana alta: la tarjeta del Collider queda visible entera.
+        let mut frame = |app: &mut EditorApp,
+                         events: Vec<egui::Event>|
+         -> (
+            Option<(gn_scene::Entity, InspectorEdit)>,
+            Vec<(String, egui::Rect)>,
+        ) {
+            time += 0.016;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 1200.0),
+                )),
+                ..Default::default()
+            };
+            let mut edit = None;
+            let mut output = ctx.run_ui(input, |ctx| {
+                edit = egui::CentralPanel::default()
+                    .show(ctx, |ui| app.inspector_panel(ui))
+                    .inner;
+            });
+            output.textures_delta.clear();
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.text().to_string(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (edit, texts)
+        };
+        for _ in 0..3 {
+            frame(&mut app, Vec::new());
+        }
+        let (_, texts) = frame(&mut app, Vec::new());
+        let header = texts
+            .iter()
+            .find(|(text, _)| text == "Transformación local")
+            .map(|(_, rect)| rect.center())
+            .expect("cabecera de la subsección");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(header)]);
+        frame(&mut app, vec![press(header, true)]);
+        frame(&mut app, vec![press(header, false)]);
+        for _ in 0..2 {
+            frame(&mut app, Vec::new());
+        }
+        // Campo X de Rotación: segunda fila de la subsección. Las ediciones
+        // van por la ruta real del anfitrión (en vivo + un comando al final).
+        let center = app.collider_field_rects[3].center();
+        let mut apply = |app: &mut EditorApp, edit: Option<(gn_scene::Entity, InspectorEdit)>| {
+            if let Some((entity, edit)) = edit {
+                app.apply_inspector_edit_recorded(entity, edit)
+                    .expect("la edición del collider se aplica");
+            }
+        };
+        let (edit, _) = frame(&mut app, vec![egui::Event::PointerMoved(center)]);
+        apply(&mut app, edit);
+        let (edit, _) = frame(&mut app, vec![press(center, true)]);
+        apply(&mut app, edit);
+        for step in 1..=10 {
+            let pos = center + egui::vec2(6.0 * step as f32, 0.0);
+            let (edit, _) = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            apply(&mut app, edit);
+            if step == 5 {
+                // A mitad del arrastre ya se ve en el mundo (en vivo).
+                let live = app
+                    .world
+                    .collider_of(cube)
+                    .expect("collider del cubo")
+                    .rotation;
+                assert!(
+                    live[0].abs() > 0.1,
+                    "el arrastre se aplica en vivo: {live:?}"
+                );
+            }
+        }
+        let (edit, _) = frame(&mut app, vec![press(center + egui::vec2(60.0, 0.0), false)]);
+        apply(&mut app, edit);
+        // La pasada siguiente cierra la interacción y registra el comando.
+        frame(&mut app, Vec::new());
+        let rotation = app
+            .world
+            .collider_of(cube)
+            .expect("collider del cubo")
+            .rotation;
+        assert!(
+            rotation[0].abs() > 0.1,
+            "arrastrar Rotación X debe llegar al mundo: {rotation:?}"
+        );
+        assert_eq!(app.history.undo_len(), 1, "un solo comando por arrastre");
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(
+            app.world.collider_of(cube).expect("collider").rotation,
+            [0.0; 3],
+            "deshacer devuelve la rotación inicial"
+        );
     }
 
     /// El recorte contra el plano cercano de la cámara del editor deja

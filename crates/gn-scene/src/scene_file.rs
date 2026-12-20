@@ -253,6 +253,7 @@ pub enum ColliderShapeFile {
     Sphere,
     Capsule,
     Mesh,
+    Plane,
 }
 
 /// Collider serializado de una entidad (componente Collider).
@@ -266,6 +267,15 @@ pub struct ColliderFile {
     pub restitution: f32,
     #[serde(default)]
     pub is_trigger: bool,
+    /// Transformación local de la colisión respecto a la entidad (campos
+    /// opcionales: las escenas anteriores cargan con los valores por
+    /// defecto).
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default)]
+    pub rotation: [f32; 3],
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 3],
 }
 
 fn default_friction() -> f32 {
@@ -280,10 +290,14 @@ impl From<crate::Collider> for ColliderFile {
                 crate::ColliderShape::Sphere => ColliderShapeFile::Sphere,
                 crate::ColliderShape::Capsule => ColliderShapeFile::Capsule,
                 crate::ColliderShape::Mesh => ColliderShapeFile::Mesh,
+                crate::ColliderShape::Plane => ColliderShapeFile::Plane,
             },
             friction: collider.friction,
             restitution: collider.restitution,
             is_trigger: collider.is_trigger,
+            offset: collider.offset.to_array(),
+            rotation: collider.rotation,
+            scale: collider.scale.to_array(),
         }
     }
 }
@@ -296,10 +310,14 @@ impl From<ColliderFile> for crate::Collider {
                 ColliderShapeFile::Sphere => crate::ColliderShape::Sphere,
                 ColliderShapeFile::Capsule => crate::ColliderShape::Capsule,
                 ColliderShapeFile::Mesh => crate::ColliderShape::Mesh,
+                ColliderShapeFile::Plane => crate::ColliderShape::Plane,
             },
             friction: collider.friction,
             restitution: collider.restitution,
             is_trigger: collider.is_trigger,
+            offset: Vec3::from(collider.offset),
+            rotation: collider.rotation,
+            scale: Vec3::from(collider.scale),
         }
     }
 }
@@ -649,6 +667,9 @@ mod tests {
                     friction: 0.25,
                     restitution: 0.8,
                     is_trigger: true,
+                    offset: Vec3::new(0.5, 1.0, -0.5),
+                    rotation: [10.0, 20.0, 30.0],
+                    scale: Vec3::new(1.0, 2.0, 1.0),
                 },
             )
             .unwrap();
@@ -1018,5 +1039,59 @@ mod tests {
         let parsed = SceneFile::from_json(&scene.to_json().unwrap()).unwrap();
         let loaded = World::from_scene(&parsed).unwrap();
         assert_eq!(loaded.camera_of(loaded.entities()[0]), Some(camera));
+    }
+
+    /// La forma Plano (semiespacio) viaja como "plane" y vuelve igual.
+    #[test]
+    fn the_plane_collider_serializes_as_plane() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                crate::Collider {
+                    shape: crate::ColliderShape::Plane,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"shape\": \"plane\""), "{json}");
+        let parsed = SceneFile::from_json(&json).unwrap();
+        let loaded = World::from_scene(&parsed).unwrap();
+        assert_eq!(
+            loaded
+                .collider_of(loaded.entities()[0])
+                .map(|collider| collider.shape),
+            Some(crate::ColliderShape::Plane)
+        );
+    }
+
+    /// Los campos de transformación local del collider son opcionales:
+    /// una escena anterior sin ellos carga con los valores por defecto,
+    /// y con valores propios viajan en el .zen y vuelven igual.
+    #[test]
+    fn collider_local_transform_is_optional_and_roundtrips() {
+        let old = r#"{"version":1,"entities":[{"id":0,"name":"Vieja","collider":{"shape":"box","friction":0.5,"restitution":0.0,"is_trigger":false}}]}"#;
+        let world = World::from_scene(&SceneFile::from_json(old).unwrap()).unwrap();
+        let collider = world
+            .collider_of(world.entities()[0])
+            .expect("collider de la escena vieja");
+        assert_eq!(collider.offset, Vec3::ZERO, "offset por defecto");
+        assert_eq!(collider.rotation, [0.0; 3], "rotación por defecto");
+        assert_eq!(collider.scale, Vec3::ONE, "escala por defecto");
+
+        let mut world = World::new();
+        let entity = world.spawn();
+        let custom = crate::Collider {
+            offset: Vec3::new(1.0, 2.0, 3.0),
+            rotation: [10.0, 20.0, 30.0],
+            scale: Vec3::new(1.0, 2.0, 1.0),
+            ..Default::default()
+        };
+        world.insert(entity, custom).unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        assert_eq!(loaded.collider_of(loaded.entities()[0]), Some(custom));
     }
 }
