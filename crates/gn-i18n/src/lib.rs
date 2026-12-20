@@ -73,6 +73,26 @@ pub enum TextKey {
     DeleteEntity,
     /// Ítem «Duplicar» del menú contextual de la Jerarquía.
     DuplicateEntity,
+    /// Ítem «Color de carpeta» del menú contextual de una carpeta.
+    FolderColor,
+    /// Muestra «Predeterminado» de la paleta de carpetas.
+    FolderColorDefault,
+    /// Nombres de los colores de la paleta de carpetas.
+    FolderColorRed,
+    FolderColorOrange,
+    FolderColorYellow,
+    FolderColorGreen,
+    FolderColorCyan,
+    FolderColorBlue,
+    FolderColorPurple,
+    FolderColorPink,
+    FolderColorGray,
+    /// Etiquetas de los canales del selector de color.
+    ChannelR,
+    ChannelG,
+    ChannelB,
+    /// Etiqueta del campo HEX del selector de color.
+    HexField,
     /// Casilla de sombra del Inspector de la luz (4e etapa 2).
     ShadowCasting,
     /// Etiqueta de la posición editable en el Inspector (etapa 3).
@@ -429,6 +449,21 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoChild => "Hijo",
         TextKey::DeleteEntity => "Eliminar",
         TextKey::DuplicateEntity => "Duplicar",
+        TextKey::FolderColor => "Color de carpeta",
+        TextKey::FolderColorDefault => "Predeterminado",
+        TextKey::FolderColorRed => "Rojo",
+        TextKey::FolderColorOrange => "Naranja",
+        TextKey::FolderColorYellow => "Amarillo",
+        TextKey::FolderColorGreen => "Verde",
+        TextKey::FolderColorCyan => "Cian",
+        TextKey::FolderColorBlue => "Azul",
+        TextKey::FolderColorPurple => "Morado",
+        TextKey::FolderColorPink => "Rosa",
+        TextKey::FolderColorGray => "Gris",
+        TextKey::ChannelR => "R",
+        TextKey::ChannelG => "G",
+        TextKey::ChannelB => "B",
+        TextKey::HexField => "HEX",
         TextKey::ShadowCasting => "Proyecta sombra",
         TextKey::Position => "Posición",
         TextKey::AxisX => "X",

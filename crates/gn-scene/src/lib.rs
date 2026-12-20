@@ -404,9 +404,45 @@ pub struct Name(pub String);
 /// Marca de Carpeta (Folder): entidad solo organizativa, sin componentes
 /// espaciales ni de dibujo. Sus hijos conservan sus coordenadas de mundo
 /// (una carpeta es transparente en la propagación, igual que una entidad
-/// sin `Transform`). En el archivo `.zen` viaja como `is_folder`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Folder;
+/// sin `Transform`). En el archivo `.zen` viaja como `is_folder` y su
+/// color como `folder_color`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Folder {
+    /// Color del icono en la Jerarquía: vacío = estándar de carpeta; un
+    /// nombre de [`Folder::PALETTE`] ("blue"...) o "#RRGGBB".
+    pub color: String,
+}
+
+impl Folder {
+    /// Paleta rápida de la Jerarquía: nombre clave (lo que se guarda en
+    /// `.zen`) y su RGB.
+    pub const PALETTE: [(&'static str, [u8; 3]); 9] = [
+        ("red", [229, 72, 77]),
+        ("orange", [245, 148, 62]),
+        ("yellow", [240, 200, 80]),
+        ("green", [74, 200, 110]),
+        ("cyan", [64, 200, 214]),
+        ("blue", [90, 150, 245]),
+        ("purple", [170, 120, 240]),
+        ("pink", [240, 120, 190]),
+        ("gray", [160, 160, 160]),
+    ];
+
+    /// Color RGB del icono: traduce tanto un nombre de la paleta como un
+    /// código "#RRGGBB" (con o sin mayúsculas). `None` si está vacío o es
+    /// inválido: entonces se usa el color estándar de carpeta.
+    pub fn resolve_folder_color(&self) -> Option<[u8; 3]> {
+        if let Some((_, rgb)) = Self::PALETTE.iter().find(|(name, _)| *name == self.color) {
+            return Some(*rgb);
+        }
+        let hex = self.color.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+        Some([channel(0)?, channel(2)?, channel(4)?])
+    }
+}
 
 /// Errores de escena.
 #[derive(Debug, Clone, PartialEq)]
@@ -539,7 +575,7 @@ impl World {
     pub fn spawn_folder(&mut self, name: impl Into<String>) -> Entity {
         let entity = self.spawn_empty();
         let _ = self.insert(entity, Name(name.into()));
-        let _ = self.insert(entity, Folder);
+        let _ = self.insert(entity, Folder::default());
         entity
     }
 
@@ -547,6 +583,25 @@ impl World {
     pub fn is_folder(&self, entity: Entity) -> bool {
         self.he(entity)
             .is_ok_and(|handle| self.inner.get::<&Folder>(handle).is_ok())
+    }
+
+    /// La carpeta de la entidad (con su color), si es una carpeta.
+    pub fn folder_of(&self, entity: Entity) -> Option<Folder> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&Folder>(handle)
+            .ok()
+            .map(|folder| (*folder).clone())
+    }
+
+    /// Color guardado de la carpeta ("" si no tiene), si es una carpeta.
+    pub fn folder_color_of(&self, entity: Entity) -> Option<String> {
+        self.folder_of(entity).map(|folder| folder.color)
+    }
+
+    /// Color RGB resuelto del icono de la carpeta, si tiene uno válido.
+    pub fn resolve_folder_color(&self, entity: Entity) -> Option<[u8; 3]> {
+        self.folder_of(entity)?.resolve_folder_color()
     }
 
     /// Inserta o reemplaza un componente.
@@ -1695,6 +1750,29 @@ mod editor_api_tests {
             "una carpeta no tiene Transform"
         );
         assert!(world.directional_light_of(folder).is_none());
+    }
+
+    /// La paleta y los hexadecimales se resuelven; "" e inválidos no.
+    #[test]
+    fn folder_color_resolves_names_and_hex() {
+        let resolve = |color: &str| {
+            Folder {
+                color: color.to_string(),
+            }
+            .resolve_folder_color()
+        };
+        assert_eq!(resolve(""), None, "vacío = color estándar");
+        assert_eq!(resolve("blue"), Some([90, 150, 245]));
+        assert_eq!(resolve("red"), Some([229, 72, 77]));
+        assert_eq!(resolve("#3777DF"), Some([0x37, 0x77, 0xDF]));
+        assert_eq!(
+            resolve("#3777df"),
+            Some([0x37, 0x77, 0xDF]),
+            "acepta minúsculas"
+        );
+        assert_eq!(resolve("#GGGGGG"), None, "hex inválido");
+        assert_eq!(resolve("naranja"), None, "nombre desconocido");
+        assert_eq!(resolve("#12345"), None, "hex corto");
     }
 
     #[test]

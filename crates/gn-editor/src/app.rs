@@ -312,6 +312,8 @@ fn hierarchy_create_menu(
     pending_create: &mut Option<CreateKind>,
     pending_delete: &mut Option<gn_scene::Entity>,
     pending_duplicate: &mut Option<gn_scene::Entity>,
+    folder_color: Option<&str>,
+    pending_folder_color: &mut Option<gn_scene::Entity>,
 ) {
     let mut item = |ui: &mut egui::Ui, kind: CreateKind, text_key: TextKey| {
         if ui.button(i18n.t(text_key)).clicked() {
@@ -338,6 +340,16 @@ fn hierarchy_create_menu(
         }
         if ui.button(i18n.t(TextKey::DeleteEntity)).clicked() {
             *pending_delete = Some(entity);
+        }
+        // Color del icono, solo para carpetas: abre el popup persistente
+        // (paleta, selector visual, RGB y HEX) que se cierra con Esc o
+        // clic fuera. El color elegido ahí sí puede confirmarse
+        // tranquilamente: el popup no pertenece al menú contextual.
+        if folder_color.is_some() {
+            ui.separator();
+            if ui.button(i18n.t(TextKey::FolderColor)).clicked() {
+                *pending_folder_color = Some(entity);
+            }
         }
     }
 }
@@ -398,6 +410,28 @@ struct Renaming {
     before: String,
     /// Pedir foco y seleccionar todo en el primer frame del campo.
     focus: bool,
+}
+
+/// Estado del popup de color de carpeta (menú contextual de la Jerarquía):
+/// se aplica en vivo al mundo y al cerrarse se registra UN comando de
+/// historial con el color inicial y el final.
+#[derive(Debug, Clone)]
+struct FolderColorEditor {
+    /// Carpeta que se colorea.
+    entity: gn_scene::Entity,
+    /// Color guardado al abrir ("" = estándar), para el comando.
+    before: String,
+    /// RGB en edición.
+    rgb: [u8; 3],
+    /// HSV en edición (h, s, v en 0..1): se conserva entre frames para que
+    /// el matiz no salte al cruzar blancos/negros (RGB no guarda el matiz).
+    hsv: [f32; 3],
+    /// Texto HEX en edición, sincronizado con `rgb`.
+    hex: String,
+    /// Posición del popup (bajo la fila de la carpeta).
+    pos: egui::Pos2,
+    /// Frame en el que se abrió: el clic de apertura no debe cerrarlo.
+    opened_at: u64,
 }
 
 /// Última geometría pintada de la Jerarquía: rects de cada fila visible
@@ -508,7 +542,13 @@ fn paint_hierarchy_row(
         egui::pos2(rect.min.x + indent + 14.0, rect.center().y - 8.0),
         egui::vec2(16.0, 16.0),
     );
-    draw_hierarchy_icon(painter, icon_rect, row.kind);
+    draw_hierarchy_icon(
+        painter,
+        icon_rect,
+        row.kind,
+        row.folder_color
+            .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b)),
+    );
     let text_color = if is_selected {
         crate::theme::SELECTION_TEXT
     } else {
@@ -1238,6 +1278,7 @@ fn draw_hierarchy_icon(
     painter: &egui::Painter,
     rect: egui::Rect,
     kind: crate::hierarchy::HierarchyIconKind,
+    folder_color: Option<egui::Color32>,
 ) {
     use crate::hierarchy::HierarchyIconKind;
     let center = rect.center();
@@ -1276,7 +1317,9 @@ fn draw_hierarchy_icon(
             }
         }
         HierarchyIconKind::Folder => {
-            let color = crate::theme::FOLDER_ICON;
+            // El color elegido para la carpeta tiñe el icono; sin color,
+            // el estándar del tema.
+            let color = folder_color.unwrap_or(crate::theme::FOLDER_ICON);
             let at = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
             // Pestaña y cuerpo de la carpeta.
             painter.rect_filled(
@@ -1547,6 +1590,220 @@ fn gear_button(ui: &mut egui::Ui) -> egui::Response {
     painter.circle_stroke(center, 4.5, egui::Stroke::new(1.6, color));
     painter.circle_filled(center, 1.6, color);
     response
+}
+
+/// Texto "#RRGGBB" en mayúsculas de un RGB.
+fn hex_of(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+/// RGB de un texto HEX con o sin «#» (cualquier caja), si es válido.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+/// Valor que se guarda en el .zen para un RGB: "" si es el color estándar
+/// de carpeta, el nombre de la paleta si coincide exacto, o "#RRGGBB".
+fn folder_color_value(rgb: [u8; 3]) -> String {
+    let standard = crate::theme::FOLDER_ICON;
+    if rgb == [standard.r(), standard.g(), standard.b()] {
+        return String::new();
+    }
+    if let Some((name, _)) = gn_scene::Folder::PALETTE
+        .iter()
+        .find(|(_, color)| *color == rgb)
+    {
+        return (*name).to_string();
+    }
+    hex_of(rgb)
+}
+
+/// Fija el RGB del popup y resincroniza HEX y HSV (al cambiar desde la
+/// paleta, los campos RGB o el HEX: ahí sí el matiz sale del color).
+fn set_editor_rgb(editor: &mut FolderColorEditor, rgb: [u8; 3]) {
+    use egui::ecolor::Hsva;
+    editor.rgb = rgb;
+    editor.hex = hex_of(rgb);
+    let hsva = Hsva::from(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    editor.hsv = [hsva.h, hsva.s, hsva.v];
+}
+
+/// Cuadrado de saturación/brillo del popup: degradado de blanco a matiz en
+/// horizontal y a negro en vertical, esquinas redondeadas y el indicador
+/// circular blanco. Arrastrar actualiza SOLO saturación y valor: el matiz
+/// guardado no se recalcula desde RGB y no salta al cruzar grises.
+/// Devuelve si cambió el color.
+fn sv_picker(ui: &mut egui::Ui, editor: &mut FolderColorEditor, size: egui::Vec2) -> bool {
+    use egui::ecolor::Hsva;
+    let hue = editor.hsv[0];
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let mut saturation = editor.hsv[1];
+    let mut value = editor.hsv[2];
+    let mut changed = false;
+    if let Some(pos) = response.interact_pointer_pos() {
+        saturation = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        value = 1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    // Degradado SV como textura pequeña (matiz fijo): horizontal blanco→matiz,
+    // vertical →negro.
+    const N: usize = 16;
+    let mut pixels = Vec::with_capacity(N * N);
+    for yi in 0..N {
+        let v = 1.0 - yi as f32 / (N - 1) as f32;
+        for xi in 0..N {
+            let s = xi as f32 / (N - 1) as f32;
+            pixels.push(egui::Color32::from(Hsva::new(hue, s, v, 1.0)));
+        }
+    }
+    let texture = ui.ctx().load_texture_cached(
+        "folder_color_sv",
+        response.id.with(hue.to_bits()),
+        egui::ColorImage::new([N, N], pixels),
+        egui::TextureOptions::LINEAR,
+    );
+    // Medio texel de margen para que los bordes muestren el color exacto.
+    let inset = 0.5 / N as f32;
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(inset, inset),
+        egui::pos2(1.0 - inset, 1.0 - inset),
+    );
+    let painter = ui.painter();
+    painter.add(
+        egui::epaint::RectShape::filled(rect, egui::CornerRadius::same(4), egui::Color32::WHITE)
+            .with_texture(texture.id(), uv),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, crate::theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    // Indicador circular blanco en (saturación, 1 - valor).
+    let indicator = egui::pos2(
+        rect.left() + saturation * rect.width(),
+        rect.top() + (1.0 - value) * rect.height(),
+    );
+    painter.circle_stroke(indicator, 6.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
+    if changed {
+        editor.hsv = [hue, saturation, value];
+        let color = egui::Color32::from(Hsva::new(hue, saturation, value, 1.0));
+        editor.rgb = [color.r(), color.g(), color.b()];
+        editor.hex = hex_of(editor.rgb);
+    }
+    changed
+}
+
+/// Barra horizontal de matiz del popup, con su marcador vertical blanco.
+/// Arrastrar actualiza SOLO el matiz (saturación y valor se conservan).
+/// Devuelve si cambió el color.
+fn hue_bar(ui: &mut egui::Ui, editor: &mut FolderColorEditor, size: egui::Vec2) -> bool {
+    use egui::ecolor::Hsva;
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let mut hue = editor.hsv[0];
+    let mut changed = false;
+    if let Some(pos) = response.interact_pointer_pos() {
+        hue = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    const N: usize = 36;
+    let pixels: Vec<egui::Color32> = (0..N)
+        .map(|index| {
+            let h = index as f32 / (N - 1) as f32;
+            egui::Color32::from(Hsva::new(h, 1.0, 1.0, 1.0))
+        })
+        .collect();
+    let texture = ui.ctx().load_texture_cached(
+        "folder_color_hue",
+        response.id,
+        egui::ColorImage::new([N, 1], pixels),
+        egui::TextureOptions::LINEAR,
+    );
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(0.5 / N as f32, 0.5),
+        egui::pos2(1.0 - 0.5 / N as f32, 0.5),
+    );
+    let painter = ui.painter();
+    painter.add(
+        egui::epaint::RectShape::filled(rect, egui::CornerRadius::same(4), egui::Color32::WHITE)
+            .with_texture(texture.id(), uv),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(1.0, crate::theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let x = rect.left() + hue * rect.width();
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    );
+    if changed {
+        editor.hsv[0] = hue;
+        let color = egui::Color32::from(Hsva::new(hue, editor.hsv[1], editor.hsv[2], 1.0));
+        editor.rgb = [color.r(), color.g(), color.b()];
+        editor.hex = hex_of(editor.rgb);
+    }
+    changed
+}
+/// Caja de un canal RGB (R, G o B) con estilo de cápsula oscura, la letra
+/// del canal a la izquierda y su valor editable: devuelve si cambió.
+fn channel_box(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    rgb: &mut [u8; 3],
+    channel: usize,
+    width: f32,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(4),
+        crate::theme::FIELD_BG,
+        egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let key = [TextKey::ChannelR, TextKey::ChannelG, TextKey::ChannelB][channel];
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        i18n.t(key),
+        egui::FontId::proportional(12.0),
+        axis_color(channel),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 22.0, rect.top()),
+                egui::pos2(rect.right() - 4.0, rect.bottom()),
+            ))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    // La caja ya está pintada: el DragValue va sin fondo propio.
+    let visuals = child.visuals_mut();
+    for widgets in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widgets.bg_fill = egui::Color32::TRANSPARENT;
+        widgets.weak_bg_fill = egui::Color32::TRANSPARENT;
+        widgets.bg_stroke = egui::Stroke::NONE;
+    }
+    child
+        .add(
+            egui::DragValue::new(&mut rgb[channel])
+                .range(0..=255)
+                .speed(1.0),
+        )
+        .changed()
 }
 
 /// Pestaña del área central con forma de pestaña de navegador: fondo de
@@ -2867,6 +3124,8 @@ pub struct EditorApp {
     /// Texto en edición del nombre de una carpeta en la cabecera del Inspector
     /// (se conserva entre frames mientras se teclea).
     inspector_folder_name: Option<(gn_scene::Entity, String)>,
+    /// Popup de color de carpeta abierto, si lo hay.
+    folder_color_editor: Option<FolderColorEditor>,
     /// Disposición compartida de las filas X/Y/Z del Transform en el
     /// Inspector: una sola para Posición, Rotación y Escala,
     /// congelada mientras se interactúa con cualquiera de ellas.
@@ -3058,6 +3317,7 @@ impl EditorApp {
         let mut pending_create: Option<CreateKind> = None;
         let mut pending_delete: Option<gn_scene::Entity> = None;
         let mut pending_duplicate: Option<gn_scene::Entity> = None;
+        let mut pending_folder_color: Option<gn_scene::Entity> = None;
         // 5i: arrastre/soltado resuelto tras la pasada (muta el mundo).
         let mut pending_reparent: Option<(gn_scene::Entity, Option<gn_scene::Entity>, usize)> =
             None;
@@ -3321,6 +3581,7 @@ impl EditorApp {
                         .clone()
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let row_entity = row.entity;
+                    let folder_color = self.world.folder_color_of(row_entity);
                     response.clone().context_menu(|ui| {
                         hierarchy_create_menu(
                             ui,
@@ -3330,6 +3591,8 @@ impl EditorApp {
                             &mut pending_create,
                             &mut pending_delete,
                             &mut pending_duplicate,
+                            folder_color.as_deref(),
+                            &mut pending_folder_color,
                         );
                     });
                     self.hierarchy_layout.push(HierarchyLayoutRow {
@@ -3416,6 +3679,8 @@ impl EditorApp {
                         &mut pending_create,
                         &mut pending_delete,
                         &mut pending_duplicate,
+                        None,
+                        &mut pending_folder_color,
                     );
                 });
             });
@@ -3434,6 +3699,10 @@ impl EditorApp {
         if let Some(entity) = pending_duplicate {
             self.duplicate_entity(entity);
         }
+        if let Some(entity) = pending_folder_color {
+            let anchor = egui::pos2(panel_rect.left() + 8.0, panel_rect.top() + 56.0);
+            self.open_folder_color_editor(entity, anchor);
+        }
         if let Some(entity) = pending_delete {
             self.execute_delete_entity(entity);
         }
@@ -3443,6 +3712,8 @@ impl EditorApp {
         if let Some((model, parent)) = pending_model_drop {
             self.drop_model_into_hierarchy(&model, parent);
         }
+        // Popup de color de carpeta (si está abierto): flota sobre todo.
+        self.folder_color_popup(ui.ctx());
     }
 
     /// Panel Componentes (Inspector 5b): nombre y secciones plegables
@@ -4891,6 +5162,7 @@ impl EditorApp {
             inspector_collider_before: None,
             inspector_collider_end_pending: false,
             inspector_folder_name: None,
+            folder_color_editor: None,
             transform_row_layout: None,
             transform_space: TransformSpace::Global,
             space_toggle_rects: Vec::new(),
@@ -6471,6 +6743,11 @@ impl EditorApp {
                         self.refresh_after_transform_edit(true);
                         entity
                     }
+                    crate::history::Applied::FolderColorChanged { entity } => {
+                        // El color de la carpeta solo afecta a la Jerarquía.
+                        self.refresh_after_transform_edit(false);
+                        entity
+                    }
                 };
                 info!(
                     "historial: {} en {}",
@@ -6840,6 +7117,7 @@ impl EditorApp {
             collider: None,
             physics: None,
             is_folder: false,
+            folder_color: String::new(),
             parent: parent_id,
             children: Vec::new(),
             siblings,
@@ -6970,6 +7248,7 @@ impl EditorApp {
             collider: None,
             physics: None,
             is_folder: kind == CreateKind::Folder,
+            folder_color: String::new(),
             parent: None,
             children: Vec::new(),
             siblings: Vec::new(),
@@ -7020,6 +7299,7 @@ impl EditorApp {
             collider: self.world.collider_of(entity),
             physics: self.world.physics_of(entity),
             is_folder: self.world.is_folder(entity),
+            folder_color: self.world.folder_color_of(entity).unwrap_or_default(),
             parent: parent_id,
             children: children
                 .into_iter()
@@ -7107,6 +7387,229 @@ impl EditorApp {
             }
             Ok(_) => {}
             Err(err) => error!("jerarquía: no se pudo duplicar: {err}"),
+        }
+    }
+
+    /// Cambia el color del icono de una carpeta como UN comando del
+    /// historial ("" = estándar, nombre de paleta o "#RRGGBB").
+    fn execute_folder_color_change(&mut self, entity: gn_scene::Entity, color: String) {
+        let Some(before) = self.world.folder_color_of(entity) else {
+            return;
+        };
+        let id = self.stable_id_for(entity);
+        let Some(command) = crate::history::Command::set_folder_color(id, before, color.clone())
+        else {
+            return;
+        };
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
+            Ok(Some(_)) => info!("jerarquía: carpeta coloreada ({color:?})"),
+            Ok(None) => {}
+            Err(err) => error!("jerarquía: no se pudo cambiar el color: {err}"),
+        }
+    }
+
+    /// Abre el popup de color de la carpeta `entity` en `pos`.
+    fn open_folder_color_editor(&mut self, entity: gn_scene::Entity, pos: egui::Pos2) {
+        let Some(folder) = self.world.folder_of(entity) else {
+            return;
+        };
+        let standard = crate::theme::FOLDER_ICON;
+        let rgb =
+            folder
+                .resolve_folder_color()
+                .unwrap_or([standard.r(), standard.g(), standard.b()]);
+        let hsva = egui::ecolor::Hsva::from(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        self.folder_color_editor = Some(FolderColorEditor {
+            entity,
+            before: folder.color,
+            rgb,
+            hsv: [hsva.h, hsva.s, hsva.v],
+            hex: hex_of(rgb),
+            pos,
+            opened_at: self.frames,
+        });
+    }
+
+    /// Aplica el color en edición al mundo (vista previa en vivo, sin
+    /// historial): el icono de la Jerarquía se tiñe al momento.
+    fn preview_folder_color(&mut self, editor: &FolderColorEditor) {
+        let _ = self.world.insert(
+            editor.entity,
+            gn_scene::Folder {
+                color: folder_color_value(editor.rgb),
+            },
+        );
+    }
+
+    /// Cierra el popup registrando UN comando con el color inicial y el
+    /// final (el mundo ya tiene el final por la vista previa).
+    fn close_folder_color_editor(&mut self, editor: FolderColorEditor) {
+        let after = self
+            .world
+            .folder_color_of(editor.entity)
+            .unwrap_or_default();
+        if after == editor.before {
+            return;
+        }
+        let id = self.stable_id_for(editor.entity);
+        if let Some(command) =
+            crate::history::Command::set_folder_color(id, editor.before, after.clone())
+            && self.history.push(command)
+        {
+            info!("jerarquía: carpeta coloreada ({after:?})");
+        }
+    }
+
+    /// Popup persistente de color de carpeta: paleta rápida, selector
+    /// visual embebido y campos RGB/HEX sincronizados. Se cierra con Esc o
+    /// con un clic fuera (nunca al interactuar dentro).
+    fn folder_color_popup(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.folder_color_editor.take() else {
+            return;
+        };
+        let i18n = self.i18n;
+        let mut changed = false;
+        let frame = egui::Frame::new()
+            .fill(crate::theme::SURFACE_BG)
+            .stroke(egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(5))
+            .shadow(egui::epaint::Shadow {
+                offset: [4, 6],
+                blur: 14,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(160),
+            });
+        let area = egui::Area::new(egui::Id::new("folder_color_editor"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(editor.pos)
+            // Tamaño pedido del popup (212 de ancho): el contenido se limita a
+            // 194 + márgenes y no crece con las filas de muestras.
+            .default_size(egui::vec2(212.0, 480.0))
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_width(194.0);
+                    // Paleta rapida en cuadricula 5x2: Predeterminado + los 9
+                    // con nombre, muestras grandes y borde blanco en la elegida.
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let standard = crate::theme::FOLDER_ICON;
+                        let mut entries: Vec<([u8; 3], TextKey)> = vec![(
+                            [standard.r(), standard.g(), standard.b()],
+                            TextKey::FolderColorDefault,
+                        )];
+                        let names = [
+                            TextKey::FolderColorRed,
+                            TextKey::FolderColorOrange,
+                            TextKey::FolderColorYellow,
+                            TextKey::FolderColorGreen,
+                            TextKey::FolderColorCyan,
+                            TextKey::FolderColorBlue,
+                            TextKey::FolderColorPurple,
+                            TextKey::FolderColorPink,
+                            TextKey::FolderColorGray,
+                        ];
+                        for ((_, rgb), key) in gn_scene::Folder::PALETTE.iter().zip(names) {
+                            entries.push((*rgb, key));
+                        }
+                        for row in entries.chunks(5) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (rgb, key) in row {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(34.0, 22.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        egui::CornerRadius::same(4),
+                                        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                    );
+                                    let stroke = if editor.rgb == *rgb {
+                                        egui::Stroke::new(2.0, egui::Color32::WHITE)
+                                    } else {
+                                        egui::Stroke::new(1.0, crate::theme::BORDER)
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        egui::CornerRadius::same(4),
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if response.on_hover_text(i18n.t(*key)).clicked() {
+                                        set_editor_rgb(&mut editor, *rgb);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(8.0);
+                    // Cuadrado SV y barra de matiz con tamaño explícito.
+                    if sv_picker(ui, &mut editor, egui::vec2(194.0, 210.0)) {
+                        editor.hex = hex_of(editor.rgb);
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    if hue_bar(ui, &mut editor, egui::vec2(194.0, 14.0)) {
+                        editor.hex = hex_of(editor.rgb);
+                        changed = true;
+                    }
+                    ui.add_space(8.0);
+                    // R, G y B repartidos a lo ancho, en capsulas oscuras.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let width = (ui.available_width() - 12.0) / 3.0;
+                        for channel in 0..3 {
+                            if channel_box(ui, i18n, &mut editor.rgb, channel, width) {
+                                let rgb = editor.rgb;
+                                set_editor_rgb(&mut editor, rgb);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    // HEX: etiqueta a la izquierda y campo con el resto.
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::HexField));
+                        let width = ui.available_width();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut editor.hex).desired_width(width))
+                            .changed()
+                            && let Some(rgb) = parse_hex(&editor.hex)
+                        {
+                            // Se conserva el texto tecleado; el matiz sí se
+                            // resincroniza desde el color nuevo.
+                            editor.rgb = rgb;
+                            let hsva = egui::ecolor::Hsva::from(egui::Color32::from_rgb(
+                                rgb[0], rgb[1], rgb[2],
+                            ));
+                            editor.hsv = [hsva.h, hsva.s, hsva.v];
+                            changed = true;
+                        }
+                    });
+                });
+            });
+        // Cierre: Esc o clic fuera del popup (el clic de apertura no cuenta).
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let clicked_outside = self.frames > editor.opened_at
+            && ctx.input(|input| {
+                input.pointer.any_click()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !area.response.rect.contains(pos))
+            });
+        if changed {
+            self.preview_folder_color(&editor);
+        }
+        if escape || clicked_outside {
+            self.close_folder_color_editor(editor);
+        } else {
+            self.folder_color_editor = Some(editor);
         }
     }
 
@@ -7376,19 +7879,6 @@ impl EditorApp {
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let mut after = before.clone();
         after.camera = Some(camera);
-        Ok(self.commit_components_change(entity, before, after))
-    }
-
-    /// Aplica un cambio del Collider como un comando del historial (un
-    /// paso por interacción confirmada).
-    fn apply_collider_change(
-        &mut self,
-        entity: gn_scene::Entity,
-        collider: gn_scene::Collider,
-    ) -> Result<bool, crate::inspector::EditError> {
-        let before = crate::history::EntityComponents::of(&self.world, entity);
-        let mut after = before.clone();
-        after.collider = Some(collider);
         Ok(self.commit_components_change(entity, before, after))
     }
 
@@ -9268,15 +9758,15 @@ impl EditorApp {
         );
         self.tool_button_rects = tool_rects;
 
-        // Pestañas Global/Local del gizmo, solo con un padre seleccionado:
-        // debajo de las herramientas y asomando por el borde izquierdo,
-        // como pestañas del Viewport. S cambia a Global y D a Local; nunca
-        // durante la captura de cámara (ahí S/D mueven la cámara) ni con
-        // un campo de texto con el foco.
-        let has_children = self
-            .selection
-            .selected()
-            .is_some_and(|entity| !self.world.children(entity).is_empty());
+        // Pestañas Global/Local del gizmo, solo con un padre seleccionado
+        // (una carpeta no: no tiene Transform que editar en un espacio u
+        // otro): debajo de las herramientas y asomando por el borde
+        // izquierdo, como pestañas del Viewport. S cambia a Global y D a
+        // Local; nunca durante la captura de cámara (ahí S/D mueven la
+        // cámara) ni con un campo de texto con el foco.
+        let has_children = self.selection.selected().is_some_and(|entity| {
+            !self.world.is_folder(entity) && !self.world.children(entity).is_empty()
+        });
         self.space_tabs_rects.clear();
         if has_children {
             ui.scope_builder(
@@ -10520,12 +11010,12 @@ mod tests {
         assert!(app.world.physics_of(empty).is_some(), "Physics añadido");
         let collider = app.world.collider_of(empty).expect("collider");
         assert!(
-            app.apply_collider_change(
+            app.apply_inspector_edit_recorded(
                 empty,
-                gn_scene::Collider {
+                InspectorEdit::SetCollider(gn_scene::Collider {
                     friction: 0.9,
                     ..collider
-                }
+                })
             )
             .expect("editar fricción")
         );
@@ -11857,7 +12347,7 @@ mod tests {
                     app.apply_texture_source_change(entity, texture)
                 }
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
-                InspectorEdit::SetCollider(collider) => app.apply_collider_change(entity, collider),
+                InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
             };
             assert!(
@@ -12003,7 +12493,7 @@ mod tests {
                     app.apply_texture_source_change(entity, texture)
                 }
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
-                InspectorEdit::SetCollider(collider) => app.apply_collider_change(entity, collider),
+                InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
             };
             let _ = result;
@@ -17032,6 +17522,23 @@ mod tests {
             "sin hijos no hay pestañas: {:?}",
             app.space_tabs_rects
         );
+
+        // Una carpeta con hijos tampoco: no tiene Transform que editar en
+        // un espacio u otro.
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        let inner = app
+            .execute_create_kind(CreateKind::Cube)
+            .expect("cubo interno");
+        app.execute_reparent(inner, Some(folder), 0);
+        app.selection.select(Some(folder));
+        frame(Vec::new(), &mut app);
+        assert!(
+            app.space_tabs_rects.is_empty(),
+            "una carpeta no muestra Global/Local: {:?}",
+            app.space_tabs_rects
+        );
         gn_log::assert_clean("test space_tabs_appear_for_parents_and_switch_with_s_and_d");
     }
 
@@ -19927,6 +20434,7 @@ mod tests {
         let folder = app
             .execute_create_kind(CreateKind::Folder)
             .expect("carpeta");
+        app.execute_folder_color_change(folder, "#3777DF".into());
         let cube = app.execute_create_kind(CreateKind::Cube).expect("cubo");
         app.execute_reparent(cube, Some(folder), 0);
         let before = app.world.entities().len();
@@ -19949,6 +20457,11 @@ mod tests {
             .find(|candidate| *candidate != folder)
             .expect("la copia");
         assert_eq!(app.world.name_of(copy).as_deref(), Some("Carpeta 2"));
+        assert_eq!(
+            app.world.folder_color_of(copy).as_deref(),
+            Some("#3777DF"),
+            "la copia conserva el color de la carpeta"
+        );
         let copied_children = app.world.children(copy);
         assert_eq!(copied_children.len(), 1, "el hijo se copia dentro");
         assert_ne!(
@@ -19969,6 +20482,236 @@ mod tests {
             .redo(&mut app.world, &mut app.registry)
             .expect("rehacer");
         assert_eq!(app.world.entities().len(), before + 2);
+    }
+
+    /// Cambiar el color de una carpeta es deshacible y la fila de la
+    /// Jerarquía lleva el color resuelto (el icono se tiñe).
+    #[test]
+    fn folder_color_change_is_undoable_and_tints_the_row() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        app.execute_folder_color_change(folder, "blue".into());
+        assert_eq!(app.world.folder_color_of(folder).as_deref(), Some("blue"));
+        let row = crate::hierarchy::visible_rows(&app.world, &app.hierarchy_state)
+            .into_iter()
+            .find(|row| row.entity == folder)
+            .expect("fila de la carpeta");
+        assert_eq!(
+            row.folder_color,
+            Some([90, 150, 245]),
+            "el icono se tiñe de azul"
+        );
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(
+            app.world.folder_color_of(folder).as_deref(),
+            Some(""),
+            "vuelve al color estándar"
+        );
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer");
+        assert_eq!(app.world.folder_color_of(folder).as_deref(), Some("blue"));
+    }
+
+    /// El valor guardado de un RGB: "" para el estándar, nombre de paleta si
+    /// coincide y hex en mayúsculas si no; el HEX se lee con o sin «#».
+    #[test]
+    fn folder_color_values_roundtrip() {
+        assert_eq!(
+            folder_color_value([230, 190, 120]),
+            "",
+            "el estándar va vacío"
+        );
+        assert_eq!(
+            folder_color_value([90, 150, 245]),
+            "blue",
+            "paleta por nombre"
+        );
+        assert_eq!(folder_color_value([1, 2, 3]), "#010203", "el resto, hex");
+        assert_eq!(parse_hex("#3777df"), Some([0x37, 0x77, 0xDF]));
+        assert_eq!(parse_hex("3777DF"), Some([0x37, 0x77, 0xDF]));
+        assert_eq!(parse_hex("#nope"), None);
+        assert_eq!(hex_of([0x37, 0x77, 0xDF]), "#3777DF");
+    }
+
+    /// El popup de color se dibuja completo (paleta 5x2, SV, matiz, RGB y
+    /// HEX) con las medidas pedidas y no se cierra solo: sigue abierto tras
+    /// varios frames.
+    #[test]
+    fn folder_color_popup_paints_all_controls() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        app.open_folder_color_editor(folder, egui::Pos2::ZERO);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut texts = Vec::new();
+        let mut rect_shapes: Vec<egui::Rect> = Vec::new();
+        for _ in 0..3 {
+            time += 0.016;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            rect_shapes = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(rect) => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                app.folder_color_editor.is_some(),
+                "el popup no se cierra solo mientras no haya clic fuera ni Esc"
+            );
+        }
+        for expected in ["R", "G", "B", "HEX"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "falta el control {expected}: {texts:?}"
+            );
+        }
+        // El cuadrado SV y la barra de matiz con las medidas pedidas.
+        let has_size = |width: f32, height: f32| {
+            rect_shapes.iter().any(|rect| {
+                (rect.width() - width).abs() < 0.5 && (rect.height() - height).abs() < 0.5
+            })
+        };
+        assert!(has_size(194.0, 210.0), "SV de 194x210: {rect_shapes:?}");
+        assert!(has_size(194.0, 14.0), "matiz de 194x14");
+        // Las 10 muestras van en 2 filas de 5 (34x22 cada una).
+        let mut rows: Vec<f32> = rect_shapes
+            .iter()
+            .filter(|rect| (rect.width() - 34.0).abs() < 0.5 && (rect.height() - 22.0).abs() < 0.5)
+            .map(|rect| rect.top())
+            .collect();
+        rows.sort_by(f32::total_cmp);
+        rows.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        assert_eq!(rows.len(), 2, "muestras en 2 filas: {rows:?}");
+    }
+
+    /// El popup de color: abrir, cambiar (vista previa en vivo) y cerrar deja
+    /// UN comando; deshacer vuelve al color inicial.
+    #[test]
+    fn folder_color_popup_previews_live_and_commits_one_command() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        let undo_before = app.history.undo_len();
+        app.open_folder_color_editor(folder, egui::Pos2::ZERO);
+        let mut editor = app.folder_color_editor.take().expect("popup abierto");
+        assert_eq!(editor.hex, "#E6BE78", "hex inicial del color estándar");
+        editor.rgb = [0x37, 0x77, 0xDF];
+        editor.hex = hex_of(editor.rgb);
+        app.preview_folder_color(&editor);
+        assert_eq!(
+            app.world.folder_color_of(folder).as_deref(),
+            Some("#3777DF"),
+            "la vista previa se aplica en vivo"
+        );
+        app.close_folder_color_editor(editor);
+        assert_eq!(app.history.undo_len(), undo_before + 1, "un solo comando");
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(
+            app.world.folder_color_of(folder).as_deref(),
+            Some(""),
+            "deshacer vuelve al estándar"
+        );
+    }
+
+    /// Arrastrar en el cuadrado SV hacia una zona negra no mueve el matiz:
+    /// el HSV del popup se conserva aunque el RGB pierda el hue.
+    #[test]
+    fn dragging_sv_to_gray_keeps_the_hue() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        app.execute_folder_color_change(folder, "blue".into());
+        app.open_folder_color_editor(folder, egui::Pos2::ZERO);
+        let hue_before = app.folder_color_editor.as_ref().expect("popup abierto").hsv[0];
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut EditorApp, events: Vec<egui::Event>| -> Option<egui::Rect> {
+            time += 0.016;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Rect(rect)
+                    if (rect.rect.width() - 194.0).abs() < 0.5
+                        && (rect.rect.height() - 210.0).abs() < 0.5 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+        };
+        let mut rect = None;
+        for _ in 0..3 {
+            rect = frame(&mut app, Vec::new());
+        }
+        let rect = rect.expect("cuadrado SV");
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        // Esquina inferior izquierda: negro (saturación 0, valor 0).
+        let target = egui::pos2(rect.left() + 1.0, rect.bottom() - 1.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(target)]);
+        frame(&mut app, vec![press(target, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(target)]);
+        frame(&mut app, vec![press(target, false)]);
+        let editor = app
+            .folder_color_editor
+            .as_ref()
+            .expect("el popup sigue abierto");
+        assert!(
+            editor.rgb[0] == editor.rgb[1] && editor.rgb[1] == editor.rgb[2] && editor.rgb[0] < 20,
+            "la esquina es gris/negra (donde RGB pierde el matiz): {:?}",
+            editor.rgb
+        );
+        assert!(
+            (editor.hsv[0] - hue_before).abs() < 1e-4,
+            "el matiz no salta al cruzar el negro: {} vs {hue_before}",
+            editor.hsv[0]
+        );
     }
 
     /// Con una carpeta seleccionada el Inspector no ofrece componentes: ni

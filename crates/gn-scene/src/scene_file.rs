@@ -429,6 +429,10 @@ pub struct EntityFile {
     /// anteriores al campo cargan como entidades normales.
     #[serde(default)]
     pub is_folder: bool,
+    /// Color del icono de la carpeta: "" (estándar), nombre de la paleta
+    /// ("blue"...) o "#RRGGBB". Solo tiene sentido con `is_folder`.
+    #[serde(default)]
+    pub folder_color: String,
 }
 
 /// Contenido completo de un archivo de escena.
@@ -522,6 +526,7 @@ impl World {
             collider: self.collider_of(entity).map(ColliderFile::from),
             physics: self.physics_of(entity).map(PhysicsFile::from),
             is_folder: self.is_folder(entity),
+            folder_color: self.folder_color_of(entity).unwrap_or_default(),
         }
     }
 
@@ -587,7 +592,12 @@ impl World {
                 world.insert(entity, crate::Physics::from(physics))?;
             }
             if file.is_folder {
-                world.insert(entity, crate::Folder)?;
+                world.insert(
+                    entity,
+                    crate::Folder {
+                        color: file.folder_color.clone(),
+                    },
+                )?;
             }
         }
         // Jerarquía en el orden del archivo: `set_parent` añade al final de la
@@ -962,6 +972,7 @@ mod tests {
                     collider: None,
                     physics: None,
                     is_folder: false,
+                    folder_color: String::new(),
                 },
                 EntityFile {
                     id: 0,
@@ -978,6 +989,7 @@ mod tests {
                     collider: None,
                     physics: None,
                     is_folder: false,
+                    folder_color: String::new(),
                 },
             ],
         };
@@ -1005,6 +1017,7 @@ mod tests {
                 collider: None,
                 physics: None,
                 is_folder: false,
+                folder_color: String::new(),
             }],
         };
         let error = load_error(&scene);
@@ -1028,6 +1041,7 @@ mod tests {
             collider: None,
             physics: None,
             is_folder: false,
+            folder_color: String::new(),
         };
         let scene = SceneFile {
             version: SCENE_VERSION,
@@ -1134,6 +1148,59 @@ mod tests {
         assert!(
             !old_world.is_folder(old_world.entities()[0]),
             "sin el campo no es carpeta"
+        );
+    }
+
+    /// El color de carpeta se guarda como nombre de paleta o "#RRGGBB"
+    /// (mayúsculas) y por defecto como cadena vacía; vuelve al cargar.
+    #[test]
+    fn folder_color_serializes_as_name_or_hex() {
+        let mut world = World::new();
+        let folder = world.spawn_folder("Con color");
+        world
+            .insert(
+                folder,
+                crate::Folder {
+                    color: "blue".into(),
+                },
+            )
+            .unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"folder_color\": \"blue\""), "{json}");
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        assert_eq!(
+            loaded.folder_color_of(loaded.entities()[0]).as_deref(),
+            Some("blue")
+        );
+
+        let mut world = World::new();
+        let folder = world.spawn_folder("Hex");
+        world
+            .insert(
+                folder,
+                crate::Folder {
+                    color: "#3777DF".into(),
+                },
+            )
+            .unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"folder_color\": \"#3777DF\""), "{json}");
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        assert_eq!(
+            loaded.resolve_folder_color(loaded.entities()[0]),
+            Some([0x37, 0x77, 0xDF])
+        );
+
+        // Por defecto se guarda vacío.
+        let mut plain = World::new();
+        plain.spawn_folder("Sin color");
+        assert!(
+            plain
+                .to_scene(None)
+                .to_json()
+                .unwrap()
+                .contains("\"folder_color\": \"\""),
+            "color por defecto vacío"
         );
     }
 }
