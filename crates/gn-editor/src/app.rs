@@ -5777,6 +5777,23 @@ impl EditorApp {
         edges
     }
 
+    /// Captura la entrada del Modo Play para los scripts: solo con la
+    /// pestaña Cámara activa (la vista de juego), la ventana enfocada y sin
+    /// pausa. En cualquier otra pestaña se entrega entrada vacía, para que
+    /// inspeccionar con la cámara libre (WASD, Espacio) no mueva al jugador.
+    fn apply_play_input(&mut self, ctx: &egui::Context) {
+        let camera_tab = self.central_tab == CentralTab::Camera;
+        let Some(play) = &mut self.play else {
+            return;
+        };
+        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(input.focused));
+        if crate::scripting::play_captures_input(camera_tab, focused, play.paused) {
+            play.set_input(crate::scripting::input_snapshot(ctx));
+        } else {
+            play.set_input(gn_script::InputSnapshot::default());
+        }
+    }
+
     /// Arranca el Modo Play sobre una copia efímera de la escena: el mundo
     /// del editor y el archivo no se tocan. Sin cámara activa con
     /// Transform no arranca y deja el aviso. Devuelve si está en marcha.
@@ -8785,6 +8802,8 @@ impl EditorApp {
         egui::Window::new(i18n.t(TextKey::CreateScript))
             .collapsible(false)
             .resizable(false)
+            // Centrado en la pantalla del editor, no en una esquina.
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ui.ctx(), |ui| {
                 ui.label(i18n.t(TextKey::ScriptName));
@@ -10889,14 +10908,9 @@ impl EditorApp {
         }
         // Avance de la simulación del Modo Play (una vez por frame): el
         // mundo efímero se actualiza con dt real y pasos fijos.
+        self.apply_play_input(ui.ctx());
         if let Some(play) = &mut self.play {
             let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
-            // Los scripts ven la entrada del frame; en pausa, nada.
-            if play.paused {
-                play.set_input(gn_script::InputSnapshot::default());
-            } else {
-                play.set_input(crate::scripting::input_snapshot(ui.ctx()));
-            }
             play.update(dt);
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
@@ -21718,6 +21732,73 @@ mod tests {
         assert_eq!(app.world.scripts_of(entity).len(), 1);
     }
 
+    /// La entrada del Play llega a los scripts solo en la pestaña Cámara,
+    /// con la ventana enfocada y sin pausa; en Viewport (inspeccionar) se
+    /// vacía para que WASD/Espacio muevan la cámara libre y no al jugador.
+    #[test]
+    fn play_input_is_captured_only_in_the_camera_tab_when_focused() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        let ctx = egui::Context::default();
+        let press_w = || egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: Some(egui::Key::W),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        app.central_tab = CentralTab::Camera;
+        let mut output = ctx.run_ui(press_w(), |ctx| app.apply_play_input(ctx));
+        output.textures_delta.clear();
+        assert!(
+            app.play
+                .as_ref()
+                .expect("play")
+                .input
+                .keys_down
+                .contains("W"),
+            "la vista de juego captura la tecla"
+        );
+        // Cambiar a Viewport para inspeccionar vacía la entrada.
+        app.central_tab = CentralTab::Viewport;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| app.apply_play_input(ctx),
+        );
+        output.textures_delta.clear();
+        let input = &app.play.as_ref().expect("play").input;
+        assert!(
+            input.keys_down.is_empty(),
+            "sin entrada con la pestaña Viewport: {:?}",
+            input.keys_down
+        );
+        assert_eq!(input.horizontal, 0.0);
+        assert_eq!(input.vertical, 0.0);
+        // En pausa tampoco.
+        app.central_tab = CentralTab::Camera;
+        app.play.as_mut().expect("play").paused = true;
+        let mut output = ctx.run_ui(press_w(), |ctx| app.apply_play_input(ctx));
+        output.textures_delta.clear();
+        assert!(app.play.as_ref().expect("play").input.keys_down.is_empty());
+        // Sin foco tampoco.
+        app.play.as_mut().expect("play").paused = false;
+        let unfocused = egui::RawInput {
+            focused: false,
+            events: press_w().events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(unfocused, |ctx| app.apply_play_input(ctx));
+        output.textures_delta.clear();
+        assert!(app.play.as_ref().expect("play").input.keys_down.is_empty());
+    }
+
     /// Un script de `update` mueve la entidad del mundo efímero del Play.
     #[test]
     fn scripts_run_in_play_mode_and_move_the_ephemeral_world() {
@@ -21823,6 +21904,11 @@ mod tests {
         assert_eq!(relative, "assets/scripts/jugador.lua");
         let content = std::fs::read_to_string(dir.join(&relative)).expect("leer el script");
         assert_eq!(content, crate::scripting::SCRIPT_TEMPLATE);
+        // Con extensión ya puesta no se duplica.
+        let with_extension = app
+            .create_script_file("enemigo.lua")
+            .expect("script creado");
+        assert_eq!(with_extension, "assets/scripts/enemigo.lua");
         assert!(
             app.create_script_file("jugador").is_none(),
             "un nombre existente no se pisa"
