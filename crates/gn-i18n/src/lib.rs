@@ -55,6 +55,10 @@ pub enum TextKey {
     DemoCapsule,
     /// Nombre de la entidad vacía creable (sin componentes).
     DemoEmpty,
+    /// Nombre de la carpeta organizativa creable.
+    DemoFolder,
+    /// Aviso del Inspector al seleccionar una carpeta.
+    FolderNoComponents,
     /// Nombre de la cámara creable desde la Jerarquía.
     DemoCamera,
     /// Nombre de la entidad luz de la escena de demostración.
@@ -67,6 +71,8 @@ pub enum TextKey {
     DemoChild,
     /// Ítem «Eliminar» del menú contextual de la Jerarquía (5h).
     DeleteEntity,
+    /// Ítem «Duplicar» del menú contextual de la Jerarquía.
+    DuplicateEntity,
     /// Casilla de sombra del Inspector de la luz (4e etapa 2).
     ShadowCasting,
     /// Etiqueta de la posición editable en el Inspector (etapa 3).
@@ -259,7 +265,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 105] = [
+    pub const ALL: [TextKey; 107] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -272,6 +278,8 @@ impl TextKey {
         TextKey::DemoCubeSecond,
         TextKey::PrimitiveCube,
         TextKey::DemoEmpty,
+        TextKey::DemoFolder,
+        TextKey::FolderNoComponents,
         TextKey::DemoCamera,
         TextKey::DemoLight,
         TextKey::Position,
@@ -412,12 +420,15 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::DemoSphere => "Esfera",
         TextKey::DemoCapsule => "Cápsula",
         TextKey::DemoEmpty => "Entidad vacía",
+        TextKey::DemoFolder => "Carpeta",
+        TextKey::FolderNoComponents => "Carpeta de organización: no admite componentes",
         TextKey::DemoCamera => "Cámara",
         TextKey::DemoLight => "Luz direccional",
         TextKey::DemoLightSecondary => "Contraluz",
         TextKey::DemoParent => "Padre",
         TextKey::DemoChild => "Hijo",
         TextKey::DeleteEntity => "Eliminar",
+        TextKey::DuplicateEntity => "Duplicar",
         TextKey::ShadowCasting => "Proyecta sombra",
         TextKey::Position => "Posición",
         TextKey::AxisX => "X",

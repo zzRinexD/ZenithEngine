@@ -425,6 +425,10 @@ pub struct EntityFile {
     /// Physics (dinámica del cuerpo rígido), si lo tiene.
     #[serde(default)]
     pub physics: Option<PhysicsFile>,
+    /// Carpeta de organización (sin componentes espaciales). Las escenas
+    /// anteriores al campo cargan como entidades normales.
+    #[serde(default)]
+    pub is_folder: bool,
 }
 
 /// Contenido completo de un archivo de escena.
@@ -517,6 +521,7 @@ impl World {
             camera: self.camera_of(entity).map(CameraFile::from),
             collider: self.collider_of(entity).map(ColliderFile::from),
             physics: self.physics_of(entity).map(PhysicsFile::from),
+            is_folder: self.is_folder(entity),
         }
     }
 
@@ -580,6 +585,9 @@ impl World {
             }
             if let Some(physics) = file.physics {
                 world.insert(entity, crate::Physics::from(physics))?;
+            }
+            if file.is_folder {
+                world.insert(entity, crate::Folder)?;
             }
         }
         // Jerarquía en el orden del archivo: `set_parent` añade al final de la
@@ -953,6 +961,7 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    is_folder: false,
                 },
                 EntityFile {
                     id: 0,
@@ -968,6 +977,7 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    is_folder: false,
                 },
             ],
         };
@@ -994,6 +1004,7 @@ mod tests {
                 light: None,
                 collider: None,
                 physics: None,
+                is_folder: false,
             }],
         };
         let error = load_error(&scene);
@@ -1016,6 +1027,7 @@ mod tests {
             light: None,
             collider: None,
             physics: None,
+            is_folder: false,
         };
         let scene = SceneFile {
             version: SCENE_VERSION,
@@ -1093,5 +1105,35 @@ mod tests {
         let json = world.to_scene(None).to_json().unwrap();
         let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
         assert_eq!(loaded.collider_of(loaded.entities()[0]), Some(custom));
+    }
+
+    /// Las carpetas viajan como `is_folder: true` y las escenas anteriores
+    /// (sin el campo) cargan como entidades normales.
+    #[test]
+    fn folders_serialize_and_old_scenes_stay_entities() {
+        let mut world = World::new();
+        let folder = world.spawn_folder("Organización");
+        let child = world.spawn();
+        world.set_parent(child, folder).unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"is_folder\": true"), "{json}");
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        let loaded_folder = loaded
+            .entities()
+            .into_iter()
+            .find(|entity| loaded.is_folder(*entity))
+            .expect("la carpeta vuelve");
+        assert_eq!(
+            loaded.parent_of(loaded.children(loaded_folder)[0]),
+            Some(loaded_folder),
+            "sus hijos siguen dentro"
+        );
+
+        let old = r#"{"version":1,"entities":[{"id":0,"name":"Vieja"}]}"#;
+        let old_world = World::from_scene(&SceneFile::from_json(old).unwrap()).unwrap();
+        assert!(
+            !old_world.is_folder(old_world.entities()[0]),
+            "sin el campo no es carpeta"
+        );
     }
 }
