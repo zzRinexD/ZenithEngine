@@ -26,8 +26,10 @@ use rapier3d::prelude::{
 pub const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 
 /// Grosor de la losa que representa un `Collider` de forma Plano en
-/// Rapier (metros): su superficie superior queda en Y=0 local.
-pub const PLANE_THICKNESS: f32 = 0.02;
+/// Rapier (metros). La cara superior queda en Y=0 local, así que el sólido
+/// ocupa 1 m hacia abajo: espesor de sobra para que ningún cuerpo lo
+/// atraviese bajo presión.
+pub const PLANE_THICKNESS: f32 = 1.0;
 
 /// Paso fijo de la simulación: el mismo del bucle del Modo Play.
 pub const FIXED_STEP: f32 = 1.0 / 60.0;
@@ -65,8 +67,9 @@ pub struct PhysicsSimulation {
     /// (`set_velocity`/`apply_impulse`): no se les congela ni se les anula
     /// la velocidad.
     script_driven: HashSet<Entity>,
-    /// Entidades con movimiento propio de script todavía vivo (velocidad
-    /// puesta y aún no agotada): no se fijan al aterrizar hasta que paran.
+    /// Entidades que un script ha movido explícitamente alguna vez
+    /// (`set_velocity`/`apply_impulse`): nunca se congelan al aterrizar, para
+    /// no saltar entre Fixed y Dynamic bajo el control del script.
     script_owned: HashSet<Entity>,
     /// Entidades que pidieron desde script velocidad o impulso vertical en
     /// el paso siguiente: ahí el aumento de vy es legítimo.
@@ -235,11 +238,11 @@ fn collider_builder(
             }
         }
         ColliderShape::Plane => {
-            // Plano finito acotado: losa fina con la superficie superior
-            // en Y=0 local y el tamaño métrico (X, Z) del collider. A
-            // diferencia de un semiespacio infinito tiene masa finita:
-            // funciona en cuerpos estáticos, dinámicos y cinemáticos, y lo
-            // que se sale de su borde cae al vacío.
+            // Plano finito acotado: losa sólida de 1 m de alto con la
+            // superficie superior en Y=0 local y el tamaño métrico (X, Z)
+            // del collider. A diferencia de un semiespacio infinito tiene
+            // masa finita: funciona en cuerpos estáticos, dinámicos y
+            // cinemáticos, y lo que se sale de su borde cae al vacío.
             ColliderBuilder::cuboid(
                 0.5 * scale.x.max(1e-3),
                 PLANE_THICKNESS * 0.5,
@@ -608,22 +611,6 @@ impl PhysicsSimulation {
         // set_body_velocity/apply_impulse).
         let mut to_land: Vec<Entity> = Vec::new();
         let mut to_release: Vec<Entity> = Vec::new();
-        // El movimiento propio de un script no se congela al tocar el suelo:
-        // deja de estar «poseído» cuando ya se ha agotado (casi parado y
-        // apoyado), y entonces puede fijarse.
-        let settled: Vec<Entity> = self
-            .script_owned
-            .iter()
-            .copied()
-            .filter(|entity| {
-                self.body_velocity(*entity)
-                    .is_some_and(|velocity| velocity.length_squared() < 0.05 * 0.05)
-                    && self.is_supported(*entity)
-            })
-            .collect();
-        for entity in settled {
-            self.script_owned.remove(&entity);
-        }
         for entity in &self.non_pushable {
             let supported = self.is_supported(*entity);
             if self.fixed_by_engine.contains(entity) {
@@ -1693,6 +1680,112 @@ mod pushable_tests {
         assert!(
             simulation.fixed_by_engine.contains(&cube),
             "el cubo apoyado queda fijo de verdad (no solo con velocidad limitada)"
+        );
+    }
+
+    /// Suelo `Collider::Plane` (sólido de 1 m), cubo no empujable encima y
+    /// cápsula Dynamic empujable presionando contra él con `set_velocity`
+    /// durante 200 pasos: la cápsula nunca atraviesa el suelo (y >= 0) ni
+    /// sale lanzada hacia arriba (y < 2).
+    #[test]
+    fn a_script_driven_capsule_never_crosses_the_plane_floor() {
+        let mut world = World::new();
+        let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cube = world.spawn();
+        world
+            .insert(
+                cube,
+                Transform {
+                    translation: Vec3::new(0.0, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, Collider::default()).unwrap();
+        world
+            .insert(
+                cube,
+                Physics {
+                    pushable: false,
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let capsule = world.spawn();
+        world
+            .insert(
+                capsule,
+                Transform {
+                    translation: Vec3::new(-1.5, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                capsule,
+                Collider {
+                    shape: ColliderShape::Capsule,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                capsule,
+                Physics {
+                    pushable: true,
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        // El suelo es un sólido de 1 m con la cara superior en Y=0.
+        let (floor_min, floor_max) = simulation.collider_aabb(floor).expect("AABB del suelo");
+        assert!(
+            floor_max.y.abs() < 1e-4,
+            "la cara superior del suelo queda en Y=0: {}",
+            floor_max.y
+        );
+        assert!(
+            (floor_max.y - floor_min.y - 1.0).abs() < 1e-4,
+            "el sólido bajo el suelo tiene 1 m de espesor: {}",
+            floor_max.y - floor_min.y
+        );
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        for _ in 0..200 {
+            simulation.set_body_velocity(capsule, Vec3::new(3.0, 0.0, 0.0));
+            simulation.step(&mut world, FIXED_STEP);
+            let y = world.transform_of(capsule).unwrap().translation.y;
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        assert!(
+            min_y >= 0.0,
+            "la cápsula nunca atraviesa el suelo: y mínima {min_y}"
+        );
+        assert!(
+            max_y < 2.0,
+            "ni sale lanzada hacia arriba: y máxima {max_y}"
+        );
+        assert!(
+            !simulation.fixed_by_engine.contains(&capsule),
+            "una cápsula movida por script nunca se congela en Fixed"
         );
     }
 
