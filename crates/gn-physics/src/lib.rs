@@ -269,6 +269,12 @@ impl PhysicsSimulation {
         let mut physics = PhysicsWorld::new();
         physics.gravity = to_rapier_vec(GRAVITY);
         physics.integration_parameters.dt = FIXED_STEP;
+        // Velocidad máxima de despenetración acotada (por defecto 3.0): un
+        // cuerpo que presiona continuamente contra un muro fijo no recibe
+        // impulsos explosivos al corregirse la penetración.
+        physics
+            .integration_parameters
+            .normalized_max_corrective_velocity = 2.0;
         let mut bodies = HashMap::new();
         let mut colliders = HashMap::new();
         let mut non_pushable = HashSet::new();
@@ -309,8 +315,6 @@ impl PhysicsSimulation {
                 let non_pushable_dynamic =
                     matches!(body.body_type, BodyType::Dynamic) && !body.pushable;
                 if non_pushable_dynamic {
-                    // CCD evita penetraciones profundas al moverse rápido.
-                    builder = builder.ccd_enabled(true);
                     if body.use_gravity {
                         non_pushable.insert(entity);
                     } else {
@@ -423,6 +427,22 @@ impl PhysicsSimulation {
         let collider = self.world.colliders.get(*self.colliders.get(&entity)?)?;
         let aabb = collider.compute_aabb();
         Some((from_rapier_vec(aabb.mins), from_rapier_vec(aabb.maxs)))
+    }
+
+    /// Lleva la pose del cuerpo a la pedida (posición y rotación en mundo).
+    /// Solo lo usa el anfitrión cuando un script escribe explícitamente
+    /// `entity.position/rotation`: es el único camino Transform -> cuerpo
+    /// dinámico, nunca una sincronización por frame.
+    pub fn set_body_pose(&mut self, entity: Entity, translation: Vec3, rotation: Quat) {
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        if let Some(body) = self.world.bodies.get_mut(handle) {
+            body.set_position(
+                Pose::from_parts(to_rapier_vec(translation), to_rapier_rotation(rotation)),
+                true,
+            );
+        }
     }
 
     /// Velocidad lineal actual del cuerpo de `entity`, si tiene.
@@ -1789,6 +1809,121 @@ mod pushable_tests {
         );
     }
 
+    /// Caso exacto del usuario: Plano en (0,0,0), obstáculo no empujable en
+    /// (2,0.5,0) y jugador cápsula empujable con `freeze_rotation` al que
+    /// cada paso se le fija velocidad horizontal de 6 m/s. Durante 300 pasos
+    /// el jugador nunca atraviesa el suelo (y >= 0) ni sale lanzado
+    /// (y < 1.5), y nunca gana altura sobre su spawn.
+    ///
+    /// Nota: la cápsula mide 1 m de alto (radio 0.25 + semialtura 0.25), así
+    /// que descansa con el centro en y = 0.5; la ventana 0.8..=1.2 de la
+    /// petición supone una cápsula de 2 m. El invariante equivalente es no
+    /// ganar altura (y <= spawn + margen) además de los topes duros.
+    #[test]
+    fn a_velocity_driven_player_pressing_a_fixed_obstacle_never_launches_nor_crosses_the_floor() {
+        let mut world = World::new();
+        let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let obstacle = world.spawn();
+        world
+            .insert(
+                obstacle,
+                Transform {
+                    translation: Vec3::new(2.0, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(obstacle, Collider::default()).unwrap();
+        world
+            .insert(
+                obstacle,
+                Physics {
+                    body_type: BodyType::Dynamic,
+                    pushable: false,
+                    use_gravity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let player = world.spawn();
+        world
+            .insert(
+                player,
+                Transform {
+                    translation: Vec3::new(0.0, 1.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                Collider {
+                    shape: ColliderShape::Capsule,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                Physics {
+                    body_type: BodyType::Dynamic,
+                    pushable: true,
+                    freeze_rotation: [true, true, true],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let spawn_y = world.transform_of(player).unwrap().translation.y;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        for step in 0..300 {
+            let vy = simulation
+                .body_velocity(player)
+                .map(|velocity| velocity.y)
+                .unwrap_or(0.0);
+            simulation.set_body_velocity(player, Vec3::new(6.0, vy, 0.0));
+            simulation.step(&mut world, FIXED_STEP);
+            let position = world.transform_of(player).unwrap().translation;
+            assert!(
+                position.y >= 0.0,
+                "paso {step}: el jugador atraviesa el suelo: y = {}",
+                position.y
+            );
+            assert!(
+                position.y < 1.5,
+                "paso {step}: el jugador sale lanzado: y = {}",
+                position.y
+            );
+            assert!(
+                position.y <= spawn_y + 0.05,
+                "paso {step}: el jugador gana altura sobre su spawn: y = {}",
+                position.y
+            );
+            min_y = min_y.min(position.y);
+            max_y = max_y.max(position.y);
+        }
+        // Reposo estable en el suelo: centro de la cápsula de 1 m.
+        let resting_y = world.transform_of(player).unwrap().translation.y;
+        assert!(
+            (resting_y - 0.5).abs() < 0.1,
+            "descansa sobre el suelo (y ≈ 0.5): {resting_y} (mín {min_y}, máx {max_y})"
+        );
+    }
     /// La excepción documentada: la velocidad o el impulso puestos por un
     /// script sí mueven en X/Z a un cuerpo no empujable.
     #[test]
