@@ -22,6 +22,10 @@ use rapier3d::prelude::{
 /// Gravedad del mundo físico (m/s²), hacia abajo.
 pub const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 
+/// Grosor de la losa que representa un `Collider` de forma Plano en
+/// Rapier (metros): su superficie superior queda en Y=0 local.
+pub const PLANE_THICKNESS: f32 = 0.02;
+
 /// Paso fijo de la simulación: el mismo del bucle del Modo Play.
 pub const FIXED_STEP: f32 = 1.0 / 60.0;
 
@@ -42,6 +46,8 @@ pub struct PhysicsSimulation {
     world: PhysicsWorld,
     /// Cuerpo de cada entidad, para devolver su pose al Transform.
     bodies: HashMap<Entity, RigidBodyHandle>,
+    /// Collider de cada entidad (lectura de su AABB y futuras consultas).
+    colliders: HashMap<Entity, rapier3d::prelude::ColliderHandle>,
 }
 
 /// Convierte un vector del motor al tipo de Rapier (glam distinto: por
@@ -134,6 +140,18 @@ fn collider_builder(
                 }
             }
         }
+        ColliderShape::Plane => {
+            // Plano finito acotado: losa fina con la superficie superior
+            // en Y=0 local y el tamaño métrico (X, Z) del collider. A
+            // diferencia de un semiespacio infinito tiene masa finita:
+            // funciona en cuerpos estáticos, dinámicos y cinemáticos, y lo
+            // que se sale de su borde cae al vacío.
+            ColliderBuilder::cuboid(
+                0.5 * scale.x.max(1e-3),
+                PLANE_THICKNESS * 0.5,
+                0.5 * scale.z.max(1e-3),
+            )
+        }
     };
     Some(
         shape
@@ -153,6 +171,7 @@ impl PhysicsSimulation {
         physics.gravity = to_rapier_vec(GRAVITY);
         physics.integration_parameters.dt = FIXED_STEP;
         let mut bodies = HashMap::new();
+        let mut colliders = HashMap::new();
         for entity in world.entities() {
             if world.transform_of(entity).is_none() {
                 continue;
@@ -166,10 +185,11 @@ impl PhysicsSimulation {
                 .global_transform_of(entity)
                 .unwrap_or_else(|| world.transform_of(entity).unwrap_or_default().matrix());
             let (scale, rotation, translation) = global.to_scale_rotation_translation();
-            let mut builder = match body.map(|body| body.body_type) {
-                None | Some(BodyType::Static) => RigidBodyBuilder::fixed(),
-                Some(BodyType::Dynamic) => RigidBodyBuilder::dynamic(),
-                Some(BodyType::Kinematic) => RigidBodyBuilder::kinematic_position_based(),
+            let body_type = body.map(|body| body.body_type).unwrap_or(BodyType::Static);
+            let mut builder = match body_type {
+                BodyType::Static => RigidBodyBuilder::fixed(),
+                BodyType::Dynamic => RigidBodyBuilder::dynamic(),
+                BodyType::Kinematic => RigidBodyBuilder::kinematic_position_based(),
             }
             .pose(Pose::from_parts(
                 to_rapier_vec(translation),
@@ -195,15 +215,35 @@ impl PhysicsSimulation {
             }
             let handle = match collider {
                 Some(collider) => {
+                    // Escala métrica de la forma (1.0 = 1 metro): la del
+                    // collider, sin la de la entidad (la Malla sí la lleva).
+                    let effective_scale = collider.effective_scale(scale);
                     let Some(mut collider_builder) =
-                        collider_builder(collider, scale, meshes.get(&entity))
+                        collider_builder(collider, effective_scale, meshes.get(&entity))
                     else {
                         continue;
                     };
+                    // Pose local dentro del cuerpo rígido: el offset va en
+                    // metros tal cual (el cuerpo ya lleva la rotación de la
+                    // entidad, así que en el mundo se orienta con ella) y la
+                    // rotación es la local del collider. La losa del plano
+                    // se baja medio grosor para que su superficie quede en
+                    // Y=0 del marco del collider.
+                    let local_center = match collider.shape {
+                        ColliderShape::Plane => {
+                            collider.local_rotation() * Vec3::new(0.0, -PLANE_THICKNESS * 0.5, 0.0)
+                        }
+                        _ => Vec3::ZERO,
+                    };
+                    collider_builder = collider_builder.position(Pose::from_parts(
+                        to_rapier_vec(collider.offset + local_center),
+                        to_rapier_rotation(collider.local_rotation()),
+                    ));
                     if let Some(body) = body {
                         collider_builder = collider_builder.mass(body.mass.max(0.01));
                     }
-                    let (handle, _) = physics.insert(builder, collider_builder);
+                    let (handle, collider_handle) = physics.insert(builder, collider_builder);
+                    colliders.insert(entity, collider_handle);
                     handle
                 }
                 None => {
@@ -222,6 +262,7 @@ impl PhysicsSimulation {
         Self {
             world: physics,
             bodies,
+            colliders,
         }
     }
 
@@ -244,6 +285,14 @@ impl PhysicsSimulation {
             from_rapier_vec(pose.translation),
             from_rapier_rotation(pose.rotation),
         ))
+    }
+
+    /// Caja envolvente en mundo (mínimo, máximo) del collider de `entity`,
+    /// si lo tiene: lectura para el anfitrión y los tests.
+    pub fn collider_aabb(&self, entity: Entity) -> Option<(Vec3, Vec3)> {
+        let collider = self.world.colliders.get(*self.colliders.get(&entity)?)?;
+        let aabb = collider.compute_aabb();
+        Some((from_rapier_vec(aabb.mins), from_rapier_vec(aabb.maxs)))
     }
 
     /// Un paso fijo de 1/60 s:
@@ -322,20 +371,21 @@ mod tests {
     use gn_scene::{Collider, Physics, Transform};
 
     /// Suelo estático de 10x0.2x10 (superficie en y=0.1) y un cubo dinámico
-    /// que cae desde y=3.
+    /// que cae desde y=3. El tamaño del suelo va en metros en su Collider
+    /// (la escala del Transform ya no escala la colisión).
     fn world_with_floor_and_falling_cube() -> (World, Entity) {
         let mut world = World::new();
         let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
         world
             .insert(
                 floor,
-                Transform {
+                Collider {
                     scale: Vec3::new(10.0, 0.2, 10.0),
                     ..Default::default()
                 },
             )
             .unwrap();
-        world.insert(floor, Collider::default()).unwrap();
         let cube = world.spawn();
         world
             .insert(
@@ -365,6 +415,85 @@ mod tests {
         assert!(
             (y - 0.6).abs() < 0.15,
             "el cubo descansa sobre el suelo (y esperado ~0.6): {y}"
+        );
+    }
+
+    /// Y de reposo del cubo con un Collider local dado (offset y escala).
+    fn resting_y(offset: Vec3, scale: Vec3) -> f32 {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        world
+            .insert(
+                cube,
+                Collider {
+                    offset,
+                    scale,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        world.transform_of(cube).unwrap().translation.y
+    }
+
+    /// La transformación local del collider actúa de verdad en Rapier: la
+    /// escala local multiplica el tamaño y el offset desplaza la colisión.
+    #[test]
+    fn collider_local_transform_moves_and_sizes_the_collision() {
+        let base = resting_y(Vec3::ZERO, Vec3::ONE);
+        let taller = resting_y(Vec3::ZERO, Vec3::new(1.0, 2.0, 1.0));
+        assert!(
+            (taller - (base + 0.5)).abs() < 0.15,
+            "el collider al doble de alto descansa medio cubo más arriba: base {base}, alto {taller}"
+        );
+        let shifted = resting_y(Vec3::new(0.0, 1.0, 0.0), Vec3::ONE);
+        assert!(
+            (base - shifted - 1.0).abs() < 0.15,
+            "con el collider 1 arriba, el cuerpo descansa 1 más abajo: base {base}, con offset {shifted}"
+        );
+    }
+
+    /// Las unidades del Collider son metros reales: con una entidad escalada
+    /// a 10, un offset de 1 m desplaza 1 m (no 10) y una escala de 1 mide 1 m
+    /// (no 10).
+    #[test]
+    fn collider_units_are_metric_regardless_of_the_entity_scale() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                Transform {
+                    translation: Vec3::new(0.0, 5.0, 0.0),
+                    scale: Vec3::splat(10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                Collider {
+                    offset: Vec3::new(0.0, 1.0, 0.0),
+                    scale: Vec3::ONE,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let (min, max) = simulation.collider_aabb(entity).expect("AABB del collider");
+        let size = max - min;
+        assert!(
+            (size - Vec3::ONE).length() < 1e-4,
+            "la caja mide 1 m aunque la entidad esté a escala 10: {size:?}"
+        );
+        let center = (min + max) * 0.5;
+        assert!(
+            (center - Vec3::new(0.0, 6.0, 0.0)).length() < 1e-4,
+            "el offset de 1 m sube el centro a y=6 (no a 15): {center:?}"
         );
     }
 
@@ -565,16 +694,16 @@ mod mesh_tests {
     fn world_with_floor_and_mesh_cube() -> (World, Entity) {
         let mut world = World::new();
         let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
         world
             .insert(
                 floor,
-                Transform {
+                Collider {
                     scale: Vec3::new(10.0, 0.2, 10.0),
                     ..Default::default()
                 },
             )
             .unwrap();
-        world.insert(floor, Collider::default()).unwrap();
         let cube = world.spawn();
         world
             .insert(
@@ -628,5 +757,158 @@ mod mesh_tests {
         }
         let y = world.transform_of(cube).unwrap().translation.y;
         assert!((y - 0.6).abs() < 0.2, "la envolvente convexa descansa: {y}");
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+    use gn_scene::{Collider, ColliderShape, Physics, Transform};
+
+    /// Suelo de forma Plano de 10x10 m y un cubo dinámico que cae.
+    fn world_with_plane_floor() -> (World, Entity) {
+        let mut world = World::new();
+        let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cube = world.spawn();
+        world
+            .insert(
+                cube,
+                Transform {
+                    translation: Vec3::new(0.0, 3.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, Collider::default()).unwrap();
+        world.insert(cube, Physics::default()).unwrap();
+        world.propagate();
+        (world, cube)
+    }
+
+    /// El plano finito para al cubo dentro de sus 10x10 m: superficie en
+    /// Y=0 y cubo de medio lado 0.5 → descansa en y≈0.5.
+    #[test]
+    fn a_finite_plane_stops_a_falling_cube() {
+        let (mut world, cube) = world_with_plane_floor();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(cube).unwrap().translation.y;
+        assert!(
+            (y - 0.5).abs() < 0.1,
+            "el cubo descansa sobre el plano (y≈0.5): {y}"
+        );
+    }
+
+    /// Fuera del borde del plano no hay colisión: el cubo cae al vacío.
+    #[test]
+    fn outside_the_plane_bounds_the_cube_falls_through() {
+        let (mut world, cube) = world_with_plane_floor();
+        world
+            .insert_transform(
+                cube,
+                Transform {
+                    translation: Vec3::new(8.0, 3.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        for _ in 0..120 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(cube).unwrap().translation.y;
+        assert!(y < 0.0, "fuera del borde cae al vacío: {y}");
+    }
+
+    /// El plano finito tiene masa: un Collider Plano con Physics Dinámico
+    /// se simula como cualquier otro cuerpo (antes el semiespacio infinito
+    /// lo prohibía).
+    #[test]
+    fn a_dynamic_plane_falls_without_panicking() {
+        let mut world = World::new();
+        let plane = world.spawn();
+        world
+            .insert(
+                plane,
+                Transform {
+                    translation: Vec3::new(0.0, 5.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                plane,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(plane, Physics::default()).unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        for _ in 0..60 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(plane).unwrap().translation.y;
+        assert!(y < 4.9, "un plano dinámico cae por gravedad: {y}");
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use gn_scene::{Collider, Transform};
+
+    /// La rotación local del Collider llega a Rapier: una caja fina de
+    /// 2x0.2x0.2 girada 45° en Y tiene un AABB de ancho exacto
+    /// 2·(cos45·1 + sin45·0.1) en X y Z, y conserva su alto.
+    #[test]
+    fn collider_local_rotation_reaches_rapier() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, Transform::default()).unwrap();
+        world
+            .insert(
+                entity,
+                Collider {
+                    scale: Vec3::new(2.0, 0.2, 0.2),
+                    rotation: [0.0, 45.0, 0.0],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let (min, max) = simulation.collider_aabb(entity).expect("AABB del collider");
+        let size = max - min;
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        let expected = 2.0 * (diagonal * 1.0 + diagonal * 0.1);
+        assert!(
+            (size.x - expected).abs() < 1e-4,
+            "ancho X girado 45°: {} vs {expected}",
+            size.x
+        );
+        assert!(
+            (size.z - expected).abs() < 1e-4,
+            "ancho Z girado 45°: {} vs {expected}",
+            size.z
+        );
+        assert!((size.y - 0.2).abs() < 1e-4, "alto intacto: {}", size.y);
     }
 }

@@ -11,8 +11,8 @@ use gn_core::{
 use gn_i18n::{I18n, TextKey};
 use gn_math::Vec3;
 use gn_scene::{
-    CameraComponent, Collider, DirectionalLight, Entity, MeshRenderer, MeshSource, Name, Physics,
-    Transform, World,
+    CameraComponent, Collider, ColliderShape, DirectionalLight, Entity, MeshRenderer, MeshSource,
+    Name, Physics, Transform, World,
 };
 
 /// Entidades de la escena demo, para referenciarlas desde la Jerarquía.
@@ -44,12 +44,11 @@ pub fn build_demo_scene(
 ) -> (World, DemoEntities) {
     let mut world = World::new();
 
-    // 1. Plano en el origen, como suelo estático: Collider de caja y sin
-    // Physics. La malla del plano es UNITARIA (1x1 en gn-rhi) y su escala
-    // estándar es 10x10 de suelo con 0.2 de grosor: así el collider (caja
-    // unitaria por la escala) cubre el plano visible y su superficie
-    // queda en y = 0.1. La rejilla del mundo vive en Y=-0.1, así que el
-    // plano no pelea en profundidad con ella.
+    // 1. Plano en el origen, como suelo: Collider de forma Plano (quad
+    // acotado con normal +Y y sin grosor útil) y sin Physics. Su tamaño
+    // métrico va en el propio Collider (10x10 m); la malla del plano es
+    // UNITARIA (1x1 en gn-rhi) y la escala de la entidad es solo su
+    // referencia visual. La rejilla del mundo vive en Y=-0.1.
     let plane = world.spawn();
     world
         .insert(plane, Name(i18n.t(TextKey::DemoPlane).to_string()))
@@ -63,7 +62,18 @@ pub fn build_demo_scene(
             },
         )
         .ok();
-    world.insert(plane, Collider::default()).ok();
+    world
+        .insert(
+            plane,
+            Collider {
+                shape: ColliderShape::Plane,
+                // Tamaño métrico del suelo: 10x10 m, el mismo que su
+                // referencia visual (la escala de la entidad no cuenta).
+                scale: Vec3::new(10.0, 1.0, 10.0),
+                ..Default::default()
+            },
+        )
+        .ok();
     world
         .insert(
             plane,
@@ -247,7 +257,15 @@ mod tests {
         assert_eq!(plane.translation, Vec3::ZERO);
         assert_eq!(plane.rotation, gn_math::Quat::IDENTITY);
         assert_eq!(plane.scale, Vec3::new(10.0, 0.2, 10.0));
-        assert!(world.collider_of(entities.plane).is_some());
+        assert_eq!(
+            world.collider_of(entities.plane),
+            Some(gn_scene::Collider {
+                shape: gn_scene::ColliderShape::Plane,
+                scale: Vec3::new(10.0, 1.0, 10.0),
+                ..Default::default()
+            }),
+            "el plano es un suelo finito de 10x10 m"
+        );
         assert!(
             world.physics_of(entities.plane).is_none(),
             "el plano es suelo estático fijo: Collider sin Physics"
