@@ -1351,13 +1351,14 @@ fn collision_mesh_edges(mesh: &gn_physics::CollisionMesh) -> Vec<(gn_math::Vec3,
 
 /// Segmentos en mundo del contorno de una forma de colisión con la
 /// matriz global dada: caja (las 12 aristas), esfera (3 círculos
-/// ortogonales, elipsoide si la escala no es uniforme), cápsula (círculos
-/// superior e inferior unidos por cuatro líneas), plano (rejilla en su
-/// plano local y flecha de la normal) o malla (su caja envolvente
-/// simplificada, la del Transform; el Viewport dibuja sus aristas reales
-/// cuando tiene los datos). La forma es unitaria y la matriz incluye la
-/// escala, salvo en la cápsula, que deriva sus medidas de la escala
-/// descompuesta (como el collider real de gn-physics).
+/// ortogonales, elipsoide si la escala no es uniforme), cápsula (dos
+/// ecuadores, semiesferas en dos planos y cuatro generatrices), plano
+/// (rejilla en su plano local y flecha de la normal) o malla (su caja
+/// envolvente simplificada, la del Transform; el Viewport dibuja sus
+/// aristas reales cuando tiene los datos). La forma sigue a la primitiva
+/// visual y la matriz incluye la escala, salvo en la cápsula, que deriva
+/// sus medidas de la escala descompuesta con las mismas constantes que
+/// usan la malla visual y el collider real de gn-physics.
 fn collider_wireframe(
     shape: gn_scene::ColliderShape,
     global: gn_math::Mat4,
@@ -1403,11 +1404,15 @@ fn collider_wireframe(
             }
         }
         ColliderShape::Capsule => {
+            // Mismas medidas que la primitiva visual y que el collider de
+            // gn-physics (constantes compartidas en gn-scene): radio 0.25 y
+            // semialtura de cilindro 0.25 con escala 1.
             let (scale, rotation, translation) = global.to_scale_rotation_translation();
-            let radius = 0.5 * scale.x.abs().max(scale.z.abs());
-            let half_height = (0.5 * scale.y.abs() - radius).max(0.0);
+            let radius = gn_scene::Collider::CAPSULE_RADIUS * scale.x.abs().max(scale.z.abs());
+            let half_height = gn_scene::Collider::CAPSULE_HALF_HEIGHT * scale.y.abs();
             let pose = gn_math::Mat4::from_rotation_translation(rotation, translation);
             const STEPS: usize = 24;
+            // Ecuadores de las dos semiesferas (unión con el cilindro).
             for y in [half_height, -half_height] {
                 let points: Vec<gn_math::Vec3> = (0..=STEPS)
                     .map(|step| {
@@ -1423,6 +1428,31 @@ fn collider_wireframe(
                     segments.push((pair[0], pair[1]));
                 }
             }
+            // Semiesferas: un arco por plano (XY y ZY) en cada extremo, del
+            // ecuador al polo.
+            const ARC_STEPS: usize = STEPS / 2;
+            for direction in [1.0f32, -1.0] {
+                for plane in 0..2 {
+                    let points: Vec<gn_math::Vec3> = (0..=ARC_STEPS)
+                        .map(|step| {
+                            let angle =
+                                std::f32::consts::FRAC_PI_2 * step as f32 / ARC_STEPS as f32;
+                            let (sin, cos) = angle.sin_cos();
+                            let y = direction * (half_height + radius * sin);
+                            let local = if plane == 0 {
+                                gn_math::Vec3::new(radius * cos, y, 0.0)
+                            } else {
+                                gn_math::Vec3::new(0.0, y, radius * cos)
+                            };
+                            pose.transform_point3(local)
+                        })
+                        .collect();
+                    for pair in points.windows(2) {
+                        segments.push((pair[0], pair[1]));
+                    }
+                }
+            }
+            // Cuatro generatrices del cilindro entre los dos ecuadores.
             for (dx, dz) in [(radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius)] {
                 segments.push((
                     pose.transform_point3(gn_math::Vec3::new(dx, half_height, dz)),
@@ -5733,7 +5763,12 @@ impl EditorApp {
                 )
             }
             gn_scene::MeshSource::Capsule => {
-                let (vertices, indices) = gn_rhi::capsule_mesh(0.25, 0.25, 24, 8)?;
+                let (vertices, indices) = gn_rhi::capsule_mesh(
+                    gn_scene::Collider::CAPSULE_RADIUS,
+                    gn_scene::Collider::CAPSULE_HALF_HEIGHT,
+                    24,
+                    8,
+                )?;
                 (
                     vertices.iter().map(|vertex| vertex.position).collect(),
                     indices,
@@ -7275,12 +7310,17 @@ impl EditorApp {
                 if let Some(handle) = &self.capsule_mesh_handle {
                     return Ok(handle.clone());
                 }
-                let (vertices, indices) =
-                    gn_rhi::capsule_mesh(0.25, 0.25, 24, 8).ok_or_else(|| {
-                        gn_rhi::RhiError::MissingRequirement(
-                            "capsule_mesh: radio, altura o segmentos inválidos".into(),
-                        )
-                    })?;
+                let (vertices, indices) = gn_rhi::capsule_mesh(
+                    gn_scene::Collider::CAPSULE_RADIUS,
+                    gn_scene::Collider::CAPSULE_HALF_HEIGHT,
+                    24,
+                    8,
+                )
+                .ok_or_else(|| {
+                    gn_rhi::RhiError::MissingRequirement(
+                        "capsule_mesh: radio, altura o segmentos inválidos".into(),
+                    )
+                })?;
                 let handle = self.upload_generated_mesh(&vertices, &indices)?;
                 self.capsule_mesh_handle = Some(handle.clone());
                 Ok(handle)
@@ -20531,7 +20571,8 @@ mod tests {
     }
     /// El contorno de colisiones sigue la escala global: caja unitaria = 12
     /// aristas dentro de ±0.5; escalada x2, dentro de ±1. Esfera = 3
-    /// círculos, cápsula = 2 círculos + 4 líneas, malla = caja.
+    /// círculos, cápsula = 2 ecuadores + 4 arcos + 4 generatrices con las
+    /// medidas de la primitiva visual, malla = caja.
     #[test]
     fn collider_wireframe_follows_the_shape_and_scale() {
         use gn_scene::ColliderShape;
@@ -20554,7 +20595,32 @@ mod tests {
         assert!(within(&sphere, 0.5));
 
         let capsule = collider_wireframe(ColliderShape::Capsule, gn_math::Mat4::IDENTITY);
-        assert_eq!(capsule.len(), 2 * 24 + 4, "dos círculos y cuatro líneas");
+        assert_eq!(
+            capsule.len(),
+            2 * 24 + 4 * 12 + 4,
+            "dos ecuadores, cuatro arcos de semiesfera y cuatro generatrices"
+        );
+        // Las mismas medidas que la primitiva visual: 0.25 de radio y
+        // ±0.5 de alto (0.5 de ancho total, 1.0 de alto).
+        let max_side = capsule
+            .iter()
+            .flat_map(|(a, b)| [a.x.abs(), a.z.abs(), b.x.abs(), b.z.abs()])
+            .fold(0.0f32, f32::max);
+        let max_y = capsule
+            .iter()
+            .flat_map(|(a, b)| [a.y.abs(), b.y.abs()])
+            .fold(0.0f32, f32::max);
+        assert!(
+            (max_side - gn_scene::Collider::CAPSULE_RADIUS).abs() < 1e-4,
+            "el ancho es el diámetro de la primitiva: {max_side}"
+        );
+        assert!(
+            (max_y
+                - (gn_scene::Collider::CAPSULE_RADIUS + gn_scene::Collider::CAPSULE_HALF_HEIGHT))
+                .abs()
+                < 1e-4,
+            "la semialtura es radio + semialtura del cilindro: {max_y}"
+        );
 
         let mesh = collider_wireframe(ColliderShape::Mesh, gn_math::Mat4::IDENTITY);
         assert_eq!(mesh, boxed, "la malla se dibuja como su caja envolvente");

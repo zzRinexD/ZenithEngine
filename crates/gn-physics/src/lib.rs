@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use gn_math::{Mat4, Quat, Vec3};
-use gn_scene::{BodyType, ColliderShape, Entity, World};
+use gn_scene::{BodyType, Collider, ColliderShape, Entity, World};
 use rapier3d::prelude::{
     ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet, ContactPair, EventHandler,
     LockedAxes, PhysicsWorld, Pose, Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
@@ -188,8 +188,14 @@ fn collider_builder(
             }
         }
         ColliderShape::Capsule => {
-            let radius = 0.5 * scale.x.max(scale.z);
-            let half_height = (0.5 * scale.y - radius).max(0.0);
+            // Las mismas proporciones que la primitiva visual de gn-rhi
+            // (`capsule_mesh(0.25, 0.25, ...)`): radio 0.25 y semialtura de
+            // cilindro 0.25 con escala 1 → 0.5 de ancho y 1.0 de alto. El
+            // radio usa el mayor de X/Z (Rapier solo tiene cápsula
+            // circular); antes se usaba 0.5 y la altura se comía el radio,
+            // quedando una esfera ancha y achatada.
+            let radius = Collider::CAPSULE_RADIUS * scale.x.max(scale.z);
+            let half_height = Collider::CAPSULE_HALF_HEIGHT * scale.y;
             ColliderBuilder::capsule_y(half_height, radius)
         }
         ColliderShape::Mesh => {
@@ -632,6 +638,42 @@ mod tests {
             (center - Vec3::new(0.0, 6.0, 0.0)).length() < 1e-4,
             "el offset de 1 m sube el centro a y=6 (no a 15): {center:?}"
         );
+    }
+
+    /// La cápsula del collider mide lo mismo que la primitiva visual de
+    /// gn-rhi (`capsule_mesh(0.25, 0.25)`): AABB de 0.5 de ancho y 1.0 de
+    /// alto con escala 1, nunca más ancha que alta.
+    #[test]
+    fn capsule_collider_matches_the_visual_capsule_primitive() {
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, Transform::default()).unwrap();
+        world
+            .insert(
+                entity,
+                Collider {
+                    shape: ColliderShape::Capsule,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let (min, max) = simulation
+            .collider_aabb(entity)
+            .expect("AABB de la cápsula");
+        let size = max - min;
+        let expected_radius = 2.0 * Collider::CAPSULE_RADIUS;
+        let expected_height = 2.0 * (Collider::CAPSULE_RADIUS + Collider::CAPSULE_HALF_HEIGHT);
+        assert!(
+            (size.x - expected_radius).abs() < 1e-4 && (size.z - expected_radius).abs() < 1e-4,
+            "ancho = diámetro de la primitiva ({expected_radius}): {size:?}"
+        );
+        assert!(
+            (size.y - expected_height).abs() < 1e-4,
+            "alto = alto total de la primitiva ({expected_height}): {size:?}"
+        );
+        assert!(size.y > size.x, "nunca más ancha que alta: {size:?}");
     }
 
     #[test]
