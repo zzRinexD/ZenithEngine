@@ -6,6 +6,7 @@
 //! Ningún texto visible al usuario se escribe aquí: todo sale de `gn-i18n`.
 
 pub mod app;
+pub mod code_editor;
 pub mod color_picker;
 pub mod explorer;
 pub mod gizmo;

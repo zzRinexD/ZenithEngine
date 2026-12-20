@@ -303,11 +303,23 @@ pub enum TextKey {
     MoveDown,
     /// Aviso: crear scripts requiere un proyecto abierto.
     ScriptNoProject,
+    /// Botón «Editar» de una tarjeta Script: abre su `.lua` en el editor.
+    Edit,
+    /// Indicador de línea del cursor en el editor de código.
+    Line,
+    /// Indicador de columna del cursor en el editor de código.
+    Column,
+    /// Botón «Guardar» del editor de código.
+    Save,
+    /// Confirmación tras guardar un archivo.
+    Saved,
+    /// Cerrar una pestaña o un aviso.
+    Close,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 118] = [
+    pub const ALL: [TextKey; 124] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -426,6 +438,12 @@ impl TextKey {
         TextKey::MoveUp,
         TextKey::MoveDown,
         TextKey::ScriptNoProject,
+        TextKey::Edit,
+        TextKey::Line,
+        TextKey::Column,
+        TextKey::Save,
+        TextKey::Saved,
+        TextKey::Close,
     ];
 }
 
@@ -605,6 +623,12 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::MoveUp => "Subir",
         TextKey::MoveDown => "Bajar",
         TextKey::ScriptNoProject => "Abre un proyecto para crear scripts",
+        TextKey::Edit => "Editar",
+        TextKey::Line => "Lín",
+        TextKey::Column => "Col",
+        TextKey::Save => "Guardar",
+        TextKey::Saved => "Guardado",
+        TextKey::Close => "Cerrar",
     }
 }
 
