@@ -6154,6 +6154,16 @@ impl EditorApp {
             self.play_notice = Some(err);
             return false;
         }
+        // Una luz direccional no es un cuerpo físico: el Play nunca la
+        // simula. Si en el editor se le añadió Collider o Physics, se
+        // descartan en la copia efímera: solo un script adjunto puede
+        // moverla, con sus comandos de Transform (D119).
+        for entity in world.entities() {
+            if world.directional_light_of(entity).is_some() {
+                world.remove::<gn_scene::Collider>(entity);
+                world.remove::<gn_scene::Physics>(entity);
+            }
+        }
         // Mallas de colisión en CPU de los colliders de forma Malla (los
         // modelos se cargan con la caché del editor; las primitivas, de
         // sus generadores).
@@ -23115,5 +23125,148 @@ mod tests {
             listener.right_ear
         );
         assert!((listener.left_ear - gn_math::Vec3::new(1.0, 2.0, 3.0 + 0.09)).length() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod play_light_tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, app: &mut EditorApp, events: Vec<egui::Event>, time: &mut f64) {
+        *time += 0.016;
+        let input = egui::RawInput {
+            events,
+            time: Some(*time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+        output.textures_delta.clear();
+    }
+
+    fn press_f5() -> Vec<egui::Event> {
+        let modifiers = egui::Modifiers::NONE;
+        vec![
+            egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+            egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
+        ]
+    }
+
+    fn demo_light(world: &gn_scene::World, i18n: I18n) -> gn_scene::Entity {
+        world
+            .entities()
+            .into_iter()
+            .find(|entity| world.name_of(*entity).as_deref() == Some(i18n.t(TextKey::DemoLight)))
+            .expect("la escena demo tiene una luz")
+    }
+
+    /// D119: la luz es estática durante el Play aunque en el editor lleve
+    /// Collider y Physics (el Play los descarta en su copia). Antes el cuerpo
+    /// la volcaba y su Transform giraba en cada frame.
+    #[test]
+    fn a_light_with_a_body_keeps_its_transform_during_play() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let light = demo_light(&app.world, app.i18n);
+        app.world
+            .insert(light, gn_scene::Collider::default())
+            .unwrap();
+        app.world
+            .insert(
+                light,
+                gn_scene::Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+        let before = app.world.transform_of(light).expect("transform de la luz");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        frame(&ctx, &mut app, press_f5(), &mut time);
+        assert!(app.play.is_some(), "Play arrancado: {:?}", app.play_notice);
+        for _ in 0..180 {
+            frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let play = app.play.as_ref().expect("play vivo");
+        let play_light = demo_light(&play.world, app.i18n);
+        assert!(
+            play.world.collider_of(play_light).is_none()
+                && play.world.physics_of(play_light).is_none(),
+            "la luz del Play no tiene cuerpo físico"
+        );
+        let after = play
+            .world
+            .transform_of(play_light)
+            .expect("transform en el Play");
+        assert!(
+            (after.translation - before.translation).length() < 1e-5,
+            "la luz no se mueve: {:?} -> {:?}",
+            before.translation,
+            after.translation
+        );
+        assert!(
+            after.rotation.dot(before.rotation).abs() > 0.99999,
+            "la luz no gira: {:?} -> {:?}",
+            before.rotation,
+            after.rotation
+        );
+    }
+
+    /// D119: la excepción explícita - un script adjunto SÍ puede mover la
+    /// luz en el Play con sus comandos de Transform.
+    #[test]
+    fn a_script_can_still_move_a_light_during_play() {
+        let mut world = gn_scene::World::new();
+        let light = world.spawn();
+        world
+            .insert(
+                light,
+                gn_scene::Transform {
+                    rotation: gn_math::Quat::from_rotation_y(0.3),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(light, gn_scene::DirectionalLight::default())
+            .unwrap();
+        world.propagate();
+        let before = world.transform_of(light).unwrap().rotation;
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(light.index()),
+            path: "assets/scripts/luz.lua".into(),
+            source:
+                "function fixed_update(dt)\n  entity.rotation = { y = entity.rotation.y + 10 }\nend"
+                    .into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(1.0 / 60.0);
+        let after = play.world.transform_of(light).unwrap().rotation;
+        assert!(
+            after.dot(before).abs() < 0.9999,
+            "el script sí gira la luz: {before:?} -> {after:?}"
+        );
     }
 }
