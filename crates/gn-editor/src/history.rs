@@ -39,8 +39,8 @@ use std::{collections::HashMap, collections::VecDeque, fmt};
 
 use gn_math::Mat4;
 use gn_scene::{
-    CameraComponent, Children, Collider, DirectionalLight, Entity, MeshRenderer, MeshSource, Name,
-    Physics, TextureSource, Transform, World,
+    CameraComponent, Children, Collider, DirectionalLight, Entity, Folder, MeshRenderer,
+    MeshSource, Name, Physics, TextureSource, Transform, World,
 };
 
 use crate::inspector::{
@@ -192,6 +192,8 @@ pub struct EntitySnapshot {
     pub collider: Option<Collider>,
     /// Physics (dinámica del cuerpo), si lo tiene.
     pub physics: Option<Physics>,
+    /// ¿Carpeta organizativa? (se recrea con su marca y sin componentes)
+    pub is_folder: bool,
     /// Padre por clave estable, si lo tiene.
     pub parent: Option<StableEntityId>,
     /// Hijos por clave estable, en su orden.
@@ -380,6 +382,13 @@ pub enum Command {
         /// Instantáneas en preorden de los árboles borrados.
         entities: Vec<EntitySnapshot>,
     },
+    /// Se crearon varias entidades de golpe (duplicar un árbol): las
+    /// mismas instantáneas que un borrado, al revés. Deshacer las
+    /// destruye todas; rehacer las recrea.
+    CreateEntities {
+        /// Instantáneas en preorden de los árboles creados.
+        entities: Vec<EntitySnapshot>,
+    },
     /// Reemparentar/reordenar (5i): padre, índice entre hermanos y
     /// `Transform` local pasaron de sus fotos «antes» a las
     /// «después». Las fotos del Transform son exactas y se calcularon
@@ -498,6 +507,12 @@ impl Command {
         (!entities.is_empty()).then_some(Self::DeleteEntities { entities })
     }
 
+    /// Comando de creación múltiple desde instantáneas en preorden
+    /// (duplicar un árbol): `None` si la lista está vacía.
+    pub fn create_entities(entities: Vec<EntitySnapshot>) -> Option<Self> {
+        (!entities.is_empty()).then_some(Self::CreateEntities { entities })
+    }
+
     /// Comando de reemparentar/reordenar (5i), o `None` si no cambia
     /// ni el padre ni el índice entre hermanos.
     #[allow(clippy::too_many_arguments)]
@@ -590,6 +605,9 @@ impl Command {
             }
             Command::SetTransformKeepingChildren { entity, .. } => *entity,
             Command::CreateEntity { entity } => entity.id,
+            Command::CreateEntities { entities } => entities
+                .first()
+                .map_or(StableEntityId(0), |snapshot| snapshot.id),
             Command::DeleteEntities { entities } => entities
                 .first()
                 .map_or(StableEntityId(0), |snapshot| snapshot.id),
@@ -607,6 +625,7 @@ impl Command {
             Command::SetTransformKeepingChildren { before, after, .. } => before == after,
             Command::SetLightProperties { before, after, .. } => before == after,
             Command::CreateEntity { .. } => false,
+            Command::CreateEntities { entities } => entities.is_empty(),
             Command::DeleteEntities { entities } => entities.is_empty(),
             Command::Reparent {
                 before_parent,
@@ -836,6 +855,9 @@ fn restore_snapshots(
             world.spawn_empty()
         };
         let _ = world.insert(entity, Name(snapshot.name.clone()));
+        if snapshot.is_folder {
+            let _ = world.insert(entity, Folder);
+        }
         if let Some(transform) = snapshot.transform {
             let _ = world.insert(entity, transform);
         }
@@ -955,6 +977,21 @@ fn apply_command(
                 Ok(Applied::Deleted {
                     entities: destroyed,
                 })
+            }
+        }
+        Command::CreateEntities { entities } => {
+            if use_before {
+                let destroyed = destroy_snapshots(world, registry, entities)?;
+                Ok(Applied::Deleted {
+                    entities: destroyed,
+                })
+            } else {
+                let created = restore_snapshots(world, registry, entities)?;
+                let entity = created
+                    .first()
+                    .copied()
+                    .ok_or(HistoryError::UnknownEntity(StableEntityId(0)))?;
+                Ok(Applied::Created { entity })
             }
         }
         Command::SetTransform {
@@ -1670,6 +1707,7 @@ mod tests {
             light,
             collider: None,
             physics: None,
+            is_folder: false,
             parent: parent.map(StableEntityId),
             children: children.iter().map(|c| StableEntityId(*c)).collect(),
             siblings: siblings.iter().map(|s| StableEntityId(*s)).collect(),

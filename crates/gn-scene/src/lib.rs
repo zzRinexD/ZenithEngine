@@ -401,6 +401,13 @@ pub fn normal_matrix(model: Mat4) -> Mat4 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Name(pub String);
 
+/// Marca de Carpeta (Folder): entidad solo organizativa, sin componentes
+/// espaciales ni de dibujo. Sus hijos conservan sus coordenadas de mundo
+/// (una carpeta es transparente en la propagación, igual que una entidad
+/// sin `Transform`). En el archivo `.zen` viaja como `is_folder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Folder;
+
 /// Errores de escena.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SceneError {
@@ -525,6 +532,21 @@ impl World {
             .inner
             .spawn((Children(Vec::new()), Name(String::new())));
         self.bind(index, handle)
+    }
+
+    /// Crea una Carpeta (Folder) organizativa con nombre: ni Transform,
+    /// ni malla, ni luz, ni cámara, ni collider, ni física. Solo agrupa.
+    pub fn spawn_folder(&mut self, name: impl Into<String>) -> Entity {
+        let entity = self.spawn_empty();
+        let _ = self.insert(entity, Name(name.into()));
+        let _ = self.insert(entity, Folder);
+        entity
+    }
+
+    /// ¿Es la entidad una Carpeta de organización?
+    pub fn is_folder(&self, entity: Entity) -> bool {
+        self.he(entity)
+            .is_ok_and(|handle| self.inner.get::<&Folder>(handle).is_ok())
     }
 
     /// Inserta o reemplaza un componente.
@@ -1630,6 +1652,51 @@ mod editor_api_tests {
     /// La transformación local del Collider se combina con la de la
     /// entidad: el offset desplaza, la rotación orienta y la escala
     /// multiplica (la efectiva es global × local).
+    /// Una carpeta no aporta transformación: sus hijos conservan sus
+    /// coordenadas de mundo aunque la carpeta cuelgue de un padre movido.
+    #[test]
+    fn folder_is_transparent_for_global_transforms() {
+        let mut world = World::new();
+        let moved = world.spawn();
+        world
+            .insert_transform(
+                moved,
+                Transform {
+                    translation: Vec3::new(5.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let folder = world.spawn_folder("Carpeta");
+        world.set_parent(folder, moved).unwrap();
+        let child = world.spawn();
+        world
+            .insert_transform(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, folder).unwrap();
+        world.propagate();
+        let (_, _, translation) = world
+            .global_transform_of(child)
+            .expect("global del hijo")
+            .to_scale_rotation_translation();
+        assert!(
+            (translation - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5,
+            "la carpeta no desplaza a sus hijos: {translation:?}"
+        );
+        assert!(world.is_folder(folder));
+        assert!(
+            world.transform_of(folder).is_none(),
+            "una carpeta no tiene Transform"
+        );
+        assert!(world.directional_light_of(folder).is_none());
+    }
+
     #[test]
     fn collider_local_transform_combines_with_the_entity() {
         let collider = Collider {

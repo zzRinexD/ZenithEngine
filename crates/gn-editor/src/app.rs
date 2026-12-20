@@ -139,6 +139,8 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
 enum CreateKind {
     /// Entidad sin componentes (ni Transform ni malla).
     Empty,
+    /// Carpeta organizativa: agrupa entidades, sin componentes.
+    Folder,
     /// Cámara: Transform + componente Camera.
     Camera,
     Cube,
@@ -154,6 +156,7 @@ impl CreateKind {
     fn mesh_source(self) -> Option<gn_scene::MeshSource> {
         match self {
             CreateKind::Empty => None,
+            CreateKind::Folder => None,
             CreateKind::Camera => None,
             CreateKind::Cube => Some(gn_scene::MeshSource::Cube),
             CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
@@ -308,6 +311,7 @@ fn hierarchy_create_menu(
     target: Option<gn_scene::Entity>,
     pending_create: &mut Option<CreateKind>,
     pending_delete: &mut Option<gn_scene::Entity>,
+    pending_duplicate: &mut Option<gn_scene::Entity>,
 ) {
     let mut item = |ui: &mut egui::Ui, kind: CreateKind, text_key: TextKey| {
         if ui.button(i18n.t(text_key)).clicked() {
@@ -315,6 +319,7 @@ fn hierarchy_create_menu(
         }
     };
     item(ui, CreateKind::Empty, TextKey::DemoEmpty);
+    item(ui, CreateKind::Folder, TextKey::DemoFolder);
     item(ui, CreateKind::Camera, TextKey::DemoCamera);
     item(ui, CreateKind::Cube, TextKey::PrimitiveCube);
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
@@ -328,6 +333,9 @@ fn hierarchy_create_menu(
     }
     if let Some(entity) = target {
         ui.separator();
+        if ui.button(i18n.t(TextKey::DuplicateEntity)).clicked() {
+            *pending_duplicate = Some(entity);
+        }
         if ui.button(i18n.t(TextKey::DeleteEntity)).clicked() {
             *pending_delete = Some(entity);
         }
@@ -1266,6 +1274,21 @@ fn draw_hierarchy_icon(
                     egui::Stroke::new(1.5, yellow),
                 );
             }
+        }
+        HierarchyIconKind::Folder => {
+            let color = crate::theme::FOLDER_ICON;
+            let at = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
+            // Pestaña y cuerpo de la carpeta.
+            painter.rect_filled(
+                egui::Rect::from_min_size(at(-5.0, -5.0), egui::vec2(5.0, 2.5)),
+                egui::CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(at(-5.5, -3.0), at(5.5, 4.5)),
+                egui::CornerRadius::same(1),
+                color,
+            );
         }
         HierarchyIconKind::Empty => {
             let gray = crate::theme::TEXT_MUTED;
@@ -2841,6 +2864,9 @@ pub struct EditorApp {
     /// interacción (los valores intermedios se aplican en vivo).
     inspector_collider_before: Option<(gn_scene::Entity, gn_scene::Collider)>,
     inspector_collider_end_pending: bool,
+    /// Texto en edición del nombre de una carpeta en la cabecera del Inspector
+    /// (se conserva entre frames mientras se teclea).
+    inspector_folder_name: Option<(gn_scene::Entity, String)>,
     /// Disposición compartida de las filas X/Y/Z del Transform en el
     /// Inspector: una sola para Posición, Rotación y Escala,
     /// congelada mientras se interactúa con cualquiera de ellas.
@@ -3031,6 +3057,7 @@ impl EditorApp {
         let can_add_light = self.world.directional_lights().len() < gn_rhi::MAX_DIRECTIONAL_LIGHTS;
         let mut pending_create: Option<CreateKind> = None;
         let mut pending_delete: Option<gn_scene::Entity> = None;
+        let mut pending_duplicate: Option<gn_scene::Entity> = None;
         // 5i: arrastre/soltado resuelto tras la pasada (muta el mundo).
         let mut pending_reparent: Option<(gn_scene::Entity, Option<gn_scene::Entity>, usize)> =
             None;
@@ -3302,6 +3329,7 @@ impl EditorApp {
                             Some(row_entity),
                             &mut pending_create,
                             &mut pending_delete,
+                            &mut pending_duplicate,
                         );
                     });
                     self.hierarchy_layout.push(HierarchyLayoutRow {
@@ -3387,6 +3415,7 @@ impl EditorApp {
                         None,
                         &mut pending_create,
                         &mut pending_delete,
+                        &mut pending_duplicate,
                     );
                 });
             });
@@ -3401,6 +3430,9 @@ impl EditorApp {
         }
         if let Some(kind) = pending_create {
             self.execute_create_kind(kind);
+        }
+        if let Some(entity) = pending_duplicate {
+            self.duplicate_entity(entity);
         }
         if let Some(entity) = pending_delete {
             self.execute_delete_entity(entity);
@@ -3439,35 +3471,43 @@ impl EditorApp {
         let mut pending_add: Option<crate::inspector::ComponentKind> = None;
         match self.selection.selected() {
             Some(entity) => {
-                let addable = crate::inspector::addable_components(
-                    self.world.transform_of(entity).is_some(),
-                    self.world.mesh_source_of(entity).is_some()
-                        || self.world.mesh_renderer_of(entity).is_some(),
-                    self.world.directional_light_of(entity).is_some(),
-                    self.world.texture_source_of(entity).is_some(),
-                    self.world.camera_of(entity).is_some(),
-                    self.world.collider_of(entity).is_some(),
-                    self.world.physics_of(entity).is_some(),
-                );
-                panel_title_with_action(
-                    ui,
-                    self.i18n.t(TextKey::Components),
-                    PanelIcon::Components,
-                    |ui| {
-                        // Siempre presente (aunque no haya nada que añadir) para
-                        // que la altura de la fila no dependa de la selección.
-                        ui.add_enabled_ui(!addable.is_empty(), |ui| {
-                            ui.menu_button("+", |ui| {
-                                for kind in &addable {
-                                    if ui.button(self.i18n.t(component_text_key(*kind))).clicked() {
-                                        pending_add = Some(*kind);
-                                        ui.close();
+                if self.world.is_folder(entity) {
+                    // Una carpeta no admite componentes: sin botón +.
+                    panel_title(ui, self.i18n.t(TextKey::Components), PanelIcon::Components);
+                } else {
+                    let addable = crate::inspector::addable_components(
+                        self.world.transform_of(entity).is_some(),
+                        self.world.mesh_source_of(entity).is_some()
+                            || self.world.mesh_renderer_of(entity).is_some(),
+                        self.world.directional_light_of(entity).is_some(),
+                        self.world.texture_source_of(entity).is_some(),
+                        self.world.camera_of(entity).is_some(),
+                        self.world.collider_of(entity).is_some(),
+                        self.world.physics_of(entity).is_some(),
+                    );
+                    panel_title_with_action(
+                        ui,
+                        self.i18n.t(TextKey::Components),
+                        PanelIcon::Components,
+                        |ui| {
+                            // Siempre presente (aunque no haya nada que añadir) para
+                            // que la altura de la fila no dependa de la selección.
+                            ui.add_enabled_ui(!addable.is_empty(), |ui| {
+                                ui.menu_button("+", |ui| {
+                                    for kind in &addable {
+                                        if ui
+                                            .button(self.i18n.t(component_text_key(*kind)))
+                                            .clicked()
+                                        {
+                                            pending_add = Some(*kind);
+                                            ui.close();
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                    },
-                );
+                        },
+                    );
+                }
             }
             None => panel_title(ui, self.i18n.t(TextKey::Components), PanelIcon::Components),
         }
@@ -3477,6 +3517,51 @@ impl EditorApp {
         };
         if let Some(kind) = pending_add {
             return Some((entity, InspectorEdit::AddComponent(kind)));
+        }
+        if self.world.is_folder(entity) {
+            // Carpeta: lo único editable es su nombre, aquí en la cabecera.
+            let before = self.world.name_of(entity).unwrap_or_default();
+            let mut buffer = match &self.inspector_folder_name {
+                Some((edited, text)) if *edited == entity => text.clone(),
+                _ => before.clone(),
+            };
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut buffer)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(self.i18n.t(TextKey::UnnamedEntity)),
+            );
+            if response.changed() {
+                self.inspector_folder_name = Some((entity, buffer.clone()));
+            }
+            if response.lost_focus() {
+                let after = buffer.trim().to_string();
+                self.inspector_folder_name = None;
+                if !after.is_empty() && after != before {
+                    let id = self.registry.id_for(entity);
+                    if let Some(command) =
+                        crate::history::Command::rename(id, before, after.clone())
+                    {
+                        match self
+                            .history
+                            .execute(&mut self.world, &mut self.registry, command)
+                        {
+                            Ok(Some(_)) => info!("inspector: carpeta renombrada a {after}"),
+                            Ok(None) => {}
+                            Err(err) => error!("inspector: no se pudo renombrar: {err}"),
+                        }
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(self.i18n.t(TextKey::FolderNoComponents))
+                        .color(crate::theme::TEXT_MUTED),
+                );
+            });
+            return None;
         }
         ui.label(
             egui::RichText::new(hierarchy::display_label(
@@ -3494,6 +3579,29 @@ impl EditorApp {
         ui.separator();
         ui.add_space(4.0);
 
+        // Cabecera fija (título con +, nombre de la entidad): el cuerpo de
+        // tarjetas va en su propio ScrollArea para que nunca se salga del
+        // panel con muchos componentes o secciones desplegadas.
+        let mut edit = None;
+        egui::ScrollArea::vertical()
+            .id_salt("inspector_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Margen derecho: la barra de desplazamiento no tapa los
+                // botones ⋮ ni los bordes de las tarjetas.
+                ui.set_max_width((ui.available_width() - 6.0).max(0.0));
+                edit = self.inspector_body(ui, entity);
+            });
+        edit
+    }
+
+    /// Cuerpo del Inspector (dentro de su ScrollArea): las tarjetas de los
+    /// componentes de la entidad seleccionada.
+    fn inspector_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        entity: gn_scene::Entity,
+    ) -> Option<(gn_scene::Entity, InspectorEdit)> {
         if let Some(transform) = self.world.transform_of(entity) {
             // Los campos editan el espacio elegido: local («solo él») o global,
             // que es la transformación del mundo descompuesta. El conmutador
@@ -4782,6 +4890,7 @@ impl EditorApp {
             inspector_light_end_pending: false,
             inspector_collider_before: None,
             inspector_collider_end_pending: false,
+            inspector_folder_name: None,
             transform_row_layout: None,
             transform_space: TransformSpace::Global,
             space_toggle_rects: Vec::new(),
@@ -6520,6 +6629,9 @@ impl EditorApp {
             CreateKind::Empty => Err(gn_rhi::RhiError::MissingRequirement(
                 "una entidad vacía no tiene malla".into(),
             )),
+            CreateKind::Folder => Err(gn_rhi::RhiError::MissingRequirement(
+                "una carpeta no tiene malla".into(),
+            )),
             CreateKind::Camera => Err(gn_rhi::RhiError::MissingRequirement(
                 "una cámara no tiene malla".into(),
             )),
@@ -6727,6 +6839,7 @@ impl EditorApp {
             light: None,
             collider: None,
             physics: None,
+            is_folder: false,
             parent: parent_id,
             children: Vec::new(),
             siblings,
@@ -6816,6 +6929,7 @@ impl EditorApp {
                 )
             }
             CreateKind::Empty => (None, None, TextKey::DemoEmpty),
+            CreateKind::Folder => (None, None, TextKey::DemoFolder),
             CreateKind::Camera => (None, None, TextKey::DemoCamera),
             CreateKind::Light => (
                 None,
@@ -6833,6 +6947,7 @@ impl EditorApp {
         // (0, 0.5, 0) sin escala.
         let transform = match kind {
             CreateKind::Empty => None,
+            CreateKind::Folder => None,
             CreateKind::Plane => Some(gn_scene::Transform {
                 translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
                 scale: gn_math::Vec3::new(10.0, 0.2, 10.0),
@@ -6854,6 +6969,7 @@ impl EditorApp {
             light,
             collider: None,
             physics: None,
+            is_folder: kind == CreateKind::Folder,
             parent: None,
             children: Vec::new(),
             siblings: Vec::new(),
@@ -6903,6 +7019,7 @@ impl EditorApp {
             light: self.world.directional_light_of(entity),
             collider: self.world.collider_of(entity),
             physics: self.world.physics_of(entity),
+            is_folder: self.world.is_folder(entity),
             parent: parent_id,
             children: children
                 .into_iter()
@@ -6921,6 +7038,75 @@ impl EditorApp {
         out.push(self.capture_snapshot(entity));
         for child in self.world.children(entity) {
             self.capture_subtree(child, out);
+        }
+    }
+
+    /// Duplica una entidad y todo su subárbol (p. ej. una carpeta con sus
+    /// hijos) como hermanas justo detrás del original: claves estables
+    /// nuevas, nombres únicos y UN solo comando del historial.
+    fn duplicate_entity(&mut self, entity: gn_scene::Entity) {
+        if !self.world.contains(entity) {
+            return;
+        }
+        let mut original = Vec::new();
+        self.capture_subtree(entity, &mut original);
+        if original.is_empty() {
+            return;
+        }
+        // Clave nueva para cada copia, para remapear los lazos internos.
+        let mut remap = std::collections::HashMap::new();
+        for snapshot in &original {
+            remap.insert(snapshot.id, self.registry.next_id());
+        }
+        let mut copies = Vec::with_capacity(original.len());
+        for snapshot in &original {
+            let mut copy = snapshot.clone();
+            copy.id = remap[&snapshot.id];
+            copy.name = self.unique_entity_name(&snapshot.name);
+            // La raíz conserva el padre original; los hijos, su copia.
+            copy.parent = snapshot.parent.map(|id| *remap.get(&id).unwrap_or(&id));
+            copy.children = snapshot
+                .children
+                .iter()
+                .map(|id| *remap.get(id).unwrap_or(id))
+                .collect();
+            copies.push(copy);
+        }
+        // Hermanos: los nodos internos heredan la lista de su padre ya
+        // remapeada (sus hermanos son las copias); la raíz copiada conserva
+        // los hermanos originales y su copia entra justo detrás.
+        for (index, snapshot) in original.iter().enumerate().skip(1) {
+            copies[index].siblings = snapshot
+                .siblings
+                .iter()
+                .map(|id| *remap.get(id).unwrap_or(id))
+                .collect();
+        }
+        let mut root_siblings = original[0].siblings.clone();
+        let position = root_siblings
+            .iter()
+            .position(|id| *id == original[0].id)
+            .map(|position| position + 1)
+            .unwrap_or(root_siblings.len());
+        root_siblings.insert(position, copies[0].id);
+        copies[0].siblings = root_siblings;
+        let Some(command) = crate::history::Command::create_entities(copies) else {
+            return;
+        };
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
+            Ok(Some(crate::history::Applied::Created { entity })) => {
+                self.refresh_after_transform_edit(true);
+                self.selection.select(Some(entity));
+                info!(
+                    "jerarquía: duplicada {}",
+                    self.world.name_of(entity).unwrap_or_default()
+                );
+            }
+            Ok(_) => {}
+            Err(err) => error!("jerarquía: no se pudo duplicar: {err}"),
         }
     }
 
@@ -7127,6 +7313,12 @@ impl EditorApp {
         add: bool,
     ) -> Result<bool, crate::inspector::EditError> {
         use crate::inspector::ComponentKind;
+        // Una carpeta organizativa no admite componentes: se bloquea aquí
+        // también por código, no solo ocultando el botón +.
+        if self.world.is_folder(entity) {
+            debug!("inspector: la carpeta no admite componentes ({kind:?})");
+            return Ok(false);
+        }
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let mut after = before.clone();
         match kind {
@@ -19681,5 +19873,163 @@ mod tests {
         play.paused = false;
         play.update(0.1);
         assert!(play.fixed_steps > 1, "al reanudar vuelve a avanzar");
+    }
+
+    /// Una carpeta se crea sin componentes, no admite componentes ni por
+    /// código, y borrarla/deshacerla la devuelve con su marca.
+    #[test]
+    fn creating_a_folder_makes_a_component_free_entity_undoable() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        assert!(app.world.is_folder(folder));
+        assert!(app.world.transform_of(folder).is_none(), "sin Transform");
+        assert!(app.world.mesh_source_of(folder).is_none(), "sin malla");
+        assert!(app.world.directional_light_of(folder).is_none());
+        assert!(app.world.camera_of(folder).is_none());
+        assert_eq!(app.world.name_of(folder).as_deref(), Some("Carpeta"));
+        assert_eq!(
+            crate::hierarchy::icon_kind(&app.world, folder),
+            crate::hierarchy::HierarchyIconKind::Folder
+        );
+
+        // Bloqueo de componentes también por código.
+        assert!(
+            !app.apply_component_change(folder, crate::inspector::ComponentKind::Mesh, true)
+                .expect("no falla, no hace nada"),
+            "la carpeta no admite componentes"
+        );
+        assert!(app.world.mesh_source_of(folder).is_none());
+        assert!(app.world.collider_of(folder).is_none());
+
+        // Borrar y deshacer la recrea como carpeta.
+        app.execute_delete_entity(folder);
+        assert!(!app.world.contains(folder));
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer el borrado");
+        let restored = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.is_folder(*entity))
+            .expect("la carpeta vuelve");
+        assert_eq!(app.world.name_of(restored).as_deref(), Some("Carpeta"));
+        assert!(app.world.transform_of(restored).is_none());
+    }
+
+    /// Duplicar una carpeta copia su subárbol como hermanas detrás, con
+    /// nombres únicos, y es UN comando: deshacer quita la copia entera.
+    #[test]
+    fn duplicating_a_folder_copies_its_subtree_as_one_command() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        let cube = app.execute_create_kind(CreateKind::Cube).expect("cubo");
+        app.execute_reparent(cube, Some(folder), 0);
+        let before = app.world.entities().len();
+
+        app.duplicate_entity(folder);
+        assert_eq!(
+            app.world.entities().len(),
+            before + 2,
+            "carpeta y cubo copiados"
+        );
+        let folders: Vec<_> = app
+            .world
+            .entities()
+            .into_iter()
+            .filter(|entity| app.world.is_folder(*entity))
+            .collect();
+        assert_eq!(folders.len(), 2, "dos carpetas");
+        let copy = folders
+            .into_iter()
+            .find(|candidate| *candidate != folder)
+            .expect("la copia");
+        assert_eq!(app.world.name_of(copy).as_deref(), Some("Carpeta 2"));
+        let copied_children = app.world.children(copy);
+        assert_eq!(copied_children.len(), 1, "el hijo se copia dentro");
+        assert_ne!(
+            app.world.name_of(copied_children[0]),
+            app.world.name_of(cube),
+            "nombre único para la copia"
+        );
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer");
+        assert_eq!(
+            app.world.entities().len(),
+            before,
+            "deshacer quita la copia entera"
+        );
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer");
+        assert_eq!(app.world.entities().len(), before + 2);
+    }
+
+    /// Con una carpeta seleccionada el Inspector no ofrece componentes: ni
+    /// botón + ni tarjetas, solo el nombre y el aviso.
+    #[test]
+    fn folder_inspector_has_no_components() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        app.selection.select(Some(folder));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut texts = Vec::new();
+        for step in 0..3 {
+            let (_, seen) = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+            texts = seen.into_iter().map(|(text, _)| text).collect();
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Carpeta de organización: no admite componentes"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "Transform"),
+            "sin tarjetas de componentes: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "+"),
+            "sin botón +: {texts:?}"
+        );
+    }
+
+    /// Seleccionar una carpeta no dibuja gizmos ni contornos 3D: no tiene
+    /// Transform ni malla que manipular.
+    #[test]
+    fn selecting_a_folder_draws_no_gizmo_or_outline() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let pick_items_before = crate::selection::pick_items(&app.world).len();
+        let folder = app
+            .execute_create_kind(CreateKind::Folder)
+            .expect("carpeta");
+        app.selection.select(Some(folder));
+        assert_eq!(
+            crate::selection::pick_items(&app.world).len(),
+            pick_items_before,
+            "la carpeta no añade nada dibujable (sin contorno)"
+        );
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = app.gizmo_view(rect);
+        assert!(app.gizmo_segments(&view).is_empty());
+        assert!(app.gizmo_rings(&view).is_empty());
+        assert!(app.gizmo_scale_segments(&view).is_empty());
+        // Los marcadores de luz son de las luces de la escena, no de la
+        // selección: la carpeta no aporta ninguno.
+        assert!(
+            !app.light_markers(&view)
+                .iter()
+                .any(|(entity, _)| *entity == folder),
+            "la carpeta no tiene marcador de luz"
+        );
     }
 }

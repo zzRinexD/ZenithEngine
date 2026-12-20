@@ -104,6 +104,8 @@ pub const MESH_ICON_LEFT: egui::Color32 = egui::Color32::from_rgb(110, 160, 220)
 pub const MESH_ICON_RIGHT: egui::Color32 = egui::Color32::from_rgb(70, 110, 170);
 /// Icono de imagen en el Explorador: verde suave, distinto del acento.
 pub const FILE_IMAGE: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
+/// Carpeta organizativa en la Jerarquía: ámbar suave, distinto de la luz.
+pub const FOLDER_ICON: egui::Color32 = egui::Color32::from_rgb(230, 190, 120);
 /// Icono de script en el Explorador: naranja cálido.
 pub const FILE_SCRIPT: egui::Color32 = egui::Color32::from_rgb(230, 180, 120);
 /// Icono de audio en el Explorador: violeta suave.

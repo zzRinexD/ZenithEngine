@@ -18,13 +18,17 @@ pub enum HierarchyIconKind {
     Mesh,
     /// Sin malla pero con `DirectionalLight` (la luz de la demo).
     Light,
+    /// Carpeta organizativa.
+    Folder,
     /// Ni malla ni luz: vacía u otro componente.
     Empty,
 }
 
 /// Icono que le toca a la entidad en la Jerarquía.
 pub fn icon_kind(world: &World, entity: Entity) -> HierarchyIconKind {
-    if world.mesh_renderer_of(entity).is_some() {
+    if world.is_folder(entity) {
+        HierarchyIconKind::Folder
+    } else if world.mesh_renderer_of(entity).is_some() {
         HierarchyIconKind::Mesh
     } else if world.directional_light_of(entity).is_some() {
         HierarchyIconKind::Light
