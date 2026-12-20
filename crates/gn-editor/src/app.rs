@@ -22001,4 +22001,117 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Caso real del usuario con el bucle completo (`gn-script` +
+    /// `gn-physics`): el jugador cápsula, movido cada `fixed_update` por un
+    /// script con `set_velocity(6, vy, 0)`, choca contra un cubo no
+    /// empujable sin salir lanzado. En 300 frames: pos.y en [0.0, 1.1] y
+    /// vel.y <= 0.2 m/s.
+    #[test]
+    fn a_script_driven_capsule_pressing_a_non_pushable_cube_is_never_launched() {
+        let mut world = gn_scene::World::new();
+        let floor = world.spawn();
+        world.insert(floor, gn_scene::Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                gn_scene::Collider {
+                    shape: gn_scene::ColliderShape::Plane,
+                    scale: gn_math::Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let obstacle = world.spawn();
+        world
+            .insert(
+                obstacle,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(2.0, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(obstacle, gn_scene::Collider::default())
+            .unwrap();
+        world
+            .insert(
+                obstacle,
+                gn_scene::Physics {
+                    pushable: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let player = world.spawn();
+        world
+            .insert(player, gn_scene::Name("Jugador".into()))
+            .unwrap();
+        world
+            .insert(
+                player,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(0.0, 1.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                gn_scene::Collider {
+                    shape: gn_scene::ColliderShape::Capsule,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                gn_scene::Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
+            &play.world,
+            &std::collections::HashMap::new(),
+        ));
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(player.index()),
+            path: "assets/scripts/jugador.lua".into(),
+            source: "function fixed_update(dt)\n  local v = physics.get_velocity()\n  physics.set_velocity(6.0, v and v.y or 0.0, 0.0)\nend".into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        let mut max_pos_y = f32::MIN;
+        let mut min_pos_y = f32::MAX;
+        let mut max_vel_y = f32::MIN;
+        for frame in 0..300 {
+            play.update(1.0 / 60.0);
+            let position = play.world.transform_of(player).unwrap().translation;
+            let velocity = play
+                .physics
+                .as_ref()
+                .unwrap()
+                .body_velocity(player)
+                .unwrap();
+            if frame % 10 == 0 {
+                eprintln!(
+                    "frame {frame}: pos.y = {}, vel.y = {}",
+                    position.y, velocity.y
+                );
+            }
+            max_pos_y = max_pos_y.max(position.y);
+            min_pos_y = min_pos_y.min(position.y);
+            max_vel_y = max_vel_y.max(velocity.y);
+        }
+        eprintln!("máximos: pos.y = {max_pos_y}, vel.y = {max_vel_y}; mínimo pos.y = {min_pos_y}");
+        assert!(max_pos_y <= 1.1, "pos.y nunca supera 1.1: {max_pos_y}");
+        assert!(min_pos_y >= 0.0, "pos.y nunca baja de 0.0: {min_pos_y}");
+        assert!(max_vel_y <= 0.2, "vel.y nunca supera 0.2 m/s: {max_vel_y}");
+    }
 }
