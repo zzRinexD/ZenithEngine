@@ -275,6 +275,11 @@ impl PhysicsSimulation {
         physics
             .integration_parameters
             .normalized_max_corrective_velocity = 2.0;
+        // Error lineal permitido explícito (el defecto ya es 0.005): el
+        // sesgo de posición no acumula más penetración que esta.
+        physics
+            .integration_parameters
+            .normalized_allowed_linear_error = 0.005;
         let mut bodies = HashMap::new();
         let mut colliders = HashMap::new();
         let mut non_pushable = HashSet::new();
@@ -457,9 +462,9 @@ impl PhysicsSimulation {
             return;
         };
         // Un cambio vertical pedido por script es legítimo: el clamp tras el
-        // paso no lo anula. Y un script que mueve el cuerpo lo libera de la
-        // fijación por aterrizaje.
-        if velocity.y != 0.0 {
+        // paso no lo anula. Solo cuenta un salto de verdad (vy > 0.1): pasar
+        // la velocidad actual tras un choque no desbloquea el lanzamiento.
+        if velocity.y > 0.1 {
             self.script_vertical.insert(entity);
         }
         self.script_driven.insert(entity);
@@ -475,7 +480,7 @@ impl PhysicsSimulation {
         let Some(handle) = self.bodies.get(&entity).copied() else {
             return;
         };
-        if impulse.y != 0.0 {
+        if impulse.y > 0.0 {
             self.script_vertical.insert(entity);
         }
         self.script_driven.insert(entity);
@@ -623,6 +628,25 @@ impl PhysicsSimulation {
                     to_rapier_vec(Vec3::new(velocity.x, ceiling, velocity.z)),
                     true,
                 );
+            }
+        }
+        // 2b-bis. Cuerpos movidos por script: un choque lateral no puede
+        // darles más de 0.2 m/s hacia arriba (salvo salto explícito). Así
+        // pasar la vy actual a set_velocity tras un impacto no perpetúa el
+        // lanzamiento.
+        for entity in &driven {
+            if explicit_vertical.contains(entity) {
+                continue;
+            }
+            let Some(handle) = self.bodies.get(entity).copied() else {
+                continue;
+            };
+            let Some(body) = self.world.bodies.get_mut(handle) else {
+                continue;
+            };
+            let velocity = from_rapier_vec(body.linvel());
+            if velocity.y > 0.2 {
+                body.set_linvel(to_rapier_vec(Vec3::new(velocity.x, 0.2, velocity.z)), true);
             }
         }
         // 2c. Aterrizaje sólido: un no empujable apoyado pasa a cuerpo fijo
