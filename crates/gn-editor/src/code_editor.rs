@@ -363,13 +363,14 @@ const LUA_KEYWORDS: [&str; 22] = [
 
 /// API del motor expuesta a los scripts (tablas y funciones del ciclo de
 /// vida): se resalta distinto de las palabras clave.
-const LUA_API: [&str; 11] = [
+const LUA_API: [&str; 12] = [
     "entity",
     "physics",
     "input",
     "world",
     "time",
     "log",
+    "audio",
     "start",
     "update",
     "fixed_update",
