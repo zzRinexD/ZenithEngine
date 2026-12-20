@@ -105,6 +105,15 @@ pub fn input_snapshot(ctx: &egui::Context) -> InputSnapshot {
     })
 }
 
+/// ¿El Modo Play captura entrada en este frame? Solo con la pestaña
+/// Cámara activa, la ventana enfocada y la simulación sin pausa. En las
+/// demás pestañas (p. ej. Viewport, para inspeccionar) los scripts ven
+/// entrada vacía: mover la cámara libre del editor con WASD no mueve al
+/// jugador.
+pub fn play_captures_input(camera_tab: bool, focused: bool, paused: bool) -> bool {
+    camera_tab && focused && !paused
+}
+
 /// Ruta de script como se guarda y se muestra: con barras `/` y sin la
 /// raíz del proyecto si la ruta es absoluta y cae dentro de él.
 pub fn script_path_display(
@@ -149,6 +158,17 @@ mod tests {
         assert!(!SCRIPT_TEMPLATE.contains("velocidad"));
         let vars = gn_script::detect_public_vars(SCRIPT_TEMPLATE).expect("plantilla válida");
         assert!(vars.is_empty(), "sin variables iniciales: {vars:?}");
+    }
+
+    #[test]
+    fn play_input_is_captured_only_with_the_camera_tab_focused_and_running() {
+        assert!(play_captures_input(true, true, false));
+        assert!(
+            !play_captures_input(false, true, false),
+            "otra pestaña: nada"
+        );
+        assert!(!play_captures_input(true, false, false), "sin foco: nada");
+        assert!(!play_captures_input(true, true, true), "en pausa: nada");
     }
 
     #[test]
