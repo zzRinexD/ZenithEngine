@@ -206,7 +206,16 @@ impl PhysicsSimulation {
                     let (handle, _) = physics.insert(builder, collider_builder);
                     handle
                 }
-                None => physics.insert_body(builder),
+                None => {
+                    // Sin collider, Rapier derivaría la masa de los colliders
+                    // adjuntos (0 sin ninguno) y la gravedad no movería el
+                    // cuerpo: la masa del componente Physics se aporta al
+                    // propio RigidBody para que caiga y acepte impulsos.
+                    if let Some(body) = body {
+                        builder = builder.additional_mass(body.mass.max(0.01));
+                    }
+                    physics.insert_body(builder)
+                }
             };
             bodies.insert(entity, handle);
         }
@@ -488,6 +497,35 @@ mod tests {
         let simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
         assert!(simulation.is_empty());
         assert!(simulation.body_pose(plain).is_none());
+    }
+
+    /// Physics sin Collider es independiente: el cuerpo existe con su masa y
+    /// la gravedad lo mueve (sin colliders adjuntos Rapier derivaría masa 0).
+    #[test]
+    fn a_physics_without_collider_falls_by_gravity() {
+        let mut world = World::new();
+        let ghost = world.spawn();
+        world
+            .insert(
+                ghost,
+                Transform {
+                    translation: Vec3::new(0.0, 3.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(ghost, Physics::default()).unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        assert_eq!(simulation.entities(), vec![ghost]);
+        for _ in 0..30 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(ghost).unwrap().translation.y;
+        assert!(
+            y < 2.5,
+            "un cuerpo con Physics y sin Collider cae por gravedad: y={y}"
+        );
     }
 }
 
