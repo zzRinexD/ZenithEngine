@@ -129,6 +129,12 @@ pub enum TextKey {
     Pushable,
     /// Bloqueo de rotación por eje.
     FreezeRotation,
+    /// Título del desplegable de ajustes del Viewport.
+    ViewportSettings,
+    /// Cabecera de sección del desplegable de ajustes.
+    SectionSceneViewport,
+    /// Opción: mostrar las formas de colisión en el Viewport.
+    ShowColliders,
     /// Etiqueta de la proyección de la cámara.
     Projection,
     /// Proyección en perspectiva.
@@ -247,7 +253,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 99] = [
+    pub const ALL: [TextKey; 102] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -293,6 +299,9 @@ impl TextKey {
         TextKey::UseGravity,
         TextKey::Pushable,
         TextKey::FreezeRotation,
+        TextKey::ViewportSettings,
+        TextKey::SectionSceneViewport,
+        TextKey::ShowColliders,
         TextKey::Projection,
         TextKey::Perspective,
         TextKey::Orthographic,
@@ -432,6 +441,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::UseGravity => "Usar gravedad",
         TextKey::Pushable => "Es empujable",
         TextKey::FreezeRotation => "Bloquear rotación",
+        TextKey::ViewportSettings => "Ajustes del Viewport",
+        TextKey::SectionSceneViewport => "Escena / Viewport",
+        TextKey::ShowColliders => "Mostrar colisiones",
         TextKey::Projection => "Proyección",
         TextKey::Perspective => "Perspectiva",
         TextKey::Orthographic => "Ortográfica",

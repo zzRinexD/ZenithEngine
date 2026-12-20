@@ -111,6 +111,10 @@ pub const FILE_AUDIO: egui::Color32 = egui::Color32::from_rgb(200, 140, 220);
 /// Triángulo de ejecutar del botón de Play (verde).
 pub const PLAY_GREEN: egui::Color32 = egui::Color32::from_rgb(0x78, 0xE6, 0xA0);
 
+/// Contorno wireframe de las formas de colisión en el Viewport
+/// (#22C55E): verde suave, distinto del verde del eje Y y del de Play.
+pub const COLLIDER_GREEN: egui::Color32 = egui::Color32::from_rgb(0x22, 0xC5, 0x5E);
+
 /// Cuadrado de parar del botón de ejecución (rojo).
 pub const STOP_RED: egui::Color32 = egui::Color32::from_rgb(235, 90, 90);
 

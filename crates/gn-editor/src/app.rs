@@ -1013,6 +1013,89 @@ fn clip_segment_to_view(
     }
 }
 
+/// Segmentos en mundo del contorno de una forma de colisión con la
+/// matriz global dada: caja (las 12 aristas), esfera (3 círculos
+/// ortogonales, elipsoide si la escala no es uniforme), cápsula (círculos
+/// superior e inferior unidos por cuatro líneas) o malla (su caja
+/// envolvente simplificada, la del Transform). La forma es unitaria y la
+/// matriz incluye la escala, salvo en la cápsula, que deriva sus medidas
+/// de la escala descompuesta (como el collider real de gn-physics).
+fn collider_wireframe(
+    shape: gn_scene::ColliderShape,
+    global: gn_math::Mat4,
+) -> Vec<(gn_math::Vec3, gn_math::Vec3)> {
+    use gn_scene::ColliderShape;
+    let mut segments: Vec<(gn_math::Vec3, gn_math::Vec3)> = Vec::new();
+    match shape {
+        ColliderShape::Box | ColliderShape::Mesh => {
+            let mut corners = Vec::with_capacity(8);
+            for x in [-0.5f32, 0.5] {
+                for y in [-0.5f32, 0.5] {
+                    for z in [-0.5f32, 0.5] {
+                        corners.push(global.transform_point3(gn_math::Vec3::new(x, y, z)));
+                    }
+                }
+            }
+            // Aristas: pares de esquinas que difieren en un solo bit
+            // (índice = x + 2y + 4z).
+            for a in 0..8usize {
+                for bit in [1usize, 2, 4] {
+                    if a & bit == 0 {
+                        segments.push((corners[a], corners[a | bit]));
+                    }
+                }
+            }
+        }
+        ColliderShape::Sphere => {
+            const STEPS: usize = 24;
+            for plane in 0..3 {
+                let point = |step: usize| {
+                    let angle = std::f32::consts::TAU * step as f32 / STEPS as f32;
+                    let (sin, cos) = angle.sin_cos();
+                    let local = match plane {
+                        0 => gn_math::Vec3::new(0.5 * cos, 0.5 * sin, 0.0),
+                        1 => gn_math::Vec3::new(0.5 * cos, 0.0, 0.5 * sin),
+                        _ => gn_math::Vec3::new(0.0, 0.5 * cos, 0.5 * sin),
+                    };
+                    global.transform_point3(local)
+                };
+                for step in 0..STEPS {
+                    segments.push((point(step), point(step + 1)));
+                }
+            }
+        }
+        ColliderShape::Capsule => {
+            let (scale, rotation, translation) = global.to_scale_rotation_translation();
+            let radius = 0.5 * scale.x.abs().max(scale.z.abs());
+            let half_height = (0.5 * scale.y.abs() - radius).max(0.0);
+            let pose = gn_math::Mat4::from_rotation_translation(rotation, translation);
+            const STEPS: usize = 24;
+            for y in [half_height, -half_height] {
+                let points: Vec<gn_math::Vec3> = (0..=STEPS)
+                    .map(|step| {
+                        let angle = std::f32::consts::TAU * step as f32 / STEPS as f32;
+                        pose.transform_point3(gn_math::Vec3::new(
+                            radius * angle.cos(),
+                            y,
+                            radius * angle.sin(),
+                        ))
+                    })
+                    .collect();
+                for pair in points.windows(2) {
+                    segments.push((pair[0], pair[1]));
+                }
+            }
+            for (dx, dz) in [(radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius)] {
+                segments.push((
+                    pose.transform_point3(gn_math::Vec3::new(dx, half_height, dz)),
+                    pose.transform_point3(gn_math::Vec3::new(dx, -half_height, dz)),
+                ));
+            }
+        }
+    }
+    segments
+}
+
 /// Fusiona las primitivas de un modelo en una sola malla (los índices se
 /// desplazan por primitiva): una entidad del editor = una malla, como
 /// pide el formato de escena. Se conservan todos los vértices.
@@ -1271,6 +1354,32 @@ fn panel_title_with_action(
     });
 }
 
+/// Pinta la píldora del interruptor (pista y bola) centrada en `center`,
+/// en acento cuando está activa.
+fn draw_switch_pill(painter: &egui::Painter, center: egui::Pos2, value: bool) {
+    let track = egui::Rect::from_center_size(center, egui::vec2(24.0, 13.0));
+    let fill = if value {
+        crate::theme::ACCENT
+    } else {
+        crate::theme::FIELD_BG
+    };
+    painter.rect_filled(track, egui::CornerRadius::same(7), fill);
+    let knob_x = if value {
+        track.right() - 6.5
+    } else {
+        track.left() + 6.5
+    };
+    painter.circle_filled(
+        egui::pos2(knob_x, track.center().y),
+        4.5,
+        if value {
+            crate::theme::SELECTION_TEXT
+        } else {
+            crate::theme::TEXT_MUTED
+        },
+    );
+}
+
 /// Interruptor tipo píldora (checkbox moderno): pista redondeada y bola,
 /// en acento cuando está activo. Devuelve la respuesta del click.
 fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, text: &str) -> egui::Response {
@@ -1279,38 +1388,66 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, text: &str) -> egui::Respo
     if response.clicked() {
         *value = !*value;
     }
-    let track = egui::Rect::from_center_size(
+    draw_switch_pill(
+        ui.painter(),
         egui::pos2(rect.left() + 12.0, rect.center().y),
-        egui::vec2(24.0, 13.0),
-    );
-    let fill = if *value {
-        crate::theme::ACCENT
-    } else {
-        crate::theme::FIELD_BG
-    };
-    ui.painter()
-        .rect_filled(track, egui::CornerRadius::same(7), fill);
-    let knob_x = if *value {
-        track.right() - 6.5
-    } else {
-        track.left() + 6.5
-    };
-    ui.painter().circle_filled(
-        egui::pos2(knob_x, track.center().y),
-        4.5,
-        if *value {
-            crate::theme::SELECTION_TEXT
-        } else {
-            crate::theme::TEXT_MUTED
-        },
+        *value,
     );
     ui.painter().text(
-        egui::pos2(track.right() + 8.0, rect.center().y),
+        egui::pos2(rect.left() + 32.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(12.5),
         crate::theme::TEXT_NORMAL,
     );
+    response
+}
+
+/// Fila de opción del desplegable de ajustes: texto a la izquierda y
+/// píldora a la derecha; el click en cualquier parte alterna.
+fn settings_toggle_row(ui: &mut egui::Ui, value: &mut bool, text: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+    }
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(13.0),
+        crate::theme::TEXT_NORMAL,
+    );
+    draw_switch_pill(
+        ui.painter(),
+        egui::pos2(rect.right() - 12.0, rect.center().y),
+        *value,
+    );
+    response
+}
+
+/// Engranaje de ajustes del área central: icono dibujado con el painter
+/// (sin glifos que la fuente pudiera no tener).
+fn gear_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    let color = if response.hovered() {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    let center = rect.center();
+    let painter = ui.painter();
+    // Dientes: ocho radios cortos alrededor de la pista.
+    for tooth in 0..8 {
+        let angle = std::f32::consts::TAU * tooth as f32 / 8.0;
+        let dir = egui::vec2(angle.cos(), angle.sin());
+        painter.line_segment(
+            [center + dir * 4.5, center + dir * 6.5],
+            egui::Stroke::new(1.6, color),
+        );
+    }
+    painter.circle_stroke(center, 4.5, egui::Stroke::new(1.6, color));
+    painter.circle_filled(center, 1.6, color);
     response
 }
 
@@ -2645,6 +2782,9 @@ pub struct EditorApp {
     scene_path: Option<std::path::PathBuf>,
     /// Pestaña activa del área central (Viewport libre o vista de cámara).
     central_tab: CentralTab,
+    /// Opción del engranaje: dibujar el contorno de las formas de
+    /// colisión en el Viewport.
+    show_colliders: bool,
     /// Modo Play activo (mundo efímero en ejecución), si lo hay.
     play: Option<PlayMode>,
     /// Último aviso del Modo Play (sin cámara activa, error de snapshot).
@@ -4417,6 +4557,7 @@ impl EditorApp {
             pending_switch: None,
             scene_path: None,
             central_tab: CentralTab::Viewport,
+            show_colliders: false,
             play: None,
             play_notice: None,
             frames: 0,
@@ -4870,6 +5011,8 @@ impl EditorApp {
         match crate::project::Project::create(dir, name) {
             Ok(project) => {
                 info!("proyecto: creado «{}» en {}", project.name(), dir.display());
+                // Proyecto nuevo: arranca con el valor por defecto del manifiesto.
+                self.show_colliders = project.manifest().show_colliders;
                 self.project = Some(project);
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.rescan_explorer();
@@ -4967,6 +5110,8 @@ impl EditorApp {
         let project = crate::project::Project::open(dir).map_err(|error| error.to_string())?;
         self.explorer_tree = Some(project.scan());
         self.explorer = crate::explorer::ExplorerState::new();
+        // La elección de mostrar colisiones vive con el proyecto.
+        self.show_colliders = project.manifest().show_colliders;
         info!(
             "proyecto: abierto «{}» en {}",
             project.name(),
@@ -7611,7 +7756,9 @@ impl EditorApp {
             return;
         }
         // Pestañas del área central (estilo navegador): Viewport libre o
-        // vista previa de la cámara de la escena.
+        // vista previa de la cámara de la escena. A la derecha, el
+        // engranaje con los ajustes del área (popover modular).
+        let mut persist_colliders = false;
         ui.horizontal(|ui| {
             for (tab, key) in [
                 (CentralTab::Viewport, TextKey::Viewport),
@@ -7626,7 +7773,47 @@ impl EditorApp {
                     ui.ctx().request_repaint();
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let i18n = self.i18n;
+                let gear = gear_button(ui).on_hover_text(i18n.t(TextKey::ViewportSettings));
+                let frame = egui::Frame::new()
+                    .fill(crate::theme::SURFACE_BG)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10));
+                let mut show = self.show_colliders;
+                let mut toggled = false;
+                egui::Popup::menu(&gear).frame(frame).show(|ui| {
+                    ui.set_width(200.0);
+                    ui.label(
+                        egui::RichText::new(i18n.t(TextKey::SectionSceneViewport).to_uppercase())
+                            .small()
+                            .color(crate::theme::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    // Opciones del área: por ahora, el contorno de colisiones.
+                    // Las siguientes se añaden aquí como filas del mismo menú.
+                    toggled = settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
+                        .clicked();
+                });
+                if toggled {
+                    self.show_colliders = show;
+                    persist_colliders = true;
+                }
+            });
         });
+        // La elección se guarda en el manifiesto del proyecto abierto (sin
+        // proyecto vive solo en memoria, con el valor por defecto al arrancar).
+        if persist_colliders {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_colliders(self.show_colliders) {
+                        error!("proyecto: no se pudo guardar la opción de colisiones: {err}");
+                    }
+                }
+                None => debug!("opción de colisiones sin proyecto: solo en memoria"),
+            }
+        }
         if self.central_tab == CentralTab::Camera {
             self.camera_preview_panel(ui);
             return;
@@ -8305,12 +8492,37 @@ impl EditorApp {
                 }
             }
         }
+        // Contorno de las formas de colisión (opción del engranaje):
+        // verde suave y con el mismo recorte seguro contra el plano
+        // cercano que el frustum.
+        let mut collider_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
+        if self.show_colliders {
+            for entity in inspected.entities() {
+                let Some(collider) = inspected.collider_of(entity) else {
+                    continue;
+                };
+                let Some(global) = inspected.global_transform_of(entity) else {
+                    continue;
+                };
+                for (a, b) in collider_wireframe(collider.shape, global) {
+                    let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b)
+                    else {
+                        continue;
+                    };
+                    if let (Some(from), Some(to)) = (view.project(a), view.project(b)) {
+                        collider_segments
+                            .push((egui::pos2(from.x, from.y), egui::pos2(to.x, to.y)));
+                    }
+                }
+            }
+        }
         let selected_entity = self.selection.selected();
         if !markers_to_draw.is_empty()
             || !draw_segments.is_empty()
             || !rings_to_draw.is_empty()
             || !scale_to_draw.is_empty()
             || !frustum_segments.is_empty()
+            || !collider_segments.is_empty()
         {
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(rect);
@@ -8327,6 +8539,13 @@ impl EditorApp {
                     (crate::theme::ACCENT_TEXT, 1.0)
                 };
                 painter.line_segment([*from, *to], egui::Stroke::new(width, color));
+            }
+            // Colisiones debajo del gizmo: el gizmo manda si se solapan.
+            for (from, to) in &collider_segments {
+                painter.line_segment(
+                    [*from, *to],
+                    egui::Stroke::new(1.0, crate::theme::COLLIDER_GREEN),
+                );
             }
             let active_axis =
                 self.gizmo_drag
@@ -10116,19 +10335,26 @@ mod tests {
         let _ = std::fs::remove_file(&target);
     }
 
-    /// Abrir un proyecto carga su escena principal (`scenes/principal.zen`).
+    /// Abrir un proyecto carga su escena principal (`scenes/principal.zen`)
+    /// y aplica las opciones guardadas en su manifiesto.
     #[test]
     fn opening_a_project_loads_its_main_scene() {
         let dir = temp_project_dir("main_scene");
-        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut project = crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        project.set_show_colliders(true).expect("guardar opción");
         std::fs::write(
             dir.join("scenes/principal.zen"),
             r#"{"version":1,"entities":[{"id":0,"name":"Luz","light":{"color":[1.0,1.0,1.0],"intensity":1.0,"casts_shadow":true}}]}"#,
         )
         .expect("escena principal");
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(!app.show_colliders, "por defecto, desactivado");
         app.apply_switch(PendingFileAction::OpenProject(dir.clone()));
         assert_eq!(app.project.as_ref().map(|p| p.name()), Some("Demo"));
+        assert!(
+            app.show_colliders,
+            "la opción guardada en el proyecto se aplica al abrirlo"
+        );
         assert_eq!(
             app.world.entities().len(),
             1,
@@ -18321,6 +18547,78 @@ mod tests {
             "{texts:?}"
         );
     }
+    /// El contorno de colisiones sigue la escala global: caja unitaria = 12
+    /// aristas dentro de ±0.5; escalada x2, dentro de ±1. Esfera = 3
+    /// círculos, cápsula = 2 círculos + 4 líneas, malla = caja.
+    #[test]
+    fn collider_wireframe_follows_the_shape_and_scale() {
+        use gn_scene::ColliderShape;
+        let within = |segments: &[(gn_math::Vec3, gn_math::Vec3)], half: f32| {
+            segments.iter().all(|(a, b)| {
+                a.abs().max_element() <= half + 1e-4 && b.abs().max_element() <= half + 1e-4
+            })
+        };
+        let boxed = collider_wireframe(ColliderShape::Box, gn_math::Mat4::IDENTITY);
+        assert_eq!(boxed.len(), 12, "una caja tiene 12 aristas");
+        assert!(within(&boxed, 0.5));
+        let scaled = collider_wireframe(
+            ColliderShape::Box,
+            gn_math::Mat4::from_scale(gn_math::Vec3::splat(2.0)),
+        );
+        assert!(within(&scaled, 1.0), "la escala global agranda el contorno");
+
+        let sphere = collider_wireframe(ColliderShape::Sphere, gn_math::Mat4::IDENTITY);
+        assert_eq!(sphere.len(), 3 * 24, "tres círculos de 24 tramos");
+        assert!(within(&sphere, 0.5));
+
+        let capsule = collider_wireframe(ColliderShape::Capsule, gn_math::Mat4::IDENTITY);
+        assert_eq!(capsule.len(), 2 * 24 + 4, "dos círculos y cuatro líneas");
+
+        let mesh = collider_wireframe(ColliderShape::Mesh, gn_math::Mat4::IDENTITY);
+        assert_eq!(mesh, boxed, "la malla se dibuja como su caja envolvente");
+    }
+
+    /// El engranaje pinta el contorno de colisiones en el Viewport: con la
+    /// opción activada salen líneas verdes y con ella desactivada ninguna.
+    #[test]
+    fn collider_wireframe_toggle_paints_green_lines() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, Vec::new(), time)
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let green_lines = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::epaint::Shape::LineSegment { stroke, .. }
+                            if stroke.color == crate::theme::COLLIDER_GREEN
+                    )
+                })
+                .count()
+        };
+        app.show_colliders = true;
+        let with = frame(&mut app);
+        assert!(
+            green_lines(&with) > 0,
+            "la escena por defecto tiene colliders que dibujar"
+        );
+        app.show_colliders = false;
+        let without = frame(&mut app);
+        assert_eq!(green_lines(&without), 0, "desactivada no se pinta nada");
+    }
+
     /// El recorte contra el plano cercano de la cámara del editor deja
     /// pasar lo que está delante y corta justo en el plano lo que cruza.
     #[test]
