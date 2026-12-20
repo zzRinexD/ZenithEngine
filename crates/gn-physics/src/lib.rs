@@ -54,11 +54,22 @@ pub struct PhysicsSimulation {
     /// Contactos y disparadores empezados en el último paso, pendientes de
     /// que el anfitrión los reparta a los scripts.
     collision_events: Vec<CollisionEvent>,
-    /// Entidades Dynamic no empujables: tras cada paso se les anula la
-    /// ganancia de velocidad vertical que no venga de la gravedad.
+    /// Entidades Dynamic no empujables con gravedad: caen, se les anula el
+    /// impulso lateral/ascendente y al aterrizar pasan a cuerpo fijo.
     non_pushable: HashSet<Entity>,
+    /// No empujables que ahora mismo están fijados por el motor (aterrizados
+    /// o sin gravedad): se restauran a Dynamic si un script los mueve o si
+    /// pierden el apoyo inferior.
+    fixed_by_engine: HashSet<Entity>,
+    /// Entidades movidas por un script en el paso siguiente
+    /// (`set_velocity`/`apply_impulse`): no se les congela ni se les anula
+    /// la velocidad.
+    script_driven: HashSet<Entity>,
+    /// Entidades con movimiento propio de script todavía vivo (velocidad
+    /// puesta y aún no agotada): no se fijan al aterrizar hasta que paran.
+    script_owned: HashSet<Entity>,
     /// Entidades que pidieron desde script velocidad o impulso vertical en
-    /// el paso siguiente: ahí el aumento de vy es legítimo y no se anula.
+    /// el paso siguiente: ahí el aumento de vy es legítimo.
     script_vertical: HashSet<Entity>,
 }
 
@@ -258,6 +269,7 @@ impl PhysicsSimulation {
         let mut bodies = HashMap::new();
         let mut colliders = HashMap::new();
         let mut non_pushable = HashSet::new();
+        let mut fixed_by_engine = HashSet::new();
         for entity in world.entities() {
             if world.transform_of(entity).is_none() {
                 continue;
@@ -272,8 +284,13 @@ impl PhysicsSimulation {
                 .unwrap_or_else(|| world.transform_of(entity).unwrap_or_default().matrix());
             let (scale, rotation, translation) = global.to_scale_rotation_translation();
             let body_type = body.map(|body| body.body_type).unwrap_or(BodyType::Static);
+            // Un no empujable sin gravedad nace directamente fijo: 100%
+            // inamovible desde cualquier dirección.
+            let fixed_without_gravity = matches!(body_type, BodyType::Dynamic)
+                && body.is_some_and(|body| !body.pushable && !body.use_gravity);
             let mut builder = match body_type {
                 BodyType::Static => RigidBodyBuilder::fixed(),
+                BodyType::Dynamic if fixed_without_gravity => RigidBodyBuilder::fixed(),
                 BodyType::Dynamic => RigidBodyBuilder::dynamic(),
                 BodyType::Kinematic => RigidBodyBuilder::kinematic_position_based(),
             }
@@ -283,15 +300,19 @@ impl PhysicsSimulation {
             ));
             if let Some(body) = body {
                 builder = builder.gravity_scale(if body.use_gravity { 1.0 } else { 0.0 });
-                // No empujable (Dynamic): máxima dominancia frente a los
-                // cuerpos normales, CCD (sin penetraciones profundas al
-                // moverse rápido) y traslación horizontal bloqueada.
+                // Todos los cuerpos con la misma dominancia (0): una
+                // dominancia alta en un cuerpo movido por set_velocity hacía
+                // que Rapier lo lanzara verticalmente en los choques.
                 let non_pushable_dynamic =
                     matches!(body.body_type, BodyType::Dynamic) && !body.pushable;
-                builder = builder.dominance_group(if body.pushable { 0 } else { 100 });
                 if non_pushable_dynamic {
+                    // CCD evita penetraciones profundas al moverse rápido.
                     builder = builder.ccd_enabled(true);
-                    non_pushable.insert(entity);
+                    if body.use_gravity {
+                        non_pushable.insert(entity);
+                    } else {
+                        fixed_by_engine.insert(entity);
+                    }
                 }
                 let mut locked = LockedAxes::empty();
                 if body.freeze_rotation[0] {
@@ -303,12 +324,12 @@ impl PhysicsSimulation {
                 if body.freeze_rotation[2] {
                     locked |= LockedAxes::ROTATION_LOCKED_Z;
                 }
-                // No empujable: un cuerpo dinámico conserva la gravedad en Y
-                // pero no se desplaza en horizontal por choques (el solver le
-                // da masa inversa 0 en X/Z), así que frena a los demás sin
-                // traspasarlos. Su velocidad puesta desde script sí lo mueve
-                // (ver `set_body_velocity`/`apply_impulse`).
-                if non_pushable_dynamic {
+                // No empujable con gravedad: cae en Y pero no se desplaza en
+                // horizontal por choques (el solver le da masa inversa 0 en
+                // X/Z). Su velocidad puesta desde script sí lo mueve (ver
+                // `set_body_velocity`/`apply_impulse`); al aterrizar pasa a
+                // cuerpo fijo (ver `step`).
+                if non_pushable_dynamic && body.use_gravity {
                     locked |= LockedAxes::TRANSLATION_LOCKED_X | LockedAxes::TRANSLATION_LOCKED_Z;
                 }
                 builder = builder.locked_axes(locked);
@@ -365,6 +386,9 @@ impl PhysicsSimulation {
             colliders,
             collision_events: Vec::new(),
             non_pushable,
+            fixed_by_engine,
+            script_driven: HashSet::new(),
+            script_owned: HashSet::new(),
             script_vertical: HashSet::new(),
         }
     }
@@ -410,10 +434,14 @@ impl PhysicsSimulation {
             return;
         };
         // Un cambio vertical pedido por script es legítimo: el clamp tras el
-        // paso no lo anula.
+        // paso no lo anula. Y un script que mueve el cuerpo lo libera de la
+        // fijación por aterrizaje.
         if velocity.y != 0.0 {
             self.script_vertical.insert(entity);
         }
+        self.script_driven.insert(entity);
+        self.script_owned.insert(entity);
+        self.release_fixed(entity);
         if let Some(body) = self.world.bodies.get_mut(handle) {
             body.set_linvel(to_rapier_vec(velocity), true);
         }
@@ -427,6 +455,9 @@ impl PhysicsSimulation {
         if impulse.y != 0.0 {
             self.script_vertical.insert(entity);
         }
+        self.script_driven.insert(entity);
+        self.script_owned.insert(entity);
+        self.release_fixed(entity);
         if let Some(body) = self.world.bodies.get_mut(handle) {
             // En un cuerpo con traslación horizontal bloqueada (no
             // empujable) Rapier descarta el impulso en X/Z porque su masa
@@ -444,6 +475,41 @@ impl PhysicsSimulation {
                 body.apply_impulse(to_rapier_vec(impulse), true);
             }
         }
+    }
+
+    /// Devuelve a Dynamic un no empujable que el motor había fijado
+    /// (aterrizado o sin gravedad) porque un script lo mueve.
+    fn release_fixed(&mut self, entity: Entity) {
+        if !self.fixed_by_engine.remove(&entity) {
+            return;
+        }
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        if let Some(body) = self.world.bodies.get_mut(handle) {
+            body.set_body_type(rapier3d::prelude::RigidBodyType::Dynamic, true);
+        }
+    }
+
+    /// ¿La entidad tiene algo justo debajo (contacto inferior)? Rayo corto
+    /// hacia abajo desde el centro de la cara inferior de su collider,
+    /// excluyendo el propio collider.
+    fn is_supported(&self, entity: Entity) -> bool {
+        let Some(collider_handle) = self.colliders.get(&entity).copied() else {
+            return false;
+        };
+        let Some(collider) = self.world.colliders.get(collider_handle) else {
+            return false;
+        };
+        let aabb = collider.compute_aabb();
+        let center = (aabb.mins + aabb.maxs) * 0.5;
+        let origin = rapier3d::prelude::Vector::new(center.x, aabb.mins.y + 0.01, center.z);
+        let ray =
+            rapier3d::prelude::Ray::new(origin, rapier3d::prelude::Vector::new(0.0, -1.0, 0.0));
+        let filter = rapier3d::prelude::QueryFilter::new().exclude_collider(collider_handle);
+        self.world
+            .cast_ray(&ray, 0.06, false, filter.exclude_sensors())
+            .is_some()
     }
 
     /// Aplica una fuerza al cuerpo (la API `physics.apply_force`).
@@ -469,19 +535,26 @@ impl PhysicsSimulation {
     ///    locales (y se propaga la jerarquía si algo se movió).
     pub fn step(&mut self, world: &mut World, dt: f32) {
         self.world.integration_parameters.dt = dt.clamp(1e-4, 0.1);
-        // Velocidad vertical antes del paso de los no empujables: un choque
-        // lateral no puede regalarles velocidad hacia arriba. Los aumentos
-        // pedidos por script (set_velocity/apply_impulse con Y) se respetan.
+        // Control explícito del script en este paso: se respeta su velocidad
+        // y un aumento vertical pedido por él no se recorta.
+        let driven = std::mem::take(&mut self.script_driven);
         let explicit_vertical = std::mem::take(&mut self.script_vertical);
-        let vertical_before: Vec<(Entity, f32)> = self
-            .non_pushable
-            .iter()
-            .filter(|entity| !explicit_vertical.contains(entity))
-            .filter_map(|entity| {
-                self.body_velocity(*entity)
-                    .map(|velocity| (*entity, velocity.y))
-            })
-            .collect();
+        // Velocidad vertical antes del paso de los no empujables: un choque
+        // lateral no puede regalarles velocidad hacia arriba.
+        let mut vertical_before: Vec<(Entity, f32)> = Vec::new();
+        for entity in &self.non_pushable {
+            if self.fixed_by_engine.contains(entity) {
+                continue;
+            }
+            let Some(handle) = self.bodies.get(entity).copied() else {
+                continue;
+            };
+            let Some(body) = self.world.bodies.get(handle) else {
+                continue;
+            };
+            let velocity = from_rapier_vec(body.linvel());
+            vertical_before.push((*entity, velocity.y));
+        }
         // 1. Cinemáticos: la escena manda. Se usa la pose GLOBAL (los
         // cuerpos viven en espacio mundo, sin importar su padre).
         for (entity, handle) in &self.bodies {
@@ -507,9 +580,13 @@ impl PhysicsSimulation {
         self.world.step_with_events(&(), &collector);
         // 2b. Ningún no empujable gana velocidad hacia arriba por presión
         // lateral: se limita vy al valor previo (nunca por encima de 0), así
-        // que la caída por gravedad sigue intacta. (Con rebote, un bote de
-        // un no empujable queda suprimido a 0: es el precio de la regla.)
+        // que la caída por gravedad sigue intacta. Un aumento pedido por el
+        // script sí se respeta. (Con rebote, un bote de un no empujable queda
+        // suprimido a 0: es el precio de la regla.)
         for (entity, before) in vertical_before {
+            if explicit_vertical.contains(&entity) {
+                continue;
+            }
             let Some(handle) = self.bodies.get(&entity).copied() else {
                 continue;
             };
@@ -524,6 +601,62 @@ impl PhysicsSimulation {
                     true,
                 );
             }
+        }
+        // 2c. Aterrizaje sólido: un no empujable apoyado pasa a cuerpo fijo
+        // (no lo mueve nadie, ni desde abajo); si pierde el apoyo vuelve a
+        // Dynamic para caer. Un script que lo mueve lo libera antes (ver
+        // set_body_velocity/apply_impulse).
+        let mut to_land: Vec<Entity> = Vec::new();
+        let mut to_release: Vec<Entity> = Vec::new();
+        // El movimiento propio de un script no se congela al tocar el suelo:
+        // deja de estar «poseído» cuando ya se ha agotado (casi parado y
+        // apoyado), y entonces puede fijarse.
+        let settled: Vec<Entity> = self
+            .script_owned
+            .iter()
+            .copied()
+            .filter(|entity| {
+                self.body_velocity(*entity)
+                    .is_some_and(|velocity| velocity.length_squared() < 0.05 * 0.05)
+                    && self.is_supported(*entity)
+            })
+            .collect();
+        for entity in settled {
+            self.script_owned.remove(&entity);
+        }
+        for entity in &self.non_pushable {
+            let supported = self.is_supported(*entity);
+            if self.fixed_by_engine.contains(entity) {
+                if !supported {
+                    to_release.push(*entity);
+                }
+            } else if !driven.contains(entity)
+                && !self.script_owned.contains(entity)
+                && supported
+                && self
+                    .body_velocity(*entity)
+                    .is_some_and(|velocity| velocity.y <= 0.05)
+            {
+                to_land.push(*entity);
+            }
+        }
+        for entity in to_land {
+            if let Some(handle) = self.bodies.get(&entity).copied()
+                && let Some(body) = self.world.bodies.get_mut(handle)
+            {
+                body.set_body_type(rapier3d::prelude::RigidBodyType::Fixed, true);
+                body.set_linvel(Default::default(), true);
+                body.set_angvel(Default::default(), true);
+            }
+            self.fixed_by_engine.insert(entity);
+        }
+        for entity in to_release {
+            if let Some(handle) = self.bodies.get(&entity).copied()
+                && let Some(body) = self.world.bodies.get_mut(handle)
+            {
+                body.set_body_type(rapier3d::prelude::RigidBodyType::Dynamic, true);
+            }
+            self.fixed_by_engine.remove(&entity);
         }
         self.collision_events.clear();
         let by_collider: HashMap<ColliderHandle, Entity> = self
@@ -1311,6 +1444,9 @@ mod pushable_tests {
                 pusher,
                 Physics {
                     mass: 1.0,
+                    // El empujador es un cuerpo normal (el «jugador»): si
+                    // fuera no empujable no podría desplazar nada.
+                    pushable: true,
                     ..Default::default()
                 },
             )
@@ -1454,6 +1590,109 @@ mod pushable_tests {
             pusher_after.y < 0.75,
             "el empujador no sale disparado hacia arriba: {}",
             pusher_after.y
+        );
+    }
+
+    /// Dos no empujables: un cubo apoyado en el suelo y un jugador cápsula
+    /// que se mueve lateralmente contra él con `set_velocity` durante 120
+    /// pasos. El cubo no se mueve en X/Y/Z y el jugador no sale volando
+    /// hacia arriba (se queda a nivel del suelo).
+    #[test]
+    fn two_non_pushable_bodies_do_not_move_or_launch_each_other() {
+        let mut world = World::new();
+        let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cube = world.spawn();
+        world
+            .insert(
+                cube,
+                Transform {
+                    translation: Vec3::new(0.0, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, Collider::default()).unwrap();
+        world
+            .insert(
+                cube,
+                Physics {
+                    pushable: false,
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let player = world.spawn();
+        world
+            .insert(
+                player,
+                Transform {
+                    translation: Vec3::new(-1.5, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                Collider {
+                    shape: ColliderShape::Capsule,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                player,
+                Physics {
+                    pushable: false,
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        for _ in 0..60 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let cube_before = world.transform_of(cube).unwrap().translation;
+        let player_y_before = world.transform_of(player).unwrap().translation.y;
+        for _ in 0..120 {
+            simulation.set_body_velocity(player, Vec3::new(3.0, 0.0, 0.0));
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let cube_after = world.transform_of(cube).unwrap().translation;
+        let player_after = world.transform_of(player).unwrap().translation;
+        assert!(
+            (cube_after - cube_before).length() < 1e-3,
+            "el cubo no se mueve en X/Y/Z: {cube_before:?} -> {cube_after:?}"
+        );
+        assert!(
+            player_after.y < player_y_before + 0.05,
+            "el jugador no sale volando hacia arriba: {} -> {}",
+            player_y_before,
+            player_after.y
+        );
+        assert!(
+            player_after.y < 0.75,
+            "el jugador se queda a nivel del suelo: {}",
+            player_after.y
+        );
+        assert!(
+            simulation.fixed_by_engine.contains(&cube),
+            "el cubo apoyado queda fijo de verdad (no solo con velocidad limitada)"
         );
     }
 
