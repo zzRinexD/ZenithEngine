@@ -8809,7 +8809,7 @@ impl EditorApp {
                 ui.label(i18n.t(TextKey::ScriptName));
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut creating.name)
-                        .hint_text("jugador.lua")
+                        .hint_text("script")
                         .desired_width(180.0),
                 );
                 if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
