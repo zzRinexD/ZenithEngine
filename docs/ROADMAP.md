@@ -396,3 +396,26 @@ Vogel sobre mapa de 4096 y sampler lineal comprobado.
   del cierre 1.
 - `--debug-dump-shadowmap` se omite con `--no-light` (línea de log clara, sin
   fichero): sin pase de sombras no hay nada que volcar.
+## 10. Scripting Lua (D108): pendientes
+
+Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inventada:
+
+- **Eventos de fin de contacto**: solo se entregan los `Started` de Rapier
+  (`on_collision`/`on_trigger`); un `on_collision_exit`/`on_trigger_exit` con los
+  `Stopped` queda pendiente si un script real lo pide.
+- **Recarga en caliente durante el Play**: hoy el `.lua` se lee al arrancar; el
+  botón ↻ del Inspector redetecta variables en modo edición, pero editar el
+  archivo con el Play en marcha no recrea las instancias.
+- **Persistencia del estado de ejecución**: las variables de Lua viven solo en la
+  sesión del Play; al parar se descartan las máquinas enteras (los `vars` del
+  `.zen` son los valores de partida).
+- **Una máquina de Lua por instancia**: el aislamiento es total a cambio de
+  memoria por script (decenas de KB por VM); si un juego real tiene cientos de
+  scripts, medir y valorar entornos aislados sobre una sola VM.
+- **API más amplia**: no hay acceso a la cámara activa, a crear/destruir
+  entidades, a clonar/prefab, ni a sonido; el orden `YXZ` de los ángulos y la
+  semántica global de posición/rotación están documentados en D108.
+- **Depuración**: sin pausa por script, sin stack trace en la barra de estado
+  (el mensaje de mlua sí incluye la traza en consola para errores de ejecución).
+- **Validación en ventana real** del usuario: escribir scripts, verlos correr en
+  Play y usar los controles del Inspector.

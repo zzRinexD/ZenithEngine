@@ -2,8 +2,9 @@
 
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
-> Estado: **último hito cerrado: 5h** (crear y eliminar entidades desde la Jerarquía, todo deshacible; D106).
-> 62 tags locales y 431 tests en verde.
+> Estado: **scripting Lua del Modo Play** (componente Script múltiple con variables
+> públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108).
+> 65 tags locales.
 
 ## Nombres (D65)
 
@@ -53,6 +54,8 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 | `gn-assets` | Carga glTF en CPU |
 | `gn-editor` | GameDitor: ventana del editor (paneles + viewport) | D80 |
 | `gn-i18n` | Textos visibles al usuario por clave (`TextKey`), español inicial | D66/D80 |
+| `gn-physics` | Física del motor (Rapier 3D detrás de una fachada propia) |
+| `gn-script` | Scripting Lua 5.4 del Modo Play (`mlua` embebido, sin exponer sus tipos) | D108 |
 | `gn-app` | Punto de entrada y demos |
 
 ## Hoja de ruta
@@ -93,6 +96,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **5g** — Deshacer y rehacer en el editor (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z): un comando por arrastre o edición, fotos exactas del Transform e identidad estable por entidad, listo para crear y eliminar (D104).
 - [x] **4e** — Varias luces direccionales (hasta 8 que se suman, una sombra propia por luz marcada con tope 4, mapas bajo demanda y caché de sombras) y editor multiluz con Inspector de luz editable y undo (D105).
 - [x] **5h** — Crear y eliminar entidades desde la Jerarquía (Cubo, Esfera, Cápsula, Plano y Luz direccional en la raíz a (0, 0.5, 0); borrado en cascada) con deshacer/rehacer exacto por instantáneas e ids estables (D106).
+- [x] **Scripting Lua** — Componente Script múltiple por entidad con variables públicas editables en el Inspector, `.zen` con ruta y overrides, y ejecución en Modo Play (`gn-script`, mlua/Lua 5.4 embebida; D108).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 
 ### Hitos posteriores
