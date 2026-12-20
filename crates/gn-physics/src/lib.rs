@@ -275,11 +275,7 @@ impl PhysicsSimulation {
                 to_rapier_rotation(rotation),
             ));
             if let Some(body) = body {
-                builder = builder
-                    .gravity_scale(if body.use_gravity { 1.0 } else { 0.0 })
-                    // No empujable = máxima dominancia en los contactos:
-                    // los demás cuerpos no lo desplazan.
-                    .dominance_group(if body.pushable { 0 } else { 127 });
+                builder = builder.gravity_scale(if body.use_gravity { 1.0 } else { 0.0 });
                 let mut locked = LockedAxes::empty();
                 if body.freeze_rotation[0] {
                     locked |= LockedAxes::ROTATION_LOCKED_X;
@@ -289,6 +285,14 @@ impl PhysicsSimulation {
                 }
                 if body.freeze_rotation[2] {
                     locked |= LockedAxes::ROTATION_LOCKED_Z;
+                }
+                // No empujable: un cuerpo dinámico conserva la gravedad en Y
+                // pero no se desplaza en horizontal por choques (el solver le
+                // da masa inversa 0 en X/Z), así que frena a los demás sin
+                // traspasarlos. Su velocidad puesta desde script sí lo mueve
+                // (ver `set_body_velocity`/`apply_impulse`).
+                if matches!(body.body_type, BodyType::Dynamic) && !body.pushable {
+                    locked |= LockedAxes::TRANSLATION_LOCKED_X | LockedAxes::TRANSLATION_LOCKED_Z;
                 }
                 builder = builder.locked_axes(locked);
             }
@@ -397,7 +401,21 @@ impl PhysicsSimulation {
             return;
         };
         if let Some(body) = self.world.bodies.get_mut(handle) {
-            body.apply_impulse(to_rapier_vec(impulse), true);
+            // En un cuerpo con traslación horizontal bloqueada (no
+            // empujable) Rapier descarta el impulso en X/Z porque su masa
+            // inversa efectiva es 0: el impulso pedido por un script se
+            // aplica como cambio directo de velocidad para que el
+            // movimiento controlado desde script sí cuente.
+            let flags = body.locked_axes();
+            let horizontal_locked =
+                flags.contains(LockedAxes::TRANSLATION_LOCKED_X | LockedAxes::TRANSLATION_LOCKED_Z);
+            if body.is_dynamic() && horizontal_locked {
+                let mass = body.mass().max(1e-6);
+                let velocity = body.linvel() + to_rapier_vec(impulse) / mass;
+                body.set_linvel(velocity, true);
+            } else {
+                body.apply_impulse(to_rapier_vec(impulse), true);
+            }
         }
     }
 
@@ -1161,5 +1179,200 @@ mod rotation_tests {
             size.z
         );
         assert!((size.y - 0.2).abs() < 1e-4, "alto intacto: {}", size.y);
+    }
+}
+
+#[cfg(test)]
+mod pushable_tests {
+    use super::*;
+    use gn_scene::{Collider, ColliderShape, Physics, Transform};
+
+    /// Suelo estático (plano de 10x10 con superficie en Y=0), el cubo de
+    /// pruebas en el origen (alto 2 para ver la caída) y un empujador
+    /// esférico a la izquierda (una caja a velocidad trepa por las esquinas y
+    /// el resultado dependería de la fase del choque, ajeno a esta regla).
+    /// `pushable` configura solo el cubo de pruebas.
+    fn world_with_floor_and_two_cubes(pushable: bool) -> (World, Entity, Entity) {
+        let mut world = World::new();
+        let floor = world.spawn();
+        world.insert(floor, Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Plane,
+                    scale: Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let target = world.spawn();
+        world
+            .insert(
+                target,
+                Transform {
+                    translation: Vec3::new(0.0, 2.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(target, Collider::default()).unwrap();
+        world
+            .insert(
+                target,
+                Physics {
+                    pushable,
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pusher = world.spawn();
+        world
+            .insert(
+                pusher,
+                Transform {
+                    translation: Vec3::new(-2.0, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                pusher,
+                Collider {
+                    shape: ColliderShape::Sphere,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                pusher,
+                Physics {
+                    mass: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        (world, target, pusher)
+    }
+
+    /// Deja caer los cuerpos al suelo (el de pruebas parte de y=2).
+    fn settle(world: &mut World, simulation: &mut PhysicsSimulation) {
+        for _ in 0..60 {
+            simulation.step(world, FIXED_STEP);
+        }
+    }
+
+    #[test]
+    fn a_non_pushable_dynamic_body_falls_but_is_not_pushed() {
+        let (mut world, target, pusher) = world_with_floor_and_two_cubes(false);
+        // El empujador arranca a 0.2 del contacto para que su recorrido
+        // demuestre que lo frena el cubo y no la distancia.
+        world
+            .insert_transform(
+                pusher,
+                Transform {
+                    translation: Vec3::new(-1.2, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        settle(&mut world, &mut simulation);
+        let resting = world.transform_of(target).unwrap();
+        assert!(
+            resting.translation.y < 1.0,
+            "cae por gravedad hasta el suelo: {}",
+            resting.translation.y
+        );
+        let x_before = resting.translation.x;
+        let z_before = resting.translation.z;
+
+        simulation.set_body_velocity(pusher, Vec3::new(3.0, 0.0, 0.0));
+        for _ in 0..120 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+
+        let after = world.transform_of(target).unwrap();
+        assert!(
+            (after.translation.x - x_before).abs() < 1e-3,
+            "el cubo no empujable no se mueve en X: {} vs {x_before}",
+            after.translation.x
+        );
+        assert!(
+            (after.translation.z - z_before).abs() < 1e-3,
+            "ni en Z: {} vs {z_before}",
+            after.translation.z
+        );
+        let pusher_x = world.transform_of(pusher).unwrap().translation.x;
+        assert!(
+            pusher_x < after.translation.x - 0.9,
+            "el empujador choca y se queda antes del cubo, sin traspasarlo: empujador {:?}, cubo {:?}",
+            world.transform_of(pusher).unwrap().translation,
+            after.translation
+        );
+
+        // A velocidad alta el cubo sigue sin desplazarse, nunca.
+        simulation.set_body_velocity(pusher, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..120 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let after = world.transform_of(target).unwrap();
+        assert!(
+            (after.translation.x - x_before).abs() < 1e-3,
+            "ni con un impacto rápido se desplaza: {} vs {x_before}",
+            after.translation.x
+        );
+    }
+
+    #[test]
+    fn a_pushable_dynamic_body_is_displaced_by_a_pusher() {
+        let (mut world, target, pusher) = world_with_floor_and_two_cubes(true);
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        settle(&mut world, &mut simulation);
+        let x_before = world.transform_of(target).unwrap().translation.x;
+
+        simulation.set_body_velocity(pusher, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..120 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+
+        let x_after = world.transform_of(target).unwrap().translation.x;
+        assert!(
+            x_after > x_before + 0.1,
+            "el cubo empujable se desplaza en la dirección del impacto: {x_before} -> {x_after}"
+        );
+    }
+
+    /// La excepción documentada: la velocidad o el impulso puestos por un
+    /// script sí mueven en X/Z a un cuerpo no empujable.
+    #[test]
+    fn a_script_velocity_and_impulse_move_a_non_pushable_body() {
+        let (mut world, target, _pusher) = world_with_floor_and_two_cubes(false);
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        settle(&mut world, &mut simulation);
+
+        simulation.set_body_velocity(target, Vec3::new(2.0, 0.0, 0.0));
+        for _ in 0..30 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let x_after_velocity = world.transform_of(target).unwrap().translation.x;
+        assert!(
+            x_after_velocity > 0.1,
+            "set_velocity mueve al no empujable: {x_after_velocity}"
+        );
+
+        simulation.apply_impulse(target, Vec3::new(1.0, 0.0, 0.0));
+        for _ in 0..30 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let x_after_impulse = world.transform_of(target).unwrap().translation.x;
+        assert!(
+            x_after_impulse > x_after_velocity + 0.1,
+            "apply_impulse también lo mueve: {x_after_velocity} -> {x_after_impulse}"
+        );
     }
 }
