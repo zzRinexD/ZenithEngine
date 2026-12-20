@@ -57,6 +57,8 @@ pub struct HierarchyRow {
     pub label: String,
     /// Icono por tipo de entidad ([`icon_kind`]).
     pub kind: HierarchyIconKind,
+    /// Color del icono si es carpeta (resuelto de su `folder_color`).
+    pub folder_color: Option<[u8; 3]>,
     /// La entidad tiene hijos (flecha de plegar/desplegar).
     pub has_children: bool,
 }
@@ -171,6 +173,7 @@ fn collect(
         depth,
         label: world.name_of(entity).unwrap_or_default(),
         kind: icon_kind(world, entity),
+        folder_color: world.resolve_folder_color(entity),
         has_children: !children.is_empty(),
     });
     if state.is_collapsed(entity) {

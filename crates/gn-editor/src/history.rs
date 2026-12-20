@@ -194,6 +194,9 @@ pub struct EntitySnapshot {
     pub physics: Option<Physics>,
     /// ¿Carpeta organizativa? (se recrea con su marca y sin componentes)
     pub is_folder: bool,
+    /// Color del icono si es carpeta: "" estándar, nombre de paleta o
+    /// "#RRGGBB".
+    pub folder_color: String,
     /// Padre por clave estable, si lo tiene.
     pub parent: Option<StableEntityId>,
     /// Hijos por clave estable, en su orden.
@@ -462,6 +465,16 @@ pub enum Command {
         /// Foto después del cambio.
         after: EntityComponents,
     },
+    /// Cambió el color del icono de una carpeta (menú contextual de la
+    /// Jerarquía): de `before` a `after` ("" = estándar).
+    SetFolderColor {
+        /// Carpeta afectada, por su id estable.
+        entity: StableEntityId,
+        /// Color antes.
+        before: String,
+        /// Color después.
+        after: String,
+    },
 }
 
 impl Command {
@@ -581,6 +594,16 @@ impl Command {
         })
     }
 
+    /// Comando de cambio del color de una carpeta, o `None` si no cambia
+    /// ("" = estándar).
+    pub fn set_folder_color(entity: StableEntityId, before: String, after: String) -> Option<Self> {
+        (before != after).then_some(Self::SetFolderColor {
+            entity,
+            before,
+            after,
+        })
+    }
+
     /// Comando de una edición local que conservó la global de los hijos,
     /// o `None` si el padre no cambió.
     pub fn set_transform_keeping_children(
@@ -615,6 +638,7 @@ impl Command {
             Command::Rename { entity, .. } => *entity,
             Command::SetParentInverse { entity, .. } => *entity,
             Command::SetComponents { entity, .. } => *entity,
+            Command::SetFolderColor { entity, .. } => *entity,
         }
     }
 
@@ -643,6 +667,7 @@ impl Command {
                 ..
             } => before_inverse == after_inverse && before == after,
             Command::SetComponents { before, after, .. } => before == after,
+            Command::SetFolderColor { before, after, .. } => before == after,
         }
     }
 }
@@ -684,6 +709,11 @@ pub enum Applied {
     /// Se renombró una entidad (doble click o F2).
     Renamed {
         /// Entidad renombrada (handle vivo resuelto en el momento).
+        entity: Entity,
+    },
+    /// Se cambió el color del icono de una carpeta.
+    FolderColorChanged {
+        /// Carpeta afectada (handle vivo resuelto en el momento).
         entity: Entity,
     },
     /// Se movió una entidad conservando la global de sus hijos.
@@ -856,7 +886,12 @@ fn restore_snapshots(
         };
         let _ = world.insert(entity, Name(snapshot.name.clone()));
         if snapshot.is_folder {
-            let _ = world.insert(entity, Folder);
+            let _ = world.insert(
+                entity,
+                Folder {
+                    color: snapshot.folder_color.clone(),
+                },
+            );
         }
         if let Some(transform) = snapshot.transform {
             let _ = world.insert(entity, transform);
@@ -1163,6 +1198,25 @@ fn apply_command(
             let components = if use_before { before } else { after };
             components.apply(world, entity);
             Ok(Applied::ComponentsChanged { entity })
+        }
+        Command::SetFolderColor {
+            entity: id,
+            before,
+            after,
+        } => {
+            let entity = registry
+                .resolve(*id)
+                .ok_or(HistoryError::UnknownEntity(*id))?;
+            let color = if use_before { before } else { after };
+            world
+                .insert(
+                    entity,
+                    Folder {
+                        color: color.clone(),
+                    },
+                )
+                .map_err(|_| HistoryError::StaleEntity(*id))?;
+            Ok(Applied::FolderColorChanged { entity })
         }
     }
 }
@@ -1708,6 +1762,7 @@ mod tests {
             collider: None,
             physics: None,
             is_folder: false,
+            folder_color: String::new(),
             parent: parent.map(StableEntityId),
             children: children.iter().map(|c| StableEntityId(*c)).collect(),
             siblings: siblings.iter().map(|s| StableEntityId(*s)).collect(),
