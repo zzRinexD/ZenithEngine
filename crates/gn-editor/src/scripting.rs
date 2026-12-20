@@ -10,12 +10,10 @@ use std::collections::BTreeSet;
 use eframe::egui;
 use gn_script::InputSnapshot;
 
-/// Plantilla del script nuevo (creado desde el Inspector): una variable
-/// pública de ejemplo y las tres funciones del ciclo de vida.
-pub const SCRIPT_TEMPLATE: &str = "-- Variables públicas\n\
-velocidad = 5.0\n\
-\n\
-function start()\n\
+/// Plantilla del script nuevo (creado desde el Inspector): solo las tres
+/// funciones del ciclo de vida, sin variables de ejemplo (las públicas se
+/// detectan del fuente cuando el usuario las escriba).
+pub const SCRIPT_TEMPLATE: &str = "function start()\n\
 end\n\
 \n\
 function update(dt)\n\
@@ -137,9 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_template_has_a_public_var_and_the_lifecycle_functions() {
-        assert!(SCRIPT_TEMPLATE.starts_with("-- Variables públicas\n"));
-        assert!(SCRIPT_TEMPLATE.contains("velocidad = 5.0"));
+    fn the_template_has_only_the_lifecycle_functions() {
         for function in [
             "function start()",
             "function update(dt)",
@@ -147,10 +143,12 @@ mod tests {
         ] {
             assert!(SCRIPT_TEMPLATE.contains(function), "falta {function}");
         }
-        // La plantilla detecta exactamente una variable pública.
+        // Sin comentario de ejemplo ni variable inicial: la plantilla no
+        // detecta ninguna variable pública hasta que el usuario escriba.
+        assert!(!SCRIPT_TEMPLATE.contains("-- Variables públicas"));
+        assert!(!SCRIPT_TEMPLATE.contains("velocidad"));
         let vars = gn_script::detect_public_vars(SCRIPT_TEMPLATE).expect("plantilla válida");
-        assert_eq!(vars.len(), 1);
-        assert_eq!(vars[0].name, "velocidad");
+        assert!(vars.is_empty(), "sin variables iniciales: {vars:?}");
     }
 
     #[test]
