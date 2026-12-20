@@ -11,7 +11,7 @@
 //! esfera de diámetro 1, cápsula de diámetro 1) y el tamaño real sale de
 //! multiplicarla por la escala del Transform, sin campos redundantes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use gn_math::{Mat4, Quat, Vec3};
@@ -54,6 +54,12 @@ pub struct PhysicsSimulation {
     /// Contactos y disparadores empezados en el último paso, pendientes de
     /// que el anfitrión los reparta a los scripts.
     collision_events: Vec<CollisionEvent>,
+    /// Entidades Dynamic no empujables: tras cada paso se les anula la
+    /// ganancia de velocidad vertical que no venga de la gravedad.
+    non_pushable: HashSet<Entity>,
+    /// Entidades que pidieron desde script velocidad o impulso vertical en
+    /// el paso siguiente: ahí el aumento de vy es legítimo y no se anula.
+    script_vertical: HashSet<Entity>,
 }
 
 /// Tipo de aviso de colisión: contacto sólido o solapamiento de disparador.
@@ -251,6 +257,7 @@ impl PhysicsSimulation {
         physics.integration_parameters.dt = FIXED_STEP;
         let mut bodies = HashMap::new();
         let mut colliders = HashMap::new();
+        let mut non_pushable = HashSet::new();
         for entity in world.entities() {
             if world.transform_of(entity).is_none() {
                 continue;
@@ -276,6 +283,16 @@ impl PhysicsSimulation {
             ));
             if let Some(body) = body {
                 builder = builder.gravity_scale(if body.use_gravity { 1.0 } else { 0.0 });
+                // No empujable (Dynamic): máxima dominancia frente a los
+                // cuerpos normales, CCD (sin penetraciones profundas al
+                // moverse rápido) y traslación horizontal bloqueada.
+                let non_pushable_dynamic =
+                    matches!(body.body_type, BodyType::Dynamic) && !body.pushable;
+                builder = builder.dominance_group(if body.pushable { 0 } else { 100 });
+                if non_pushable_dynamic {
+                    builder = builder.ccd_enabled(true);
+                    non_pushable.insert(entity);
+                }
                 let mut locked = LockedAxes::empty();
                 if body.freeze_rotation[0] {
                     locked |= LockedAxes::ROTATION_LOCKED_X;
@@ -291,7 +308,7 @@ impl PhysicsSimulation {
                 // da masa inversa 0 en X/Z), así que frena a los demás sin
                 // traspasarlos. Su velocidad puesta desde script sí lo mueve
                 // (ver `set_body_velocity`/`apply_impulse`).
-                if matches!(body.body_type, BodyType::Dynamic) && !body.pushable {
+                if non_pushable_dynamic {
                     locked |= LockedAxes::TRANSLATION_LOCKED_X | LockedAxes::TRANSLATION_LOCKED_Z;
                 }
                 builder = builder.locked_axes(locked);
@@ -347,6 +364,8 @@ impl PhysicsSimulation {
             bodies,
             colliders,
             collision_events: Vec::new(),
+            non_pushable,
+            script_vertical: HashSet::new(),
         }
     }
 
@@ -390,6 +409,11 @@ impl PhysicsSimulation {
         let Some(handle) = self.bodies.get(&entity).copied() else {
             return;
         };
+        // Un cambio vertical pedido por script es legítimo: el clamp tras el
+        // paso no lo anula.
+        if velocity.y != 0.0 {
+            self.script_vertical.insert(entity);
+        }
         if let Some(body) = self.world.bodies.get_mut(handle) {
             body.set_linvel(to_rapier_vec(velocity), true);
         }
@@ -400,6 +424,9 @@ impl PhysicsSimulation {
         let Some(handle) = self.bodies.get(&entity).copied() else {
             return;
         };
+        if impulse.y != 0.0 {
+            self.script_vertical.insert(entity);
+        }
         if let Some(body) = self.world.bodies.get_mut(handle) {
             // En un cuerpo con traslación horizontal bloqueada (no
             // empujable) Rapier descarta el impulso en X/Z porque su masa
@@ -442,6 +469,19 @@ impl PhysicsSimulation {
     ///    locales (y se propaga la jerarquía si algo se movió).
     pub fn step(&mut self, world: &mut World, dt: f32) {
         self.world.integration_parameters.dt = dt.clamp(1e-4, 0.1);
+        // Velocidad vertical antes del paso de los no empujables: un choque
+        // lateral no puede regalarles velocidad hacia arriba. Los aumentos
+        // pedidos por script (set_velocity/apply_impulse con Y) se respetan.
+        let explicit_vertical = std::mem::take(&mut self.script_vertical);
+        let vertical_before: Vec<(Entity, f32)> = self
+            .non_pushable
+            .iter()
+            .filter(|entity| !explicit_vertical.contains(entity))
+            .filter_map(|entity| {
+                self.body_velocity(*entity)
+                    .map(|velocity| (*entity, velocity.y))
+            })
+            .collect();
         // 1. Cinemáticos: la escena manda. Se usa la pose GLOBAL (los
         // cuerpos viven en espacio mundo, sin importar su padre).
         for (entity, handle) in &self.bodies {
@@ -465,6 +505,26 @@ impl PhysicsSimulation {
         // 2. Paso de la simulación, recogiendo contactos y disparadores.
         let collector = CollisionCollector::default();
         self.world.step_with_events(&(), &collector);
+        // 2b. Ningún no empujable gana velocidad hacia arriba por presión
+        // lateral: se limita vy al valor previo (nunca por encima de 0), así
+        // que la caída por gravedad sigue intacta. (Con rebote, un bote de
+        // un no empujable queda suprimido a 0: es el precio de la regla.)
+        for (entity, before) in vertical_before {
+            let Some(handle) = self.bodies.get(&entity).copied() else {
+                continue;
+            };
+            let Some(body) = self.world.bodies.get_mut(handle) else {
+                continue;
+            };
+            let velocity = from_rapier_vec(body.linvel());
+            let ceiling = before.max(0.0);
+            if velocity.y > ceiling {
+                body.set_linvel(
+                    to_rapier_vec(Vec3::new(velocity.x, ceiling, velocity.z)),
+                    true,
+                );
+            }
+        }
         self.collision_events.clear();
         let by_collider: HashMap<ColliderHandle, Entity> = self
             .colliders
@@ -1344,6 +1404,56 @@ mod pushable_tests {
         assert!(
             x_after > x_before + 0.1,
             "el cubo empujable se desplaza en la dirección del impacto: {x_before} -> {x_after}"
+        );
+    }
+
+    /// Presión lateral continua (`set_velocity` cada paso) contra un cubo no
+    /// empujable apoyado en el suelo: ni el cubo ni el empujador salen
+    /// disparados hacia arriba, y el cubo no se mueve.
+    #[test]
+    fn a_velocity_driven_pusher_does_not_launch_against_a_non_pushable_body() {
+        let (mut world, target, pusher) = world_with_floor_and_two_cubes(false);
+        world
+            .insert_transform(
+                pusher,
+                Transform {
+                    translation: Vec3::new(-1.2, 0.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        settle(&mut world, &mut simulation);
+        let target_before = world.transform_of(target).unwrap().translation;
+        for _ in 0..180 {
+            // El «jugador» insiste contra el cubo en cada paso.
+            simulation.set_body_velocity(pusher, Vec3::new(3.0, 0.0, 0.0));
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let target_after = world.transform_of(target).unwrap().translation;
+        let pusher_after = world.transform_of(pusher).unwrap().translation;
+        assert!(
+            (target_after.x - target_before.x).abs() < 1e-3,
+            "el cubo no se desplaza en X: {} vs {}",
+            target_after.x,
+            target_before.x
+        );
+        assert!(
+            (target_after.z - target_before.z).abs() < 1e-3,
+            "ni en Z: {} vs {}",
+            target_after.z,
+            target_before.z
+        );
+        assert!(
+            target_after.y < target_before.y + 0.05,
+            "el cubo no sale disparado hacia arriba: {} -> {}",
+            target_before.y,
+            target_after.y
+        );
+        assert!(
+            pusher_after.y < 0.75,
+            "el empujador no sale disparado hacia arriba: {}",
+            pusher_after.y
         );
     }
 
