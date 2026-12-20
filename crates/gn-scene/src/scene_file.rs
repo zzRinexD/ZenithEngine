@@ -425,6 +425,9 @@ pub struct EntityFile {
     /// Physics (dinámica del cuerpo rígido), si lo tiene.
     #[serde(default)]
     pub physics: Option<PhysicsFile>,
+    /// Componentes Script (múltiples), cada uno con su ruta y variables.
+    #[serde(default)]
+    pub scripts: Vec<crate::ScriptEntry>,
     /// Carpeta de organización (sin componentes espaciales). Las escenas
     /// anteriores al campo cargan como entidades normales.
     #[serde(default)]
@@ -525,6 +528,7 @@ impl World {
             camera: self.camera_of(entity).map(CameraFile::from),
             collider: self.collider_of(entity).map(ColliderFile::from),
             physics: self.physics_of(entity).map(PhysicsFile::from),
+            scripts: self.scripts_of(entity),
             is_folder: self.is_folder(entity),
             folder_color: self.folder_color_of(entity).unwrap_or_default(),
         }
@@ -590,6 +594,9 @@ impl World {
             }
             if let Some(physics) = file.physics {
                 world.insert(entity, crate::Physics::from(physics))?;
+            }
+            if !file.scripts.is_empty() {
+                world.insert(entity, crate::Scripts(file.scripts.clone()))?;
             }
             if file.is_folder {
                 world.insert(
@@ -701,6 +708,32 @@ mod tests {
                     pushable: true,
                     freeze_rotation: [true, false, true],
                 },
+            )
+            .unwrap();
+        // Dos scripts con variables distintas: el orden y los overrides
+        // deben sobrevivir al viaje a .zen y volver.
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("velocidad".to_string(), crate::ScriptVarValue::Number(8.0));
+        vars.insert(
+            "nombre".to_string(),
+            crate::ScriptVarValue::String("héroe".to_string()),
+        );
+        world
+            .insert(
+                parent,
+                crate::Scripts(vec![
+                    crate::ScriptEntry {
+                        path: "assets/scripts/jugador.lua".into(),
+                        vars,
+                    },
+                    crate::ScriptEntry {
+                        path: "assets/scripts/camara.lua".into(),
+                        vars: std::collections::BTreeMap::from([(
+                            "activa".to_string(),
+                            crate::ScriptVarValue::Boolean(true),
+                        )]),
+                    },
+                ]),
             )
             .unwrap();
 
@@ -835,6 +868,8 @@ mod tests {
             world.collider_of(original_parent)
         );
         assert_eq!(loaded.physics_of(parent), world.physics_of(original_parent));
+        // Los dos scripts del padre, con orden y variables, sobreviven.
+        assert_eq!(loaded.scripts_of(parent), world.scripts_of(original_parent));
 
         // Las globales recalculadas coinciden.
         for name in ["Padre", "Primer hijo", "Segundo hijo", "Nieto", "Sol"] {
@@ -971,6 +1006,7 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    scripts: Vec::new(),
                     is_folder: false,
                     folder_color: String::new(),
                 },
@@ -988,6 +1024,7 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    scripts: Vec::new(),
                     is_folder: false,
                     folder_color: String::new(),
                 },
@@ -1016,6 +1053,7 @@ mod tests {
                 light: None,
                 collider: None,
                 physics: None,
+                scripts: Vec::new(),
                 is_folder: false,
                 folder_color: String::new(),
             }],
@@ -1040,6 +1078,7 @@ mod tests {
             light: None,
             collider: None,
             physics: None,
+            scripts: Vec::new(),
             is_folder: false,
             folder_color: String::new(),
         };

@@ -14,6 +14,7 @@ use std::{collections::HashMap, fmt};
 use gn_core::store::{Handle, MaterialTag, MeshTag};
 use gn_math::{Mat4, Quat, Vec3, Vec4};
 use hecs::Entity as HecsEntity;
+use serde::{Deserialize, Serialize};
 
 mod scene_file;
 
@@ -27,6 +28,14 @@ pub use scene_file::{
 pub struct Entity {
     index: u32,
     generation: u32,
+}
+
+impl Entity {
+    /// Índice interno de la entidad: el id que se guarda en `.zen` y que
+    /// usa el editor como identidad (los scripts lo ven como número).
+    pub fn index(self) -> u32 {
+        self.index
+    }
 }
 
 /// Transformación local (traducción, rotación, escala).
@@ -443,6 +452,32 @@ impl Folder {
         Some([channel(0)?, channel(2)?, channel(4)?])
     }
 }
+
+/// Valor de una variable pública de un script Lua: solo los tipos simples
+/// que el Inspector sabe editar (number, boolean y string).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScriptVarValue {
+    Number(f64),
+    Boolean(bool),
+    String(String),
+}
+
+/// Un componente Script: ruta relativa del archivo `.lua` y los valores
+/// personalizados de sus variables públicas (lo que se guarda en `.zen`
+/// como `"path"` y `"vars"`). Una entidad puede tener varios.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScriptEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub vars: std::collections::BTreeMap<String, ScriptVarValue>,
+}
+
+/// Lista de componentes Script de una entidad, en orden (múltiples por
+/// entidad, sin límite: `hecs` solo admite un componente por tipo).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scripts(pub Vec<ScriptEntry>);
 
 /// Errores de escena.
 #[derive(Debug, Clone, PartialEq)]
@@ -1052,6 +1087,33 @@ impl World {
             .get::<&Physics>(handle)
             .ok()
             .map(|physics| *physics)
+    }
+
+    /// Componentes Script de la entidad, en orden. Vacío si no tiene.
+    pub fn scripts_of(&self, entity: Entity) -> Vec<ScriptEntry> {
+        let handle = match self.he(entity) {
+            Ok(handle) => handle,
+            Err(_) => return Vec::new(),
+        };
+        self.inner
+            .get::<&Scripts>(handle)
+            .map(|scripts| scripts.0.clone())
+            .unwrap_or_default()
+    }
+
+    /// Escribe la lista de scripts de la entidad: una lista vacía quita el
+    /// componente entero.
+    pub fn set_scripts(
+        &mut self,
+        entity: Entity,
+        scripts: Vec<ScriptEntry>,
+    ) -> Result<(), SceneError> {
+        if scripts.is_empty() {
+            self.remove_component::<Scripts>(entity);
+            Ok(())
+        } else {
+            self.insert(entity, Scripts(scripts))
+        }
     }
 
     /// Cámara activa para la vista previa: la primera marcada como
