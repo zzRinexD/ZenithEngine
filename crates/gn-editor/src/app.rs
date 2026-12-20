@@ -334,6 +334,7 @@ impl PlayMode {
                             entity,
                             gn_math::Vec3::from_array(position),
                         );
+                        self.sync_body_pose(entity);
                     }
                 }
                 gn_script::HostCommand::SetRotation { entity, rotation } => {
@@ -343,6 +344,7 @@ impl PlayMode {
                             entity,
                             crate::inspector::quat_from_degrees(rotation),
                         );
+                        self.sync_body_pose(entity);
                     }
                 }
                 gn_script::HostCommand::SetScale { entity, scale } => {
@@ -359,6 +361,7 @@ impl PlayMode {
                             + gn_math::Vec3::from_array(delta);
                         let _ =
                             crate::inspector::set_global_position(&mut self.world, entity, target);
+                        self.sync_body_pose(entity);
                     }
                 }
                 gn_script::HostCommand::Rotate { entity, delta } => {
@@ -371,6 +374,7 @@ impl PlayMode {
                             entity,
                             rotation * crate::inspector::quat_from_degrees(delta),
                         );
+                        self.sync_body_pose(entity);
                     }
                 }
                 gn_script::HostCommand::SetVelocity { entity, velocity } => {
@@ -397,6 +401,22 @@ impl PlayMode {
             }
         }
         self.world.propagate();
+    }
+
+    /// Único camino Transform -> cuerpo dinámico: una escritura explícita de
+    /// un script sobre `entity.position/rotation` (o translate/rotate)
+    /// lleva la pose al cuerpo físico. El resto del Play solo sincroniza
+    /// Kinematic (escena -> cuerpo) y escribe de vuelta la pose simulada
+    /// (cuerpo -> escena); nunca se sobreescribe un cuerpo Dynamic con el
+    /// Transform cada frame.
+    fn sync_body_pose(&mut self, entity: gn_scene::Entity) {
+        let Some(global) = self.world.global_transform_of(entity) else {
+            return;
+        };
+        let (_, rotation, translation) = global.to_scale_rotation_translation();
+        if let Some(physics) = &mut self.physics {
+            physics.set_body_pose(entity, translation, rotation);
+        }
     }
 
     /// Handle vivo del índice con el que los scripts identifican a una
