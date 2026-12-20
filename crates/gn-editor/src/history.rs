@@ -37,10 +37,12 @@
 
 use std::{collections::HashMap, collections::VecDeque, fmt};
 
+use gn_log::error;
+
 use gn_math::Mat4;
 use gn_scene::{
     CameraComponent, Children, Collider, DirectionalLight, Entity, Folder, MeshRenderer,
-    MeshSource, Name, Physics, TextureSource, Transform, World,
+    MeshSource, Name, Physics, ScriptEntry, TextureSource, Transform, World,
 };
 
 use crate::inspector::{
@@ -192,6 +194,8 @@ pub struct EntitySnapshot {
     pub collider: Option<Collider>,
     /// Physics (dinámica del cuerpo), si lo tiene.
     pub physics: Option<Physics>,
+    /// Componentes Script, en orden (vacío = ninguno).
+    pub scripts: Vec<ScriptEntry>,
     /// ¿Carpeta organizativa? (se recrea con su marca y sin componentes)
     pub is_folder: bool,
     /// Color del icono si es carpeta: "" estándar, nombre de paleta o
@@ -219,6 +223,8 @@ pub struct EntityComponents {
     pub light: Option<DirectionalLight>,
     pub collider: Option<Collider>,
     pub physics: Option<Physics>,
+    /// Componentes Script, en orden (vacío = ninguno).
+    pub scripts: Vec<ScriptEntry>,
 }
 
 impl EntityComponents {
@@ -233,6 +239,7 @@ impl EntityComponents {
             light: world.directional_light_of(entity),
             collider: world.collider_of(entity),
             physics: world.physics_of(entity),
+            scripts: world.scripts_of(entity),
         }
     }
 
@@ -287,6 +294,9 @@ impl EntityComponents {
                 let _ = world.insert(entity, physics);
             }
             None => world.remove::<Physics>(entity),
+        }
+        if let Err(err) = world.set_scripts(entity, self.scripts.clone()) {
+            error!("historial: no se pudieron aplicar los scripts: {err}");
         }
         world.propagate();
     }
@@ -917,6 +927,7 @@ fn restore_snapshots(
         if let Some(physics) = snapshot.physics {
             let _ = world.insert(entity, physics);
         }
+        let _ = world.set_scripts(entity, snapshot.scripts.clone());
         registry.register(entity, snapshot.id);
         created.push(entity);
         if let Some(parent_id) = snapshot.parent {
@@ -1761,6 +1772,7 @@ mod tests {
             light,
             collider: None,
             physics: None,
+            scripts: Vec::new(),
             is_folder: false,
             folder_color: String::new(),
             parent: parent.map(StableEntityId),

@@ -184,6 +184,23 @@ impl ProjectEntry {
             child.collect_loadable_images(out);
         }
     }
+
+    /// Rutas relativas de los scripts `.lua` del subárbol, en el orden del
+    /// Explorador (es la lista que ofrece el componente Script).
+    pub fn loadable_scripts(&self) -> Vec<PathBuf> {
+        let mut scripts = Vec::new();
+        self.collect_loadable_scripts(&mut scripts);
+        scripts
+    }
+
+    fn collect_loadable_scripts(&self, out: &mut Vec<PathBuf>) {
+        if self.kind == ProjectFileKind::Script && is_lua_path(&self.path) {
+            out.push(self.path.clone());
+        }
+        for child in &self.children {
+            child.collect_loadable_scripts(out);
+        }
+    }
 }
 
 /// ¿Es un modelo que el motor sabe cargar hoy? Todos los formatos de
@@ -208,6 +225,18 @@ pub fn is_image_path(path: &Path) -> bool {
             .map(str::to_ascii_lowercase)
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "webp" | "tga")
+    )
+}
+
+/// ¿Es un script Lua (`.lua`)? Sin distinguir mayúsculas. Es lo que aceptan
+/// el componente Script y el soltado de archivos sobre la Jerarquía.
+pub fn is_lua_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("lua")
     )
 }
 

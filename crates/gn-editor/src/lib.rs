@@ -18,5 +18,6 @@ pub mod outline;
 pub mod project;
 pub mod scene;
 pub mod scene_io;
+pub mod scripting;
 pub mod selection;
 pub mod theme;
