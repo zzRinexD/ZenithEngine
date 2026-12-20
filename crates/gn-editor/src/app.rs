@@ -228,6 +228,15 @@ struct PlayMode {
     paused: bool,
     /// Pasos fijos ejecutados (tests y profiler futuro).
     fixed_steps: u64,
+    /// Audio del Modo Play: mezclador, caché de muestras y oyente. Se
+    /// destruye con el Play (al parar se detienen todos los canales); sin
+    /// dispositivo de salida queda en silencio sin romper nada.
+    audio: gn_audio::AudioEngine,
+    /// Raíz del proyecto contra la que se resuelven las rutas de audio de
+    /// los scripts (`assets/audio/...`).
+    asset_root: std::path::PathBuf,
+    /// Handle de audio repartido por Lua -> handle del motor de audio.
+    audio_handles: std::collections::HashMap<u64, u64>,
 }
 
 impl PlayMode {
@@ -243,6 +252,9 @@ impl PlayMode {
             accumulator: 0.0,
             paused: false,
             fixed_steps: 0,
+            audio: gn_audio::AudioEngine::new(),
+            asset_root: std::path::PathBuf::new(),
+            audio_handles: std::collections::HashMap::new(),
         }
     }
 
@@ -400,6 +412,79 @@ impl PlayMode {
                         physics.apply_force(entity, gn_math::Vec3::from_array(force));
                     }
                 }
+                gn_script::HostCommand::AudioPlay {
+                    handle,
+                    path,
+                    volume,
+                    looping,
+                } => {
+                    let absolute = self.asset_path(&path);
+                    let played = if looping {
+                        self.audio.play_loop(&absolute, volume)
+                    } else {
+                        self.audio.play(&absolute, volume)
+                    };
+                    if let Some(engine) = played {
+                        self.audio_handles.insert(handle, engine);
+                    }
+                }
+                gn_script::HostCommand::AudioPlayAt {
+                    handle,
+                    path,
+                    position,
+                    volume,
+                    max_dist,
+                    looping: _,
+                } => {
+                    let absolute = self.asset_path(&path);
+                    let options = gn_audio::SoundOptions::new(
+                        volume,
+                        max_dist.unwrap_or(gn_audio::DEFAULT_MAX_DISTANCE),
+                    );
+                    if let Some(engine) =
+                        self.audio
+                            .play_at(&absolute, gn_math::Vec3::from_array(position), options)
+                    {
+                        self.audio_handles.insert(handle, engine);
+                    }
+                }
+                gn_script::HostCommand::AudioPlayOn {
+                    handle,
+                    path,
+                    entity,
+                    volume,
+                    max_dist,
+                    looping,
+                } => {
+                    let absolute = self.asset_path(&path);
+                    let options = gn_audio::SoundOptions::new(
+                        volume,
+                        max_dist.unwrap_or(gn_audio::DEFAULT_MAX_DISTANCE),
+                    );
+                    let position = self.entity_position(entity).unwrap_or_default();
+                    let played = if looping {
+                        self.audio.loop_on(&absolute, entity, position, options)
+                    } else {
+                        self.audio.play_on(&absolute, entity, position, options)
+                    };
+                    if let Some(engine) = played {
+                        self.audio_handles.insert(handle, engine);
+                    }
+                }
+                gn_script::HostCommand::AudioStop { handle } => {
+                    if let Some(engine) = self.audio_handles.remove(&handle) {
+                        self.audio.stop(engine);
+                    }
+                }
+                gn_script::HostCommand::AudioSetVolume { handle, volume } => {
+                    if let Some(engine) = self.audio_handles.get(&handle) {
+                        self.audio.set_volume(*engine, volume);
+                    }
+                }
+                gn_script::HostCommand::AudioStopAll => {
+                    self.audio.stop_all();
+                    self.audio_handles.clear();
+                }
             }
         }
         self.world.propagate();
@@ -457,6 +542,8 @@ impl PlayMode {
     /// con acumulador (determinista para la física futura). Si va muy
     /// retrasado se descarta el exceso en vez de acumular pasos.
     fn update(&mut self, dt: f32) {
+        // La pausa del Play pausa también los sonidos activos.
+        self.audio.set_paused(self.paused);
         if self.paused {
             // En pausa el reloj de simulación no corre.
             return;
@@ -476,6 +563,59 @@ impl PlayMode {
         if steps == 8 {
             self.accumulator = 0.0;
         }
+        self.sync_audio();
+    }
+
+    /// Sincroniza el audio con la escena del frame: el oyente (y sus oídos)
+    /// sigue a la cámara principal activa y los sonidos ligados a entidades
+    /// reciben la posición nueva de cada una.
+    fn sync_audio(&mut self) {
+        if let Some(camera) = self.world.active_camera()
+            && let Some(global) = self.world.global_transform_of(camera)
+        {
+            let (_, rotation, translation) = global.to_scale_rotation_translation();
+            self.audio
+                .set_listener(gn_audio::Listener::from_camera(translation, rotation));
+        }
+        let positions: std::collections::HashMap<u64, gn_math::Vec3> = self
+            .world
+            .entities()
+            .into_iter()
+            .filter_map(|entity| {
+                let global = self.world.global_transform_of(entity)?;
+                Some((
+                    u64::from(entity.index()),
+                    global.to_scale_rotation_translation().2,
+                ))
+            })
+            .collect();
+        self.audio.update_followed(&positions);
+        // Un canal terminado suelta también su mapeo de handle de Lua.
+        let audio = &self.audio;
+        self.audio_handles
+            .retain(|_, engine| audio.kind_of(*engine).is_some());
+    }
+
+    /// Ruta absoluta de un archivo pedido por un script: si no es absoluta
+    /// se resuelve contra la raíz del proyecto.
+    fn asset_path(&self, path: &str) -> std::path::PathBuf {
+        let path = std::path::Path::new(path);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.asset_root.join(path)
+        }
+    }
+
+    /// Posición global de una entidad por el id que ven los scripts.
+    fn entity_position(&self, id: u64) -> Option<gn_math::Vec3> {
+        let entity = self
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| u64::from(entity.index()) == id)?;
+        let global = self.world.global_transform_of(entity)?;
+        Some(global.to_scale_rotation_translation().2)
     }
 
     /// Un paso fijo de simulación: scripts (`fixed_update`), física y
@@ -496,6 +636,9 @@ impl PlayMode {
     /// botón de paso inspecciona la simulación fotograma a fotograma.
     fn step(&mut self) {
         self.paused = true;
+        // Un paso a paso también deja el audio en pausa: lo que arranque un
+        // script en este paso no debe sonar hasta reanudar.
+        self.audio.set_paused(true);
         self.fixed_update();
     }
 }
@@ -6021,6 +6164,12 @@ impl EditorApp {
         self.central_tab = CentralTab::Camera;
         self.viewport_dirty = true;
         let mut play = PlayMode::new(world);
+        // Los scripts piden audio con rutas relativas al proyecto abierto.
+        play.asset_root = self
+            .project
+            .as_ref()
+            .map(|project| project.root().to_path_buf())
+            .unwrap_or_default();
         play.physics = Some(gn_physics::PhysicsSimulation::from_world(
             &play.world,
             &collision_meshes,
@@ -6131,7 +6280,9 @@ impl EditorApp {
     /// Detiene el Modo Play: el mundo efímero se destruye y el editor queda
     /// exactamente como estaba (el mundo original nunca se tocó).
     fn stop_play(&mut self) {
-        if let Some(play) = self.play.take() {
+        if let Some(mut play) = self.play.take() {
+            // Parar suelta todos los canales de audio del Play en el acto.
+            play.audio.stop_all();
             self.central_tab = play.previous_tab.clone();
             // La textura es compartida con la vista de juego: hay que
             // repintarla desde la cámara del editor ya mismo (si no, se
@@ -22782,5 +22933,187 @@ mod tests {
             CentralTab::Lua("assets/scripts/jugador.lua".into())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WAV PCM de silencio para los tests de audio (sin hardware).
+    fn silent_wav_bytes() -> Vec<u8> {
+        let data_size = 4410u32 * 2;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_size).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&44100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0u8, data_size as usize));
+        bytes
+    }
+
+    /// Carpeta temporal con `assets/audio/blip.wav`.
+    fn temp_audio_dir(name: &str) -> std::path::PathBuf {
+        let dir = temp_project_dir(name);
+        std::fs::create_dir_all(dir.join("assets/audio")).expect("carpeta de audio");
+        std::fs::write(dir.join("assets/audio/blip.wav"), silent_wav_bytes())
+            .expect("escribir el wav");
+        dir
+    }
+
+    /// Bucle completo gn-script + gn-audio: el script pide un sonido y el
+    /// canal se monta en el motor del Play (en silencio, sin hardware). Las
+    /// pestañas y el reloj no intervienen.
+    #[test]
+    fn a_script_plays_a_sound_through_the_play_audio_engine() {
+        let dir = temp_audio_dir("play_audio");
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        world
+            .insert(entity, gn_scene::Transform::default())
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.asset_root = dir.clone();
+        play.audio = gn_audio::AudioEngine::silent();
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(entity.index()),
+            path: "assets/scripts/blip.lua".into(),
+            source: "local played = false\nfunction fixed_update(dt)\n  if played then return end\n  played = true\n  handle = audio.play(\"assets/audio/blip.wav\", 0.7)\nend".into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(1.0 / 60.0);
+        assert_eq!(
+            play.audio.active_count(),
+            1,
+            "el canal del script está activo en el motor"
+        );
+        assert_eq!(play.audio_handles.len(), 1, "handle de Lua mapeado");
+        let engine_handle = *play.audio_handles.values().next().unwrap();
+        assert_eq!(
+            play.audio.kind_of(engine_handle),
+            Some(gn_audio::SoundKind::Flat)
+        );
+        play.audio.stop_all();
+        assert_eq!(play.audio.active_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cada orden de audio de los scripts se monta en el motor con sus
+    /// argumentos: canal 2D, 3D puntual, 3D de entidad, volumen y stop.
+    #[test]
+    fn audio_commands_are_mounted_on_the_play_audio_engine() {
+        let dir = temp_audio_dir("play_audio_commands");
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        world
+            .insert(
+                entity,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(2.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let entity_id = u64::from(entity.index());
+        let mut play = PlayMode::new(world);
+        play.asset_root = dir.clone();
+        play.audio = gn_audio::AudioEngine::silent();
+        play.apply_script_commands(vec![
+            gn_script::HostCommand::AudioPlay {
+                handle: 1,
+                path: "assets/audio/blip.wav".into(),
+                volume: 0.5,
+                looping: false,
+            },
+            gn_script::HostCommand::AudioPlayAt {
+                handle: 2,
+                path: "assets/audio/blip.wav".into(),
+                position: [1.0, 0.0, 0.0],
+                volume: 1.0,
+                max_dist: Some(5.0),
+                looping: false,
+            },
+            gn_script::HostCommand::AudioPlayOn {
+                handle: 3,
+                path: "assets/audio/blip.wav".into(),
+                entity: entity_id,
+                volume: 1.0,
+                max_dist: None,
+                looping: true,
+            },
+            gn_script::HostCommand::AudioSetVolume {
+                handle: 1,
+                volume: 0.25,
+            },
+            gn_script::HostCommand::AudioStop { handle: 2 },
+        ]);
+        assert_eq!(play.audio.active_count(), 2, "quedan los canales 1 y 3");
+        let engine_one = play.audio_handles[&1];
+        let engine_three = play.audio_handles[&3];
+        assert_eq!(
+            play.audio.kind_of(engine_one),
+            Some(gn_audio::SoundKind::Flat)
+        );
+        assert_eq!(
+            play.audio.kind_of(engine_three),
+            Some(gn_audio::SoundKind::Spatial),
+            "play_on crea un canal espacial"
+        );
+        assert_eq!(play.audio.volume_of(engine_one), Some(0.25));
+        assert!(!play.audio_handles.contains_key(&2), "stop retira el mapeo");
+        play.apply_script_commands(vec![gn_script::HostCommand::AudioStopAll]);
+        assert_eq!(play.audio.active_count(), 0);
+        assert!(play.audio_handles.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// El oyente 3D sigue a la cámara principal activa del Play: posición y
+    /// oídos a los lados de su eje derecho global.
+    #[test]
+    fn the_audio_listener_follows_the_main_camera() {
+        let mut world = gn_scene::World::new();
+        let camera = world.spawn();
+        world
+            .insert(
+                camera,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(1.0, 2.0, 3.0),
+                    rotation: gn_math::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                camera,
+                gn_scene::CameraComponent {
+                    is_main: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.audio = gn_audio::AudioEngine::silent();
+        play.update(1.0 / 60.0);
+        let listener = play.audio.listener();
+        assert!(
+            (listener.position - gn_math::Vec3::new(1.0, 2.0, 3.0)).length() < 1e-4,
+            "el oyente está en la cámara: {:?}",
+            listener.position
+        );
+        // Girada 90° en Y, el eje derecho de la cámara es -Z.
+        assert!(
+            (listener.right_ear - gn_math::Vec3::new(1.0, 2.0, 3.0 - 0.09)).length() < 1e-4,
+            "el oído derecho sigue el vector right: {:?}",
+            listener.right_ear
+        );
+        assert!((listener.left_ear - gn_math::Vec3::new(1.0, 2.0, 3.0 + 0.09)).length() < 1e-4);
     }
 }

@@ -26,7 +26,7 @@ se atienden siempre; al recuperar el foco se renderiza de inmediato. CLI
 siguiente frame puede ser enorme; con física (Rapier, paso fijo) debe limitarse
 el dt (p. ej. máx 0.1 s) para no acumular pasos atrasados.
 
-## 2. Física con Rapier detrás de `gn-physics` (HECHO, integración inicial)
+## 2. Fase 6: Física con Rapier detrás de `gn-physics` + Audio con rodio (COMPLETADA)
 
 Wrapper propio que **no expone tipos de Rapier** (igual que `gn-scene` con hecs,
 D44): `crates/gn-physics` sobre `rapier3d` 0.36. Contrato:
@@ -43,6 +43,26 @@ D44): `crates/gn-physics` sobre `rapier3d` 0.36. Contrato:
 
 Rapier ya está integrado como dependencia de `gn-physics` (Rust puro, sin
 compilador C/C++).
+
+### Audio (COMPLETADO): `gn-audio` con rodio
+
+`crates/gn-audio` envuelve `rodio` 0.23 (decodificadores symphonia de wav, ogg
+y mp3) sin exponer sus tipos, como el resto de fachadas del motor:
+
+- **HECHO**: mezclador con varios canales a la vez (`Player` 2D y
+  `SpatialPlayer` 3D), caché de muestras en RAM por ruta (`Arc<Vec<u8>>`, se
+  reproduce desde memoria sin volver a leer disco), oyente 3D con oído
+  izquierdo/derecho a ±0.09 m del eje derecho de la cámara, y atenuación
+  lineal configurable por distancia (`max_dist`, 25 m por defecto).
+- **HECHO**: API global `audio.*` en Lua (`play`, `play_loop`, `play_at`,
+  `play_on`, `loop_on`, `stop`, `set_volume`, `stop_all`) con handles opacos
+  únicos por instancia de script; los sonidos ligados a entidad siguen su
+  posición cada frame.
+- **HECHO**: ciclo de vida del Modo Play (se crea al arrancar, se destruye al
+  parar; F6 pausa también los sonidos) y modo silencioso seguro sin
+  dispositivo de salida (headless/CI), abriendo el dispositivo bajo demanda
+  con el primer sonido.
+
 
 ## 3. Timestamp queries de GPU para el overlay
 

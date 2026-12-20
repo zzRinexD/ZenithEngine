@@ -3,9 +3,10 @@
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
 > Estado: **scripting Lua del Modo Play** (componente Script múltiple con variables
-> públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108) y
+> públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108),
 > **editor de código Lua integrado** en el área central junto a Viewport y
-> Cámara (resaltado, números de línea, Tab/auto-indentación y Ctrl+S; D117).
+> Cámara (resaltado, números de línea, Tab/auto-indentación y Ctrl+S; D117) y
+> **audio 2D/3D** con `gn-audio` (rodio) y la API `audio.*` en Lua (D118).
 > 66 tags locales.
 
 ## Nombres (D65)
@@ -58,6 +59,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 | `gn-i18n` | Textos visibles al usuario por clave (`TextKey`), español inicial | D66/D80 |
 | `gn-physics` | Física del motor (Rapier 3D detrás de una fachada propia) |
 | `gn-script` | Scripting Lua 5.4 del Modo Play (`mlua` embebido, sin exponer sus tipos) | D108 |
+| `gn-audio` | Audio 2D/3D del motor (mezclador, caché de muestras y oyente sobre `rodio`) | D118 |
 | `gn-app` | Punto de entrada y demos |
 
 ## Hoja de ruta
@@ -108,7 +110,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [ ] **3** — Recursos (handles, hot-reload) + render graph.
 - [ ] **4** — Escena + ECS (diseño pendiente, D04) + scripting.
 - [ ] **5** — Editor visual (jerarquía, inspector, viewport, assets).
-- [ ] **6** — Física + audio.
+- [x] **6** — Física + audio.
 - [ ] **7** — Exportación: Windows → Linux/macOS → móvil (D15).
 
 ## Ejecutar

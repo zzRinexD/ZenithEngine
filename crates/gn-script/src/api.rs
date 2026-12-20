@@ -51,6 +51,7 @@ pub(crate) fn install(
     env.set("world", world_table(lua, state.clone())?)?;
     env.set("time", time_table(lua, state.clone())?)?;
     env.set("log", log_table(lua, state.clone(), script.to_string())?)?;
+    env.set("audio", audio_table(lua, state.clone())?)?;
     Ok(())
 }
 
@@ -222,6 +223,8 @@ fn entity_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::
                     entity,
                     VectorField::Scale,
                 )?)),
+                // Identidad de la entidad (la usa, p. ej., `audio.play_on`).
+                "id" => Ok(Value::Integer(entity as i64)),
                 "translate" => {
                     let state = index_state.clone();
                     Ok(Value::Function(lua.create_function(
@@ -539,6 +542,142 @@ fn log_table(lua: &Lua, state: Rc<RefCell<CallState>>, script: String) -> mlua::
             })?,
         )?;
     }
+    Ok(table)
+}
+
+/// Lee las opciones de un sonido `{ volume = 0..1, max_dist = metros }`
+/// (tabla opcional, cada campo opcional).
+fn read_audio_options(options: Option<&Table>) -> mlua::Result<(f32, Option<f32>)> {
+    let Some(options) = options else {
+        return Ok((1.0, None));
+    };
+    let volume = options.get::<Option<f32>>("volume")?.unwrap_or(1.0);
+    let max_dist = options.get::<Option<f32>>("max_dist")?;
+    Ok((volume.clamp(0.0, 1.0), max_dist))
+}
+
+/// Id de entidad desde un número o una tabla `entity` (su campo `id`).
+fn read_entity_id(value: &Value) -> mlua::Result<u64> {
+    match value {
+        Value::Integer(id) => Ok(*id as u64),
+        Value::Number(number) => Ok(*number as u64),
+        Value::Table(table) => table
+            .get::<Option<u64>>("id")?
+            .ok_or_else(|| mlua::Error::runtime("la tabla no es una entidad (no tiene id)")),
+        other => Err(mlua::Error::runtime(format!(
+            "se espera una entidad, llegó {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Tabla `audio`: reproduce sonidos y controla sus canales. Los ids que
+/// devuelve son opacos (válidos dentro del Modo Play) y cada llamada apila su
+/// orden; el anfitrión la aplica después.
+fn audio_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    // Sonido plano 2D: una vez o en bucle.
+    for (name, looping) in [("play", false), ("play_loop", true)] {
+        let state = state.clone();
+        table.set(
+            name,
+            lua.create_function(move |_, (path, volume): (String, Option<f32>)| {
+                let mut state = state.borrow_mut();
+                let handle = state.next_audio_handle();
+                state.commands.push(HostCommand::AudioPlay {
+                    handle,
+                    path,
+                    volume: volume.unwrap_or(1.0).clamp(0.0, 1.0),
+                    looping,
+                });
+                Ok(handle)
+            })?,
+        )?;
+    }
+    // Sonido espacial en un punto.
+    let at_state = state.clone();
+    table.set(
+        "play_at",
+        lua.create_function(
+            move |_, (path, position, options): (String, Table, Option<Table>)| {
+                let partial = read_partial_vector(&Value::Table(position))?;
+                let position = [
+                    partial[0].unwrap_or(0.0),
+                    partial[1].unwrap_or(0.0),
+                    partial[2].unwrap_or(0.0),
+                ];
+                let (volume, max_dist) = read_audio_options(options.as_ref())?;
+                let mut state = at_state.borrow_mut();
+                let handle = state.next_audio_handle();
+                state.commands.push(HostCommand::AudioPlayAt {
+                    handle,
+                    path,
+                    position,
+                    volume,
+                    max_dist,
+                    looping: false,
+                });
+                Ok(handle)
+            },
+        )?,
+    )?;
+    // Sonido espacial ligado a una entidad (puntual o en bucle).
+    for (name, looping) in [("play_on", false), ("loop_on", true)] {
+        let state = state.clone();
+        table.set(
+            name,
+            lua.create_function(
+                move |_, (path, entity, options): (String, Value, Option<Table>)| {
+                    let entity = read_entity_id(&entity)?;
+                    let (volume, max_dist) = read_audio_options(options.as_ref())?;
+                    let mut state = state.borrow_mut();
+                    let handle = state.next_audio_handle();
+                    state.commands.push(HostCommand::AudioPlayOn {
+                        handle,
+                        path,
+                        entity,
+                        volume,
+                        max_dist,
+                        looping,
+                    });
+                    Ok(handle)
+                },
+            )?,
+        )?;
+    }
+    // Control de canales.
+    let stop_state = state.clone();
+    table.set(
+        "stop",
+        lua.create_function(move |_, handle: u64| {
+            stop_state
+                .borrow_mut()
+                .commands
+                .push(HostCommand::AudioStop { handle });
+            Ok(())
+        })?,
+    )?;
+    let volume_state = state.clone();
+    table.set(
+        "set_volume",
+        lua.create_function(move |_, (handle, volume): (u64, f32)| {
+            volume_state
+                .borrow_mut()
+                .commands
+                .push(HostCommand::AudioSetVolume {
+                    handle,
+                    volume: volume.clamp(0.0, 1.0),
+                });
+            Ok(())
+        })?,
+    )?;
+    table.set(
+        "stop_all",
+        lua.create_function(move |_, ()| {
+            state.borrow_mut().commands.push(HostCommand::AudioStopAll);
+            Ok(())
+        })?,
+    )?;
     Ok(table)
 }
 

@@ -36,7 +36,9 @@ const CALL_INSTRUCTION_LIMIT: u32 = 50_000_000;
 
 /// Nombres que pertenecen a la API del motor: nunca se detectan como
 /// variables públicas del usuario aunque sean globales.
-pub const RESERVED_GLOBALS: [&str; 6] = ["entity", "input", "physics", "world", "time", "log"];
+pub const RESERVED_GLOBALS: [&str; 7] = [
+    "entity", "input", "physics", "world", "time", "log", "audio",
+];
 
 /// Estado del mundo que ve un script en una llamada (foto inmutable).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -106,6 +108,40 @@ pub enum HostCommand {
     ApplyImpulse { entity: u64, impulse: [f32; 3] },
     /// Aplicar una fuerza al cuerpo físico.
     ApplyForce { entity: u64, force: [f32; 3] },
+    /// Reproducir un sonido plano 2D (una vez o en bucle) en el canal
+    /// `handle` (el id opaco que devuelve `audio.play`).
+    AudioPlay {
+        handle: u64,
+        path: String,
+        volume: f32,
+        looping: bool,
+    },
+    /// Reproducir un sonido espacial 3D en una posición del mundo.
+    AudioPlayAt {
+        handle: u64,
+        path: String,
+        position: [f32; 3],
+        volume: f32,
+        /// Distancia máxima de atenuación (la del motor si no se indica).
+        max_dist: Option<f32>,
+        looping: bool,
+    },
+    /// Reproducir un sonido espacial 3D ligado a una entidad: sigue su
+    /// posición en cada frame mientras se mueva.
+    AudioPlayOn {
+        handle: u64,
+        path: String,
+        entity: u64,
+        volume: f32,
+        max_dist: Option<f32>,
+        looping: bool,
+    },
+    /// Detener un canal de audio por su handle.
+    AudioStop { handle: u64 },
+    /// Ajustar el volumen (0..1) de un canal de audio.
+    AudioSetVolume { handle: u64, volume: f32 },
+    /// Detener todos los canales de audio en curso.
+    AudioStopAll,
 }
 
 /// Gravedad de un mensaje de `log`.
@@ -215,6 +251,11 @@ pub(crate) struct CallState {
     pub elapsed: f64,
     /// Entrada congelada.
     pub input: InputSnapshot,
+    /// Sal de esta instancia de script: prefijo de sus handles de audio
+    /// (dos instancias no reparten el mismo handle).
+    pub audio_salt: u64,
+    /// Contador de handles de audio repartidos por esta instancia.
+    pub next_audio: u64,
 }
 
 impl Default for CallState {
@@ -228,6 +269,8 @@ impl Default for CallState {
             delta: 0.0,
             elapsed: 0.0,
             input: InputSnapshot::default(),
+            audio_salt: 0,
+            next_audio: 0,
         }
     }
 }
@@ -263,6 +306,15 @@ impl CallState {
             message,
         });
     }
+
+    /// Handle opaco y único de un canal de audio pedido desde este script:
+    /// la sal de la instancia en la parte alta y un contador propio en la
+    /// baja, así dos scripts distintos nunca chocan.
+    pub fn next_audio_handle(&mut self) -> u64 {
+        let handle = (self.audio_salt << 32) | self.next_audio;
+        self.next_audio += 1;
+        handle
+    }
 }
 
 /// Instancia de un componente Script: su propia máquina de Lua, su tabla de
@@ -282,11 +334,13 @@ struct ScriptInstance {
 impl ScriptInstance {
     /// Carga el script en una máquina nueva: sintaxis, nivel superior y
     /// overrides de variables. Un error deja la instancia desactivada, sin
-    /// romper a las demás.
-    fn new(spec: ScriptSpec) -> Self {
+    /// romper a las demás. `salt` identifica a la instancia en los handles
+    /// de audio que reparta.
+    fn new(spec: ScriptSpec, salt: u64) -> Self {
         let lua = Lua::new();
         api::sandbox(&lua);
         let state = Rc::new(RefCell::new(CallState::default()));
+        state.borrow_mut().audio_salt = salt;
         let env = lua
             .create_table()
             .expect("Lua nueva sin memoria no puede crear una tabla");
@@ -445,6 +499,8 @@ enum LuaArgs<'a> {
 /// Se crea al arrancar el Play y se destruye entera al pararlo.
 pub struct ScriptManager {
     instances: Vec<ScriptInstance>,
+    /// Siguiente sal de instancia (handles de audio únicos).
+    next_instance: u64,
 }
 
 impl Default for ScriptManager {
@@ -458,6 +514,7 @@ impl ScriptManager {
     pub fn new() -> Self {
         Self {
             instances: Vec::new(),
+            next_instance: 0,
         }
     }
 
@@ -465,7 +522,9 @@ impl ScriptManager {
     /// descartan la instancia: quedan dentro, desactivada, y se informan en
     /// la primera llamada.
     pub fn add(&mut self, spec: ScriptSpec) {
-        self.instances.push(ScriptInstance::new(spec));
+        let salt = self.next_instance;
+        self.next_instance += 1;
+        self.instances.push(ScriptInstance::new(spec, salt));
     }
 
     /// ¿No hay ninguna instancia?
@@ -695,6 +754,94 @@ mod tests {
                 "0.5,2.0"
             ]
         );
+    }
+
+    /// La tabla `audio` existe en todos los scripts y cada función apila su
+    /// orden con un handle propio; `entity` y `world.find(...).id` valen
+    /// como entidad en `play_on`/`loop_on`.
+    #[test]
+    fn the_audio_api_queues_its_commands_with_handles() {
+        let source = r#"
+            function update(dt)
+                local music = audio.play("assets/audio/music.ogg", 0.5)
+                local steps = audio.play_loop("assets/audio/steps.wav")
+                local bang = audio.play_at("assets/audio/bang.wav", { x = 1, y = 2, z = 3 }, { volume = 0.3, max_dist = 10 })
+                local hum = audio.play_on("assets/audio/hum.ogg", entity, { volume = 0.9 })
+                local wind = audio.loop_on("assets/audio/wind.ogg", world.find("Enemigo").id)
+                audio.set_volume(music, 0.2)
+                audio.stop(steps)
+                audio.stop_all()
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        let reports = manager.update(&context());
+        assert_eq!(
+            reports[0].commands,
+            vec![
+                HostCommand::AudioPlay {
+                    handle: 0,
+                    path: "assets/audio/music.ogg".into(),
+                    volume: 0.5,
+                    looping: false,
+                },
+                HostCommand::AudioPlay {
+                    handle: 1,
+                    path: "assets/audio/steps.wav".into(),
+                    volume: 1.0,
+                    looping: true,
+                },
+                HostCommand::AudioPlayAt {
+                    handle: 2,
+                    path: "assets/audio/bang.wav".into(),
+                    position: [1.0, 2.0, 3.0],
+                    volume: 0.3,
+                    max_dist: Some(10.0),
+                    looping: false,
+                },
+                HostCommand::AudioPlayOn {
+                    handle: 3,
+                    path: "assets/audio/hum.ogg".into(),
+                    entity: 1,
+                    volume: 0.9,
+                    max_dist: None,
+                    looping: false,
+                },
+                HostCommand::AudioPlayOn {
+                    handle: 4,
+                    path: "assets/audio/wind.ogg".into(),
+                    entity: 2,
+                    volume: 1.0,
+                    max_dist: None,
+                    looping: true,
+                },
+                HostCommand::AudioSetVolume {
+                    handle: 0,
+                    volume: 0.2,
+                },
+                HostCommand::AudioStop { handle: 1 },
+                HostCommand::AudioStopAll,
+            ]
+        );
+    }
+
+    /// Dos instancias del mismo script no comparten el espacio de handles de
+    /// audio: el de la segunda lleva su sal en la parte alta.
+    #[test]
+    fn audio_handles_are_unique_per_script_instance() {
+        let source = "function update(dt) audio.play('x.wav') end";
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        manager.add(spec(2, source));
+        let reports = manager.update(&context());
+        let handle = |report: &CallReport| match &report.commands[0] {
+            HostCommand::AudioPlay { handle, .. } => *handle,
+            other => panic!("se esperaba AudioPlay: {other:?}"),
+        };
+        let first = handle(&reports[0]);
+        let second = handle(&reports[1]);
+        assert_ne!(first, second, "handles distintos entre instancias");
+        assert_eq!(second >> 32, 1, "la segunda instancia usa sal 1");
     }
 
     #[test]
