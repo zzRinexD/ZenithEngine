@@ -54,6 +54,11 @@ pub struct ProjectManifest {
     pub name: String,
     /// Versión del formato del manifiesto.
     pub version: u32,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar las formas
+    /// de colisión en el Viewport? (campo opcional: los manifiestos
+    /// anteriores cargan con el valor por defecto).
+    #[serde(default)]
+    pub show_colliders: bool,
 }
 
 impl ProjectManifest {
@@ -61,6 +66,7 @@ impl ProjectManifest {
         Self {
             name: name.into(),
             version: PROJECT_VERSION,
+            show_colliders: false,
         }
     }
 
@@ -279,6 +285,23 @@ impl Project {
 
     pub fn manifest(&self) -> &ProjectManifest {
         &self.manifest
+    }
+
+    /// Guarda en el manifiesto del proyecto la opción de mostrar las
+    /// formas de colisión (la elección vive con el proyecto, no con el
+    /// editor). Solo escribe si cambió.
+    pub fn set_show_colliders(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_colliders == show {
+            return Ok(());
+        }
+        self.manifest.show_colliders = show;
+        let manifest_path = self.root.join(PROJECT_MANIFEST);
+        std::fs::write(&manifest_path, self.manifest.to_json()?).map_err(|error| {
+            ProjectError::Io(format!(
+                "no se pudo escribir {}: {error}",
+                manifest_path.display()
+            ))
+        })
     }
 
     /// Nombre visible del proyecto (el del manifiesto).
@@ -581,6 +604,43 @@ mod tests {
 
         let opened = Project::open(&dir).expect("abrir");
         assert_eq!(opened, project);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// La opción de mostrar colisiones se guarda en el manifiesto del
+    /// proyecto y vuelve al abrirlo; los manifiestos viejos sin el campo
+    /// cargan con el valor por defecto.
+    #[test]
+    fn show_colliders_setting_lives_in_the_project_manifest() {
+        let dir = temp_project_dir("settings");
+        let mut project = Project::create(&dir, "Opciones").expect("crear");
+        assert!(
+            !project.manifest().show_colliders,
+            "por defecto, desactivado"
+        );
+        project.set_show_colliders(true).expect("guardar");
+        let reopened = Project::open(&dir).expect("abrir");
+        assert!(
+            reopened.manifest().show_colliders,
+            "la elección se conserva"
+        );
+        let mut reopened = reopened;
+        reopened.set_show_colliders(false).expect("guardar");
+        assert!(
+            !Project::open(&dir)
+                .expect("abrir")
+                .manifest()
+                .show_colliders
+        );
+
+        // Manifiesto anterior sin el campo: carga con el valor por defecto.
+        std::fs::write(
+            dir.join(PROJECT_MANIFEST),
+            r#"{"name": "Viejo", "version": 1}"#,
+        )
+        .expect("manifiesto viejo");
+        let old = Project::open(&dir).expect("abrir viejo");
+        assert!(!old.manifest().show_colliders);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
