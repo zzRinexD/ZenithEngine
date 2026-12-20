@@ -1,0 +1,10 @@
+[package]
+name = "gn-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gn-log.workspace = true
+mlua.workspace = true

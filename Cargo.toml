@@ -40,6 +40,10 @@ hecs = "0.10"
 # Física: Rapier 3D detrás de gn-physics, que no expone sus tipos (Rust puro)
 rapier3d = "0.36"
 
+# Scripting: Lua 5.4 vía mlua, embebida (vendored) para no depender de una
+# librería Lua del sistema. gn-script no expone sus tipos (como hecs/gltf).
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+
 # Carga de glTF en CPU (gn-assets). Sin features por defecto; solo import + imágenes.
 gltf = { version = "1", default-features = false, features = ["names", "utils", "extensions"] }
 
@@ -63,3 +67,4 @@ gn-assets = { path = "crates/gn-assets" }
 gn-editor = { path = "crates/gn-editor" }
 gn-i18n = { path = "crates/gn-i18n" }
 gn-physics = { path = "crates/gn-physics" }
+gn-script = { path = "crates/gn-script" }
