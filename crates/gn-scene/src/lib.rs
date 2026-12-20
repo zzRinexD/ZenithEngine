@@ -129,10 +129,11 @@ pub enum CameraProjection {
     Orthographic { size: f32 },
 }
 
-/// Forma de un `Collider`. La forma es UNITARIA (cubo 1x1x1, esfera de
-/// diámetro 1, cápsula de diámetro 1, malla de la entidad): el tamaño
-/// real sale de multiplicarla por la escala del Transform, sin campos
-/// redundantes de radio, alto o tamaño.
+/// Forma de un `Collider`. La forma sigue a la primitiva visual de la
+/// entidad (cubo 1x1x1, esfera de diámetro 1, cápsula de 0.5 de diámetro y
+/// 1 de alto, malla de la entidad): el tamaño real sale de multiplicarla
+/// por la escala del Transform, sin campos redundantes de radio, alto o
+/// tamaño.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColliderShape {
     /// Caja: cubo unitario.
@@ -140,7 +141,8 @@ pub enum ColliderShape {
     Box,
     /// Esfera: diámetro unitario (escalada por eje puede ser un elipsoide).
     Sphere,
-    /// Cápsula: diámetro unitario y eje vertical.
+    /// Cápsula: la misma forma que la primitiva visual (diámetro 0.5 y alto
+    /// total 1.0 con escala 1) y eje vertical.
     Capsule,
     /// Malla de la entidad (trimesh o envolvente convexa de sus vértices).
     Mesh,
@@ -187,6 +189,14 @@ impl Default for Collider {
 }
 
 impl Collider {
+    /// Radio de la primitiva visual de la cápsula (`gn-rhi::capsule_mesh`
+    /// se genera con estos valores): 0.25 con escala 1, o sea 0.5 de
+    /// diámetro. Fuente única para la malla visual, Rapier y el wireframe.
+    pub const CAPSULE_RADIUS: f32 = 0.25;
+    /// Semialtura del cilindro de la cápsula: alto total
+    /// `2 * (CAPSULE_RADIUS + CAPSULE_HALF_HEIGHT)` = 1.0 con escala 1.
+    pub const CAPSULE_HALF_HEIGHT: f32 = 0.25;
+
     /// Rotación local como cuaternión (grados Euler YXZ, el mismo
     /// formato que muestra el Inspector).
     pub fn local_rotation(&self) -> Quat {
