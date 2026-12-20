@@ -123,6 +123,25 @@ pub const STOP_RED: egui::Color32 = egui::Color32::from_rgb(235, 90, 90);
 /// Texto de error sobre fondo oscuro (avisos del Inspector).
 pub const ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(240, 120, 120);
 
+// --- Editor de código Lua (pestaña hermana de Viewport y Cámara) ---------
+
+/// Fondo del área de código (#18181B).
+pub const CODE_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x18, 0x1B);
+/// Fondo de la columna de números de línea (#121214), un paso más oscuro.
+pub const CODE_GUTTER_BG: egui::Color32 = egui::Color32::from_rgb(0x12, 0x12, 0x14);
+/// Texto normal del código.
+pub const CODE_TEXT: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xE6, 0xEA);
+/// Palabras clave de Lua: azul/violeta suave.
+pub const CODE_KEYWORD: egui::Color32 = egui::Color32::from_rgb(0xC7, 0x92, 0xEA);
+/// API del motor expuesta a los scripts: cian/turquesa.
+pub const CODE_API: egui::Color32 = egui::Color32::from_rgb(0x5F, 0xD3, 0xC4);
+/// Strings: verde suave.
+pub const CODE_STRING: egui::Color32 = egui::Color32::from_rgb(0xA8, 0xD0, 0x8D);
+/// Números: naranja claro.
+pub const CODE_NUMBER: egui::Color32 = egui::Color32::from_rgb(0xE8, 0xA8, 0x7C);
+/// Comentarios `--`: gris apagado.
+pub const CODE_COMMENT: egui::Color32 = egui::Color32::from_rgb(0x7A, 0x7A, 0x85);
+
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 

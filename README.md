@@ -3,8 +3,10 @@
 Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 
 > Estado: **scripting Lua del Modo Play** (componente Script múltiple con variables
-> públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108).
-> 65 tags locales.
+> públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108) y
+> **editor de código Lua integrado** en el área central junto a Viewport y
+> Cámara (resaltado, números de línea, Tab/auto-indentación y Ctrl+S; D117).
+> 66 tags locales.
 
 ## Nombres (D65)
 
@@ -97,6 +99,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **4e** — Varias luces direccionales (hasta 8 que se suman, una sombra propia por luz marcada con tope 4, mapas bajo demanda y caché de sombras) y editor multiluz con Inspector de luz editable y undo (D105).
 - [x] **5h** — Crear y eliminar entidades desde la Jerarquía (Cubo, Esfera, Cápsula, Plano y Luz direccional en la raíz a (0, 0.5, 0); borrado en cascada) con deshacer/rehacer exacto por instantáneas e ids estables (D106).
 - [x] **Scripting Lua** — Componente Script múltiple por entidad con variables públicas editables en el Inspector, `.zen` con ruta y overrides, y ejecución en Modo Play (`gn-script`, mlua/Lua 5.4 embebida; D108).
+- [x] **Editor de código Lua** — Pestaña hermana de Viewport y Cámara: se abre con doble click en el Explorador o desde la tarjeta Script del Inspector, varias pestañas a la vez con • de cambios sin guardar, resaltado de sintaxis, números de línea, Tab de 4 espacios, auto-indentación y Ctrl+S con recarga de variables públicas (D117).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 
 ### Hitos posteriores

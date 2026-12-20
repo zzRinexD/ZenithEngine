@@ -188,13 +188,15 @@ enum FileAction {
     NewProject,
 }
 
-/// Pestaña del área central: el Viewport libre del editor o la vista
-/// previa de la cámara de la escena.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Pestaña del área central: el Viewport libre del editor, la vista previa
+/// de la cámara de la escena o un archivo Lua abierto en el editor de
+/// código (por su ruta relativa al proyecto, con barras `/`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum CentralTab {
     #[default]
     Viewport,
     Camera,
+    Lua(String),
 }
 
 /// Paso fijo de la simulación del Modo Play (base para física y scripts).
@@ -909,6 +911,8 @@ fn paint_explorer_row(
 struct ExplorerActions {
     /// Abrir la escena indicada.
     open: Option<std::path::PathBuf>,
+    /// Abrir el archivo Lua indicado en el editor de código.
+    open_script: Option<std::path::PathBuf>,
     /// Entrar en la carpeta indicada.
     enter_dir: Option<std::path::PathBuf>,
     /// Crear una escena en la carpeta indicada.
@@ -2147,6 +2151,92 @@ fn central_tab(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response 
     response
 }
 
+/// Pestaña del área central de un archivo Lua abierto: nombre del archivo,
+/// punto • si hay cambios sin guardar y × para cerrarla. Devuelve (click en
+/// la pestaña, click en la ×).
+fn lua_tab(ui: &mut egui::Ui, name: &str, modified: bool, selected: bool) -> (bool, bool) {
+    let font = egui::FontId::proportional(13.0);
+    let label = if modified {
+        format!("{name} •")
+    } else {
+        name.to_string()
+    };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.clone(), font.clone(), crate::theme::TEXT_NORMAL);
+    let size = egui::vec2(galley.size().x + 34.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let background = if selected {
+        crate::theme::PANEL_BG
+    } else if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        background,
+    );
+    if selected {
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 6.0, rect.bottom()),
+                egui::pos2(rect.right() - 6.0, rect.bottom()),
+            ],
+            egui::Stroke::new(2.0, crate::theme::ACCENT),
+        );
+    }
+    let color = if selected {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 11.0, rect.center().y),
+        egui::vec2(14.0, 14.0),
+    );
+    let close_response = ui.interact(
+        close_rect,
+        response.id.with("lua_tab_close"),
+        egui::Sense::click(),
+    );
+    let close_color = if close_response.hovered() {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    let stroke = egui::Stroke::new(1.2, close_color);
+    for (from, to) in [
+        (
+            egui::pos2(close_rect.left() + 3.0, close_rect.top() + 3.0),
+            egui::pos2(close_rect.right() - 3.0, close_rect.bottom() - 3.0),
+        ),
+        (
+            egui::pos2(close_rect.right() - 3.0, close_rect.top() + 3.0),
+            egui::pos2(close_rect.left() + 3.0, close_rect.bottom() - 3.0),
+        ),
+    ] {
+        ui.painter().line_segment([from, to], stroke);
+    }
+    (
+        response.clicked() && !close_response.hovered(),
+        close_response.clicked(),
+    )
+}
+
 /// Botón de Play/Stop de la barra superior: triángulo (▶) o cuadrado (■)
 /// pintados, sin glifos de fuente. Devuelve la respuesta del click.
 fn play_button(ui: &mut egui::Ui, playing: bool, i18n: I18n) -> egui::Response {
@@ -2728,6 +2818,39 @@ fn draw_reset_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
         ],
         color,
         egui::Stroke::NONE,
+    ));
+}
+
+/// Icono «Editar código»: `</>` pintado a mano (chevrones y barra) para no
+/// depender de los glifos de la fuente.
+fn draw_code_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let rect = rect.shrink(3.0);
+    let stroke = egui::Stroke::new(1.3, color);
+    let top = rect.top() + 2.0;
+    let bottom = rect.bottom() - 2.0;
+    let middle = rect.center().y;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(rect.left() + 3.0, top),
+            egui::pos2(rect.left(), middle),
+            egui::pos2(rect.left() + 3.0, bottom),
+        ],
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(rect.right() - 3.0, top),
+            egui::pos2(rect.right(), middle),
+            egui::pos2(rect.right() - 3.0, bottom),
+        ],
+        stroke,
+    ));
+    painter.add(egui::Shape::line_segment(
+        [
+            egui::pos2(rect.center().x + 2.0, bottom),
+            egui::pos2(rect.center().x - 2.0, top),
+        ],
+        stroke,
     ));
 }
 
@@ -3496,8 +3619,20 @@ pub struct EditorApp {
     /// Ruta del archivo de escena guardado o abierto por última vez:
     /// Guardar vuelve a escribir ahí sin diálogo.
     scene_path: Option<std::path::PathBuf>,
-    /// Pestaña activa del área central (Viewport libre o vista de cámara).
+    /// Pestaña activa del área central (Viewport libre, vista de cámara o
+    /// un archivo Lua en el editor de código).
     central_tab: CentralTab,
+    /// Archivos Lua abiertos como pestañas del área central, en orden.
+    lua_tabs: Vec<crate::code_editor::LuaDocument>,
+    /// Ruta de la pestaña Lua pendiente de cerrar con cambios sin guardar
+    /// (esperando la confirmación del aviso).
+    pending_lua_close: Option<String>,
+    /// Archivo Lua que una tarjeta Script pidió abrir: se abre tras la
+    /// pasada de UI del Inspector.
+    pending_open_script: Option<String>,
+    /// Aviso efímero de la barra de estado (p. ej. «Guardado: x.lua») y el
+    /// instante de egui en que expira.
+    status_notice: Option<(String, f64)>,
     /// Rectángulos de los campos X/Y/Z de la transformación local del
     /// Collider en la última pasada (tests de alineación).
     #[allow(dead_code)]
@@ -5508,6 +5643,10 @@ impl EditorApp {
             pending_switch: None,
             scene_path: None,
             central_tab: CentralTab::Viewport,
+            lua_tabs: Vec::new(),
+            pending_lua_close: None,
+            pending_open_script: None,
+            status_notice: None,
             show_colliders: false,
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
@@ -5877,7 +6016,7 @@ impl EditorApp {
         // sus generadores).
         let collision_meshes = self.collision_meshes(&world);
         info!("play: modo iniciado ({} entidades)", world.entities().len());
-        let previous_tab = self.central_tab;
+        let previous_tab = self.central_tab.clone();
         // La simulación se ve en la pestaña Cámara (se restaura al parar).
         self.central_tab = CentralTab::Camera;
         self.viewport_dirty = true;
@@ -5993,7 +6132,7 @@ impl EditorApp {
     /// exactamente como estaba (el mundo original nunca se tocó).
     fn stop_play(&mut self) {
         if let Some(play) = self.play.take() {
-            self.central_tab = play.previous_tab;
+            self.central_tab = play.previous_tab.clone();
             // La textura es compartida con la vista de juego: hay que
             // repintarla desde la cámara del editor ya mismo (si no, se
             // queda la última imagen de la cámara de juego hasta mover).
@@ -6063,13 +6202,30 @@ impl EditorApp {
     }
 
     /// ¿Hay ediciones del mundo sin guardar? Solo cuenta el mundo, no la
-    /// cámara (se guarda con la escena, pero moverla no es una edición).
-    /// Sin instantánea no se puede afirmar que haya cambios: no se avisa.
+    /// cámara (se guarda con la escena, pero moverla no es una edición);
+    /// además, los archivos Lua del editor de código con cambios sin
+    /// guardar, que se perderían al cambiar de proyecto. Sin instantánea no
+    /// se puede afirmar que haya cambios: no se avisa.
     fn has_unsaved_changes(&self) -> bool {
+        if self.lua_tabs.iter().any(|tab| tab.is_modified()) {
+            return true;
+        }
         match (&self.saved_world_json, self.world_json()) {
             (Some(saved), Some(current)) => *saved != current,
             _ => false,
         }
+    }
+
+    /// Guarda todos los archivos Lua con cambios del editor de código.
+    /// Devuelve si todos se guardaron (alguno puede fallar por permisos).
+    fn save_all_lua_tabs(&mut self, now: f64) -> bool {
+        let mut all_saved = true;
+        for index in 0..self.lua_tabs.len() {
+            if self.lua_tabs[index].is_modified() && !self.save_lua_tab(index, now) {
+                all_saved = false;
+            }
+        }
+        all_saved
     }
 
     /// Pide una acción que sustituye la escena: con cambios sin guardar
@@ -6114,6 +6270,7 @@ impl EditorApp {
                 self.show_colliders = project.manifest().show_colliders;
                 self.project = Some(project);
                 self.explorer = crate::explorer::ExplorerState::new();
+                self.reset_lua_tabs();
                 self.rescan_explorer();
                 let scenes = std::path::Path::new("scenes");
                 if let Some(scene) = self.create_default_scene_named(scenes, "principal") {
@@ -6209,6 +6366,9 @@ impl EditorApp {
         let project = crate::project::Project::open(dir).map_err(|error| error.to_string())?;
         self.explorer_tree = Some(project.scan());
         self.explorer = crate::explorer::ExplorerState::new();
+        // Las pestañas de código del proyecto anterior ya no valen: sus
+        // rutas relativas apuntarían a otro sitio.
+        self.reset_lua_tabs();
         // La elección de mostrar colisiones vive con el proyecto.
         self.show_colliders = project.manifest().show_colliders;
         info!(
@@ -6721,6 +6881,10 @@ impl EditorApp {
         if let Some(path) = actions.open {
             self.open_scene_from_explorer(&path);
         }
+        if let Some(path) = actions.open_script {
+            let display = path.to_string_lossy().replace('\\', "/");
+            self.open_lua_tab(&display);
+        }
         if let Some(dir) = actions.new {
             self.create_scene_in(&dir);
         }
@@ -6782,6 +6946,17 @@ impl EditorApp {
                             self.scene_path = None;
                         }
                         info!("explorador: eliminado {}", absolute.display());
+                        // Las pestañas de código del archivo borrado (o de
+                        // su carpeta) se cierran con él.
+                        let deleted: Vec<String> = self
+                            .lua_tabs
+                            .iter()
+                            .filter(|tab| std::path::Path::new(&tab.path).starts_with(&relative))
+                            .map(|tab| tab.path.clone())
+                            .collect();
+                        for path in deleted {
+                            self.close_lua_tab(&path);
+                        }
                         self.rescan_explorer();
                     }
                     Err(err) => error!("explorador: {err}"),
@@ -6943,6 +7118,9 @@ impl EditorApp {
                 actions.enter_dir = Some(row.path.clone());
             } else if row.kind == ProjectFileKind::Scene {
                 actions.open = Some(row.path.clone());
+            } else if row.kind == ProjectFileKind::Script && crate::project::is_lua_path(&row.path)
+            {
+                actions.open_script = Some(row.path.clone());
             }
         }
         self.explorer_layout.push((row.path.clone(), rect));
@@ -8478,6 +8656,162 @@ impl EditorApp {
         gn_script::detect_public_vars(&source).map_err(|error| format!("{relative}: {error}"))
     }
 
+    /// Descarta todas las pestañas de código abiertas (cambio de proyecto:
+    /// sus rutas relativas ya no significan lo mismo).
+    fn reset_lua_tabs(&mut self) {
+        self.lua_tabs.clear();
+        self.pending_lua_close = None;
+        self.pending_open_script = None;
+        if matches!(self.central_tab, CentralTab::Lua(_)) {
+            self.central_tab = CentralTab::Viewport;
+            self.viewport_dirty = true;
+        }
+    }
+
+    /// Abre el archivo Lua en una pestaña del área central (o enfoca la que
+    /// ya lo tiene abierto, sin duplicarla). La ruta se normaliza a barras
+    /// `/` relativa al proyecto.
+    fn open_lua_tab(&mut self, path: &str) {
+        let relative = crate::scripting::script_path_display(
+            std::path::Path::new(path),
+            self.project.as_ref().map(|project| project.root()),
+        );
+        if !crate::project::is_lua_path(std::path::Path::new(&relative)) {
+            debug!("editor de código: {relative} no es un .lua");
+            return;
+        }
+        if self.lua_tabs.iter().any(|tab| tab.path == relative) {
+            self.central_tab = CentralTab::Lua(relative);
+            return;
+        }
+        let absolute = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(&relative)),
+            None => std::path::PathBuf::from(&relative),
+        };
+        match std::fs::read_to_string(&absolute) {
+            Ok(text) => {
+                info!("editor de código: abierto {relative}");
+                self.lua_tabs.push(crate::code_editor::LuaDocument {
+                    path: relative.clone(),
+                    saved_text: text.clone(),
+                    text,
+                    ..Default::default()
+                });
+                self.central_tab = CentralTab::Lua(relative);
+            }
+            Err(error) => error!(
+                "editor de código: no se pudo leer {}: {error}",
+                absolute.display()
+            ),
+        }
+    }
+
+    /// Pide cerrar la pestaña Lua: directo si no hay cambios, con el aviso
+    /// de cambios sin guardar si los hay.
+    fn request_close_lua_tab(&mut self, path: &str) {
+        let modified = self
+            .lua_tabs
+            .iter()
+            .find(|tab| tab.path == path)
+            .is_some_and(|tab| tab.is_modified());
+        if modified {
+            self.pending_lua_close = Some(path.to_string());
+        } else {
+            self.close_lua_tab(path);
+        }
+    }
+
+    /// Cierra la pestaña Lua y, si era la activa, abre la vecina (o vuelve
+    /// al Viewport).
+    fn close_lua_tab(&mut self, path: &str) {
+        let Some(index) = self.lua_tabs.iter().position(|tab| tab.path == path) else {
+            return;
+        };
+        self.lua_tabs.remove(index);
+        if matches!(&self.central_tab, CentralTab::Lua(open) if open == path) {
+            let neighbour = index
+                .saturating_sub(1)
+                .min(self.lua_tabs.len().saturating_sub(1));
+            self.central_tab = self
+                .lua_tabs
+                .get(neighbour)
+                .map(|tab| CentralTab::Lua(tab.path.clone()))
+                .unwrap_or(CentralTab::Viewport);
+            self.viewport_dirty = true;
+        }
+        info!("editor de código: cerrado {path}");
+    }
+
+    /// Guarda el documento Lua en disco, re-deteca sus variables públicas
+    /// (las tarjetas Script de la escena que apunten al archivo se
+    /// actualizan conservando sus valores personalizados) y deja la
+    /// confirmación discreta en la barra de estado. Devuelve si se guardó.
+    fn save_lua_tab(&mut self, index: usize, now: f64) -> bool {
+        let Some(document) = self.lua_tabs.get(index) else {
+            return false;
+        };
+        let path = document.path.clone();
+        let text = document.text.clone();
+        let absolute = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(&path)),
+            None => std::path::PathBuf::from(&path),
+        };
+        match std::fs::write(&absolute, &text) {
+            Ok(()) => {
+                if let Some(document) = self.lua_tabs.get_mut(index) {
+                    document.saved_text = text;
+                }
+                self.refresh_script_vars_for(&path);
+                let name = crate::scripting::script_file_name(&path).unwrap_or(path.clone());
+                self.status_notice = Some((
+                    format!("{}: {name}", self.i18n.t(TextKey::Saved)),
+                    now + 3.0,
+                ));
+                info!("editor de código: guardado {path}");
+                true
+            }
+            Err(error) => {
+                error!(
+                    "editor de código: no se pudo guardar {}: {error}",
+                    absolute.display()
+                );
+                self.status_notice = Some((format!("{path}: {error}"), now + 5.0));
+                false
+            }
+        }
+    }
+
+    /// Re-detecta las variables públicas de `relative` y refresca la caché
+    /// que leen todas las tarjetas Script del Inspector: los valores ya
+    /// personalizados viven en la escena y no se tocan.
+    fn refresh_script_vars_for(&mut self, relative: &str) {
+        self.script_vars_cache.remove(relative);
+        let detected = self.detect_script_vars(relative);
+        if let Err(error) = &detected {
+            warn!("script: no se pudieron releer las variables de {relative}: {error}");
+        }
+        self.script_vars_cache
+            .insert(relative.to_string(), detected);
+    }
+
+    /// Pestaña de código activa: barra de herramientas, editor y guardado.
+    fn lua_tab_panel(&mut self, ui: &mut egui::Ui, path: &str) {
+        let Some(index) = self.lua_tabs.iter().position(|tab| tab.path == path) else {
+            // La pestaña ya no existe: el centro vuelve al Viewport.
+            self.central_tab = CentralTab::Viewport;
+            return;
+        };
+        let i18n = self.i18n;
+        let action = {
+            let document = &mut self.lua_tabs[index];
+            crate::code_editor::lua_editor(ui, document, i18n)
+        };
+        if action.save {
+            let now = ui.ctx().input(|input| input.time);
+            self.save_lua_tab(index, now);
+        }
+    }
+
     /// Crea `assets/scripts/<nombre>.lua` con la plantilla y devuelve su ruta
     /// relativa (barras `/`), o `None` con el aviso puesto en `script_notice`.
     fn create_script_file(&mut self, name: &str) -> Option<String> {
@@ -8612,6 +8946,21 @@ impl EditorApp {
                             draw_reset_icon(ui.painter(), rect, color);
                             if response.on_hover_text(i18n.t(TextKey::Reload)).clicked() {
                                 self.script_vars_cache.remove(&path);
+                            }
+                            // Abre el .lua asignado en una pestaña del área
+                            // central (se aplica tras la pasada del panel).
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            let color = if response.hovered() {
+                                crate::theme::TEXT_NORMAL
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            };
+                            draw_code_icon(ui.painter(), rect, color);
+                            if response.on_hover_text(i18n.t(TextKey::Edit)).clicked()
+                                && !path.is_empty()
+                            {
+                                self.pending_open_script = Some(path.clone());
                             }
                         });
                     });
@@ -9737,6 +10086,32 @@ impl EditorApp {
                     ui.ctx().request_repaint();
                 }
             }
+            // Pestañas de código Lua abiertas: nombre, • si hay cambios sin
+            // guardar y × para cerrarlas. Se pueden tener varias a la vez.
+            let mut select: Option<String> = None;
+            let mut close: Option<String> = None;
+            for document in &self.lua_tabs {
+                let selected = matches!(
+                    &self.central_tab,
+                    CentralTab::Lua(active) if *active == document.path
+                );
+                let (clicked, close_clicked) =
+                    lua_tab(ui, &document.file_name(), document.is_modified(), selected);
+                if clicked && !selected {
+                    select = Some(document.path.clone());
+                }
+                if close_clicked {
+                    close = Some(document.path.clone());
+                }
+            }
+            if let Some(path) = select {
+                self.central_tab = CentralTab::Lua(path);
+                self.viewport_dirty = true;
+                ui.ctx().request_repaint();
+            }
+            if let Some(path) = close {
+                self.request_close_lua_tab(&path);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let i18n = self.i18n;
                 let gear = gear_button(ui).on_hover_text(i18n.t(TextKey::ViewportSettings));
@@ -9766,6 +10141,47 @@ impl EditorApp {
                 }
             });
         });
+        // Aviso al cerrar una pestaña de código con cambios sin guardar:
+        // guardar y cerrar, descartar o cancelar el cierre.
+        if let Some(path) = self.pending_lua_close.clone() {
+            let i18n = self.i18n;
+            let mut save_and_close = false;
+            let mut discard = false;
+            let mut cancel = false;
+            egui::Window::new(i18n.t(TextKey::UnsavedChanges))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("{}: {path}", i18n.t(TextKey::UnsavedChanges)));
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.t(TextKey::Save)).clicked() {
+                            save_and_close = true;
+                        }
+                        if ui.button(i18n.t(TextKey::Discard)).clicked() {
+                            discard = true;
+                        }
+                        if ui.button(i18n.t(TextKey::Cancel)).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if save_and_close || discard || cancel {
+                self.pending_lua_close = None;
+                let mut close = discard;
+                if save_and_close {
+                    let now = ui.ctx().input(|input| input.time);
+                    if let Some(index) = self.lua_tabs.iter().position(|tab| tab.path == path) {
+                        // Solo se cierra si el guardado salió bien: si falla,
+                        // la pestaña sigue abierta con sus cambios.
+                        close = self.save_lua_tab(index, now);
+                    }
+                }
+                if close {
+                    self.close_lua_tab(&path);
+                }
+            }
+        }
         // La elección se guarda en el manifiesto del proyecto abierto (sin
         // proyecto vive solo en memoria, con el valor por defecto al arrancar).
         if persist_colliders {
@@ -9780,6 +10196,10 @@ impl EditorApp {
         }
         if self.central_tab == CentralTab::Camera {
             self.camera_preview_panel(ui);
+            return;
+        }
+        if let CentralTab::Lua(path) = self.central_tab.clone() {
+            self.lua_tab_panel(ui, &path);
             return;
         }
         // 5c: selector de herramienta del gizmo (también W/E/R si el
@@ -11000,7 +11420,15 @@ impl EditorApp {
             } else if let Some(save_first) = choice {
                 // Si se elige guardar y el diálogo de guardado se cancela,
                 // el aviso se queda para poder reintentar o descartar.
-                if !save_first || self.save_scene() {
+                // También se guardan los .lua con cambios del editor de
+                // código: cambiar de proyecto descarta sus pestañas.
+                let now = ui.ctx().input(|input| input.time);
+                let saved = if save_first {
+                    self.save_scene() && self.save_all_lua_tabs(now)
+                } else {
+                    true
+                };
+                if saved {
                     self.pending_switch = None;
                     self.apply_switch(action);
                 }
@@ -11031,6 +11459,11 @@ impl EditorApp {
             if let Err(err) = self.apply_inspector_edit_recorded(entity, edit) {
                 error!("inspector: no se pudo aplicar la edición: {err}");
             }
+        }
+        // Abrir un .lua pedido desde una tarjeta Script se hace aquí, ya
+        // cerrada la pasada del panel (muta las pestañas del área central).
+        if let Some(path) = self.pending_open_script.take() {
+            self.open_lua_tab(&path);
         }
         // 5g: si la interacción con el campo terminó en esta pasada,
         // se cierra ahora que la edición del frame ya está aplicada.
@@ -11067,7 +11500,22 @@ impl EditorApp {
             .play
             .as_ref()
             .and_then(|play| play.last_script_error.clone());
-        let left = script_error.clone().or_else(|| self.play_notice.clone());
+        // Aviso efímero (guardado de código, etc.): caduca solo y pide un
+        // repintado justo al vencer para que desaparezca.
+        let now = ui.ctx().input(|input| input.time);
+        if let Some((_, expires)) = &self.status_notice {
+            if now >= *expires {
+                self.status_notice = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(*expires - now));
+            }
+        }
+        let notice = self.status_notice.as_ref().map(|(text, _)| text.clone());
+        let left = script_error
+            .clone()
+            .or_else(|| self.play_notice.clone())
+            .or(notice);
         if let Some(text) = left {
             ui.painter().text(
                 egui::pos2(status.left() + 8.0, status.center().y),
@@ -22113,5 +22561,226 @@ mod tests {
         assert!(max_pos_y <= 1.1, "pos.y nunca supera 1.1: {max_pos_y}");
         assert!(min_pos_y >= 0.0, "pos.y nunca baja de 0.0: {min_pos_y}");
         assert!(max_vel_y <= 0.2, "vel.y nunca supera 0.2 m/s: {max_vel_y}");
+    }
+
+    /// Proyecto temporal con un script Lua de `lines` líneas.
+    fn project_with_lua_script(name: &str, lines: usize) -> (std::path::PathBuf, String) {
+        let dir = temp_project_dir(name);
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let scripts = dir.join("assets/scripts");
+        std::fs::create_dir_all(&scripts).expect("carpeta de scripts");
+        let mut source = String::from("velocidad = 5.0\n");
+        for index in 0..lines {
+            source.push_str(&format!("-- línea {index}\n"));
+        }
+        source.push_str("function update(dt)\nend\n");
+        std::fs::write(scripts.join("jugador.lua"), &source).expect("escribir el script");
+        (dir, source)
+    }
+
+    /// Abrir el mismo .lua dos veces enfoca la pestaña existente (no se
+    /// duplica) y otro archivo sí abre una pestaña hermana.
+    #[test]
+    fn opening_the_same_lua_file_twice_focuses_its_tab() {
+        let (dir, _source) = project_with_lua_script("lua_tab_focus", 1);
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        assert_eq!(app.lua_tabs.len(), 1, "la pestaña no se duplica");
+        assert_eq!(
+            app.central_tab,
+            CentralTab::Lua("assets/scripts/jugador.lua".into())
+        );
+        std::fs::write(
+            dir.join("assets/scripts/enemigo.lua"),
+            "function update(dt)\nend\n",
+        )
+        .expect("escribir el otro script");
+        app.open_lua_tab("assets/scripts/enemigo.lua");
+        assert_eq!(app.lua_tabs.len(), 2, "varias pestañas a la vez");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ruta real de UI: con una pestaña Lua activa, el click da foco al
+    /// editor, lo tecleado queda en memoria (•) y Ctrl+S lo escribe en
+    /// disco y quita el indicador.
+    #[test]
+    fn typing_and_ctrl_s_in_the_lua_tab_saves_to_disk() {
+        let (dir, _source) = project_with_lua_script("lua_tab_save", 40);
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, app: &mut EditorApp| {
+            time += 0.016;
+            viewport_frame(&ctx, app, events, time)
+        };
+        for _ in 0..3 {
+            frame(Vec::new(), &mut app);
+        }
+        // Click dentro del área de edición (bajo la barra de herramientas):
+        // mover, pulsar y soltar en frames separados, como en egui real.
+        let position = egui::pos2(400.0, 300.0);
+        frame(vec![egui::Event::PointerMoved(position)], &mut app);
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut app,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut app,
+        );
+        frame(vec![egui::Event::Text("-- hola".into())], &mut app);
+        assert!(
+            app.lua_tabs[0].is_modified(),
+            "el texto en memoria difiere del disco: indicador •"
+        );
+        frame(
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            &mut app,
+        );
+        let saved = std::fs::read_to_string(dir.join("assets/scripts/jugador.lua"))
+            .expect("leer el script guardado");
+        assert!(
+            saved.contains("-- hola"),
+            "Ctrl+S escribe el texto: {saved:?}"
+        );
+        assert!(!app.lua_tabs[0].is_modified(), "guardar quita el •");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guardar desde el editor re-detecta las variables públicas y conserva
+    /// los valores personalizados que el usuario ya había editado.
+    #[test]
+    fn saving_a_lua_tab_reloads_public_vars_and_keeps_custom_values() {
+        let (dir, _source) = project_with_lua_script("lua_tab_vars", 1);
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.world.spawn();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert(
+            "velocidad".to_string(),
+            gn_scene::ScriptVarValue::Number(9.0),
+        );
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: "assets/scripts/jugador.lua".into(),
+                    vars,
+                }],
+            )
+            .expect("componente Script");
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        let detected = app
+            .script_vars_for("assets/scripts/jugador.lua")
+            .expect("detectar variables");
+        assert_eq!(detected.len(), 1, "solo velocidad: {detected:?}");
+        // Se edita el fuente (variable nueva) y se guarda.
+        app.lua_tabs[0].text = "velocidad = 5.0\nactivo = true\nfunction update(dt)\nend\n".into();
+        app.save_lua_tab(0, 0.0);
+        let on_disk = std::fs::read_to_string(dir.join("assets/scripts/jugador.lua"))
+            .expect("leer el guardado");
+        assert!(
+            on_disk.contains("activo = true"),
+            "el disco tiene lo editado"
+        );
+        let detected = app
+            .script_vars_for("assets/scripts/jugador.lua")
+            .expect("re-detectar variables");
+        assert!(
+            detected.iter().any(|var| var.name == "activo"),
+            "la caché del Inspector ya trae la variable nueva: {detected:?}"
+        );
+        let entry = &app.world.scripts_of(entity)[0];
+        assert_eq!(
+            entry.vars.get("velocidad"),
+            Some(&gn_scene::ScriptVarValue::Number(9.0)),
+            "el valor personalizado se conserva"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cerrar una pestaña con cambios pide confirmación y no la cierra
+    /// hasta decidir; descartar cierra y devuelve el área al Viewport.
+    #[test]
+    fn closing_a_modified_lua_tab_waits_for_confirmation() {
+        let (dir, _source) = project_with_lua_script("lua_tab_close", 1);
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        app.lua_tabs[0].text.push_str("-- cambio sin guardar");
+        app.request_close_lua_tab("assets/scripts/jugador.lua");
+        assert_eq!(
+            app.pending_lua_close.as_deref(),
+            Some("assets/scripts/jugador.lua"),
+            "hay cambios: se pregunta antes de cerrar"
+        );
+        assert_eq!(app.lua_tabs.len(), 1, "la pestaña sigue abierta");
+        // Descartar (lo que hace el botón del aviso): se cierra.
+        app.pending_lua_close = None;
+        app.close_lua_tab("assets/scripts/jugador.lua");
+        assert!(app.lua_tabs.is_empty());
+        assert_eq!(app.central_tab, CentralTab::Viewport);
+        // Una pestaña sin cambios se cierra sin preguntar.
+        app.open_lua_tab("assets/scripts/jugador.lua");
+        app.request_close_lua_tab("assets/scripts/jugador.lua");
+        assert!(app.pending_lua_close.is_none());
+        assert!(app.lua_tabs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ruta real de UI: el doble click sobre un .lua del Explorador abre su
+    /// pestaña de código en el área central.
+    #[test]
+    fn double_clicking_a_lua_file_in_the_explorer_opens_its_code_tab() {
+        let dir = temp_project_dir("explorer_open_lua");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/scripts")).expect("carpeta de scripts");
+        std::fs::write(
+            dir.join("assets/scripts/jugador.lua"),
+            "function update(dt)\nend\n",
+        )
+        .expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.explorer
+            .set_current_dir(std::path::PathBuf::from("assets/scripts"));
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = explorer_frame(&ctx, &mut app, step as f64 * 0.016);
+        }
+        let position = app
+            .explorer_layout
+            .iter()
+            .find(|(path, _)| path == std::path::Path::new("assets/scripts/jugador.lua"))
+            .map(|(_, rect)| rect.center())
+            .expect("la entrada del script está visible");
+        explorer_click(&ctx, &mut app, position, 0.1);
+        explorer_click(&ctx, &mut app, position, 0.2);
+        assert_eq!(app.lua_tabs.len(), 1, "el doble click abre la pestaña");
+        assert_eq!(
+            app.central_tab,
+            CentralTab::Lua("assets/scripts/jugador.lua".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
