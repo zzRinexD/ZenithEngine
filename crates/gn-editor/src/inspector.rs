@@ -703,6 +703,9 @@ pub enum ComponentKind {
     Light,
     Collider,
     Physics,
+    /// Componente Script: múltiple (se añade una tarjeta por vez), así que
+    /// nunca se agota en el menú.
+    Script,
 }
 
 /// Componentes que se pueden añadir a una entidad con esta composición,
@@ -743,6 +746,9 @@ pub fn addable_components(
     if has_transform && !has_physics {
         addable.push(ComponentKind::Physics);
     }
+    // Script no es único ni exige nada: cualquier entidad no-carpeta puede
+    // llevar los que quiera (también una vacía, para scripts globales).
+    addable.push(ComponentKind::Script);
     addable
 }
 
@@ -752,45 +758,45 @@ mod tests {
 
     #[test]
     fn addable_components_respects_uniqueness_and_compatibility() {
-        use ComponentKind::{Camera, Collider, Light, Mesh, Physics, Texture, Transform};
+        use ComponentKind::{Camera, Collider, Light, Mesh, Physics, Script, Texture, Transform};
         // Firma: (transform, mesh, light, texture, camera, collider, physics).
         assert_eq!(
             addable_components(false, false, false, false, false, false, false),
-            vec![Transform, Mesh, Camera, Light],
+            vec![Transform, Mesh, Camera, Light, Script],
             "vacía: todo lo que no exige Transform (Collider y Physics lo exigen)"
         );
         assert_eq!(
             addable_components(true, false, false, false, false, false, false),
-            vec![Mesh, Camera, Light, Collider, Physics]
+            vec![Mesh, Camera, Light, Collider, Physics, Script]
         );
         assert_eq!(
             addable_components(true, false, false, true, false, false, false),
-            vec![Mesh, Light, Collider, Physics],
+            vec![Mesh, Light, Collider, Physics, Script],
             "sin malla no hay textura (ni cámara con textura presente)"
         );
         assert_eq!(
             addable_components(true, true, false, false, false, false, false),
-            vec![Texture, Collider, Physics],
+            vec![Texture, Collider, Physics, Script],
             "con malla: textura (no cámara ni luz)"
         );
         assert_eq!(
             addable_components(true, true, false, true, false, false, false),
-            vec![Collider, Physics],
+            vec![Collider, Physics, Script],
             "textura única; con malla no hay cámara"
         );
         assert_eq!(
             addable_components(true, true, false, true, false, true, true),
-            Vec::new(),
-            "collider y physics también son únicos"
+            vec![Script],
+            "collider, physics y el resto son únicos; Script nunca se agota"
         );
         assert_eq!(
             addable_components(true, false, true, false, false, false, false),
-            vec![Physics],
+            vec![Physics, Script],
             "con luz no se añade malla, textura, cámara ni collider; Physics solo exige Transform"
         );
         assert_eq!(
             addable_components(true, false, false, false, true, false, false),
-            vec![Physics],
+            vec![Physics, Script],
             "con cámara no se añade malla, textura, luz ni collider"
         );
     }

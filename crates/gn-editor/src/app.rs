@@ -208,6 +208,15 @@ struct PlayMode {
     /// Simulación física del snapshot (Rapier): se crea al arrancar y se
     /// destruye con el PlayMode al parar.
     physics: Option<gn_physics::PhysicsSimulation>,
+    /// Máquinas de Lua del Play (una instancia por componente Script): se
+    /// crean al arrancar y se destruyen enteras al parar.
+    scripts: gn_script::ScriptManager,
+    /// Entrada congelada del frame que ven los scripts (vacía en pausa).
+    input: gn_script::InputSnapshot,
+    /// Reloj acumulado de la simulación en segundos (`time.elapsed`).
+    elapsed: f64,
+    /// Último error de script, que el editor enseña en la barra de estado.
+    last_script_error: Option<String>,
     /// Pestaña abierta al pulsar Play (se restaura al parar).
     previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
@@ -224,10 +233,201 @@ impl PlayMode {
         Self {
             world,
             physics: None,
+            scripts: gn_script::ScriptManager::new(),
+            input: gn_script::InputSnapshot::default(),
+            elapsed: 0.0,
+            last_script_error: None,
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
             paused: false,
             fixed_steps: 0,
+        }
+    }
+
+    /// Guarda la entrada del frame (el editor la captura de egui; en pausa
+    /// llega vacía). Los scripts la ven como `input`.
+    fn set_input(&mut self, input: gn_script::InputSnapshot) {
+        self.input = input;
+    }
+
+    /// Estado de las entidades tal como lo ven los scripts: Transform
+    /// global (posición y rotación) + escala local + velocidad del cuerpo.
+    fn script_context(&self, delta: f32) -> gn_script::FrameContext {
+        gn_script::FrameContext {
+            delta,
+            elapsed: self.elapsed,
+            input: self.input.clone(),
+            entities: self
+                .world
+                .entities()
+                .into_iter()
+                .map(|entity| {
+                    let global = self
+                        .world
+                        .global_transform_of(entity)
+                        .or_else(|| self.world.transform_of(entity).map(|local| local.matrix()))
+                        .unwrap_or(gn_math::Mat4::IDENTITY);
+                    let (_, rotation, translation) = global.to_scale_rotation_translation();
+                    let scale = self
+                        .world
+                        .transform_of(entity)
+                        .map(|local| local.scale)
+                        .unwrap_or(gn_math::Vec3::ONE);
+                    gn_script::EntityState {
+                        id: u64::from(entity.index()),
+                        name: self.world.name_of(entity).unwrap_or_default(),
+                        position: translation.to_array(),
+                        rotation: crate::inspector::quat_to_degrees(rotation),
+                        scale: scale.to_array(),
+                        velocity: self
+                            .physics
+                            .as_ref()
+                            .and_then(|physics| physics.body_velocity(entity))
+                            .map(|velocity| velocity.to_array()),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Llama `start()` en cada script (al arrancar el Play).
+    fn start_scripts(&mut self) {
+        let context = self.script_context(0.0);
+        let reports = self.scripts.start(&context);
+        self.handle_script_reports(reports);
+    }
+
+    /// Aplica lo pedido por los scripts de una tanda: imprime sus logs,
+    /// guarda el error (sin parar el Play) y ejecuta sus órdenes.
+    fn handle_script_reports(&mut self, reports: Vec<gn_script::CallReport>) {
+        let mut commands = Vec::new();
+        for report in reports {
+            for log in report.logs {
+                match log.level {
+                    gn_script::LogLevel::Info => info!("[script] {}", log.message),
+                    gn_script::LogLevel::Warn => warn!("[script] {}", log.message),
+                    gn_script::LogLevel::Error => error!("[script] {}", log.message),
+                }
+            }
+            if let Some(error) = report.error {
+                error!("script: {}", error);
+                self.last_script_error = Some(error);
+            }
+            commands.extend(report.commands);
+        }
+        self.apply_script_commands(commands);
+    }
+
+    /// Ejecuta las órdenes de los scripts sobre el mundo efímero y su física.
+    fn apply_script_commands(&mut self, commands: Vec<gn_script::HostCommand>) {
+        for command in commands {
+            match command {
+                gn_script::HostCommand::SetName { entity, name } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let _ = self.world.insert(entity, gn_scene::Name(name));
+                    }
+                }
+                gn_script::HostCommand::SetPosition { entity, position } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let _ = crate::inspector::set_global_position(
+                            &mut self.world,
+                            entity,
+                            gn_math::Vec3::from_array(position),
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetRotation { entity, rotation } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let _ = crate::inspector::set_global_rotation(
+                            &mut self.world,
+                            entity,
+                            crate::inspector::quat_from_degrees(rotation),
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetScale { entity, scale } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let _ =
+                            crate::inspector::set_scale_components(&mut self.world, entity, scale);
+                    }
+                }
+                gn_script::HostCommand::Translate { entity, delta } => {
+                    if let Some(entity) = self.entity_by_id(entity)
+                        && let Some(global) = self.world.global_transform_of(entity)
+                    {
+                        let target = global.transform_point3(gn_math::Vec3::ZERO)
+                            + gn_math::Vec3::from_array(delta);
+                        let _ =
+                            crate::inspector::set_global_position(&mut self.world, entity, target);
+                    }
+                }
+                gn_script::HostCommand::Rotate { entity, delta } => {
+                    if let Some(entity) = self.entity_by_id(entity)
+                        && let Some(global) = self.world.global_transform_of(entity)
+                    {
+                        let (_, rotation, _) = global.to_scale_rotation_translation();
+                        let _ = crate::inspector::set_global_rotation(
+                            &mut self.world,
+                            entity,
+                            rotation * crate::inspector::quat_from_degrees(delta),
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetVelocity { entity, velocity } => {
+                    if let Some(entity) = self.entity_by_id(entity)
+                        && let Some(physics) = &mut self.physics
+                    {
+                        physics.set_body_velocity(entity, gn_math::Vec3::from_array(velocity));
+                    }
+                }
+                gn_script::HostCommand::ApplyImpulse { entity, impulse } => {
+                    if let Some(entity) = self.entity_by_id(entity)
+                        && let Some(physics) = &mut self.physics
+                    {
+                        physics.apply_impulse(entity, gn_math::Vec3::from_array(impulse));
+                    }
+                }
+                gn_script::HostCommand::ApplyForce { entity, force } => {
+                    if let Some(entity) = self.entity_by_id(entity)
+                        && let Some(physics) = &mut self.physics
+                    {
+                        physics.apply_force(entity, gn_math::Vec3::from_array(force));
+                    }
+                }
+            }
+        }
+        self.world.propagate();
+    }
+
+    /// Handle vivo del índice con el que los scripts identifican a una
+    /// entidad (el índice no cambia mientras la entidad vive).
+    fn entity_by_id(&self, id: u64) -> Option<gn_scene::Entity> {
+        self.world
+            .entities()
+            .into_iter()
+            .find(|entity| u64::from(entity.index()) == id)
+    }
+
+    /// Reparte los contactos y disparadores del paso a los scripts de las
+    /// dos entidades implicadas (`on_collision`/`on_trigger`).
+    fn dispatch_collision_events(&mut self, events: Vec<gn_physics::CollisionEvent>) {
+        for event in events {
+            let name_a = self.world.name_of(event.a).unwrap_or_default();
+            let name_b = self.world.name_of(event.b).unwrap_or_default();
+            let event_for = |other: String| match event.kind {
+                gn_physics::CollisionKind::Contact => gn_script::ScriptEvent::Collision { other },
+                gn_physics::CollisionKind::Trigger => gn_script::ScriptEvent::Trigger { other },
+            };
+            let context = self.script_context(gn_physics::FIXED_STEP);
+            let reports =
+                self.scripts
+                    .event(u64::from(event.a.index()), &event_for(name_b), &context);
+            self.handle_script_reports(reports);
+            let context = self.script_context(gn_physics::FIXED_STEP);
+            let reports =
+                self.scripts
+                    .event(u64::from(event.b.index()), &event_for(name_a), &context);
+            self.handle_script_reports(reports);
         }
     }
 
@@ -239,6 +439,11 @@ impl PlayMode {
             // En pausa el reloj de simulación no corre.
             return;
         }
+        self.elapsed += f64::from(dt);
+        // update(dt) de los scripts una vez por frame, antes de los pasos.
+        let context = self.script_context(dt);
+        let reports = self.scripts.update(&context);
+        self.handle_script_reports(reports);
         self.accumulator += dt;
         let mut steps = 0;
         while self.accumulator >= FIXED_STEP && steps < 8 {
@@ -251,12 +456,16 @@ impl PlayMode {
         }
     }
 
-    /// Un paso fijo de simulación: aquí se conectan la física (Rapier) y
-    /// los scripts en los siguientes hitos. La física avanza el snapshot
-    /// efímero y devuelve las poses a sus Transforms.
+    /// Un paso fijo de simulación: scripts (`fixed_update`), física y
+    /// eventos de colisión a los scripts.
     fn fixed_update(&mut self) {
+        let context = self.script_context(FIXED_STEP);
+        let reports = self.scripts.fixed_update(&context);
+        self.handle_script_reports(reports);
         if let Some(physics) = &mut self.physics {
             physics.step(&mut self.world, FIXED_STEP);
+            let events = physics.drain_collision_events();
+            self.dispatch_collision_events(events);
         }
         self.fixed_steps += 1;
     }
@@ -386,6 +595,10 @@ enum InspectorEdit {
     SetCollider(gn_scene::Collider),
     /// Physics editado en el Inspector (un comando por interacción).
     SetPhysics(gn_scene::Physics),
+    /// Lista completa de componentes Script tras una acción de sus tarjetas
+    /// (asignar archivo, crear, recargar, borrar, duplicar, reordenar o
+    /// editar una variable): un solo comando de historial.
+    SetScripts(Vec<gn_scene::ScriptEntry>),
     /// Limpiar la matriz padre-inversa de la entidad seleccionada.
     ClearParentInverse,
 }
@@ -399,6 +612,34 @@ const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 
 /// Indentación por nivel de profundidad en la Jerarquía (5d).
 const HIERARCHY_INDENT: f32 = 10.0;
+
+/// Popup de creación de un script `.lua` abierto desde una tarjeta del
+/// Inspector: nombre en curso y tarjeta (entidad + índice) que lo recibirá.
+#[derive(Debug, Clone)]
+struct CreatingScript {
+    entity: gn_scene::Entity,
+    index: usize,
+    name: String,
+}
+
+/// Acción del menú ⋮ de una tarjeta de Script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptCardAction {
+    Remove,
+    Duplicate,
+    MoveUp,
+    MoveDown,
+}
+
+/// Valor por defecto de una variable pública como tipo serializable del
+/// componente Script.
+fn script_var_default(var: &gn_script::PublicVar) -> gn_scene::ScriptVarValue {
+    match &var.default {
+        gn_script::ScriptValue::Number(number) => gn_scene::ScriptVarValue::Number(*number),
+        gn_script::ScriptValue::Boolean(boolean) => gn_scene::ScriptVarValue::Boolean(*boolean),
+        gn_script::ScriptValue::String(text) => gn_scene::ScriptVarValue::String(text.clone()),
+    }
+}
 
 /// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
 #[derive(Debug, Clone)]
@@ -2054,6 +2295,7 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
         ComponentKind::Light => TextKey::ComponentLight,
         ComponentKind::Collider => TextKey::ComponentCollider,
         ComponentKind::Physics => TextKey::ComponentPhysics,
+        ComponentKind::Script => TextKey::ComponentScript,
     }
 }
 
@@ -3224,6 +3466,16 @@ pub struct EditorApp {
     play: Option<PlayMode>,
     /// Último aviso del Modo Play (sin cámara activa, error de snapshot).
     play_notice: Option<String>,
+    /// Caché de variables públicas por ruta de script: la lista detectada
+    /// o el error legible de Lua. Se invalida con ↻ o al cambiar de archivo.
+    script_vars_cache: std::collections::HashMap<String, Result<Vec<gn_script::PublicVar>, String>>,
+    /// Último aviso del componente Script (crear, asignar, error).
+    script_notice: Option<String>,
+    /// Popup de creación de script abierto, si lo hay.
+    creating_script: Option<CreatingScript>,
+    /// Foto previa de los scripts al empezar a editar una variable en vivo
+    /// (se registra como un comando al terminar la interacción).
+    script_var_before: Option<(gn_scene::Entity, Vec<gn_scene::ScriptEntry>)>,
     frames: u64,
     exit_after_frames: Option<u64>,
 }
@@ -3324,6 +3576,8 @@ impl EditorApp {
         // Un modelo arrastrado desde el Explorador se suelta aquí: en el
         // vacío o «Mundo» → raíz; sobre una fila → hijo.
         let mut pending_model_drop: Option<(std::path::PathBuf, Option<gn_scene::Entity>)> = None;
+        // Un .lua soltado sobre una fila se añade como componente Script.
+        let mut pending_script_drop: Option<(std::path::PathBuf, gn_scene::Entity)> = None;
         // ¿Hay un modelo válido sobre el panel? Se resalta entero.
         let mut model_payload_over = false;
         let panel_rect = ui.max_rect();
@@ -3452,7 +3706,8 @@ impl EditorApp {
                         }
                     }
                     if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
-                        let valid = crate::project::is_loadable_model(payload.as_path());
+                        let is_lua = crate::project::is_lua_path(payload.as_path());
+                        let valid = is_lua || crate::project::is_loadable_model(payload.as_path());
                         model_payload_over |= valid;
                         paint_drop_indicator(ui.painter(), rect, DropZone::Into, !valid);
                         if !valid {
@@ -3461,8 +3716,13 @@ impl EditorApp {
                         if let Some(dropped) = response.dnd_release_payload::<std::path::PathBuf>()
                             && valid
                         {
-                            pending_model_drop =
-                                Some((dropped.as_path().to_path_buf(), Some(row.entity)));
+                            if is_lua {
+                                pending_script_drop =
+                                    Some((dropped.as_path().to_path_buf(), row.entity));
+                            } else {
+                                pending_model_drop =
+                                    Some((dropped.as_path().to_path_buf(), Some(row.entity)));
+                            }
                         }
                     }
                     let is_selected = selected == Some(row.entity);
@@ -3711,6 +3971,9 @@ impl EditorApp {
         }
         if let Some((model, parent)) = pending_model_drop {
             self.drop_model_into_hierarchy(&model, parent);
+        }
+        if let Some((script, entity)) = pending_script_drop {
+            self.drop_script_into_entity(&script, entity);
         }
         // Popup de color de carpeta (si está abierto): flota sobre todo.
         self.folder_color_popup(ui.ctx());
@@ -4942,6 +5205,10 @@ impl EditorApp {
             }
         }
 
+        if let Some(edit) = self.script_sections(ui, entity) {
+            return Some((entity, edit));
+        }
+
         None
     }
 
@@ -5197,6 +5464,10 @@ impl EditorApp {
             collision_edges_cache: std::collections::HashMap::new(),
             play: None,
             play_notice: None,
+            script_vars_cache: std::collections::HashMap::new(),
+            script_notice: None,
+            creating_script: None,
+            script_var_before: None,
             frames: 0,
             exit_after_frames,
         })
@@ -5543,10 +5814,107 @@ impl EditorApp {
             &play.world,
             &collision_meshes,
         ));
+        let (scripts, script_errors) = self.build_scripts_for(&play.world);
+        play.scripts = scripts;
+        if let Some(first) = script_errors.first() {
+            play.last_script_error = Some(first.clone());
+        }
         play.previous_tab = previous_tab;
+        play.start_scripts();
         self.play = Some(play);
         self.play_notice = None;
         true
+    }
+
+    /// Construye las máquinas de Lua del Play: una instancia por componente
+    /// Script de la escena efímera, con su código leído del disco y sus
+    /// variables personalizadas. Devuelve también los errores de lectura
+    /// (un archivo que ya no existe) para la barra de estado.
+    fn build_scripts_for(
+        &self,
+        world: &gn_scene::World,
+    ) -> (gn_script::ScriptManager, Vec<String>) {
+        let mut manager = gn_script::ScriptManager::new();
+        let mut errors = Vec::new();
+        let mut count = 0usize;
+        for entity in world.entities() {
+            for entry in world.scripts_of(entity) {
+                if entry.path.trim().is_empty() {
+                    continue;
+                }
+                let absolute = match &self.project {
+                    Some(project) => project.absolute(std::path::Path::new(&entry.path)),
+                    None => std::path::PathBuf::from(&entry.path),
+                };
+                let source = match std::fs::read_to_string(&absolute) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        let message = format!("{}: {err}", entry.path);
+                        error!("script: no se pudo leer {}", absolute.display());
+                        errors.push(message);
+                        continue;
+                    }
+                };
+                let vars = entry
+                    .vars
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = match value {
+                            gn_scene::ScriptVarValue::Number(number) => {
+                                gn_script::ScriptValue::Number(*number)
+                            }
+                            gn_scene::ScriptVarValue::Boolean(boolean) => {
+                                gn_script::ScriptValue::Boolean(*boolean)
+                            }
+                            gn_scene::ScriptVarValue::String(text) => {
+                                gn_script::ScriptValue::String(text.clone())
+                            }
+                        };
+                        (name.clone(), value)
+                    })
+                    .collect();
+                manager.add(gn_script::ScriptSpec {
+                    entity: u64::from(entity.index()),
+                    path: entry.path.clone(),
+                    source,
+                    vars,
+                });
+                count += 1;
+            }
+        }
+        if count > 0 {
+            info!("play: {} instancias de script", count);
+        }
+        (manager, errors)
+    }
+
+    /// Suelta un `.lua` sobre una entidad de la Jerarquía: añade un
+    /// componente Script (deshacible) con esa ruta.
+    fn drop_script_into_entity(&mut self, path: &std::path::Path, entity: gn_scene::Entity) {
+        if self.world.is_folder(entity) {
+            debug!("scripts: una carpeta no admite componentes");
+            return;
+        }
+        let relative_path = crate::scripting::script_path_display(
+            path,
+            self.project.as_ref().map(|project| project.root()),
+        );
+        let mut scripts = self.world.scripts_of(entity);
+        if scripts.iter().any(|entry| entry.path == relative_path) {
+            info!("scripts: {} ya está en la entidad", relative_path);
+            return;
+        }
+        scripts.push(gn_scene::ScriptEntry {
+            path: relative_path.clone(),
+            vars: Default::default(),
+        });
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.scripts = scripts;
+        self.script_vars_cache.remove(&relative_path);
+        if self.commit_components_change(entity, before, after) {
+            info!("scripts: {} añadido a la entidad", relative_path);
+        }
     }
 
     /// Detiene el Modo Play: el mundo efímero se destruye y el editor queda
@@ -7116,6 +7484,7 @@ impl EditorApp {
             light: None,
             collider: None,
             physics: None,
+            scripts: Vec::new(),
             is_folder: false,
             folder_color: String::new(),
             parent: parent_id,
@@ -7247,6 +7616,7 @@ impl EditorApp {
             light,
             collider: None,
             physics: None,
+            scripts: Vec::new(),
             is_folder: kind == CreateKind::Folder,
             folder_color: String::new(),
             parent: None,
@@ -7298,6 +7668,7 @@ impl EditorApp {
             light: self.world.directional_light_of(entity),
             collider: self.world.collider_of(entity),
             physics: self.world.physics_of(entity),
+            scripts: self.world.scripts_of(entity),
             is_folder: self.world.is_folder(entity),
             folder_color: self.world.folder_color_of(entity).unwrap_or_default(),
             parent: parent_id,
@@ -7785,6 +8156,7 @@ impl EditorApp {
             InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
             InspectorEdit::SetCollider(collider) => self.apply_collider_live(entity, collider)?,
             InspectorEdit::SetPhysics(physics) => self.apply_physics_change(entity, physics)?,
+            InspectorEdit::SetScripts(scripts) => self.apply_scripts_change(entity, scripts)?,
         };
         if changed
             && self.inspector_before.is_none()
@@ -7865,6 +8237,13 @@ impl EditorApp {
             ComponentKind::Physics => {
                 after.physics = add.then(gn_scene::Physics::default);
             }
+            ComponentKind::Script => {
+                if add {
+                    after.scripts.push(gn_scene::ScriptEntry::default());
+                } else {
+                    after.scripts.clear();
+                }
+            }
         }
         Ok(self.commit_components_change(entity, before, after))
     }
@@ -7941,6 +8320,502 @@ impl EditorApp {
         let mut after = before.clone();
         after.physics = Some(physics);
         Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica la lista completa de scripts como un comando del historial
+    /// (asignar archivo, crear, recargar, borrar, duplicar, reordenar o
+    /// restablecer una variable: un paso por acción).
+    fn apply_scripts_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        scripts: Vec<gn_scene::ScriptEntry>,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.scripts = scripts;
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Escribe los scripts en el mundo sin tocar el historial: es la edición
+    /// en vivo de una variable mientras se arrastra o se teclea. La foto de
+    /// partida se guarda en `script_var_before` y el comando se registra al
+    /// terminar (`finish_script_var_edit`).
+    fn apply_scripts_live(&mut self, entity: gn_scene::Entity, scripts: &[gn_scene::ScriptEntry]) {
+        if self.script_var_before.is_none() {
+            self.script_var_before = Some((entity, self.world.scripts_of(entity)));
+        }
+        if self.world.scripts_of(entity) != scripts {
+            let _ = self.world.set_scripts(entity, scripts.to_vec());
+        }
+    }
+
+    /// Cierra la interacción con una variable de script: un comando con la
+    /// foto inicial y la actual.
+    fn finish_script_var_edit(&mut self) {
+        let Some((entity, before)) = self.script_var_before.take() else {
+            return;
+        };
+        let after = self.world.scripts_of(entity);
+        if before == after {
+            return;
+        }
+        let mut before_components = crate::history::EntityComponents::of(&self.world, entity);
+        before_components.scripts = before;
+        let mut after_components = before_components.clone();
+        after_components.scripts = after;
+        if let Some(command) = crate::history::Command::set_components(
+            self.stable_id_for(entity),
+            before_components,
+            after_components,
+        ) && self.history.push(command)
+        {
+            info!(
+                "historial: variable de script editada en {} ({} para deshacer)",
+                self.world.name_of(entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
+        }
+    }
+
+    /// Variables públicas de un script, detectadas y cacheadas por ruta.
+    /// ↻ borra la entrada de la caché y fuerza la siguiente detección.
+    fn script_vars_for(&mut self, relative: &str) -> Result<Vec<gn_script::PublicVar>, String> {
+        if let Some(cached) = self.script_vars_cache.get(relative) {
+            return cached.clone();
+        }
+        let result = self.detect_script_vars(relative);
+        self.script_vars_cache
+            .insert(relative.to_string(), result.clone());
+        result
+    }
+
+    /// Ejecuta el script en un entorno aislado y devuelve sus variables
+    /// públicas (number, boolean y string del nivel superior).
+    fn detect_script_vars(&self, relative: &str) -> Result<Vec<gn_script::PublicVar>, String> {
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        };
+        let source = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        gn_script::detect_public_vars(&source).map_err(|error| format!("{relative}: {error}"))
+    }
+
+    /// Crea `assets/scripts/<nombre>.lua` con la plantilla y devuelve su ruta
+    /// relativa (barras `/`), o `None` con el aviso puesto en `script_notice`.
+    fn create_script_file(&mut self, name: &str) -> Option<String> {
+        let Some(project) = &self.project else {
+            self.script_notice = Some(self.i18n.t(TextKey::ScriptNoProject).to_string());
+            return None;
+        };
+        let Some(sanitized) = crate::project::sanitize_file_name(name) else {
+            self.script_notice = Some(format!("nombre de script no válido: {name}"));
+            return None;
+        };
+        let file_name = if sanitized.to_ascii_lowercase().ends_with(".lua") {
+            sanitized
+        } else {
+            format!("{sanitized}.lua")
+        };
+        let relative = std::path::PathBuf::from("assets/scripts").join(&file_name);
+        let absolute = project.absolute(&relative);
+        if absolute.exists() {
+            self.script_notice = Some(format!("{} ya existe", absolute.display()));
+            return None;
+        }
+        if let Some(parent) = absolute.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            self.script_notice = Some(format!("no se pudo crear {}: {error}", parent.display()));
+            return None;
+        }
+        if let Err(error) = std::fs::write(&absolute, crate::scripting::SCRIPT_TEMPLATE) {
+            self.script_notice = Some(format!(
+                "no se pudo escribir {}: {error}",
+                absolute.display()
+            ));
+            return None;
+        }
+        let relative_display = relative.to_string_lossy().replace('\\', "/");
+        info!("script: creado {}", relative_display);
+        self.script_notice = None;
+        Some(relative_display)
+    }
+
+    /// Tarjetas del componente Script (múltiples por entidad): selector de
+    /// archivo, crear/recargar, variables públicas y acciones por tarjeta.
+    /// Devuelve un único `SetScripts` si una acción cambió la lista.
+    fn script_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        entity: gn_scene::Entity,
+    ) -> Option<InspectorEdit> {
+        let mut scripts = self.world.scripts_of(entity);
+        if scripts.is_empty() {
+            return None;
+        }
+        let i18n = self.i18n;
+        let available = self
+            .explorer_tree
+            .as_ref()
+            .map(|tree| tree.loadable_scripts())
+            .unwrap_or_default();
+        let mut edited = false;
+        let mut card_action: Option<(usize, ScriptCardAction)> = None;
+
+        for index in 0..scripts.len() {
+            let path = scripts[index].path.clone();
+            let title = crate::scripting::script_file_name(&path)
+                .unwrap_or_else(|| i18n.t(TextKey::NoScript).to_string());
+            ui.add_space(4.0);
+            // Cabecera propia (no la de collapsible_section): ⋮ y ↻ viven
+            // aquí, como pide el componente.
+            egui::Frame::new()
+                .fill(crate::theme::COMPONENT_HEADER_BG)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            icon_rect.shrink(1.0),
+                            egui::CornerRadius::same(2),
+                            crate::theme::ACCENT_TEXT,
+                        );
+                        ui.label(
+                            egui::RichText::new(title)
+                                .strong()
+                                .color(crate::theme::TEXT_NORMAL),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            let color = if response.hovered() {
+                                crate::theme::TEXT_NORMAL
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            };
+                            for step in 0..3 {
+                                ui.painter().circle_filled(
+                                    egui::pos2(
+                                        rect.center().x,
+                                        rect.center().y - 4.0 + step as f32 * 4.0,
+                                    ),
+                                    1.3,
+                                    color,
+                                );
+                            }
+                            egui::Popup::menu(&response).show(|ui| {
+                                if ui.button(i18n.t(TextKey::DuplicateEntity)).clicked() {
+                                    card_action = Some((index, ScriptCardAction::Duplicate));
+                                    ui.close();
+                                }
+                                if ui.button(i18n.t(TextKey::MoveUp)).clicked() {
+                                    card_action = Some((index, ScriptCardAction::MoveUp));
+                                    ui.close();
+                                }
+                                if ui.button(i18n.t(TextKey::MoveDown)).clicked() {
+                                    card_action = Some((index, ScriptCardAction::MoveDown));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(i18n.t(TextKey::Delete)).clicked() {
+                                    card_action = Some((index, ScriptCardAction::Remove));
+                                    ui.close();
+                                }
+                            });
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            let color = if response.hovered() {
+                                crate::theme::TEXT_NORMAL
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            };
+                            draw_reset_icon(ui.painter(), rect, color);
+                            if response.on_hover_text(i18n.t(TextKey::Reload)).clicked() {
+                                self.script_vars_cache.remove(&path);
+                            }
+                        });
+                    });
+                });
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 6,
+                    top: 4,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    // Soltar un .lua del Explorador sobre la tarjeta.
+                    let drop_rect = ui.available_rect_before_wrap();
+                    let drop_response = ui.interact(
+                        drop_rect,
+                        ui.scope_id().with(("script_drop", entity, index)),
+                        egui::Sense::hover(),
+                    );
+                    if let Some(payload) = drop_response.dnd_hover_payload::<std::path::PathBuf>() {
+                        let valid = crate::project::is_lua_path(payload.as_path());
+                        paint_drop_indicator(
+                            ui.painter(),
+                            drop_response.rect,
+                            DropZone::Into,
+                            !valid,
+                        );
+                        if !valid {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) =
+                            drop_response.dnd_release_payload::<std::path::PathBuf>()
+                            && valid
+                        {
+                            let relative_path = crate::scripting::script_path_display(
+                                dropped.as_path(),
+                                self.project.as_ref().map(|project| project.root()),
+                            );
+                            self.script_vars_cache.remove(&path);
+                            self.script_vars_cache.remove(&relative_path);
+                            scripts[index].path = relative_path;
+                            scripts[index].vars.clear();
+                            edited = true;
+                        }
+                    }
+                    // Selector de los .lua del proyecto.
+                    let selected_text = crate::scripting::script_file_name(&path)
+                        .unwrap_or_else(|| i18n.t(TextKey::NoScript).to_string());
+                    egui::ComboBox::from_id_salt(("script_source", entity, index))
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if available.is_empty() {
+                                ui.label(i18n.t(TextKey::NoScript));
+                            }
+                            for script in &available {
+                                let display = script.to_string_lossy().replace('\\', "/");
+                                let name = crate::scripting::script_file_name(&display)
+                                    .unwrap_or_else(|| display.clone());
+                                if ui
+                                    .selectable_label(path == display, name)
+                                    .on_hover_text(&display)
+                                    .clicked()
+                                    && path != display
+                                {
+                                    self.script_vars_cache.remove(&path);
+                                    self.script_vars_cache.remove(&display);
+                                    scripts[index].path = display;
+                                    scripts[index].vars.clear();
+                                    edited = true;
+                                }
+                            }
+                        });
+                    if ui
+                        .button(format!("+ {}", i18n.t(TextKey::CreateScript)))
+                        .clicked()
+                    {
+                        self.creating_script = Some(CreatingScript {
+                            entity,
+                            index,
+                            name: String::new(),
+                        });
+                    }
+                    if path.is_empty() {
+                        return;
+                    }
+                    // Variables públicas del script (detectadas del fuente).
+                    match self.script_vars_for(&path) {
+                        Ok(vars) if vars.is_empty() => {}
+                        Ok(vars) => {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(i18n.t(TextKey::ScriptVariables))
+                                    .small()
+                                    .color(crate::theme::TEXT_MUTED),
+                            );
+                            for var in vars {
+                                let current = scripts[index]
+                                    .vars
+                                    .get(&var.name)
+                                    .filter(|value| {
+                                        std::mem::discriminant(*value)
+                                            == std::mem::discriminant(&script_var_default(&var))
+                                    })
+                                    .cloned()
+                                    .unwrap_or_else(|| script_var_default(&var));
+                                ui.horizontal(|ui| {
+                                    ui.label(&var.name);
+                                    let mut ended = false;
+                                    match (&var.default, current) {
+                                        (
+                                            gn_script::ScriptValue::Number(_),
+                                            gn_scene::ScriptVarValue::Number(n),
+                                        ) => {
+                                            let mut value = n;
+                                            let response = ui.add(
+                                                egui::DragValue::new(&mut value)
+                                                    .speed(0.1)
+                                                    .update_while_editing(false),
+                                            );
+                                            if response.changed() {
+                                                scripts[index].vars.insert(
+                                                    var.name.clone(),
+                                                    gn_scene::ScriptVarValue::Number(value),
+                                                );
+                                                self.apply_scripts_live(entity, &scripts);
+                                            }
+                                            ended =
+                                                response.drag_stopped() || response.lost_focus();
+                                        }
+                                        (
+                                            gn_script::ScriptValue::Boolean(_),
+                                            gn_scene::ScriptVarValue::Boolean(b),
+                                        ) => {
+                                            let mut value = b;
+                                            if toggle_switch(ui, &mut value, "").clicked() {
+                                                scripts[index].vars.insert(
+                                                    var.name.clone(),
+                                                    gn_scene::ScriptVarValue::Boolean(value),
+                                                );
+                                                self.apply_scripts_live(entity, &scripts);
+                                                ended = true;
+                                            }
+                                        }
+                                        (
+                                            gn_script::ScriptValue::String(_),
+                                            gn_scene::ScriptVarValue::String(text),
+                                        ) => {
+                                            let mut value = text.clone();
+                                            let response = ui.add(
+                                                egui::TextEdit::singleline(&mut value)
+                                                    .desired_width(
+                                                        (ui.available_width() - 24.0).max(60.0),
+                                                    ),
+                                            );
+                                            if response.changed() {
+                                                scripts[index].vars.insert(
+                                                    var.name.clone(),
+                                                    gn_scene::ScriptVarValue::String(value),
+                                                );
+                                                self.apply_scripts_live(entity, &scripts);
+                                            }
+                                            ended = response.lost_focus();
+                                        }
+                                        _ => {}
+                                    }
+                                    if scripts[index].vars.contains_key(&var.name) {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(16.0, 16.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let color = if response.hovered() {
+                                            crate::theme::TEXT_NORMAL
+                                        } else {
+                                            crate::theme::TEXT_MUTED
+                                        };
+                                        draw_reset_icon(ui.painter(), rect, color);
+                                        if response.on_hover_text(i18n.t(TextKey::Reset)).clicked()
+                                        {
+                                            scripts[index].vars.remove(&var.name);
+                                            edited = true;
+                                        }
+                                    }
+                                    if ended {
+                                        self.finish_script_var_edit();
+                                    }
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            ui.label(egui::RichText::new(err).color(crate::theme::ERROR_TEXT));
+                        }
+                    }
+                });
+        }
+        if let Some((index, action)) = card_action
+            && index < scripts.len()
+        {
+            match action {
+                ScriptCardAction::Remove => {
+                    scripts.remove(index);
+                }
+                ScriptCardAction::Duplicate => {
+                    let copy = scripts[index].clone();
+                    scripts.insert(index + 1, copy);
+                }
+                ScriptCardAction::MoveUp => {
+                    if index > 0 {
+                        scripts.swap(index, index - 1);
+                    }
+                }
+                ScriptCardAction::MoveDown => {
+                    if index + 1 < scripts.len() {
+                        scripts.swap(index, index + 1);
+                    }
+                }
+            }
+            edited = true;
+        }
+        if let Some(notice) = self.script_notice.clone() {
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(notice).color(crate::theme::ERROR_TEXT));
+        }
+        self.creating_script_popup(ui, entity, &mut scripts, &mut edited);
+        edited.then_some(InspectorEdit::SetScripts(scripts))
+    }
+
+    /// Popup de «Crear script»: pide el nombre, escribe el archivo en
+    /// `assets/scripts/` y lo asigna a la tarjeta que lo pidió.
+    fn creating_script_popup(
+        &mut self,
+        ui: &mut egui::Ui,
+        entity: gn_scene::Entity,
+        scripts: &mut Vec<gn_scene::ScriptEntry>,
+        edited: &mut bool,
+    ) {
+        let Some(mut creating) = self.creating_script.take() else {
+            return;
+        };
+        // La selección cambió con el popup abierto: se cancela (el índice
+        // apuntaría a la tarjeta de otra entidad).
+        if creating.entity != entity {
+            return;
+        }
+        let i18n = self.i18n;
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(i18n.t(TextKey::CreateScript))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.label(i18n.t(TextKey::ScriptName));
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut creating.name)
+                        .hint_text("jugador.lua")
+                        .desired_width(180.0),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(i18n.t(TextKey::Create)).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(i18n.t(TextKey::Cancel)).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            if let Some(path) = self.create_script_file(&creating.name) {
+                if let Some(entry) = scripts.get_mut(creating.index) {
+                    entry.path = path;
+                    entry.vars.clear();
+                }
+                *edited = true;
+            }
+        } else if open && !cancel {
+            self.creating_script = Some(creating);
+        }
     }
 
     /// Registra y aplica una foto nueva de componentes de la entidad (si
@@ -8765,11 +9640,6 @@ impl EditorApp {
     /// (el gizmo se integra aquí: botones de herramienta, hover, arrastre).
     fn viewport_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // Escape sale del Modo Play (como F5 y el botón Stop).
-        if self.play.is_some() && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.toggle_play(ui.ctx());
-            return;
-        }
         // Pestañas del área central (estilo navegador): Viewport libre o
         // vista previa de la cámara de la escena. A la derecha, el
         // engranaje con los ajustes del área (popover modular).
@@ -9865,6 +10735,15 @@ impl EditorApp {
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F5)) {
             self.toggle_play(ui.ctx());
         }
+        // Esc detiene el Modo Play igual que F5 y el botón Stop (también en
+        // la pestaña Cámara, donde vive la vista de juego). Con un campo de
+        // texto activo, Esc es del campo: cancela su edición, no el Play.
+        if self.play.is_some()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.toggle_play(ui.ctx());
+        }
         // F6 alterna la pausa del Modo Play (sin pisar F5 ni Esc).
         if ui.ctx().input(|input| input.key_pressed(egui::Key::F6))
             && let Some(play) = &mut self.play
@@ -10012,6 +10891,12 @@ impl EditorApp {
         // mundo efímero se actualiza con dt real y pasos fijos.
         if let Some(play) = &mut self.play {
             let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
+            // Los scripts ven la entrada del frame; en pausa, nada.
+            if play.paused {
+                play.set_input(gn_script::InputSnapshot::default());
+            } else {
+                play.set_input(crate::scripting::input_snapshot(ui.ctx()));
+            }
             play.update(dt);
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
@@ -10103,6 +10988,25 @@ impl EditorApp {
         // telemetría (FPS, motor y backend) a la derecha.
         let status = layout.status;
         let font = egui::FontId::proportional(11.0);
+        // Izquierda: último error de script (o el aviso del Modo Play).
+        let script_error = self
+            .play
+            .as_ref()
+            .and_then(|play| play.last_script_error.clone());
+        let left = script_error.clone().or_else(|| self.play_notice.clone());
+        if let Some(text) = left {
+            ui.painter().text(
+                egui::pos2(status.left() + 8.0, status.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                font.clone(),
+                if script_error.is_some() {
+                    crate::theme::ERROR_TEXT
+                } else {
+                    crate::theme::TEXT_MUTED
+                },
+            );
+        }
         let right = format!("Zenith Engine {}  ·  Vulkan", env!("CARGO_PKG_VERSION"));
         ui.painter().text(
             egui::pos2(status.right() - 8.0, status.center().y),
@@ -12349,6 +13253,7 @@ mod tests {
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
+                InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
             };
             assert!(
                 result.is_ok(),
@@ -12495,6 +13400,7 @@ mod tests {
                 InspectorEdit::SetCamera(camera) => app.apply_camera_change(entity, camera),
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
+                InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
             };
             let _ = result;
         }
@@ -20774,5 +21680,153 @@ mod tests {
                 .any(|(entity, _)| *entity == folder),
             "la carpeta no tiene marcador de luz"
         );
+    }
+
+    /// El componente Script se añade vacío desde el botón +, se edita y se
+    /// quita, y cada cambio es un comando deshacible.
+    #[test]
+    fn script_component_add_edit_and_remove_are_undoable() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.execute_create_kind(CreateKind::Empty).expect("vacía");
+        assert!(
+            app.apply_component_change(entity, crate::inspector::ComponentKind::Script, true)
+                .expect("añadir Script")
+        );
+        assert_eq!(app.world.scripts_of(entity).len(), 1);
+        let assigned = vec![gn_scene::ScriptEntry {
+            path: "assets/scripts/jugador.lua".into(),
+            vars: Default::default(),
+        }];
+        assert!(
+            app.apply_scripts_change(entity, assigned.clone())
+                .expect("asignar el archivo")
+        );
+        assert_eq!(app.world.scripts_of(entity), assigned);
+
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer la asignación");
+        assert_eq!(app.world.scripts_of(entity).len(), 1);
+        assert!(app.world.scripts_of(entity)[0].path.is_empty());
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer la creación");
+        assert!(app.world.scripts_of(entity).is_empty());
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer");
+        assert_eq!(app.world.scripts_of(entity).len(), 1);
+    }
+
+    /// Un script de `update` mueve la entidad del mundo efímero del Play.
+    #[test]
+    fn scripts_run_in_play_mode_and_move_the_ephemeral_world() {
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        world
+            .insert(entity, gn_scene::Transform::default())
+            .unwrap();
+        world
+            .insert(entity, gn_scene::Name("Actor".into()))
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(entity.index()),
+            path: "actor.lua".into(),
+            source: "function update(dt) entity:translate(1, 0, 0) end".into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(0.1);
+        let x = play
+            .world
+            .transform_of(entity)
+            .expect("transform")
+            .translation
+            .x;
+        assert!((x - 1.0).abs() < 1e-4, "el script movió la entidad: {x}");
+    }
+
+    /// Un error de script se apunta para la barra de estado y desactiva solo
+    /// esa instancia: el resto sigue ejecutándose.
+    #[test]
+    fn a_script_error_sets_the_notice_and_keeps_the_other_scripts_running() {
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        world
+            .insert(entity, gn_scene::Transform::default())
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(entity.index()),
+            path: "roto.lua".into(),
+            source: "function update(dt) error('boom') end".into(),
+            vars: Default::default(),
+        });
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(entity.index()),
+            path: "bueno.lua".into(),
+            source: "function update(dt) entity:translate(0, 1, 0) end".into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(0.1);
+        assert!(
+            play.last_script_error
+                .as_deref()
+                .is_some_and(|message| message.contains("roto.lua")),
+            "el error lleva la ruta: {:?}",
+            play.last_script_error
+        );
+        let y = play
+            .world
+            .transform_of(entity)
+            .expect("transform")
+            .translation
+            .y;
+        assert!((y - 1.0).abs() < 1e-4, "el otro script siguió: {y}");
+    }
+
+    /// Las variables públicas se detectan del archivo y se cachean por ruta;
+    /// borrar la caché (↻) fuerza a releer el fuente.
+    #[test]
+    fn public_script_vars_are_detected_and_cached_per_path() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let path = std::env::temp_dir().join(format!("gng_script_vars_{}.lua", std::process::id()));
+        std::fs::write(
+            &path,
+            "velocidad = 5.0\nactivo = true\nfunction update(dt) end\n",
+        )
+        .expect("escribir el script");
+        let key = path.to_string_lossy().to_string();
+        let vars = app.script_vars_for(&key).expect("detecta");
+        assert_eq!(vars.len(), 2);
+        assert!(app.script_vars_cache.contains_key(&key));
+        std::fs::write(&path, "otra = 1\n").expect("reescribir el script");
+        assert_eq!(app.script_vars_for(&key).expect("cacheado").len(), 2);
+        app.script_vars_cache.remove(&key);
+        assert_eq!(app.script_vars_for(&key).expect("releído").len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Crear script escribe la plantilla en `assets/scripts/` del proyecto y
+    /// no pisa un archivo existente.
+    #[test]
+    fn creating_a_script_writes_the_template_into_the_project() {
+        let dir = temp_project_dir("create_script");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let relative = app.create_script_file("jugador").expect("script creado");
+        assert_eq!(relative, "assets/scripts/jugador.lua");
+        let content = std::fs::read_to_string(dir.join(&relative)).expect("leer el script");
+        assert_eq!(content, crate::scripting::SCRIPT_TEMPLATE);
+        assert!(
+            app.create_script_file("jugador").is_none(),
+            "un nombre existente no se pisa"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

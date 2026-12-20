@@ -281,11 +281,33 @@ pub enum TextKey {
     Hex,
     /// Botón de copiar el HEX al portapapeles.
     Copy,
+    /// Nombre del componente Script en el Inspector.
+    ComponentScript,
+    /// Tarjeta de script sin archivo asignado.
+    NoScript,
+    /// Etiqueta del archivo de un componente Script.
+    ScriptPath,
+    /// Botón que crea un archivo .lua nuevo.
+    CreateScript,
+    /// Nombre del archivo .lua a crear.
+    ScriptName,
+    /// Botón de confirmar la creación.
+    Create,
+    /// Botón de recargar el script (variables públicas).
+    Reload,
+    /// Título de las variables públicas de un script.
+    ScriptVariables,
+    /// Mover un elemento una posición arriba.
+    MoveUp,
+    /// Mover un elemento una posición abajo.
+    MoveDown,
+    /// Aviso: crear scripts requiere un proyecto abierto.
+    ScriptNoProject,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 107] = [
+    pub const ALL: [TextKey; 118] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -393,6 +415,17 @@ impl TextKey {
         TextKey::ColorPicker,
         TextKey::Hex,
         TextKey::Copy,
+        TextKey::ComponentScript,
+        TextKey::NoScript,
+        TextKey::ScriptPath,
+        TextKey::CreateScript,
+        TextKey::ScriptName,
+        TextKey::Create,
+        TextKey::Reload,
+        TextKey::ScriptVariables,
+        TextKey::MoveUp,
+        TextKey::MoveDown,
+        TextKey::ScriptNoProject,
     ];
 }
 
@@ -561,6 +594,17 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ColorPicker => "Selector de color",
         TextKey::Hex => "HEX",
         TextKey::Copy => "Copiar",
+        TextKey::ComponentScript => "Script",
+        TextKey::NoScript => "Sin script",
+        TextKey::ScriptPath => "Archivo",
+        TextKey::CreateScript => "Crear script",
+        TextKey::ScriptName => "Nombre del script",
+        TextKey::Create => "Crear",
+        TextKey::Reload => "Recargar",
+        TextKey::ScriptVariables => "Variables públicas",
+        TextKey::MoveUp => "Subir",
+        TextKey::MoveDown => "Bajar",
+        TextKey::ScriptNoProject => "Abre un proyecto para crear scripts",
     }
 }
 
