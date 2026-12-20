@@ -12,11 +12,14 @@
 //! multiplicarla por la escala del Transform, sin campos redundantes.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use gn_math::{Mat4, Quat, Vec3};
 use gn_scene::{BodyType, ColliderShape, Entity, World};
 use rapier3d::prelude::{
-    ColliderBuilder, LockedAxes, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle,
+    ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet, ContactPair, EventHandler,
+    LockedAxes, PhysicsWorld, Pose, Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
+    SoftBodySet, SoftBodyTearEvent,
 };
 
 /// Gravedad del mundo físico (m/s²), hacia abajo.
@@ -48,6 +51,74 @@ pub struct PhysicsSimulation {
     bodies: HashMap<Entity, RigidBodyHandle>,
     /// Collider de cada entidad (lectura de su AABB y futuras consultas).
     colliders: HashMap<Entity, rapier3d::prelude::ColliderHandle>,
+    /// Contactos y disparadores empezados en el último paso, pendientes de
+    /// que el anfitrión los reparta a los scripts.
+    collision_events: Vec<CollisionEvent>,
+}
+
+/// Tipo de aviso de colisión: contacto sólido o solapamiento de disparador.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionKind {
+    /// Contacto sólido entre dos colliders.
+    Contact,
+    /// Solapamiento con un collider marcado como disparador.
+    Trigger,
+}
+
+/// Un contacto o disparador que empezó en el último paso, entre dos
+/// entidades del mundo (en el orden interno de Rapier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionEvent {
+    pub a: Entity,
+    pub b: Entity,
+    pub kind: CollisionKind,
+}
+
+/// Colector de eventos de Rapier: guarda los `Started` crudos con sus
+/// handles de collider; el paso los traduce a entidades.
+#[derive(Default)]
+struct CollisionCollector {
+    events: Mutex<Vec<(ColliderHandle, ColliderHandle, bool)>>,
+}
+
+impl CollisionCollector {
+    fn take(&self) -> Vec<(ColliderHandle, ColliderHandle, bool)> {
+        std::mem::take(&mut self.events.lock().unwrap_or_else(|poison| {
+            // Un pánico anterior no puede perder los eventos ya recogidos.
+            let mut guard = poison.into_inner();
+            guard.clear();
+            guard
+        }))
+    }
+}
+
+impl EventHandler for CollisionCollector {
+    fn handle_collision_event(
+        &self,
+        _bodies: &RigidBodySet,
+        _colliders: &ColliderSet,
+        event: rapier3d::prelude::CollisionEvent,
+        _contact_pair: Option<&ContactPair>,
+    ) {
+        if let rapier3d::prelude::CollisionEvent::Started(first, second, flags) = event {
+            let is_sensor = flags.contains(rapier3d::prelude::CollisionEventFlags::SENSOR);
+            if let Ok(mut events) = self.events.lock() {
+                events.push((first, second, is_sensor));
+            }
+        }
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        _dt: Real,
+        _bodies: &RigidBodySet,
+        _colliders: &ColliderSet,
+        _contact_pair: &ContactPair,
+        _total_force_magnitude: Real,
+    ) {
+    }
+
+    fn handle_soft_body_tear_event(&self, _soft_bodies: &SoftBodySet, _event: &SoftBodyTearEvent) {}
 }
 
 /// Convierte un vector del motor al tipo de Rapier (glam distinto: por
@@ -157,7 +228,9 @@ fn collider_builder(
         shape
             .friction(collider.friction.max(0.0))
             .restitution(collider.restitution.clamp(0.0, 1.0))
-            .sensor(collider.is_trigger),
+            .sensor(collider.is_trigger)
+            // Contactos y disparadores se reportan al anfitrión (scripts).
+            .active_events(ActiveEvents::COLLISION_EVENTS),
     )
 }
 
@@ -263,6 +336,7 @@ impl PhysicsSimulation {
             world: physics,
             bodies,
             colliders,
+            collision_events: Vec::new(),
         }
     }
 
@@ -295,6 +369,48 @@ impl PhysicsSimulation {
         Some((from_rapier_vec(aabb.mins), from_rapier_vec(aabb.maxs)))
     }
 
+    /// Velocidad lineal actual del cuerpo de `entity`, si tiene.
+    pub fn body_velocity(&self, entity: Entity) -> Option<Vec3> {
+        let body = self.world.bodies.get(*self.bodies.get(&entity)?)?;
+        Some(from_rapier_vec(body.linvel()))
+    }
+
+    /// Fija la velocidad lineal del cuerpo (la API `physics.set_velocity`).
+    pub fn set_body_velocity(&mut self, entity: Entity, velocity: Vec3) {
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        if let Some(body) = self.world.bodies.get_mut(handle) {
+            body.set_linvel(to_rapier_vec(velocity), true);
+        }
+    }
+
+    /// Aplica un impulso al cuerpo (la API `physics.apply_impulse`).
+    pub fn apply_impulse(&mut self, entity: Entity, impulse: Vec3) {
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        if let Some(body) = self.world.bodies.get_mut(handle) {
+            body.apply_impulse(to_rapier_vec(impulse), true);
+        }
+    }
+
+    /// Aplica una fuerza al cuerpo (la API `physics.apply_force`).
+    pub fn apply_force(&mut self, entity: Entity, force: Vec3) {
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        if let Some(body) = self.world.bodies.get_mut(handle) {
+            body.add_force(to_rapier_vec(force), true);
+        }
+    }
+
+    /// Contactos y disparadores empezados en el último paso, vaciando la
+    /// cola: cada evento se entrega una sola vez.
+    pub fn drain_collision_events(&mut self) -> Vec<CollisionEvent> {
+        std::mem::take(&mut self.collision_events)
+    }
+
     /// Un paso fijo de 1/60 s:
     /// 1. los cuerpos cinemáticos toman la pose actual del Transform,
     /// 2. Rapier avanza la simulación con `dt`,
@@ -322,8 +438,29 @@ impl PhysicsSimulation {
                 ));
             }
         }
-        // 2. Paso de la simulación.
-        self.world.step();
+        // 2. Paso de la simulación, recogiendo contactos y disparadores.
+        let collector = CollisionCollector::default();
+        self.world.step_with_events(&(), &collector);
+        self.collision_events.clear();
+        let by_collider: HashMap<ColliderHandle, Entity> = self
+            .colliders
+            .iter()
+            .map(|(entity, handle)| (*handle, *entity))
+            .collect();
+        for (first, second, is_sensor) in collector.take() {
+            let (Some(a), Some(b)) = (by_collider.get(&first), by_collider.get(&second)) else {
+                continue;
+            };
+            self.collision_events.push(CollisionEvent {
+                a: *a,
+                b: *b,
+                kind: if is_sensor {
+                    CollisionKind::Trigger
+                } else {
+                    CollisionKind::Contact
+                },
+            });
+        }
         // 3. Dinámicos: la simulación manda; se escribe la pose de vuelta
         // al Transform LOCAL conservando la escala de la entidad.
         let mut moved = false;
@@ -626,6 +763,78 @@ mod tests {
         let simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
         assert!(simulation.is_empty());
         assert!(simulation.body_pose(plain).is_none());
+    }
+
+    #[test]
+    fn velocity_can_be_set_and_read_back() {
+        let (world, cube) = world_with_floor_and_falling_cube();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        simulation.set_body_velocity(cube, Vec3::new(1.0, 0.0, 0.0));
+        let velocity = simulation.body_velocity(cube).expect("cuerpo");
+        assert!((velocity - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn a_falling_cube_reports_a_contact_with_the_floor() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        let floor = world
+            .entities()
+            .into_iter()
+            .find(|entity| world.physics_of(*entity).is_none())
+            .expect("suelo");
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let mut contacts = Vec::new();
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+            contacts.extend(simulation.drain_collision_events());
+        }
+        assert!(
+            contacts.iter().any(|event| {
+                event.kind == CollisionKind::Contact
+                    && ((event.a == cube && event.b == floor)
+                        || (event.a == floor && event.b == cube))
+            }),
+            "contacto cubo-suelo: {contacts:?}"
+        );
+        // Se entrega una sola vez: la cola queda vacía.
+        assert!(simulation.drain_collision_events().is_empty());
+    }
+
+    #[test]
+    fn a_trigger_reports_a_trigger_event_instead_of_a_contact() {
+        let (mut world, _cube) = world_with_floor_and_falling_cube();
+        let floor = world
+            .entities()
+            .into_iter()
+            .find(|entity| world.physics_of(*entity).is_none())
+            .expect("suelo");
+        world
+            .insert(
+                floor,
+                Collider {
+                    is_trigger: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let mut events = Vec::new();
+        for _ in 0..120 {
+            simulation.step(&mut world, FIXED_STEP);
+            events.extend(simulation.drain_collision_events());
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == CollisionKind::Trigger),
+            "disparador reportado como Trigger: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == CollisionKind::Contact),
+            "un disparador no genera contacto sólido: {events:?}"
+        );
     }
 
     /// Physics sin Collider es independiente: el cuerpo existe con su masa y
