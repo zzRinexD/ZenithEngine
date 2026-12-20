@@ -258,9 +258,9 @@ pub struct Physics {
     /// Masa en kg (mínimo 0.01).
     pub mass: f32,
     pub use_gravity: bool,
-    /// ¿Pueden empujarlo otros cuerpos? Si no (y es Dynamic), no se
-    /// desplaza en horizontal por choques, pero sí cae por gravedad; la
-    /// velocidad que le ponga un script sí lo mueve.
+    /// ¿Pueden empujarlo otros cuerpos? Si no (y es Dynamic), no lo mueve
+    /// ningún contacto en ningún eje: solo la gravedad lo mueve (D116); la
+    /// velocidad que le ponga un script sí lo mueve (excepción documentada).
     pub pushable: bool,
     /// Bloqueo de rotación por eje: X, Y, Z.
     pub freeze_rotation: [bool; 3],
