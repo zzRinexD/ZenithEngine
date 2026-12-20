@@ -17,6 +17,11 @@ gn-app  ──► gn-platform ──► (winit)
    │  ──► gn-scene ──► gn-core, gn-math, hecs
    │  ──► gn-assets ──► gn-core, gn-math, gltf, image, base64
    └──► gn-log, gn-math
+
+gn-editor ──► gn-rhi, gn-scene, gn-physics, gn-script, gn-platform,
+              gn-core, gn-assets, gn-math, gn-i18n, eframe/egui, rfd
+gn-physics ──► gn-scene, gn-math, rapier3d
+gn-script  ──► gn-log, mlua (Lua 5.4 vendored)
 ```
 
 ## Crates
@@ -95,6 +100,21 @@ Carga de glTF en CPU (sin Vulkan). `load_gltf(path) -> Result<ModelData, AssetEr
 envuelve el crate `gltf` sin exponerlo (D49). Primitivas (pos+normal+uv, índices u32),
 materiales (factor + textura base RGBA8), imágenes RGBA8, nodos (TRS local + jerarquía)
 y AABB. Solo triángulos; `extensionsRequired` no soportado → error. Sin `unwrap`/`panic`.
+
+### `gn-script`
+Scripting del Modo Play sobre Lua 5.4 embebida (`mlua` con `vendored`), sin exponer
+tipos de `mlua` (D108). `ScriptManager` guarda una instancia por componente Script,
+cada una con su propia máquina de Lua y su tabla `_ENV` aislada; `start`, `update(dt)`,
+`fixed_update(dt)` y los eventos `on_collision`/`on_trigger` se llaman si el script los
+define. Las llamadas no comparten memoria con el anfitrión: reciben un
+`FrameContext` (delta, tiempo, entrada, entidades) y devuelven `HostCommand`s
+(mover, rotar, escalar, renombrar, velocidad, impulso, fuerza) y `LogMessage`s. La API
+Lua (`entity`, `physics`, `input`, `world`, `time`, `log`) se construye por instancia;
+el entorno está enjaulado (sin `io`/`os`/`package`/`debug`) y con tope de
+instrucciones. Un error de sintaxis o ejecución desactiva solo esa instancia hasta
+parar el Play. `detect_public_vars` inspecciona el nivel superior en un entorno
+aislado y devuelve las globales number/boolean/string (ignora funciones, tablas, la
+API del motor y lo que empieza por `_`).
 
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
@@ -434,3 +454,24 @@ Tests en `tests/capture.rs`.
   arrastrando, multiselección, buscador, menú contextual),
   undo/redo, guardar y cargar escenas, Explorador con
   archivos y añadir/quitar componentes.
+## Scripting del Modo Play (`gn-script`, D108)
+
+- Dos piezas separadas: el componente `Scripts(Vec<ScriptEntry>)` en `gn-scene`
+  (ruta relativa del `.lua` + `vars` personalizadas, serializado en `.zen`) y la
+  ejecución en `gn-script`.
+- El editor crea el `ScriptManager` al arrancar el Play (una instancia por
+  componente Script) y lo destruye al parar (F5, Esc o Stop). En modo edición no
+  existe ninguna máquina de Lua.
+- Cada llamada entrega un `FrameContext` (foto del mundo y de la entrada) y
+  recoge órdenes y logs: `PlayMode` aplica las órdenes al mundo efímero y a
+  Rapier (velocidad, impulso, fuerza) y reparte los eventos de colisión.
+- `update(dt)` una vez por frame; `fixed_update(dt)` por paso fijo de 1/60 s
+  antes de `physics.step`; tras el paso, los contactos/disparadores Started de
+  Rapier se traducen a nombres de entidad y se entregan a las dos partes como
+  `on_collision`/`on_trigger`.
+- Errores: se capturan, se registran y el último se muestra en la barra de
+  estado; solo la instancia rota se desactiva hasta parar el Play.
+- Variables públicas: el Inspector ejecuta el nivel superior en un entorno
+  aislado (con la API inerte), lista las globales simples y cachea el resultado
+  por ruta; el botón ↻ invalida la caché. Los valores personalizados se guardan
+  en `ScriptEntry.vars` y se inyectan en la instancia antes de `start()`.

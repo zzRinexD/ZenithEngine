@@ -271,3 +271,25 @@ Estado real tras D104, validado por el usuario en ventana:
 Solo se activa al crear `gn-editor`: "ningún literal visible al usuario en
 `gn-editor`; todo pasa por `gn-i18n`" (D66). Mientras no exista ese crate, la
 regla no se añade a `AGENTS.md`.
+
+## Componente Script (hecho, D108)
+
+- **Múltiple por entidad**: a diferencia de Transform, Malla o Luz, una
+  entidad puede llevar varias tarjetas Script apiladas (p. ej.
+  `movimiento.lua` + `camara.lua`), también en entidades vacías,
+  luces y cámaras; solo las carpetas organizativas quedan fuera.
+- **Por tarjeta**: selector de los `.lua` del proyecto, soltar un
+  `.lua` del Explorador sobre la tarjeta o sobre la fila de la
+  Jerarquía, botón «Crear script» (pide nombre y escribe la plantilla
+  en `assets/scripts/`), ↻ para redetectar variables públicas y menú
+  ⋮ con duplicar, subir, bajar y eliminar.
+- **Variables públicas**: las globales simples (number, boolean,
+  string) del nivel superior del script aparecen con su control
+  nativo (DragValue, interruptor, TextEdit) y un restablecer al
+  valor por defecto; lo editado se guarda por entidad en `.zen`
+  (`"vars"`) sin tocar el `.lua`.
+- **Historial**: todas las acciones son comandos de la 5g
+  (`SetComponents`), así que Ctrl+Z/Ctrl+Y deshacen desde asignar un
+  archivo hasta reordenar tarjetas o editar una variable.
+- **Ejecución**: solo en Modo Play, con una máquina de Lua aislada
+  por tarjeta; al parar (F5, Esc o Stop) se destruyen todas.
