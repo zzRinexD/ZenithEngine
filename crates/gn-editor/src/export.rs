@@ -13,9 +13,9 @@ use gn_project::{GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest};
 /// Ejecutable del runtime dentro del workspace (`target/release`).
 pub fn runtime_executable(workspace: &Path) -> PathBuf {
     let name = if cfg!(windows) {
-        "gn-app.exe"
+        "gn-runtime.exe"
     } else {
-        "gn-app"
+        "gn-runtime"
     };
     workspace.join("target").join("release").join(name)
 }

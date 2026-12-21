@@ -450,10 +450,13 @@ Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inve
   - Exportación: guarda la escena y el manifiesto, compila `gn-app` en release y
     copia el ejecutable renombrado, `game.zenproj` con la configuración de
     ventana, `scenes/` y `assets/` a la carpeta de salida.
-  - Runtime standalone en `gn-app`: `--game <ruta>` y auto-detección del
-    `.zenproj` junto al ejecutable, ventana con el título/tamaño/modo del
-    manifiesto, escena inicial y bucle de juego (scripts, física por paso fijo,
-    audio y eventos de colisión).
+  - Runtime standalone dedicado `gn-runtime` (D126): ejecutor limpio del
+    juego exportado (sin rejilla, ejes, cámara libre, captura de cursor ni
+    límite de FPS en segundo plano), con `--game`, `--validate` y
+    auto-detección del `.zenproj` junto al ejecutable. `gn-app` conserva su
+    modo juego como visor de pruebas.
+  - La exportación compila `gn-runtime` en release y muestra el progreso real
+    de cargo («Compiling <crate>…») con barra animada en el modal.
   - `game.quit()` en Lua: en el editor detiene el Modo Play (la ventana del
     editor sigue); en el runtime cierra la ventana y el proceso.
   - `gn-project`: manifiesto del proyecto compartido por editor y runtime.

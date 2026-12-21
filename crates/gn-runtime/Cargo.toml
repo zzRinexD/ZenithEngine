@@ -1,0 +1,24 @@
+[package]
+name = "gn-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "gn-runtime"
+path = "src/main.rs"
+
+[dependencies]
+gn-log.workspace = true
+gn-math.workspace = true
+gn-platform.workspace = true
+gn-core.workspace = true
+gn-project.workspace = true
+gn-rhi.workspace = true
+gn-scene.workspace = true
+gn-assets.workspace = true
+gn-physics.workspace = true
+gn-script.workspace = true
+gn-audio.workspace = true
+winit.workspace = true

@@ -1075,6 +1075,8 @@ struct FolderColorEditor {
 enum ExportMessage {
     /// Compilando el runtime en release.
     Compiling,
+    /// Crate que cargo acaba de empezar a compilar (progreso real).
+    CompilingCrate(String),
     /// Copiando ejecutable, manifiesto y carpetas del proyecto.
     Packaging,
     /// Exportación terminada en esta carpeta.
@@ -6298,12 +6300,43 @@ impl EditorApp {
         self.export.status = self.i18n.t(TextKey::ExportCompiling).to_string();
         std::thread::spawn(move || {
             let _ = sender.send(ExportMessage::Compiling);
-            let build = std::process::Command::new("cargo")
-                .args(["build", "--release", "-p", "gn-app"])
+            let mut child = match std::process::Command::new("cargo")
+                .args(["build", "--release", "-p", "gn-runtime"])
                 .current_dir(&workspace)
-                .output();
-            match build {
-                Ok(build) if build.status.success() => {
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = sender.send(ExportMessage::Failed(format!(
+                        "no se pudo ejecutar cargo: {error}"
+                    )));
+                    return;
+                }
+            };
+            // Progreso real: cada «Compiling <crate>...» de cargo se manda al
+            // modal; las últimas líneas quedan para el error.
+            let mut tail: Vec<String> = Vec::new();
+            if let Some(stderr) = child.stderr.take() {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stderr)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    if let Some(rest) = line.strip_prefix("   Compiling ")
+                        && let Some(krate) = rest.split_whitespace().next()
+                    {
+                        let _ = sender.send(ExportMessage::CompilingCrate(krate.to_string()));
+                    }
+                    tail.push(line);
+                    if tail.len() > 12 {
+                        tail.remove(0);
+                    }
+                }
+            }
+            match child.wait() {
+                Ok(status) if status.success() => {
                     let _ = sender.send(ExportMessage::Packaging);
                     match crate::export::package_game(
                         &project_root,
@@ -6321,18 +6354,14 @@ impl EditorApp {
                         }
                     }
                 }
-                Ok(build) => {
-                    let stderr = String::from_utf8_lossy(&build.stderr);
-                    let lines: Vec<&str> = stderr.lines().collect();
-                    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+                Ok(_) => {
                     let _ = sender.send(ExportMessage::Failed(format!(
-                        "cargo build --release: {tail}"
+                        "cargo build --release: {}",
+                        tail.join("\n")
                     )));
                 }
                 Err(error) => {
-                    let _ = sender.send(ExportMessage::Failed(format!(
-                        "no se pudo ejecutar cargo: {error}"
-                    )));
+                    let _ = sender.send(ExportMessage::Failed(format!("cargo: {error}")));
                 }
             }
         });
@@ -6347,6 +6376,10 @@ impl EditorApp {
                 match receiver.try_recv() {
                     Ok(ExportMessage::Compiling) => {
                         self.export.status = self.i18n.t(TextKey::ExportCompiling).to_string();
+                    }
+                    Ok(ExportMessage::CompilingCrate(krate)) => {
+                        self.export.status =
+                            format!("{} ({krate})", self.i18n.t(TextKey::ExportCompiling));
                     }
                     Ok(ExportMessage::Packaging) => {
                         self.export.status = self.i18n.t(TextKey::ExportPackaging).to_string();
@@ -6440,7 +6473,10 @@ impl EditorApp {
                     start = true;
                 }
                 if running {
-                    ui.spinner();
+                    // Barra indeterminada animada mientras compila/copia.
+                    let time = ui.input(|input| input.time);
+                    let fraction = (time * 0.4).fract() as f32;
+                    ui.add(egui::ProgressBar::new(fraction).animate(true));
                 }
                 if !self.export.status.is_empty() {
                     ui.separator();
