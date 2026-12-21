@@ -814,3 +814,16 @@ Varias teclas de la misma dirección **no se suman**: Control+C+Q dan -1 igual q
 - **Ciclo de vida**: `Drop for ScriptManager` vacía registro y cola para romper la referencia circular entorno -> proxy -> registro -> instancia -> Lua al parar el Play.
 - **Límites**: solo number/string/boolean cruzan la frontera (tablas y funciones del destino no se comparten como valores); el nivel vive en el fuente del `.lua`, no en `.zen`; `on_message` se entrega después de la llamada emisora, en el mismo paso fijo.
 - **Tests**: `gn-script` 21 (los cinco niveles con lectura/escritura/llamada/mensaje, `get_script` por nombre/ruta/nil, mensajes a la propia entidad y a otra); `gn-physics` 30 (salida de contacto separando el cuerpo y de disparador al atravesarlo, cada evento una sola vez); `gn-editor` 294 (plantilla nueva).
+
+### D122 (alcance de salida con reach(0..2), 2026-12-20): la pareja de isolation(0..4)
+
+- **Qué**: `reach(level)` complementa a `isolation(level)` (D121): isolation gobierna los permisos de ENTRADA hacia un script y reach los de SALIDA del script llamante hacia otros. Por defecto reach es 0. Se guarda en `ScriptShared.reach` (`Cell`) y se consulta en cada acceso, así un cambio durante el Play se aplica al momento; los mensajes lo vuelven a comprobar al entregarse (el `PendingMessage` lleva el emisor).
+- **Niveles**:
+  - 0 local (por defecto): sin interacción externa. `get_script`, `send` y cualquier acceso por proxy se bloquean con «alcance: este script está en reach(0) y no puede acceder a otros; sube su reach».
+  - 1 respetuoso: interactúa con otros scripts respetando estrictamente el `isolation` del destino (leer >= 1, mensaje >= 2, llamada >= 3, escritura = 4).
+  - 2 soberano: ignora el `isolation` del destino (también 0) y puede leer, mensajear, invocar y escribir en cualquier script.
+- **Asimetría intencionada**: el isolation del llamante no limita su salida; manda su reach. Así un script con isolation(0) y reach(1) puede controlar a un destino con isolation(3), mientras el destino (reach 0 por defecto) no puede tocarlo a él.
+- **API**: función global `reach(level)` (0..2; sin argumento devuelve el nivel actual, igual que `isolation()`); `reach` entra en `RESERVED_GLOBALS` y en los stubs de detección de variables públicas, y en el resaltado de API del editor de código.
+- **Plantilla**: el script nuevo empieza por `isolation(0)` y `reach(0)` explícitos.
+- **Compatibilidad**: el reach por defecto 0 cierra la comunicación entre scripts salvo que el script la abra con reach(1) o reach(2); los tests existentes de get_script/send fijan reach(1) y la matriz de isolation sigue probando el nivel del destino.
+- **Tests** (`gn-script`, 24): reach(0) bloqueado contra un destino isolation(4); reach(1) contra isolation(3) (leer, llamar y mensaje sí, escribir no; el destino no puede tocar al llamante) y contra isolation(0) (nada); reach(2) sobre isolation(0) (leer, invocar, escribir y mensaje).

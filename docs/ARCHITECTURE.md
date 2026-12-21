@@ -125,6 +125,13 @@ escritura = 4), y `entidad:send(msg, dato)` encola mensajes para los scripts de 
 entidad con nivel >= 2 que definan `on_message`. Solo cruzan number/string/boolean;
 las operaciones bloqueadas avisan por `log.warn` sin panic.
 
+La salida se gobierna aparte con `reach(0..2)` (D122), también por instancia y con 0
+por defecto: reach(0) bloquea toda interacción externa (`get_script`, `send` y
+accesos por proxy), reach(1) respeta el isolation del destino y reach(2) lo ignora
+(soberano, incluso sobre isolation(0)). El isolation del llamante no limita su
+salida: un script en isolation(0) con reach(1) puede controlar a otro en
+isolation(3), mientras el destino (reach 0) no puede tocarlo.
+
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
 `main` (bucle `App`, captura y verificación). Construye la lista de modelos por
@@ -482,6 +489,9 @@ Tests en `tests/capture.rs`.
 - Aislamiento entre scripts (D121): `isolation(level)` fija el nivel 0..4 de la
   instancia (0 por defecto); `get_script` y `send` respetan ese nivel en tiempo
   real y avisan por log cuando bloquean una operación.
+- Alcance de salida (D122): `reach(level)` fija 0..2 (0 por defecto). En 0 el
+  script no interactúa con otros; en 1 se respeta el isolation del destino; en 2
+  se ignora. isolation gobierna la entrada y reach la salida.
 - Errores: se capturan, se registran y el último se muestra en la barra de
   estado; solo la instancia rota se desactiva hasta parar el Play.
 - Variables públicas: el Inspector ejecuta el nivel superior en un entorno

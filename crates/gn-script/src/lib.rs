@@ -38,9 +38,13 @@ pub(crate) const CALL_INSTRUCTION_LIMIT: u32 = 50_000_000;
 /// (abierto). Ver [`ScriptShared::isolation`].
 pub const MAX_ISOLATION: u8 = 4;
 
+/// Niveles de alcance de salida: 0 (local, por defecto), 1 (respeta el
+/// isolation del destino) o 2 (soberano, lo ignora).
+pub const MAX_REACH: u8 = 2;
+
 /// Nombres que pertenecen a la API del motor: nunca se detectan como
 /// variables públicas del usuario aunque sean globales.
-pub const RESERVED_GLOBALS: [&str; 8] = [
+pub const RESERVED_GLOBALS: [&str; 9] = [
     "entity",
     "input",
     "physics",
@@ -49,6 +53,7 @@ pub const RESERVED_GLOBALS: [&str; 8] = [
     "log",
     "audio",
     "isolation",
+    "reach",
 ];
 
 /// Estado del mundo que ve un script en una llamada (foto inmutable).
@@ -346,8 +351,12 @@ pub(crate) struct ScriptShared {
     pub env: Table,
     /// Estado de la llamada en curso (también lo usan los proxies).
     pub state: Rc<RefCell<CallState>>,
-    /// Nivel de aislamiento 0..=4 (lo fija `isolation(level)`).
+    /// Nivel de aislamiento 0..=4 (lo fija `isolation(level)`): permisos de
+    /// ENTRADA hacia este script.
     pub isolation: Cell<u8>,
+    /// Nivel de alcance 0..=2 (lo fija `reach(level)`): permisos de SALIDA
+    /// de este script hacia otros.
+    pub reach: Cell<u8>,
     /// ¿Hay una llamada dentro de esta instancia ahora mismo?
     pub busy: Cell<bool>,
     /// ¿La instancia quedó desactivada por un error?
@@ -364,10 +373,17 @@ impl ScriptShared {
     pub fn level(&self) -> u8 {
         self.isolation.get()
     }
+
+    /// Nivel de alcance de salida actual (0 por defecto).
+    pub fn reach_level(&self) -> u8 {
+        self.reach.get()
+    }
 }
 
-/// Un mensaje pendiente de repartir a un script concreto (isolation >= 2).
+/// Un mensaje pendiente de repartir a un script concreto.
 pub(crate) struct PendingMessage {
+    /// Instancia que lo envió (su reach decide si se entrega).
+    pub sender: Rc<ScriptShared>,
     /// Instancia destino.
     pub target: Rc<ScriptShared>,
     /// Nombre del mensaje.
@@ -443,6 +459,7 @@ impl ScriptInstance {
             env: env.clone(),
             state: state.clone(),
             isolation: Cell::new(0),
+            reach: Cell::new(0),
             busy: Cell::new(false),
             failed: Cell::new(false),
         });
@@ -760,8 +777,12 @@ impl ScriptManager {
                 continue;
             };
             let instance = &mut self.instances[index];
+            // reach(0) no interactúa; reach(2) ignora el isolation del
+            // destino; reach(1) exige isolation >= 2 para mensajes.
+            let reach = message.sender.reach_level();
             if instance.is_failed()
-                || instance.shared.level() < 2
+                || reach == 0
+                || (reach < MAX_REACH && instance.shared.level() < 2)
                 || !instance.shared.has_function("on_message")
             {
                 continue;
@@ -874,7 +895,9 @@ mod tests {
 
     /// Script que intenta todas las operaciones externas sobre el segundo
     /// script de la entidad «Enemigo» y registra el resultado de cada una.
+    /// reach(1) para que la matriz pruebe el nivel de isolation del DESTINO.
     const INVADER_SCRIPT: &str = r#"
+        reach(1)
         function update(dt)
             local other = world.find("Enemigo")
             local scr = other:get_script("script_2.lua")
@@ -958,9 +981,113 @@ mod tests {
         }
     }
 
+    /// Destino con isolation y valor/función/on_message para los tests de reach.
+    fn reach_target(isolation: u8, extra: &str) -> String {
+        format!(
+            r#"
+            isolation({isolation})
+            valor = 10
+            function saludar(x) return x + 1 end
+            function on_message(msg) log.info("msg:" .. msg) end
+            {extra}
+            "#
+        )
+    }
+
+    /// Llamante con isolation/reach que intenta todas las operaciones sobre
+    /// el script de la entidad «Enemigo».
+    fn reach_caller(isolation: u8, reach: u8) -> String {
+        format!(
+            r#"
+            isolation({isolation})
+            reach({reach})
+            function update(dt)
+                local other = world.find("Enemigo")
+                local scr = other:get_script("script_2.lua")
+                log.info("handle=" .. tostring(scr ~= nil))
+                if scr then
+                    log.info("read=" .. tostring(scr.valor))
+                    if scr.saludar then
+                        log.info("call=" .. tostring(scr:saludar(1)))
+                    end
+                    scr.valor = 99
+                    log.info("after=" .. tostring(scr.valor))
+                end
+                other:send("hola")
+            end
+            "#
+        )
+    }
+
+    #[test]
+    fn reach_zero_blocks_even_a_target_with_maximum_isolation() {
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, &reach_caller(4, 0)));
+        manager.add(spec(2, &reach_target(4, "")));
+        let log = all_messages(&manager.update(&context()));
+        assert!(
+            log.iter()
+                .any(|message| message.contains("este script está en reach(0)")),
+            "aviso específico de reach(0): {log:?}"
+        );
+        assert!(has_prefix(&log, "handle=false"), "{log:?}");
+        assert!(!has_prefix(&log, "read=10"), "{log:?}");
+        assert!(!has_prefix(&log, "call=2"), "{log:?}");
+        assert!(!has_prefix(&log, "after=99"), "{log:?}");
+        assert!(!has_prefix(&log, "msg:hola"), "{log:?}");
+    }
+
+    #[test]
+    fn reach_one_respects_the_target_isolation() {
+        // isolation(0) en el llamante no le impide salir: manda su reach(1).
+        let target_update = r#"
+            function update(dt)
+                local other = world.find("Jugador"):get_script("script_1.lua")
+                log.info("target_handle=" .. tostring(other ~= nil))
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, &reach_caller(0, 1)));
+        manager.add(spec(2, &reach_target(3, target_update)));
+        let log = all_messages(&manager.update(&context()));
+        assert!(has_prefix(&log, "handle=true"), "{log:?}");
+        assert!(has_prefix(&log, "read=10"), "{log:?}");
+        assert!(has_prefix(&log, "call=2"), "{log:?}");
+        assert!(has_prefix(&log, "msg:hola"), "{log:?}");
+        // isolation(3) del destino no deja escribir (hace falta 4).
+        assert!(!has_prefix(&log, "after=99"), "{log:?}");
+        // Y el destino (reach 0) no puede tocar al llamante.
+        assert!(has_prefix(&log, "target_handle=false"), "{log:?}");
+
+        // Destino isolation(0): reach(1) no puede nada sobre él.
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, &reach_caller(4, 1)));
+        manager.add(spec(2, &reach_target(0, "")));
+        let log = all_messages(&manager.update(&context()));
+        assert!(has_prefix(&log, "handle=true"), "{log:?}");
+        assert!(!has_prefix(&log, "read=10"), "{log:?}");
+        assert!(!has_prefix(&log, "call=2"), "{log:?}");
+        assert!(!has_prefix(&log, "msg:hola"), "{log:?}");
+    }
+
+    #[test]
+    fn reach_two_overrides_the_target_isolation() {
+        // Destino isolation(0): reach(2) lee, invoca, escribe y mensajea.
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, &reach_caller(0, 2)));
+        manager.add(spec(2, &reach_target(0, "")));
+        let log = all_messages(&manager.update(&context()));
+        assert!(has_prefix(&log, "handle=true"), "{log:?}");
+        assert!(has_prefix(&log, "read=10"), "{log:?}");
+        assert!(has_prefix(&log, "call=2"), "{log:?}");
+        assert!(has_prefix(&log, "after=99"), "{log:?}");
+        assert!(has_prefix(&log, "msg:hola"), "{log:?}");
+    }
+
     #[test]
     fn get_script_accepts_the_basename_or_the_full_path_and_nil_when_missing() {
         let source = r#"
+            reach(1)
             function update(dt)
                 local other = world.find("Enemigo")
                 log.info(tostring(other:get_script("script_2.lua") ~= nil))
@@ -985,6 +1112,7 @@ mod tests {
         "#;
         // 1 envía a su propia entidad y a la 2; 2 no envía nada.
         let sender = r#"
+            reach(1)
             function update(dt)
                 entity:send("propio")
                 world.find("Enemigo"):send("ajeno", true)

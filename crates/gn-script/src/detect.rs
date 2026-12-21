@@ -116,8 +116,10 @@ fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
         log.set(method, noop()?)?;
     }
     env.set("log", log)?;
-    // `isolation(level)` del nivel superior no debe fallar al inspeccionar.
+    // `isolation(level)` y `reach(level)` del nivel superior no deben fallar
+    // al inspeccionar.
     env.set("isolation", noop()?)?;
+    env.set("reach", noop()?)?;
     Ok(())
 }
 
