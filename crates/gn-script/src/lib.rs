@@ -84,6 +84,45 @@ pub struct EntityState {
     pub scale: [f32; 3],
     /// Velocidad lineal actual, si la entidad tiene cuerpo físico.
     pub velocity: Option<[f32; 3]>,
+    /// Componente Collider, si la entidad lo tiene.
+    pub collider: Option<ColliderState>,
+    /// Componente de luz, si la entidad lo tiene.
+    pub light: Option<LightState>,
+    /// Componente Physics, si la entidad lo tiene.
+    pub physics: Option<PhysicsState>,
+}
+
+/// Propiedades de un Collider visibles (y editables) desde Lua.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ColliderState {
+    /// Desplazamiento local respecto al Transform.
+    pub offset: [f32; 3],
+    /// Escala propia de la colisión.
+    pub scale: [f32; 3],
+    /// ¿Es un disparador (sensor)?
+    pub is_trigger: bool,
+}
+
+/// Propiedades de una luz visibles (y editables) desde Lua.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LightState {
+    /// Color lineal 0..1 por canal.
+    pub color: [f32; 3],
+    /// Intensidad.
+    pub intensity: f32,
+    /// Distancia de atenuación: solo en luces puntuales (hoy ninguna).
+    pub range: Option<f32>,
+}
+
+/// Propiedades de un cuerpo físico visibles (y editables) desde Lua.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PhysicsState {
+    /// ¿La gravedad le afecta?
+    pub use_gravity: bool,
+    /// Masa del cuerpo.
+    pub mass: f32,
+    /// ¿Otros cuerpos pueden empujarlo?
+    pub pushable: bool,
 }
 
 /// Entrada de ventana congelada para un frame (nombres ya normalizados).
@@ -118,6 +157,22 @@ pub enum HostCommand {
     Translate { entity: u64, delta: [f32; 3] },
     /// Sumar una rotación global en grados Euler.
     Rotate { entity: u64, delta: [f32; 3] },
+    /// Fijar el desplazamiento local del Collider.
+    SetColliderOffset { entity: u64, offset: [f32; 3] },
+    /// Fijar la escala propia del Collider.
+    SetColliderScale { entity: u64, scale: [f32; 3] },
+    /// Convertir el Collider en disparador (o dejarlo sólido).
+    SetColliderTrigger { entity: u64, is_trigger: bool },
+    /// Fijar el color lineal de la luz.
+    SetLightColor { entity: u64, color: [f32; 3] },
+    /// Fijar la intensidad de la luz.
+    SetLightIntensity { entity: u64, intensity: f32 },
+    /// Fijar la gravedad del cuerpo físico.
+    SetPhysicsGravity { entity: u64, use_gravity: bool },
+    /// Fijar la masa del cuerpo físico.
+    SetPhysicsMass { entity: u64, mass: f32 },
+    /// Fijar si el cuerpo físico es empujable.
+    SetPhysicsPushable { entity: u64, pushable: bool },
     /// Fijar la velocidad lineal del cuerpo físico.
     SetVelocity { entity: u64, velocity: [f32; 3] },
     /// Aplicar un impulso al cuerpo físico.
@@ -858,6 +913,21 @@ mod tests {
                     rotation: [0.0, 90.0, 0.0],
                     scale: [1.0, 1.0, 1.0],
                     velocity: Some([0.5, 0.0, -0.5]),
+                    collider: Some(crate::ColliderState {
+                        offset: [0.0; 3],
+                        scale: [1.0; 3],
+                        is_trigger: false,
+                    }),
+                    light: Some(crate::LightState {
+                        color: [1.0; 3],
+                        intensity: 1.0,
+                        range: None,
+                    }),
+                    physics: Some(crate::PhysicsState {
+                        use_gravity: true,
+                        mass: 1.0,
+                        pushable: false,
+                    }),
                 },
                 EntityState {
                     id: 2,
@@ -866,6 +936,7 @@ mod tests {
                     rotation: [0.0, 0.0, 0.0],
                     scale: [2.0, 2.0, 2.0],
                     velocity: None,
+                    ..Default::default()
                 },
             ],
         }
@@ -1192,6 +1263,74 @@ mod tests {
                 HostCommand::SetVelocity {
                     entity: 1,
                     velocity: [0.0, 1.0, 0.0]
+                },
+            ]
+        );
+    }
+
+    /// Las sub-tablas de componentes leen la foto, escriben en ella y apilan
+    /// una orden por cambio; sin componente devuelven nil.
+    #[test]
+    fn component_subtables_read_write_and_queue_commands() {
+        let source = r#"
+            function update(dt)
+                local other = world.find("Enemigo")
+                log.info(tostring(other.collider) .. "," .. tostring(other.light) .. "," .. tostring(other.physics))
+                entity.collider.offset = { x = 1, y = 2, z = 3 }
+                entity.collider.scale.x = 2
+                entity.collider.is_trigger = true
+                entity.light.color = { r = 0.5, g = 0.25, b = 0.125 }
+                entity.light.intensity = 2.5
+                entity.physics.use_gravity = false
+                entity.physics.mass = 4
+                entity.physics.pushable = true
+                log.info(string.format(
+                    "%g,%g,%s",
+                    entity.collider.offset.x,
+                    entity.collider.scale.x,
+                    tostring(entity.collider.is_trigger)
+                ))
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        let reports = manager.update(&context());
+        assert_eq!(messages(&reports[0])[0], "nil,nil,nil");
+        assert_eq!(messages(&reports[0])[1], "1,2,true");
+        assert_eq!(
+            reports[0].commands,
+            vec![
+                HostCommand::SetColliderOffset {
+                    entity: 1,
+                    offset: [1.0, 2.0, 3.0],
+                },
+                HostCommand::SetColliderScale {
+                    entity: 1,
+                    scale: [2.0, 1.0, 1.0],
+                },
+                HostCommand::SetColliderTrigger {
+                    entity: 1,
+                    is_trigger: true,
+                },
+                HostCommand::SetLightColor {
+                    entity: 1,
+                    color: [0.5, 0.25, 0.125],
+                },
+                HostCommand::SetLightIntensity {
+                    entity: 1,
+                    intensity: 2.5,
+                },
+                HostCommand::SetPhysicsGravity {
+                    entity: 1,
+                    use_gravity: false,
+                },
+                HostCommand::SetPhysicsMass {
+                    entity: 1,
+                    mass: 4.0,
+                },
+                HostCommand::SetPhysicsPushable {
+                    entity: 1,
+                    pushable: true,
                 },
             ]
         );

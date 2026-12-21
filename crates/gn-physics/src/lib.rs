@@ -19,7 +19,7 @@ use gn_scene::{BodyType, Collider, ColliderShape, Entity, World};
 use rapier3d::prelude::{
     ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet, ContactPair, EventHandler,
     LockedAxes, PhysicsWorld, Pose, Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
-    SoftBodySet, SoftBodyTearEvent,
+    RigidBodyType, SharedShape, SoftBodySet, SoftBodyTearEvent,
 };
 
 /// Gravedad del mundo físico (m/s²), hacia abajo.
@@ -199,27 +199,32 @@ fn ellipsoid_points(half: Vec3) -> Vec<rapier3d::prelude::Vector> {
         .collect()
 }
 
-/// Collider de Rapier para un `Collider` del motor con la escala global
-/// del Transform aplicada, y la malla de colisión si la forma es Malla.
-/// Devuelve `None` si una malla no da ninguna forma válida.
-fn collider_builder(
-    collider: gn_scene::Collider,
-    scale: Vec3,
-    mesh: Option<&CollisionMesh>,
-) -> Option<ColliderBuilder> {
-    let scale = Vec3::new(
+/// Escala métrica de la forma: nunca cero (Rapier no admite dimensiones 0).
+fn metric_scale(scale: Vec3) -> Vec3 {
+    Vec3::new(
         scale.x.abs().max(1e-4),
         scale.y.abs().max(1e-4),
         scale.z.abs().max(1e-4),
-    );
+    )
+}
+
+/// Forma de Rapier de un `Collider` del motor con la escala métrica ya
+/// resuelta, y la malla de colisión si la forma es Malla. `None` si una
+/// malla no da ninguna forma válida.
+fn collider_shape(
+    collider: gn_scene::Collider,
+    scale: Vec3,
+    mesh: Option<&CollisionMesh>,
+) -> Option<SharedShape> {
+    let scale = metric_scale(scale);
     let shape = match collider.shape {
-        ColliderShape::Box => ColliderBuilder::cuboid(0.5 * scale.x, 0.5 * scale.y, 0.5 * scale.z),
+        ColliderShape::Box => SharedShape::cuboid(0.5 * scale.x, 0.5 * scale.y, 0.5 * scale.z),
         ColliderShape::Sphere => {
             // Uniforme: esfera exacta. Por ejes: elipsoide por envolvente.
             if (scale.x - scale.y).abs() < 1e-4 && (scale.x - scale.z).abs() < 1e-4 {
-                ColliderBuilder::ball(0.5 * scale.x)
+                SharedShape::ball(0.5 * scale.x)
             } else {
-                ColliderBuilder::convex_hull(&ellipsoid_points(0.5 * scale))?
+                SharedShape::convex_hull(&ellipsoid_points(0.5 * scale))?
             }
         }
         ColliderShape::Capsule => {
@@ -231,14 +236,14 @@ fn collider_builder(
             // quedando una esfera ancha y achatada.
             let radius = Collider::CAPSULE_RADIUS * scale.x.max(scale.z);
             let half_height = Collider::CAPSULE_HALF_HEIGHT * scale.y;
-            ColliderBuilder::capsule_y(half_height, radius)
+            SharedShape::capsule_y(half_height, radius)
         }
         ColliderShape::Mesh => {
             let mesh = mesh?;
             if mesh.vertices.is_empty() {
                 // Sin datos de malla: caja unitaria escalada (la entidad
                 // tiene el componente Mesh pero no una malla resoluble).
-                ColliderBuilder::cuboid(0.5 * scale.x, 0.5 * scale.y, 0.5 * scale.z)
+                SharedShape::cuboid(0.5 * scale.x, 0.5 * scale.y, 0.5 * scale.z)
             } else {
                 let vertices: Vec<rapier3d::prelude::Vector> = mesh
                     .vertices
@@ -246,9 +251,9 @@ fn collider_builder(
                     .map(|vertex| to_rapier_vec(Vec3::from(*vertex) * scale))
                     .collect();
                 if mesh.indices.is_empty() {
-                    ColliderBuilder::convex_hull(&vertices)?
+                    SharedShape::convex_hull(&vertices)?
                 } else {
-                    ColliderBuilder::trimesh(vertices, mesh.indices.clone()).ok()?
+                    SharedShape::trimesh(vertices, mesh.indices.clone()).ok()?
                 }
             }
         }
@@ -258,15 +263,27 @@ fn collider_builder(
             // del collider. A diferencia de un semiespacio infinito tiene
             // masa finita: funciona en cuerpos estáticos, dinámicos y
             // cinemáticos, y lo que se sale de su borde cae al vacío.
-            ColliderBuilder::cuboid(
+            SharedShape::cuboid(
                 0.5 * scale.x.max(1e-3),
                 PLANE_THICKNESS * 0.5,
                 0.5 * scale.z.max(1e-3),
             )
         }
     };
+    Some(shape)
+}
+
+/// Collider de Rapier para un `Collider` del motor con la escala global
+/// del Transform aplicada, y la malla de colisión si la forma es Malla.
+/// Devuelve `None` si una malla no da ninguna forma válida.
+fn collider_builder(
+    collider: gn_scene::Collider,
+    scale: Vec3,
+    mesh: Option<&CollisionMesh>,
+) -> Option<ColliderBuilder> {
+    let shape = collider_shape(collider, scale, mesh)?;
     Some(
-        shape
+        ColliderBuilder::new(shape)
             .friction(collider.friction.max(0.0))
             .restitution(collider.restitution.clamp(0.0, 1.0))
             .sensor(collider.is_trigger)
@@ -452,6 +469,100 @@ impl PhysicsSimulation {
                 Pose::from_parts(to_rapier_vec(translation), to_rapier_rotation(rotation)),
                 true,
             );
+        }
+    }
+
+    /// Reconstruye el collider de `entity` desde el mundo (offset, escala,
+    /// disparador, fricción y rebote): lo que un script cambia en el
+    /// componente Collider se aplica en el mismo paso, sin rehacer la
+    /// simulación ni perder velocidades.
+    pub fn refresh_collider(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        meshes: &HashMap<Entity, CollisionMesh>,
+    ) {
+        let Some(handle) = self.colliders.get(&entity).copied() else {
+            return;
+        };
+        let Some(collider) = world.collider_of(entity) else {
+            return;
+        };
+        let global = world
+            .global_transform_of(entity)
+            .unwrap_or_else(|| world.transform_of(entity).unwrap_or_default().matrix());
+        let (scale, _, _) = global.to_scale_rotation_translation();
+        let effective_scale = collider.effective_scale(scale);
+        let Some(shape) = collider_shape(collider, effective_scale, meshes.get(&entity)) else {
+            return;
+        };
+        let Some(collider_mut) = self.world.colliders.get_mut(handle) else {
+            return;
+        };
+        collider_mut.set_shape(shape);
+        collider_mut.set_sensor(collider.is_trigger);
+        collider_mut.set_friction(collider.friction.max(0.0));
+        collider_mut.set_restitution(collider.restitution.clamp(0.0, 1.0));
+        let local_center = match collider.shape {
+            ColliderShape::Plane => {
+                collider.local_rotation() * Vec3::new(0.0, -PLANE_THICKNESS * 0.5, 0.0)
+            }
+            _ => Vec3::ZERO,
+        };
+        collider_mut.set_position_wrt_parent(Pose::from_parts(
+            to_rapier_vec(collider.offset + local_center),
+            to_rapier_rotation(collider.local_rotation()),
+        ));
+    }
+
+    /// Aplica al cuerpo de `entity` los cambios del componente Physics
+    /// (gravedad, masa y empujable) en el mismo paso.
+    pub fn refresh_body(&mut self, world: &World, entity: Entity) {
+        let Some(handle) = self.bodies.get(&entity).copied() else {
+            return;
+        };
+        let Some(component) = world.physics_of(entity) else {
+            return;
+        };
+        if let Some(collider_handle) = self.colliders.get(&entity).copied()
+            && let Some(collider) = self.world.colliders.get_mut(collider_handle)
+        {
+            collider.set_mass(component.mass.max(0.01));
+        }
+        // Un Dynamic no empujable se mantiene Fixed (D116); el resto sigue
+        // su tipo de la escena. Los conjuntos de caída se actualizan igual
+        // que en from_world.
+        let dynamic = matches!(component.body_type, BodyType::Dynamic);
+        let non_pushable = dynamic && !component.pushable;
+        if non_pushable {
+            self.non_pushable.insert(entity);
+            if component.use_gravity {
+                self.falls.insert(entity);
+            } else {
+                self.falls.remove(&entity);
+            }
+        } else {
+            self.non_pushable.remove(&entity);
+            self.falls.remove(&entity);
+            self.fall_speed.remove(&entity);
+        }
+        let has_collider = self.colliders.contains_key(&entity);
+        let Some(body) = self.world.bodies.get_mut(handle) else {
+            return;
+        };
+        body.set_gravity_scale(if component.use_gravity { 1.0 } else { 0.0 }, true);
+        if dynamic {
+            body.set_body_type(
+                if non_pushable {
+                    RigidBodyType::Fixed
+                } else {
+                    RigidBodyType::Dynamic
+                },
+                true,
+            );
+        }
+        if !has_collider {
+            body.set_additional_mass(component.mass.max(0.01), true);
         }
     }
 
@@ -1222,6 +1333,97 @@ mod tests {
             simulation.drain_collision_exits().is_empty(),
             "se entrega una vez"
         );
+    }
+
+    /// Un cambio del componente Collider (escala, offset, disparador) se
+    /// aplica a Rapier en el mismo paso con `refresh_collider`.
+    #[test]
+    fn refreshing_a_collider_applies_scale_offset_and_trigger() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        world
+            .insert(
+                cube,
+                Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let floor = world
+            .entities()
+            .into_iter()
+            .find(|entity| world.physics_of(*entity).is_none())
+            .expect("suelo");
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let before = simulation.collider_aabb(cube).expect("collider del cubo");
+        let mut collider = world.collider_of(cube).expect("Collider");
+        collider.scale = Vec3::splat(2.0);
+        collider.offset = Vec3::new(1.0, 0.0, 0.0);
+        collider.is_trigger = true;
+        world.insert(cube, collider).unwrap();
+        simulation.refresh_collider(&world, cube, &HashMap::new());
+        // Rapier aplica la pose local nueva en el siguiente paso.
+        simulation.step(&mut world, FIXED_STEP);
+        let after = simulation.collider_aabb(cube).expect("collider del cubo");
+        let size_before = before.1 - before.0;
+        let size_after = after.1 - after.0;
+        assert!(
+            (size_after.x - size_before.x * 2.0).abs() < 1e-3,
+            "la escala del collider se aplica: {size_before:?} -> {size_after:?}"
+        );
+        let center_shift = (after.0 + after.1) * 0.5 - (before.0 + before.1) * 0.5;
+        assert!(
+            (center_shift.x - 1.0).abs() < 1e-3,
+            "el offset mueve el collider: {center_shift:?}"
+        );
+        // Ya es sensor: el contacto con el suelo se reporta como disparador.
+        let mut events = Vec::new();
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+            events.extend(simulation.drain_collision_events());
+        }
+        let involves = |event: &CollisionEvent| {
+            (event.a == cube && event.b == floor) || (event.a == floor && event.b == cube)
+        };
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == CollisionKind::Trigger && involves(event)),
+            "disparador reportado: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == CollisionKind::Contact && involves(event)),
+            "un sensor no genera contacto: {events:?}"
+        );
+    }
+
+    /// Un cambio del componente Physics (gravedad, empujable) se aplica al
+    /// cuerpo en el mismo paso con `refresh_body`.
+    #[test]
+    fn refreshing_a_body_applies_gravity_and_pushable() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let mut body = world.physics_of(cube).expect("Physics");
+        body.use_gravity = false;
+        world.insert(cube, body).unwrap();
+        simulation.refresh_body(&world, cube);
+        for _ in 0..30 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(cube).unwrap().translation.y;
+        assert!((y - 3.0).abs() < 1e-3, "sin gravedad no cae: y={y}");
+        let mut body = world.physics_of(cube).expect("Physics");
+        body.use_gravity = true;
+        body.pushable = true;
+        world.insert(cube, body).unwrap();
+        simulation.refresh_body(&world, cube);
+        for _ in 0..30 {
+            simulation.step(&mut world, FIXED_STEP);
+        }
+        let y = world.transform_of(cube).unwrap().translation.y;
+        assert!(y < 3.0, "con gravedad vuelve a caer: y={y}");
     }
 
     /// Physics sin Collider es independiente: el cuerpo existe con su masa y

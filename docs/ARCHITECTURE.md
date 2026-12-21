@@ -132,6 +132,14 @@ accesos por proxy), reach(1) respeta el isolation del destino y reach(2) lo igno
 salida: un script en isolation(0) con reach(1) puede controlar a otro en
 isolation(3), mientras el destino (reach 0) no puede tocarlo.
 
+`entity` expone además sub-tablas de componentes (D123) con el mismo proxy
+reactivo: `entity.collider` (`offset`, `scale`, `is_trigger`), `entity.light`
+(`color`, `intensity`, `range`) y `entity.physics` (`use_gravity`, `mass`,
+`pushable`), o nil si la entidad no tiene el componente. Las escrituras se
+convierten en `HostCommand`s: el `PlayMode` actualiza el componente del mundo
+efímero y reconstruye el collider/cuerpo de Rapier en el mismo paso, mientras el
+renderer relee las luces cada frame.
+
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
 `main` (bucle `App`, captura y verificación). Construye la lista de modelos por
