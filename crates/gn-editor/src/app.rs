@@ -538,6 +538,33 @@ impl PlayMode {
         }
     }
 
+    /// Reparte las salidas de contacto o de disparador del paso a los
+    /// scripts de las dos entidades implicadas (`on_collision_exit` /
+    /// `on_trigger_exit`).
+    fn dispatch_collision_exits(&mut self, events: Vec<gn_physics::CollisionEvent>, trigger: bool) {
+        for event in events {
+            let name_a = self.world.name_of(event.a).unwrap_or_default();
+            let name_b = self.world.name_of(event.b).unwrap_or_default();
+            let event_for = |other: String| {
+                if trigger {
+                    gn_script::ScriptEvent::TriggerExit { other }
+                } else {
+                    gn_script::ScriptEvent::CollisionExit { other }
+                }
+            };
+            let context = self.script_context(gn_physics::FIXED_STEP);
+            let reports =
+                self.scripts
+                    .event(u64::from(event.a.index()), &event_for(name_b), &context);
+            self.handle_script_reports(reports);
+            let context = self.script_context(gn_physics::FIXED_STEP);
+            let reports =
+                self.scripts
+                    .event(u64::from(event.b.index()), &event_for(name_a), &context);
+            self.handle_script_reports(reports);
+        }
+    }
+
     /// Avanza el bucle: `update` por frame y `fixed_update` a paso fijo
     /// con acumulador (determinista para la física futura). Si va muy
     /// retrasado se descarta el exceso en vez de acumular pasos.
@@ -624,11 +651,22 @@ impl PlayMode {
         let context = self.script_context(FIXED_STEP);
         let reports = self.scripts.fixed_update(&context);
         self.handle_script_reports(reports);
-        if let Some(physics) = &mut self.physics {
-            physics.step(&mut self.world, FIXED_STEP);
-            let events = physics.drain_collision_events();
-            self.dispatch_collision_events(events);
-        }
+        // El préstamo de la física termina al recoger las tres colas:
+        // después se reparten a los scripts.
+        let (enters, contact_exits, trigger_exits) = match &mut self.physics {
+            Some(physics) => {
+                physics.step(&mut self.world, FIXED_STEP);
+                (
+                    physics.drain_collision_events(),
+                    physics.drain_collision_exits(),
+                    physics.drain_trigger_exits(),
+                )
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        self.dispatch_collision_events(enters);
+        self.dispatch_collision_exits(contact_exits, false);
+        self.dispatch_collision_exits(trigger_exits, true);
         self.fixed_steps += 1;
     }
 

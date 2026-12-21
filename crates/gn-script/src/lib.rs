@@ -14,13 +14,13 @@
 //! física, y los errores de un script se capturan sin `panic`.
 
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
     rc::Rc,
 };
 
-use mlua::{Lua, Table};
+use mlua::{Lua, Table, Value};
 
 mod api;
 mod detect;
@@ -32,12 +32,23 @@ pub use value::{PublicVar, ScriptValue, VarKind};
 /// Máximo de instrucciones Lua por llamada del ciclo de vida: una red de
 /// seguridad para que un `while true do end` no congele el editor. Muy por
 /// encima de un frame normal; al superarlo se trata como error del script.
-const CALL_INSTRUCTION_LIMIT: u32 = 50_000_000;
+pub(crate) const CALL_INSTRUCTION_LIMIT: u32 = 50_000_000;
+
+/// Niveles de aislamiento de un script: 0 (hermético, por defecto) a 4
+/// (abierto). Ver [`ScriptShared::isolation`].
+pub const MAX_ISOLATION: u8 = 4;
 
 /// Nombres que pertenecen a la API del motor: nunca se detectan como
 /// variables públicas del usuario aunque sean globales.
-pub const RESERVED_GLOBALS: [&str; 7] = [
-    "entity", "input", "physics", "world", "time", "log", "audio",
+pub const RESERVED_GLOBALS: [&str; 8] = [
+    "entity",
+    "input",
+    "physics",
+    "world",
+    "time",
+    "log",
+    "audio",
+    "isolation",
 ];
 
 /// Estado del mundo que ve un script en una llamada (foto inmutable).
@@ -199,6 +210,10 @@ pub enum ScriptEvent {
     Collision { other: String },
     /// Solapamiento de un disparador con otra entidad (su nombre).
     Trigger { other: String },
+    /// Un contacto sólido terminó: los colliders dejaron de tocarse.
+    CollisionExit { other: String },
+    /// Un solapamiento de disparador terminó.
+    TriggerExit { other: String },
 }
 
 /// Lo que el anfitrión da para crear una instancia: ruta relativa,
@@ -317,14 +332,91 @@ impl CallState {
     }
 }
 
+/// Estado de una instancia visible para las demás instancias del mismo Modo
+/// Play: su entorno de Lua, su nivel de aislamiento y si está ocupada en una
+/// llamada (un proxy nunca reentra en un script activo).
+pub(crate) struct ScriptShared {
+    /// Entidad dueña del componente Script.
+    pub entity: u64,
+    /// Ruta relativa del `.lua`.
+    pub path: String,
+    /// Máquina de Lua de la instancia (compartida con el anfitrión).
+    pub lua: Rc<Lua>,
+    /// Tabla de entorno con las globales del script.
+    pub env: Table,
+    /// Estado de la llamada en curso (también lo usan los proxies).
+    pub state: Rc<RefCell<CallState>>,
+    /// Nivel de aislamiento 0..=4 (lo fija `isolation(level)`).
+    pub isolation: Cell<u8>,
+    /// ¿Hay una llamada dentro de esta instancia ahora mismo?
+    pub busy: Cell<bool>,
+    /// ¿La instancia quedó desactivada por un error?
+    pub failed: Cell<bool>,
+}
+
+impl ScriptShared {
+    /// ¿El entorno define `name` como función?
+    pub fn has_function(&self, name: &str) -> bool {
+        matches!(self.env.get::<Value>(name), Ok(Value::Function(_)))
+    }
+
+    /// Nivel de aislamiento actual (0 por defecto).
+    pub fn level(&self) -> u8 {
+        self.isolation.get()
+    }
+}
+
+/// Un mensaje pendiente de repartir a un script concreto (isolation >= 2).
+pub(crate) struct PendingMessage {
+    /// Instancia destino.
+    pub target: Rc<ScriptShared>,
+    /// Nombre del mensaje.
+    pub message: String,
+    /// Dato opcional (número, texto o booleano).
+    pub data: Option<ScriptValue>,
+}
+
+/// Estado compartido por todas las instancias de un [`ScriptManager`]:
+/// el registro de scripts (para `get_script` y `send`) y la cola de
+/// mensajes pendientes.
+#[derive(Default)]
+pub(crate) struct ScriptHost {
+    /// Instancias registradas en orden de creación.
+    pub scripts: RefCell<Vec<Rc<ScriptShared>>>,
+    /// Mensajes encolados por `send`, entregados tras la llamada actual.
+    pub messages: RefCell<VecDeque<PendingMessage>>,
+}
+
+/// Máximo de mensajes entregados en una tanda: dos scripts que se
+/// responden en bucle no congelan el Play.
+const MAX_MESSAGE_DELIVERIES: usize = 10_000;
+
+/// Suelta la marca de «ocupado» al salir de la llamada, también con error.
+pub(crate) struct BusyGuard<'a>(&'a Cell<bool>);
+
+impl<'a> BusyGuard<'a> {
+    pub(crate) fn acquire(busy: &'a Cell<bool>) -> Self {
+        busy.set(true);
+        Self(busy)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 /// Instancia de un componente Script: su propia máquina de Lua, su tabla de
 /// entorno aislada y su estado de error.
 struct ScriptInstance {
     entity: u64,
     path: String,
-    lua: Lua,
+    lua: Rc<Lua>,
     env: Table,
     state: Rc<RefCell<CallState>>,
+    /// Estado visible desde los proxies y el reparto de mensajes.
+    shared: Rc<ScriptShared>,
     /// Error que desactivó la instancia (hasta parar el Modo Play).
     failed: Option<String>,
     /// El error ya se entregó al anfitrión una vez.
@@ -336,20 +428,31 @@ impl ScriptInstance {
     /// overrides de variables. Un error deja la instancia desactivada, sin
     /// romper a las demás. `salt` identifica a la instancia en los handles
     /// de audio que reparta.
-    fn new(spec: ScriptSpec, salt: u64) -> Self {
-        let lua = Lua::new();
+    fn new(spec: ScriptSpec, salt: u64, host: Rc<ScriptHost>) -> Self {
+        let lua = Rc::new(Lua::new());
         api::sandbox(&lua);
         let state = Rc::new(RefCell::new(CallState::default()));
         state.borrow_mut().audio_salt = salt;
         let env = lua
             .create_table()
             .expect("Lua nueva sin memoria no puede crear una tabla");
+        let shared = Rc::new(ScriptShared {
+            entity: spec.entity,
+            path: spec.path.clone(),
+            lua: lua.clone(),
+            env: env.clone(),
+            state: state.clone(),
+            isolation: Cell::new(0),
+            busy: Cell::new(false),
+            failed: Cell::new(false),
+        });
         let mut instance = Self {
             entity: spec.entity,
             path: spec.path.clone(),
             lua,
             env,
             state: state.clone(),
+            shared,
             failed: None,
             failure_reported: false,
         };
@@ -357,8 +460,8 @@ impl ScriptInstance {
             &instance.lua,
             &instance.env,
             &state,
-            spec.entity,
-            &spec.path,
+            &instance.shared,
+            &host,
         ) {
             instance.fail(format!("{}: no se pudo preparar la API: {err}", spec.path));
             return instance;
@@ -394,6 +497,7 @@ impl ScriptInstance {
     /// Marca la instancia como desactivada con un mensaje legible.
     fn fail(&mut self, message: String) {
         self.failed = Some(message);
+        self.shared.failed.set(true);
     }
 
     /// El script ya está desactivado por un error.
@@ -444,7 +548,12 @@ impl ScriptInstance {
             };
         }
         self.begin_call(context);
-        match self.invoke(function, args) {
+        // Un proxy de otro script no puede reentrar aquí mientras corre.
+        let result = {
+            let _busy = BusyGuard::acquire(&self.shared.busy);
+            self.invoke(function, args)
+        };
+        match result {
             Ok(()) => self.end_call(),
             Err(err) => {
                 let message = format!("{}: {err}", self.path);
@@ -478,6 +587,13 @@ impl ScriptInstance {
             LuaArgs::None => function.call(()),
             LuaArgs::Delta(delta) => function.call(delta),
             LuaArgs::Name(name) => function.call(name),
+            LuaArgs::Message(name, data) => {
+                let data = match data {
+                    Some(value) => api::value_to_lua(&self.lua, value)?,
+                    None => Value::Nil,
+                };
+                function.call((name, data))
+            }
         };
         self.lua.remove_hook();
         result
@@ -491,8 +607,10 @@ enum LuaArgs<'a> {
     None,
     /// Delta en segundos (`update`/`fixed_update`).
     Delta(f32),
-    /// Nombre de la otra entidad (`on_collision`/`on_trigger`).
+    /// Nombre de la otra entidad (`on_collision`/`on_trigger` y sus salidas).
     Name(&'a str),
+    /// Mensaje y dato opcional (`on_message`).
+    Message(&'a str, Option<&'a ScriptValue>),
 }
 
 /// Las máquinas de Lua del Modo Play: una instancia por componente Script.
@@ -501,6 +619,8 @@ pub struct ScriptManager {
     instances: Vec<ScriptInstance>,
     /// Siguiente sal de instancia (handles de audio únicos).
     next_instance: u64,
+    /// Registro compartido y cola de mensajes entre instancias.
+    host: Rc<ScriptHost>,
 }
 
 impl Default for ScriptManager {
@@ -515,6 +635,7 @@ impl ScriptManager {
         Self {
             instances: Vec::new(),
             next_instance: 0,
+            host: Rc::new(ScriptHost::default()),
         }
     }
 
@@ -524,7 +645,10 @@ impl ScriptManager {
     pub fn add(&mut self, spec: ScriptSpec) {
         let salt = self.next_instance;
         self.next_instance += 1;
-        self.instances.push(ScriptInstance::new(spec, salt));
+        let instance = ScriptInstance::new(spec, salt, self.host.clone());
+        // Registrada ya para los mensajes y proxies de las siguientes.
+        self.host.scripts.borrow_mut().push(instance.shared.clone());
+        self.instances.push(instance);
     }
 
     /// ¿No hay ninguna instancia?
@@ -561,8 +685,8 @@ impl ScriptManager {
         self.call_all("fixed_update", context)
     }
 
-    /// Entrega un evento (`on_collision`/`on_trigger`) a las instancias de
-    /// una entidad concreta.
+    /// Entrega un evento (`on_collision`/`on_trigger` y sus salidas) a las
+    /// instancias de una entidad concreta.
     pub fn event(
         &mut self,
         entity: u64,
@@ -572,27 +696,81 @@ impl ScriptManager {
         let (function, other) = match event {
             ScriptEvent::Collision { other } => ("on_collision", other),
             ScriptEvent::Trigger { other } => ("on_trigger", other),
+            ScriptEvent::CollisionExit { other } => ("on_collision_exit", other),
+            ScriptEvent::TriggerExit { other } => ("on_trigger_exit", other),
         };
         let mut reports = Vec::new();
-        for instance in self
-            .instances
-            .iter_mut()
-            .filter(|instance| instance.entity == entity)
-        {
-            reports.push(instance.call(function, context, LuaArgs::Name(other)));
+        for index in 0..self.instances.len() {
+            if self.instances[index].entity != entity {
+                continue;
+            }
+            let report = self.instances[index].call(function, context, LuaArgs::Name(other));
+            reports.push(report);
+            reports.extend(self.deliver_messages(context));
         }
         reports
     }
 
     fn call_all(&mut self, function: &str, context: &FrameContext) -> Vec<CallReport> {
         let mut reports = Vec::new();
-        for instance in &mut self.instances {
+        for index in 0..self.instances.len() {
             let args = if function == "start" {
                 LuaArgs::None
             } else {
                 LuaArgs::Delta(context.delta)
             };
-            reports.push(instance.call(function, context, args));
+            let report = self.instances[index].call(function, context, args);
+            reports.push(report);
+            // Los mensajes de esta llamada se reparten en el acto: el
+            // destino los recibe en el mismo paso, en orden de envío.
+            reports.extend(self.deliver_messages(context));
+        }
+        reports
+    }
+
+    /// Reparte los mensajes encolados por `send` a sus destinos (isolation
+    /// >= 2 y `on_message` definido). Los que envían los propios
+    /// `on_message` se entregan en el mismo bucle, con un tope.
+    fn deliver_messages(&mut self, context: &FrameContext) -> Vec<CallReport> {
+        let mut reports = Vec::new();
+        let mut delivered = 0usize;
+        loop {
+            let Some(message) = self.host.messages.borrow_mut().pop_front() else {
+                break;
+            };
+            if delivered >= MAX_MESSAGE_DELIVERIES {
+                self.host.messages.borrow_mut().clear();
+                reports.push(CallReport {
+                    logs: vec![LogMessage {
+                        level: LogLevel::Warn,
+                        script: "scripting".into(),
+                        entity: 0,
+                        message: "demasiados mensajes en un paso: cola descartada (¿dos scripts se responden en bucle?)".into(),
+                    }],
+                    ..CallReport::default()
+                });
+                break;
+            }
+            delivered += 1;
+            let Some(index) = self
+                .instances
+                .iter()
+                .position(|instance| Rc::ptr_eq(&instance.shared, &message.target))
+            else {
+                continue;
+            };
+            let instance = &mut self.instances[index];
+            if instance.is_failed()
+                || instance.shared.level() < 2
+                || !instance.shared.has_function("on_message")
+            {
+                continue;
+            }
+            reports.push(instance.call(
+                "on_message",
+                context,
+                LuaArgs::Message(&message.message, message.data.as_ref()),
+            ));
         }
         reports
     }
@@ -600,6 +778,8 @@ impl ScriptManager {
     /// Destruye todas las instancias y sus máquinas de Lua (parar el Play).
     pub fn clear(&mut self) {
         self.instances.clear();
+        self.host.scripts.borrow_mut().clear();
+        self.host.messages.borrow_mut().clear();
     }
 }
 
@@ -608,6 +788,15 @@ impl fmt::Debug for ScriptManager {
         f.debug_struct("ScriptManager")
             .field("instances", &self.instances.len())
             .finish()
+    }
+}
+
+impl Drop for ScriptManager {
+    fn drop(&mut self) {
+        // Las máquinas de Lua y el registro compartido se referencian entre
+        // sí (entorno -> proxy -> registro -> instancia -> Lua): vaciarlo
+        // rompe el ciclo al destruir el gestor, con o sin clear() previo.
+        self.clear();
     }
 }
 
@@ -659,6 +848,157 @@ mod tests {
 
     fn messages(report: &CallReport) -> Vec<String> {
         report.logs.iter().map(|log| log.message.clone()).collect()
+    }
+
+    fn all_messages(reports: &[CallReport]) -> Vec<String> {
+        reports
+            .iter()
+            .flat_map(|report| report.logs.iter().map(|log| log.message.clone()))
+            .collect()
+    }
+
+    /// Script destino con un nivel de aislamiento dado, una variable, una
+    /// función y `on_message`.
+    fn isolated_script(level: u8) -> String {
+        format!(
+            r#"
+            isolation({level})
+            valor = 10
+            function saludar(x) return x + 1 end
+            function on_message(msg, data)
+                log.info("msg:" .. msg .. ":" .. tostring(data))
+            end
+            "#
+        )
+    }
+
+    /// Script que intenta todas las operaciones externas sobre el segundo
+    /// script de la entidad «Enemigo» y registra el resultado de cada una.
+    const INVADER_SCRIPT: &str = r#"
+        function update(dt)
+            local other = world.find("Enemigo")
+            local scr = other:get_script("script_2.lua")
+            log.info("read=" .. tostring(scr.valor))
+            scr.valor = 99
+            log.info("after=" .. tostring(scr.valor))
+            local f = scr.saludar
+            log.info("call=" .. tostring(f and f(1)))
+            if scr.saludar then
+                log.info("colon=" .. tostring(scr:saludar(1)))
+            end
+            other:send("hola", 5)
+        end
+    "#;
+
+    fn has_prefix(messages: &[String], prefix: &str) -> bool {
+        messages.iter().any(|message| message.starts_with(prefix))
+    }
+
+    #[test]
+    fn isolation_levels_gate_reading_writing_calling_and_messages() {
+        // (nivel, ¿lee?, ¿escribe?, ¿llama?, ¿recibe el mensaje?)
+        let cases = [
+            (0, false, false, false, false),
+            (1, true, false, false, false),
+            (2, true, false, false, true),
+            (3, true, false, true, true),
+            (4, true, true, true, true),
+        ];
+        for (level, reads, writes, calls, messages_ok) in cases {
+            let mut manager = ScriptManager::new();
+            manager.add(spec(1, INVADER_SCRIPT));
+            manager.add(spec(2, &isolated_script(level)));
+            let reports = manager.update(&context());
+            let log = all_messages(&reports);
+
+            assert_eq!(
+                has_prefix(&log, "read=10"),
+                reads,
+                "nivel {level}: lectura ({log:?})"
+            );
+            if !reads {
+                assert!(
+                    has_prefix(&log, "read=nil"),
+                    "nivel {level}: sin lectura el proxy devuelve nil ({log:?})"
+                );
+            }
+            assert_eq!(
+                has_prefix(&log, "after=99"),
+                writes,
+                "nivel {level}: escritura ({log:?})"
+            );
+            if reads && !writes {
+                assert!(
+                    has_prefix(&log, "after=10"),
+                    "nivel {level}: la escritura bloqueada no cambia nada"
+                );
+            }
+            assert_eq!(
+                has_prefix(&log, "call=2"),
+                calls,
+                "nivel {level}: llamada a función ({log:?})"
+            );
+            assert_eq!(
+                has_prefix(&log, "colon=2"),
+                calls,
+                "nivel {level}: llamada con dos puntos ({log:?})"
+            );
+            assert_eq!(
+                has_prefix(&log, "msg:hola:5"),
+                messages_ok,
+                "nivel {level}: mensaje ({log:?})"
+            );
+            // Toda operación bloqueada deja un aviso de aislamiento.
+            if !(reads && writes && calls && messages_ok) {
+                assert!(
+                    log.iter().any(|message| message.contains("aislamiento")),
+                    "nivel {level}: falta el aviso ({log:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_script_accepts_the_basename_or_the_full_path_and_nil_when_missing() {
+        let source = r#"
+            function update(dt)
+                local other = world.find("Enemigo")
+                log.info(tostring(other:get_script("script_2.lua") ~= nil))
+                log.info(tostring(other:get_script("assets/scripts/script_2.lua") ~= nil))
+                log.info(tostring(other:get_script("no_existe.lua")))
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        manager.add(spec(2, "isolation(1)\nvalor = 1"));
+        let reports = manager.update(&context());
+        assert_eq!(messages(&reports[0]), ["true", "true", "nil"]);
+    }
+
+    #[test]
+    fn a_script_only_receives_messages_from_entities_that_send_them() {
+        let receiver = r#"
+            isolation(2)
+            function on_message(msg, data)
+                log.info("recibido:" .. msg .. ":" .. tostring(data))
+            end
+        "#;
+        // 1 envía a su propia entidad y a la 2; 2 no envía nada.
+        let sender = r#"
+            function update(dt)
+                entity:send("propio")
+                world.find("Enemigo"):send("ajeno", true)
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, sender));
+        // Dos receptores: uno en la propia entidad del emisor y otro en la 2.
+        manager.add(spec(1, receiver));
+        manager.add(spec(2, receiver));
+        let reports = manager.update(&context());
+        let log = all_messages(&reports);
+        assert!(has_prefix(&log, "recibido:propio"), "{log:?}");
+        assert!(has_prefix(&log, "recibido:ajeno:true"), "{log:?}");
     }
 
     #[test]
@@ -906,6 +1246,8 @@ mod tests {
             function fixed_update(dt) log.info("fixed " .. dt) end
             function on_collision(other) log.info("golpe " .. other) end
             function on_trigger(other) log.info("trigger " .. other) end
+            function on_collision_exit(other) log.info("fin golpe " .. other) end
+            function on_trigger_exit(other) log.info("fin trigger " .. other) end
         "#;
         let mut manager = ScriptManager::new();
         manager.add(spec(1, source));
@@ -931,6 +1273,22 @@ mod tests {
             &context(),
         );
         assert_eq!(messages(&trigger[0]), ["trigger Zona"]);
+        let collision_exit = manager.event(
+            1,
+            &ScriptEvent::CollisionExit {
+                other: "Suelo".into(),
+            },
+            &context(),
+        );
+        assert_eq!(messages(&collision_exit[0]), ["fin golpe Suelo"]);
+        let trigger_exit = manager.event(
+            1,
+            &ScriptEvent::TriggerExit {
+                other: "Zona".into(),
+            },
+            &context(),
+        );
+        assert_eq!(messages(&trigger_exit[0]), ["fin trigger Zona"]);
     }
 
     #[test]

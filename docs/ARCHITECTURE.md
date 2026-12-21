@@ -105,16 +105,25 @@ y AABB. Solo triángulos; `extensionsRequired` no soportado → error. Sin `unwr
 Scripting del Modo Play sobre Lua 5.4 embebida (`mlua` con `vendored`), sin exponer
 tipos de `mlua` (D108). `ScriptManager` guarda una instancia por componente Script,
 cada una con su propia máquina de Lua y su tabla `_ENV` aislada; `start`, `update(dt)`,
-`fixed_update(dt)` y los eventos `on_collision`/`on_trigger` se llaman si el script los
-define. Las llamadas no comparten memoria con el anfitrión: reciben un
-`FrameContext` (delta, tiempo, entrada, entidades) y devuelven `HostCommand`s
-(mover, rotar, escalar, renombrar, velocidad, impulso, fuerza) y `LogMessage`s. La API
-Lua (`entity`, `physics`, `input`, `world`, `time`, `log`) se construye por instancia;
-el entorno está enjaulado (sin `io`/`os`/`package`/`debug`) y con tope de
-instrucciones. Un error de sintaxis o ejecución desactiva solo esa instancia hasta
-parar el Play. `detect_public_vars` inspecciona el nivel superior en un entorno
-aislado y devuelve las globales number/boolean/string (ignora funciones, tablas, la
-API del motor y lo que empieza por `_`).
+`fixed_update(dt)` y los eventos `on_collision`/`on_trigger`/`on_collision_exit`/
+`on_trigger_exit` se llaman si el script los define. Las llamadas no comparten memoria
+con el anfitrión: reciben un `FrameContext` (delta, tiempo, entrada, entidades) y
+devuelven `HostCommand`s (mover, rotar, escalar, renombrar, velocidad, impulso, fuerza)
+y `LogMessage`s. La API Lua (`entity`, `physics`, `input`, `world`, `time`, `log`,
+`audio`, `isolation`) se construye por instancia; el entorno está enjaulado (sin
+`io`/`os`/`package`/`debug`) y con tope de instrucciones. Un error de sintaxis o
+ejecución desactiva solo esa instancia hasta parar el Play. `detect_public_vars`
+inspecciona el nivel superior en un entorno aislado y devuelve las globales
+number/boolean/string (ignora funciones, tablas, la API del motor y lo que empieza
+por `_`).
+
+La comunicación entre instancias se gobierna con `isolation(0..4)` (D121): cada
+script tiene su nivel (0 hermético por defecto, 4 abierto) en un registro
+compartido. `world.find(...):get_script(ruta)` devuelve un proxy con metatabla que
+comprueba el nivel en cada acceso (lectura >= 1, mensajes >= 2, llamadas >= 3,
+escritura = 4), y `entidad:send(msg, dato)` encola mensajes para los scripts de esa
+entidad con nivel >= 2 que definan `on_message`. Solo cruzan number/string/boolean;
+las operaciones bloqueadas avisan por `log.warn` sin panic.
 
 ### `gn-app`
 Punto de entrada y demo. `cli` (argumentos), `pixel` (conversión lineal→sRGB),
@@ -468,7 +477,11 @@ Tests en `tests/capture.rs`.
 - `update(dt)` una vez por frame; `fixed_update(dt)` por paso fijo de 1/60 s
   antes de `physics.step`; tras el paso, los contactos/disparadores Started de
   Rapier se traducen a nombres de entidad y se entregan a las dos partes como
-  `on_collision`/`on_trigger`.
+  `on_collision`/`on_trigger`. Los Stopped se reparten igual como
+  `on_collision_exit`/`on_trigger_exit` desde `collision_exits`/`trigger_exits`.
+- Aislamiento entre scripts (D121): `isolation(level)` fija el nivel 0..4 de la
+  instancia (0 por defecto); `get_script` y `send` respetan ese nivel en tiempo
+  real y avisan por log cuando bloquean una operación.
 - Errores: se capturan, se registran y el último se muestra en la barra de
   estado; solo la instancia rota se desactiva hasta parar el Play.
 - Variables públicas: el Inspector ejecuta el nivel superior en un entorno

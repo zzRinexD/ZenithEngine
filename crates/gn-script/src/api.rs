@@ -8,9 +8,12 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, MultiValue, Table, Value};
 
-use crate::{CallState, HostCommand, LogLevel, ScriptValue};
+use crate::{
+    CALL_INSTRUCTION_LIMIT, CallState, HostCommand, LogLevel, MAX_ISOLATION, PendingMessage,
+    ScriptHost, ScriptShared, ScriptValue,
+};
 
 /// Quita de los globales las librerías que un script de juego no necesita y
 /// que abrirían ficheros, procesos o el depurador.
@@ -35,8 +38,8 @@ pub(crate) fn install(
     lua: &Lua,
     env: &Table,
     state: &Rc<RefCell<CallState>>,
-    entity: u64,
-    script: &str,
+    shared: &Rc<ScriptShared>,
+    host: &Rc<ScriptHost>,
 ) -> mlua::Result<()> {
     // Los globales estándar (math, string, table, pairs...) siguen
     // accesibles por la metatabla, sin copiarlos en el entorno.
@@ -45,13 +48,17 @@ pub(crate) fn install(
     metatable.set("__index", globals)?;
     env.set_metatable(Some(metatable))?;
 
-    env.set("entity", entity_table(lua, state.clone(), entity)?)?;
-    env.set("physics", physics_table(lua, state.clone(), entity)?)?;
+    env.set(
+        "entity",
+        entity_table(lua, state.clone(), shared.entity, host.clone())?,
+    )?;
+    env.set("physics", physics_table(lua, state.clone(), shared.entity)?)?;
     env.set("input", input_table(lua, state.clone())?)?;
-    env.set("world", world_table(lua, state.clone())?)?;
+    env.set("world", world_table(lua, state.clone(), host.clone())?)?;
     env.set("time", time_table(lua, state.clone())?)?;
-    env.set("log", log_table(lua, state.clone(), script.to_string())?)?;
+    env.set("log", log_table(lua, state.clone(), shared.path.clone())?)?;
     env.set("audio", audio_table(lua, state.clone())?)?;
+    env.set("isolation", isolation_function(lua, shared)?)?;
     Ok(())
 }
 
@@ -189,7 +196,12 @@ fn vector_proxy(
 }
 
 /// Tabla `entity` de una entidad (la propia o una devuelta por `world.find`).
-fn entity_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
+fn entity_table(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    host: Rc<ScriptHost>,
+) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let metatable = lua.create_table()?;
     let index_state = state.clone();
@@ -252,6 +264,35 @@ fn entity_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::
                                 delta: [x, y, z],
                             });
                             Ok(())
+                        },
+                    )?))
+                }
+                // Handle de un script adjunto a la entidad, protegido por su
+                // nivel de aislamiento (nil si no existe).
+                "get_script" => {
+                    let host = host.clone();
+                    let state = index_state.clone();
+                    Ok(Value::Function(lua.create_function(
+                        move |lua, (_this, name): (Table, String)| {
+                            let Some(target) = find_script(&host, entity, &name) else {
+                                return Ok(Value::Nil);
+                            };
+                            Ok(Value::Table(script_proxy(lua, target, state.clone())?))
+                        },
+                    )?))
+                }
+                // Mensaje a los scripts de la entidad con isolation >= 2 y
+                // on_message definido. Devuelve cuántos lo recibirán.
+                "send" => {
+                    let host = host.clone();
+                    let state = index_state.clone();
+                    Ok(Value::Function(lua.create_function(
+                        move |_, (_this, message, data): (Table, String, Option<Value>)| {
+                            let data = match data {
+                                Some(value) => Some(value_to_script(&value)?),
+                                None => None,
+                            };
+                            Ok(send_message(&host, &state, entity, message, data))
                         },
                     )?))
                 }
@@ -484,14 +525,23 @@ pub fn normalize_key(key: &str) -> String {
 }
 
 /// Tabla `world`: acceso a otras entidades de la foto.
-fn world_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> {
+fn world_table(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    host: Rc<ScriptHost>,
+) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set(
         "find",
         lua.create_function(move |lua, name: String| {
             let found = state.borrow().entity_by_name(&name);
             match found {
-                Some(entity) => Ok(Value::Table(entity_table(lua, state.clone(), entity)?)),
+                Some(entity) => Ok(Value::Table(entity_table(
+                    lua,
+                    state.clone(),
+                    entity,
+                    host.clone(),
+                )?)),
                 None => Ok(Value::Nil),
             }
         })?,
@@ -679,6 +729,305 @@ fn audio_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
         })?,
     )?;
     Ok(table)
+}
+
+/// Función global `isolation(level)`: fija el nivel (0..=4) de esta
+/// instancia y lo devuelve; sin argumento solo lo consulta.
+fn isolation_function(lua: &Lua, shared: &Rc<ScriptShared>) -> mlua::Result<mlua::Function> {
+    let shared = shared.clone();
+    lua.create_function(move |_, level: Option<i64>| {
+        let Some(level) = level else {
+            return Ok(i64::from(shared.level()));
+        };
+        if !(0..=i64::from(MAX_ISOLATION)).contains(&level) {
+            return Err(mlua::Error::runtime(format!(
+                "isolation espera un entero entre 0 y {MAX_ISOLATION}, llegó {level}"
+            )));
+        }
+        shared.isolation.set(level as u8);
+        Ok(level)
+    })
+}
+
+/// Script de `entity` que coincide con `name`: ruta completa, ruta relativa
+/// o solo el nombre del archivo (`music.lua`).
+fn find_script(host: &ScriptHost, entity: u64, name: &str) -> Option<Rc<ScriptShared>> {
+    let wanted = name.trim().replace('\\', "/");
+    if wanted.is_empty() {
+        return None;
+    }
+    host.scripts
+        .borrow()
+        .iter()
+        .find(|script| {
+            if script.entity != entity || script.failed.get() {
+                return false;
+            }
+            let path = script.path.replace('\\', "/");
+            path == wanted
+                || path.ends_with(&format!("/{wanted}"))
+                || path.rsplit('/').next() == Some(wanted.as_str())
+        })
+        .cloned()
+}
+
+/// Encuela `message` para los scripts de `entity` con isolation >= 2 y
+/// `on_message`; avisa por `log.warn` de los bloqueados. Devuelve cuántos lo
+/// recibirán.
+fn send_message(
+    host: &ScriptHost,
+    caller: &Rc<RefCell<CallState>>,
+    entity: u64,
+    message: String,
+    data: Option<ScriptValue>,
+) -> i64 {
+    let targets: Vec<Rc<ScriptShared>> = host
+        .scripts
+        .borrow()
+        .iter()
+        .filter(|script| script.entity == entity && !script.failed.get())
+        .cloned()
+        .collect();
+    let mut queued = 0;
+    for target in targets {
+        if !target.has_function("on_message") {
+            continue;
+        }
+        if target.level() < 2 {
+            warn_denied(caller, &target, &format!("enviar el mensaje «{message}»"));
+            continue;
+        }
+        host.messages.borrow_mut().push_back(PendingMessage {
+            target,
+            message: message.clone(),
+            data: data.clone(),
+        });
+        queued += 1;
+    }
+    queued
+}
+
+/// Aviso de una acción bloqueada por el nivel de aislamiento del destino.
+fn warn_denied(caller: &Rc<RefCell<CallState>>, target: &ScriptShared, action: &str) {
+    caller.borrow_mut().log(
+        LogLevel::Warn,
+        format!(
+            "aislamiento: no se puede {action} en {} (nivel {}); revisa isolation(0..4)",
+            target.path,
+            target.level()
+        ),
+    );
+}
+
+/// Proxy de un script ajeno: `__index`/`__newindex` con metatabla aplican su
+/// nivel de aislamiento en cada acceso (puede cambiar durante el Play).
+fn script_proxy(
+    lua: &Lua,
+    target: Rc<ScriptShared>,
+    caller: Rc<RefCell<CallState>>,
+) -> mlua::Result<Table> {
+    let proxy = lua.create_table()?;
+    // Marca cruda (antes de la metatabla): identifica el proxy para que una
+    // llamada `scr:funcion(...)` no lo pase como primer argumento.
+    proxy.set("__script_proxy", true)?;
+    let metatable = lua.create_table()?;
+    let index_target = target.clone();
+    let index_caller = caller.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |lua, (_this, key): (Table, String)| {
+            let level = index_target.level();
+            let value: Value = index_target.env.get(key.as_str())?;
+            match value {
+                Value::Nil => Ok(Value::Nil),
+                // Las funciones solo se entregan (envueltas) con nivel 3:
+                // así el nivel se comprueba también al llamarlas.
+                Value::Function(_) => {
+                    if level < 3 {
+                        warn_denied(&index_caller, &index_target, &format!("llamar a {key}"));
+                        return Ok(Value::Nil);
+                    }
+                    let target = index_target.clone();
+                    let caller = index_caller.clone();
+                    let name = key.clone();
+                    Ok(Value::Function(lua.create_function(
+                        move |lua, args: MultiValue| {
+                            call_exported(lua, &target, &caller, &name, args)
+                        },
+                    )?))
+                }
+                other => {
+                    if level < 1 {
+                        warn_denied(&index_caller, &index_target, &format!("leer {key}"));
+                        return Ok(Value::Nil);
+                    }
+                    match share_value(lua, &other)? {
+                        Some(value) => Ok(value),
+                        None => {
+                            index_caller.borrow_mut().log(
+                                LogLevel::Warn,
+                                format!(
+                                    "aislamiento: {key} de {} es {} y no se comparte (solo número, texto o booleano)",
+                                    index_target.path,
+                                    other.type_name()
+                                ),
+                            );
+                            Ok(Value::Nil)
+                        }
+                    }
+                }
+            }
+        })?,
+    )?;
+    let write_target = target;
+    let write_caller = caller;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            if write_target.level() < 4 {
+                warn_denied(&write_caller, &write_target, &format!("escribir {key}"));
+                return Ok(());
+            }
+            let value = value_to_script(&value)?;
+            let lua_value = value_to_lua(&write_target.lua, &value)?;
+            write_target.env.set(key.as_str(), lua_value)?;
+            Ok(())
+        })?,
+    )?;
+    proxy.set_metatable(Some(metatable))?;
+    Ok(proxy)
+}
+
+/// ¿Es un proxy de script? (marca cruda de [`script_proxy`]).
+fn is_proxy(value: &Value) -> bool {
+    match value {
+        Value::Table(table) => table.raw_get::<bool>("__script_proxy").unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Valor simple de Lua a la frontera de scripts (número, texto, booleano).
+fn value_to_script(value: &Value) -> mlua::Result<ScriptValue> {
+    match value {
+        Value::Integer(integer) => Ok(ScriptValue::Number(*integer as f64)),
+        Value::Number(number) => Ok(ScriptValue::Number(*number)),
+        Value::Boolean(boolean) => Ok(ScriptValue::Boolean(*boolean)),
+        Value::String(text) => Ok(ScriptValue::String(text.to_string_lossy())),
+        other => Err(mlua::Error::runtime(format!(
+            "solo número, texto o booleano cruzan entre scripts, llegó {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Copia un valor de otro script a esta máquina de Lua (solo tipos simples).
+fn share_value(lua: &Lua, value: &Value) -> mlua::Result<Option<Value>> {
+    match value {
+        Value::Integer(integer) => Ok(Some(Value::Integer(*integer))),
+        Value::Number(number) => Ok(Some(Value::Number(*number))),
+        Value::Boolean(boolean) => Ok(Some(Value::Boolean(*boolean))),
+        Value::String(text) => Ok(Some(Value::String(lua.create_string(text.as_bytes())?))),
+        _ => Ok(None),
+    }
+}
+
+/// Prepara el estado de llamada del destino de una llamada cruzada con la
+/// foto de la llamada del llamante (la misma que ve el frame).
+fn prepare_cross_call(target: &ScriptShared, caller: &CallState) {
+    let mut state = target.state.borrow_mut();
+    state.self_entity = target.entity;
+    state.entities = caller.entities.clone();
+    state.commands.clear();
+    state.logs.clear();
+    state.script = target.path.clone();
+    state.delta = caller.delta;
+    state.elapsed = caller.elapsed;
+    state.input = caller.input.clone();
+}
+
+/// Invoca `name` en el script destino (nivel >= 3) y devuelve sus resultados
+/// simples a la máquina del llamante. Sus órdenes y logs se atribuyen a la
+/// llamada del llamante; un error o una violación se avisa sin romper nada.
+fn call_exported(
+    caller_lua: &Lua,
+    target: &Rc<ScriptShared>,
+    caller: &Rc<RefCell<CallState>>,
+    name: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    if target.level() < 3 {
+        warn_denied(caller, target, &format!("llamar a {name}"));
+        return Ok(MultiValue::new());
+    }
+    if target.busy.get() {
+        caller.borrow_mut().log(
+            LogLevel::Warn,
+            format!(
+                "aislamiento: {name} de {} no se llamó: el script está ocupado en otra llamada (reentrante)",
+                target.path
+            ),
+        );
+        return Ok(MultiValue::new());
+    }
+    let function: Option<mlua::Function> = target.env.get(name)?;
+    let Some(function) = function else {
+        return Ok(MultiValue::new());
+    };
+    // Argumentos: fuera el proxy del primer puesto en una llamada `:` y
+    // solo valores simples.
+    let mut values = Vec::new();
+    for (index, arg) in args.into_iter().enumerate() {
+        if index == 0 && is_proxy(&arg) {
+            continue;
+        }
+        values.push(value_to_script(&arg)?);
+    }
+    prepare_cross_call(target, &caller.borrow());
+    let mut lua_args = Vec::with_capacity(values.len());
+    for value in &values {
+        lua_args.push(value_to_lua(&target.lua, value)?);
+    }
+    let result = {
+        let _busy = crate::BusyGuard::acquire(&target.busy);
+        let _ = target.lua.set_hook(
+            mlua::HookTriggers::new().every_nth_instruction(CALL_INSTRUCTION_LIMIT),
+            |_lua, _debug| {
+                Err(mlua::Error::runtime(
+                    "límite de instrucciones excedido (¿bucle infinito?)",
+                ))
+            },
+        );
+        let result = function.call::<MultiValue>(MultiValue::from_vec(lua_args));
+        target.lua.remove_hook();
+        result
+    };
+    {
+        let mut target_state = target.state.borrow_mut();
+        let commands = std::mem::take(&mut target_state.commands);
+        let logs = std::mem::take(&mut target_state.logs);
+        drop(target_state);
+        let mut caller_state = caller.borrow_mut();
+        caller_state.commands.extend(commands);
+        caller_state.logs.extend(logs);
+    }
+    match result {
+        Ok(values) => {
+            let mut out = MultiValue::new();
+            for value in values {
+                if let Ok(simple) = value_to_script(&value) {
+                    out.push_back(value_to_lua(caller_lua, &simple)?);
+                }
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            caller.borrow_mut().log(
+                LogLevel::Warn,
+                format!("aislamiento: {name} de {} falló: {err}", target.path),
+            );
+            Ok(MultiValue::new())
+        }
+    }
 }
 
 #[cfg(test)]
