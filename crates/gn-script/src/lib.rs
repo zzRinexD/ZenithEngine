@@ -44,7 +44,7 @@ pub const MAX_REACH: u8 = 2;
 
 /// Nombres que pertenecen a la API del motor: nunca se detectan como
 /// variables públicas del usuario aunque sean globales.
-pub const RESERVED_GLOBALS: [&str; 9] = [
+pub const RESERVED_GLOBALS: [&str; 10] = [
     "entity",
     "input",
     "physics",
@@ -54,6 +54,7 @@ pub const RESERVED_GLOBALS: [&str; 9] = [
     "audio",
     "isolation",
     "reach",
+    "game",
 ];
 
 /// Estado del mundo que ve un script en una llamada (foto inmutable).
@@ -157,6 +158,9 @@ pub enum HostCommand {
     Translate { entity: u64, delta: [f32; 3] },
     /// Sumar una rotación global en grados Euler.
     Rotate { entity: u64, delta: [f32; 3] },
+    /// El juego pide terminar: en el editor detiene el Modo Play, en el
+    /// runtime exportado cierra la ventana y el proceso.
+    Quit,
     /// Fijar el desplazamiento local del Collider.
     SetColliderOffset { entity: u64, offset: [f32; 3] },
     /// Fijar la escala propia del Collider.
@@ -1334,6 +1338,14 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn game_quit_queues_the_quit_command() {
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, "function update(dt) game.quit() end"));
+        let reports = manager.update(&context());
+        assert_eq!(reports[0].commands, vec![HostCommand::Quit]);
     }
 
     #[test]

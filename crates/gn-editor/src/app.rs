@@ -186,6 +186,7 @@ enum FileAction {
     Open,
     OpenProject,
     NewProject,
+    Export,
 }
 
 /// Pestaña del área central: el Viewport libre del editor, la vista previa
@@ -226,6 +227,9 @@ struct PlayMode {
     /// ¿Simulación en pausa? El tiempo se congela pero la escena se
     /// sigue pudiendo inspeccionar.
     paused: bool,
+    /// Un script pidió `game.quit()`: el editor detiene el Play al terminar
+    /// el frame (la ventana del editor sigue abierta).
+    quit_requested: bool,
     /// Pasos fijos ejecutados (tests y profiler futuro).
     fixed_steps: u64,
     /// Audio del Modo Play: mezclador, caché de muestras y oyente. Se
@@ -254,6 +258,7 @@ impl PlayMode {
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
             paused: false,
+            quit_requested: false,
             fixed_steps: 0,
             audio: gn_audio::AudioEngine::new(),
             asset_root: std::path::PathBuf::new(),
@@ -449,6 +454,11 @@ impl PlayMode {
                     {
                         physics.apply_force(entity, gn_math::Vec3::from_array(force));
                     }
+                }
+                gn_script::HostCommand::Quit => {
+                    // Lo resuelve el anfitrión: parar el Play en el editor,
+                    // cerrar el proceso en el runtime exportado.
+                    self.quit_requested = true;
                 }
                 gn_script::HostCommand::SetColliderOffset { entity, offset } => {
                     if let Some(target) = self.entity_by_id(entity)
@@ -1014,6 +1024,18 @@ fn script_var_default(var: &gn_script::PublicVar) -> gn_scene::ScriptVarValue {
     }
 }
 
+/// Texto localizado del modo de ventana del juego exportado.
+fn window_mode_text(i18n: I18n, mode: crate::project::GameWindowMode) -> &'static str {
+    use crate::project::GameWindowMode;
+    let key = match mode {
+        GameWindowMode::Window1280x720 => TextKey::WindowMode1280,
+        GameWindowMode::Window1920x1080 => TextKey::WindowMode1920,
+        GameWindowMode::Maximized => TextKey::WindowModeMaximized,
+        GameWindowMode::Fullscreen => TextKey::WindowModeFullscreen,
+    };
+    i18n.t(key)
+}
+
 /// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
 #[derive(Debug, Clone)]
 struct Renaming {
@@ -1046,6 +1068,51 @@ struct FolderColorEditor {
     pos: egui::Pos2,
     /// Frame en el que se abrió: el clic de apertura no debe cerrarlo.
     opened_at: u64,
+}
+
+/// Mensaje del hilo de exportación al modal.
+#[derive(Debug, Clone)]
+enum ExportMessage {
+    /// Compilando el runtime en release.
+    Compiling,
+    /// Copiando ejecutable, manifiesto y carpetas del proyecto.
+    Packaging,
+    /// Exportación terminada en esta carpeta.
+    Done(std::path::PathBuf),
+    /// Falló (motivo técnico o de empaquetado).
+    Failed(String),
+}
+
+/// Estado del modal «Exportar juego» (Archivo → Exportar…).
+struct ExportDialog {
+    /// ¿Está abierto?
+    open: bool,
+    /// Nombre del juego/ejecutable.
+    name: String,
+    /// Carpeta de salida.
+    output: String,
+    /// Modo de ventana del juego exportado.
+    window: crate::project::GameWindowMode,
+    /// Último estado mostrado.
+    status: String,
+    /// ¿Exportación en marcha en el hilo secundario?
+    running: bool,
+    /// Canal con los mensajes del hilo.
+    receiver: Option<std::sync::mpsc::Receiver<ExportMessage>>,
+}
+
+impl Default for ExportDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: String::new(),
+            output: String::new(),
+            window: crate::project::GameWindowMode::default(),
+            status: String::new(),
+            running: false,
+            receiver: None,
+        }
+    }
 }
 
 /// Última geometría pintada de la Jerarquía: rects de cada fila visible
@@ -4037,6 +4104,8 @@ pub struct EditorApp {
     /// Aviso efímero de la barra de estado (p. ej. «Guardado: x.lua») y el
     /// instante de egui en que expira.
     status_notice: Option<(String, f64)>,
+    /// Modal de exportación del juego y su hilo de compilación.
+    export: ExportDialog,
     /// Último chequeo automático del árbol del Explorador (D120): cada
     /// ~250 ms con la ventana enfocada se compara el disco con el árbol.
     last_explorer_poll: std::time::Instant,
@@ -6054,6 +6123,7 @@ impl EditorApp {
             pending_lua_close: None,
             pending_open_script: None,
             status_notice: None,
+            export: ExportDialog::default(),
             last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
             collider_field_rects: Vec::new(),
@@ -6161,6 +6231,225 @@ impl EditorApp {
                 error!("escena: no se pudo guardar {}: {err}", path.display());
                 false
             }
+        }
+    }
+
+    /// Abre el modal de exportación con el nombre y la carpeta por defecto
+    /// del proyecto abierto.
+    fn open_export_dialog(&mut self) {
+        let name = self
+            .project
+            .as_ref()
+            .map(|project| project.name().to_string())
+            .or_else(|| {
+                self.scene_path
+                    .as_ref()
+                    .and_then(|path| path.file_stem())
+                    .map(|stem| stem.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "Juego".into());
+        let output = match &self.project {
+            Some(project) => crate::export::default_output_dir(project.root(), &name),
+            None => std::path::PathBuf::new(),
+        };
+        self.export.name = name;
+        self.export.output = output.to_string_lossy().to_string();
+        self.export.status.clear();
+        self.export.open = true;
+    }
+
+    /// Lanza la exportación en un hilo: guarda antes escena y manifiesto y
+    /// después compila el runtime en release y empaqueta el juego.
+    fn start_export(&mut self) {
+        if self.export.running {
+            return;
+        }
+        if self.project.is_none() {
+            self.export.status = self.i18n.t(TextKey::ExportFailed).to_string();
+            return;
+        }
+        // 1. Guardar automáticamente la escena activa y el .zenproj.
+        if !self.save_scene() {
+            self.export.status = self.i18n.t(TextKey::ExportFailed).to_string();
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        if let Err(error) = project.save_manifest() {
+            error!("exportar: {error}");
+            self.export.status = format!("{}: {error}", self.i18n.t(TextKey::ExportFailed));
+            return;
+        }
+        let project_root = project.root().to_path_buf();
+        let game_name = self.export.name.trim().to_string();
+        let output_dir = std::path::PathBuf::from(self.export.output.trim());
+        let window = self.export.window;
+        let scene = self.scene_path.as_ref().and_then(|path| {
+            path.strip_prefix(&project_root)
+                .ok()
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        });
+        let workspace = crate::export::workspace_root();
+        let runtime_exe = crate::export::runtime_executable(&workspace);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.export.receiver = Some(receiver);
+        self.export.running = true;
+        self.export.status = self.i18n.t(TextKey::ExportCompiling).to_string();
+        std::thread::spawn(move || {
+            let _ = sender.send(ExportMessage::Compiling);
+            let build = std::process::Command::new("cargo")
+                .args(["build", "--release", "-p", "gn-app"])
+                .current_dir(&workspace)
+                .output();
+            match build {
+                Ok(build) if build.status.success() => {
+                    let _ = sender.send(ExportMessage::Packaging);
+                    match crate::export::package_game(
+                        &project_root,
+                        &game_name,
+                        &output_dir,
+                        window,
+                        scene,
+                        &runtime_exe,
+                    ) {
+                        Ok(report) => {
+                            let _ = sender.send(ExportMessage::Done(report.output_dir));
+                        }
+                        Err(error) => {
+                            let _ = sender.send(ExportMessage::Failed(error));
+                        }
+                    }
+                }
+                Ok(build) => {
+                    let stderr = String::from_utf8_lossy(&build.stderr);
+                    let lines: Vec<&str> = stderr.lines().collect();
+                    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+                    let _ = sender.send(ExportMessage::Failed(format!(
+                        "cargo build --release: {tail}"
+                    )));
+                }
+                Err(error) => {
+                    let _ = sender.send(ExportMessage::Failed(format!(
+                        "no se pudo ejecutar cargo: {error}"
+                    )));
+                }
+            }
+        });
+    }
+
+    /// Pinta el modal de exportación y recoge los mensajes del hilo.
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        // Mensajes del hilo de compilación/empaquetado.
+        if let Some(receiver) = self.export.receiver.take() {
+            let mut keep = true;
+            loop {
+                match receiver.try_recv() {
+                    Ok(ExportMessage::Compiling) => {
+                        self.export.status = self.i18n.t(TextKey::ExportCompiling).to_string();
+                    }
+                    Ok(ExportMessage::Packaging) => {
+                        self.export.status = self.i18n.t(TextKey::ExportPackaging).to_string();
+                    }
+                    Ok(ExportMessage::Done(path)) => {
+                        self.export.status =
+                            format!("{}: {}", self.i18n.t(TextKey::ExportDone), path.display());
+                        self.export.running = false;
+                        keep = false;
+                        break;
+                    }
+                    Ok(ExportMessage::Failed(error)) => {
+                        self.export.status =
+                            format!("{}: {error}", self.i18n.t(TextKey::ExportFailed));
+                        self.export.running = false;
+                        keep = false;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.export.running = false;
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.export.receiver = Some(receiver);
+            }
+        }
+        if !self.export.open {
+            return;
+        }
+        let i18n = self.i18n;
+        let mut open = self.export.open;
+        let mut start = false;
+        let running = self.export.running;
+        egui::Window::new(i18n.t(TextKey::ExportTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                egui::Grid::new("export_fields")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(i18n.t(TextKey::GameName));
+                        ui.text_edit_singleline(&mut self.export.name);
+                        ui.end_row();
+                        ui.label(i18n.t(TextKey::OutputFolder));
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.export.output);
+                            if ui.button(i18n.t(TextKey::Browse)).clicked()
+                                && let Some(folder) = rfd::FileDialog::new()
+                                    .set_directory(self.export.output.clone())
+                                    .pick_folder()
+                            {
+                                self.export.output = folder.to_string_lossy().to_string();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(i18n.t(TextKey::WindowMode));
+                        egui::ComboBox::from_id_salt("export_window_mode")
+                            .selected_text(window_mode_text(i18n, self.export.window))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    crate::project::GameWindowMode::Window1280x720,
+                                    crate::project::GameWindowMode::Window1920x1080,
+                                    crate::project::GameWindowMode::Maximized,
+                                    crate::project::GameWindowMode::Fullscreen,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.export.window,
+                                        mode,
+                                        window_mode_text(i18n, mode),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                let can_export = !running
+                    && !self.export.name.trim().is_empty()
+                    && !self.export.output.trim().is_empty();
+                if ui
+                    .add_enabled(can_export, egui::Button::new(i18n.t(TextKey::Export)))
+                    .clicked()
+                {
+                    start = true;
+                }
+                if running {
+                    ui.spinner();
+                }
+                if !self.export.status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.export.status);
+                }
+            });
+        self.export.open = open;
+        if start {
+            self.start_export();
         }
     }
 
@@ -11879,6 +12168,10 @@ impl EditorApp {
                         file_action = Some(FileAction::Open);
                         ui.close();
                     }
+                    if ui.button(self.i18n.t(TextKey::ExportGame)).clicked() {
+                        file_action = Some(FileAction::Export);
+                        ui.close();
+                    }
                 });
             },
         );
@@ -11923,8 +12216,11 @@ impl EditorApp {
             Some(FileAction::Open) => self.open_scene(),
             Some(FileAction::OpenProject) => self.open_project(),
             Some(FileAction::NewProject) => self.new_project(),
+            Some(FileAction::Export) => self.open_export_dialog(),
             None => {}
         }
+        // Modal de exportación (se abre desde el menú o ya estaba abierto).
+        self.export_dialog(ui.ctx());
         if toggle_play {
             self.toggle_play(ui.ctx());
         }
@@ -11937,9 +12233,21 @@ impl EditorApp {
         // Avance de la simulación del Modo Play (una vez por frame): el
         // mundo efímero se actualiza con dt real y pasos fijos.
         self.apply_play_input(ui.ctx());
-        if let Some(play) = &mut self.play {
+        let quit_play = if let Some(play) = &mut self.play {
             let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
             play.update(dt);
+            play.quit_requested
+        } else {
+            false
+        };
+        if quit_play {
+            // game.quit() dentro de GameDitor: se para el Play y se vuelve a
+            // la edición; la ventana del editor no se cierra.
+            self.stop_play();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                self.i18n.t(TextKey::AppTitle).to_string(),
+            ));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // Aviso de cambios sin guardar: la acción que sustituye la escena
         // espera aquí a que el usuario decida.
@@ -23932,6 +24240,35 @@ mod play_light_tests {
             before.rotation,
             after.rotation
         );
+    }
+
+    /// game.quit() en PlayMode detiene el Play y vuelve al editor; la
+    /// ventana del editor sigue viva.
+    #[test]
+    fn game_quit_stops_the_play_without_closing_the_editor() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        frame(&ctx, &mut app, press_f5(), &mut time);
+        assert!(app.play.is_some(), "Play arrancado: {:?}", app.play_notice);
+        app.play
+            .as_mut()
+            .expect("modo play")
+            .scripts
+            .add(gn_script::ScriptSpec {
+                entity: 0,
+                path: "assets/scripts/salir.lua".into(),
+                source: "function update(dt) game.quit() end".into(),
+                vars: Default::default(),
+            });
+        frame(&ctx, &mut app, Vec::new(), &mut time);
+        assert!(app.play.is_none(), "game.quit() detiene el Play");
+        // La aplicación del editor sigue viva (no se cerró nada).
+        frame(&ctx, &mut app, Vec::new(), &mut time);
     }
 
     /// D119: la excepción explícita - un script adjunto SÍ puede mover la

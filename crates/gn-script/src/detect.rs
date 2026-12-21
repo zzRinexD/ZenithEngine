@@ -139,6 +139,9 @@ fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
     // al inspeccionar.
     env.set("isolation", noop()?)?;
     env.set("reach", noop()?)?;
+    let game = lua.create_table()?;
+    game.set("quit", noop()?)?;
+    env.set("game", game)?;
     Ok(())
 }
 

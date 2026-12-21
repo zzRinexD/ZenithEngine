@@ -88,6 +88,10 @@ pub struct Args {
     pub scene: Option<String>,
     /// Carga un modelo `.glb`/`.gltf` y lo muestra.
     pub model: Option<std::path::PathBuf>,
+    /// Arranca el juego exportado de esta carpeta (o .zenproj).
+    pub game: Option<std::path::PathBuf>,
+    /// Con `--game`: valida el paquete sin abrir ventana.
+    pub validate: bool,
 }
 
 /// Una luz extra pedida por `--extra-light` (4e, D105): dirección
@@ -138,6 +142,8 @@ Opciones:
   --extra-light <dir;int;color;sombra>  Luz direccional extra repetible (4e): dir=x,y,z no nulo; int=intensidad; color=r,g,b; sombra=0|1. Ej.: --extra-light -0.8,-0.5,-0.6;0.7;1,0.85,0.7;0
   --scene <nombre>             Escena de demostración (hierarchy|shadows).
   --model <ruta>               Carga un modelo .glb/.gltf.
+  --game <ruta>                Juega un proyecto exportado (carpeta o .zenproj).
+  --validate                   Con --game: valida el paquete sin abrir ventana.
   -h, --help                   Muestra esta ayuda.
 
 Ejemplo:
@@ -411,6 +417,16 @@ pub fn parse() -> Args {
                     .unwrap_or_else(|| die("--model necesita una ruta"));
                 args.model = Some(std::path::PathBuf::from(value));
             }
+            "--game" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--game necesita una ruta"));
+                args.game = Some(std::path::PathBuf::from(value));
+            }
+            other if other.starts_with("--game=") => {
+                args.game = Some(std::path::PathBuf::from(&other["--game=".len()..]));
+            }
+            "--validate" => args.validate = true,
             other if other.starts_with("--scene=") => {
                 args.scene = Some(other["--scene=".len()..].to_string());
             }
