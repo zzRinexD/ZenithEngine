@@ -101,6 +101,28 @@ pub struct CollisionEvent {
     pub kind: CollisionKind,
 }
 
+/// Forma analítica del collider activo para el contorno de depuración.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColliderOutlineShape {
+    /// Caja con semiejes.
+    Box { half_extents: Vec3 },
+    /// Esfera.
+    Sphere { radius: f32 },
+    /// Cápsula vertical.
+    Capsule { half_height: f32, radius: f32 },
+    /// Cualquier otra forma (malla): su caja envolvente en mundo.
+    Aabb { min: Vec3, max: Vec3 },
+}
+
+/// Descripción neutra (sin tipos de Rapier) del collider activo para
+/// dibujar su contorno: pose en mundo y forma reales de la simulación.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColliderOutline {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub shape: ColliderOutlineShape,
+}
+
 /// Evento crudo de Rapier antes de traducir sus handles a entidades:
 /// `(collider A, collider B, ¿es un disparador?, ¿empezó?)`.
 type RawCollision = (ColliderHandle, ColliderHandle, bool, bool);
@@ -456,19 +478,30 @@ impl PhysicsSimulation {
         Some((from_rapier_vec(aabb.mins), from_rapier_vec(aabb.maxs)))
     }
 
-    /// Lleva la pose del cuerpo a la pedida (posición y rotación en mundo).
-    /// Solo lo usa el anfitrión cuando un script escribe explícitamente
+    /// Lleva la pose del cuerpo a la pedida (posición y rotación en mundo),
+    /// y con ella la de sus colliders en el acto (sin esperar al siguiente
+    /// paso): la malla visual y el collider no se desfasan. Solo lo usa el
+    /// anfitrión cuando un script escribe explícitamente
     /// `entity.position/rotation`: es el único camino Transform -> cuerpo
     /// dinámico, nunca una sincronización por frame.
     pub fn set_body_pose(&mut self, entity: Entity, translation: Vec3, rotation: Quat) {
         let Some(handle) = self.bodies.get(&entity).copied() else {
             return;
         };
-        if let Some(body) = self.world.bodies.get_mut(handle) {
-            body.set_position(
-                Pose::from_parts(to_rapier_vec(translation), to_rapier_rotation(rotation)),
-                true,
-            );
+        let pose = Pose::from_parts(to_rapier_vec(translation), to_rapier_rotation(rotation));
+        let Some(body) = self.world.bodies.get_mut(handle) else {
+            return;
+        };
+        body.set_position(pose, true);
+        let colliders: Vec<ColliderHandle> = body.colliders().to_vec();
+        for collider_handle in colliders {
+            if let Some(collider) = self.world.colliders.get_mut(collider_handle) {
+                let local = collider
+                    .position_wrt_parent()
+                    .copied()
+                    .unwrap_or(Pose::IDENTITY);
+                collider.set_position(pose * local);
+            }
         }
     }
 
@@ -513,6 +546,55 @@ impl PhysicsSimulation {
             to_rapier_vec(collider.offset + local_center),
             to_rapier_rotation(collider.local_rotation()),
         ));
+        // Ni huérfanos ni duplicados: un collider de Rapier por entidad.
+        debug_assert_eq!(
+            self.world.colliders.len(),
+            self.colliders.len(),
+            "collider huérfano en Rapier tras refrescar"
+        );
+    }
+
+    /// Colliders vivos en Rapier y colliders mapeados por el motor: deben
+    /// coincidir siempre (ni huérfanos ni duplicados).
+    pub fn collider_inventory(&self) -> (usize, usize) {
+        (self.world.colliders.len(), self.colliders.len())
+    }
+
+    /// Contorno del collider REAL de `entity` (pose y forma de Rapier) para
+    /// el wireframe de depuración, o `None` si no tiene collider. Es la
+    /// fuente única del contorno verde durante el Modo Play: lo que se dibuja
+    /// es exactamente lo que colisiona.
+    pub fn collider_outline(&self, entity: Entity) -> Option<ColliderOutline> {
+        let collider = self.world.colliders.get(*self.colliders.get(&entity)?)?;
+        let pose = collider.position();
+        let translation = from_rapier_vec(pose.translation);
+        let rotation = from_rapier_rotation(pose.rotation);
+        let shape = collider.shape();
+        let shape = if let Some(cuboid) = shape.as_cuboid() {
+            ColliderOutlineShape::Box {
+                half_extents: from_rapier_vec(cuboid.half_extents),
+            }
+        } else if let Some(ball) = shape.as_ball() {
+            ColliderOutlineShape::Sphere {
+                radius: ball.radius,
+            }
+        } else if let Some(capsule) = shape.as_capsule() {
+            ColliderOutlineShape::Capsule {
+                half_height: capsule.half_height(),
+                radius: capsule.radius,
+            }
+        } else {
+            let aabb = shape.compute_aabb(&pose);
+            ColliderOutlineShape::Aabb {
+                min: from_rapier_vec(aabb.mins),
+                max: from_rapier_vec(aabb.maxs),
+            }
+        };
+        Some(ColliderOutline {
+            translation,
+            rotation,
+            shape,
+        })
     }
 
     /// Aplica al cuerpo de `entity` los cambios del componente Physics
@@ -1396,6 +1478,62 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == CollisionKind::Contact && involves(event)),
             "un sensor no genera contacto: {events:?}"
+        );
+    }
+
+    /// Regresión: refrescar el collider varias veces (escala y offset
+    /// distintos) nunca acumula colliders: el cuerpo conserva uno solo y el
+    /// AABB activo es el del último estado.
+    #[test]
+    fn refreshing_a_collider_repeatedly_keeps_a_single_collider() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let body_handle = *simulation.bodies.get(&cube).expect("cuerpo");
+        let collider_handle = *simulation.colliders.get(&cube).expect("collider");
+        let collider_count = |simulation: &PhysicsSimulation| {
+            simulation
+                .world
+                .bodies
+                .get(body_handle)
+                .expect("cuerpo")
+                .colliders()
+                .len()
+        };
+        assert_eq!(collider_count(&simulation), 1);
+        for (scale, offset) in [(2.0, 1.0), (3.0, -2.0), (4.0, 0.5)] {
+            let mut collider = world.collider_of(cube).expect("Collider");
+            collider.scale = Vec3::splat(scale);
+            collider.offset = Vec3::new(offset, 0.0, 0.0);
+            world.insert(cube, collider).unwrap();
+            simulation.refresh_collider(&world, cube, &HashMap::new());
+            assert_eq!(
+                collider_count(&simulation),
+                1,
+                "un solo collider tras refrescar con escala {scale}"
+            );
+            assert_eq!(
+                simulation.colliders.get(&cube),
+                Some(&collider_handle),
+                "el mapeo del cubo es siempre el mismo handle"
+            );
+        }
+        assert_eq!(
+            simulation.collider_inventory(),
+            (2, 2),
+            "suelo y cubo: un collider de Rapier por entidad, sin huérfanos"
+        );
+        // La pose local nueva se aplica en el siguiente paso.
+        simulation.step(&mut world, FIXED_STEP);
+        let (min, max) = simulation.collider_aabb(cube).expect("collider");
+        assert!(
+            ((max - min).x - 4.0).abs() < 1e-3,
+            "el AABB es el del último estado: {:?}",
+            max - min
+        );
+        let center = (min + max) * 0.5;
+        assert!(
+            (center.x - 0.5).abs() < 1e-3,
+            "el offset es el último: {center:?}"
         );
     }
 

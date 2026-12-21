@@ -360,7 +360,18 @@ impl PlayMode {
     }
 
     /// Ejecuta las órdenes de los scripts sobre el mundo efímero y su física.
+    /// Los refrescos de collider/cuerpo se difieren al final: así ven la
+    /// escala y la pose ya aplicadas por las órdenes de Transform del mismo
+    /// frame (importante para la forma Malla, que usa la escala de la entidad).
     fn apply_script_commands(&mut self, commands: Vec<gn_script::HostCommand>) {
+        let mut colliders_to_refresh: std::collections::HashSet<gn_scene::Entity> =
+            std::collections::HashSet::new();
+        let mut bodies_to_refresh: std::collections::HashSet<gn_scene::Entity> =
+            std::collections::HashSet::new();
+        // Entidades cuyo Transform cambió por script: su pose (y la de sus
+        // hijas) se lleva a Rapier cuando la jerarquía ya está propagada.
+        let mut poses_to_sync: std::collections::HashSet<gn_scene::Entity> =
+            std::collections::HashSet::new();
         for command in commands {
             match command {
                 gn_script::HostCommand::SetName { entity, name } => {
@@ -375,7 +386,7 @@ impl PlayMode {
                             entity,
                             gn_math::Vec3::from_array(position),
                         );
-                        self.sync_body_pose(entity);
+                        poses_to_sync.insert(entity);
                     }
                 }
                 gn_script::HostCommand::SetRotation { entity, rotation } => {
@@ -385,7 +396,7 @@ impl PlayMode {
                             entity,
                             crate::inspector::quat_from_degrees(rotation),
                         );
-                        self.sync_body_pose(entity);
+                        poses_to_sync.insert(entity);
                     }
                 }
                 gn_script::HostCommand::SetScale { entity, scale } => {
@@ -402,7 +413,7 @@ impl PlayMode {
                             + gn_math::Vec3::from_array(delta);
                         let _ =
                             crate::inspector::set_global_position(&mut self.world, entity, target);
-                        self.sync_body_pose(entity);
+                        poses_to_sync.insert(entity);
                     }
                 }
                 gn_script::HostCommand::Rotate { entity, delta } => {
@@ -415,7 +426,7 @@ impl PlayMode {
                             entity,
                             rotation * crate::inspector::quat_from_degrees(delta),
                         );
-                        self.sync_body_pose(entity);
+                        poses_to_sync.insert(entity);
                     }
                 }
                 gn_script::HostCommand::SetVelocity { entity, velocity } => {
@@ -445,7 +456,7 @@ impl PlayMode {
                     {
                         collider.offset = gn_math::Vec3::from_array(offset);
                         let _ = self.world.insert(target, collider);
-                        self.refresh_physics_collider(target);
+                        colliders_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::SetColliderScale { entity, scale } => {
@@ -454,7 +465,7 @@ impl PlayMode {
                     {
                         collider.scale = gn_math::Vec3::from_array(scale);
                         let _ = self.world.insert(target, collider);
-                        self.refresh_physics_collider(target);
+                        colliders_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::SetColliderTrigger { entity, is_trigger } => {
@@ -463,7 +474,7 @@ impl PlayMode {
                     {
                         collider.is_trigger = is_trigger;
                         let _ = self.world.insert(target, collider);
-                        self.refresh_physics_collider(target);
+                        colliders_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::SetLightColor { entity, color } => {
@@ -493,7 +504,7 @@ impl PlayMode {
                     {
                         body.use_gravity = use_gravity;
                         let _ = self.world.insert(target, body);
-                        self.refresh_physics_body(target);
+                        bodies_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::SetPhysicsMass { entity, mass } => {
@@ -502,7 +513,7 @@ impl PlayMode {
                     {
                         body.mass = mass;
                         let _ = self.world.insert(target, body);
-                        self.refresh_physics_body(target);
+                        bodies_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::SetPhysicsPushable { entity, pushable } => {
@@ -511,7 +522,7 @@ impl PlayMode {
                     {
                         body.pushable = pushable;
                         let _ = self.world.insert(target, body);
-                        self.refresh_physics_body(target);
+                        bodies_to_refresh.insert(target);
                     }
                 }
                 gn_script::HostCommand::AudioPlay {
@@ -600,6 +611,33 @@ impl PlayMode {
             }
         }
         self.world.propagate();
+        // Ya con Transform y componentes al día: primero las poses en Rapier
+        // (la entidad y sus descendientes, que heredaron el movimiento),
+        // después los colliders y por último los cuerpos.
+        for entity in poses_to_sync {
+            for target in self.entity_subtree(entity) {
+                self.sync_body_pose(target);
+            }
+        }
+        for entity in colliders_to_refresh {
+            self.refresh_physics_collider(entity);
+        }
+        for entity in bodies_to_refresh {
+            self.refresh_physics_body(entity);
+        }
+    }
+
+    /// La entidad y todas sus descendientes, en orden de anchura.
+    fn entity_subtree(&self, entity: gn_scene::Entity) -> Vec<gn_scene::Entity> {
+        let mut subtree = vec![entity];
+        let mut index = 0;
+        while index < subtree.len() {
+            for child in self.world.children(subtree[index]) {
+                subtree.push(child);
+            }
+            index += 1;
+        }
+        subtree
     }
 
     /// Único camino Transform -> cuerpo dinámico: una escritura explícita de
@@ -1825,6 +1863,59 @@ fn collider_wireframe(
         }
     }
     segments
+}
+
+/// Qué contorno de collider se resuelve en el Viewport: el de la escena
+/// (Modo edición, desde los componentes) o el REAL de Rapier (Modo Play).
+enum ColliderToDraw {
+    /// Collider de la escena con su matriz de dibujo y su malla (si es Malla).
+    Component(
+        gn_scene::ColliderShape,
+        gn_math::Mat4,
+        Option<gn_scene::MeshSource>,
+    ),
+    /// Collider activo del PlayMode, leído de la simulación.
+    Physics(gn_physics::ColliderOutline),
+}
+
+/// Convierte el contorno real de Rapier en segmentos reutilizando el mismo
+/// generador que el Modo edición (una sola forma de dibujar).
+fn outline_wireframe(outline: gn_physics::ColliderOutline) -> Vec<(gn_math::Vec3, gn_math::Vec3)> {
+    use gn_physics::ColliderOutlineShape;
+    let matrix = |scale: gn_math::Vec3| {
+        gn_math::Mat4::from_scale_rotation_translation(scale, outline.rotation, outline.translation)
+    };
+    match outline.shape {
+        ColliderOutlineShape::Box { half_extents } => {
+            collider_wireframe(gn_scene::ColliderShape::Box, matrix(half_extents * 2.0))
+        }
+        ColliderOutlineShape::Sphere { radius } => collider_wireframe(
+            gn_scene::ColliderShape::Sphere,
+            matrix(gn_math::Vec3::splat(radius * 2.0)),
+        ),
+        // `collider_wireframe` deriva radio = 0.25·max(x,z) y semialtura de
+        // cilindro = 0.25·y de las constantes de la cápsula: la escala
+        // inversa devuelve exactamente las medidas reales de Rapier.
+        ColliderOutlineShape::Capsule {
+            half_height,
+            radius,
+        } => collider_wireframe(
+            gn_scene::ColliderShape::Capsule,
+            matrix(gn_math::Vec3::new(
+                radius * 4.0,
+                half_height * 4.0,
+                radius * 4.0,
+            )),
+        ),
+        ColliderOutlineShape::Aabb { min, max } => collider_wireframe(
+            gn_scene::ColliderShape::Box,
+            gn_math::Mat4::from_scale_rotation_translation(
+                max - min,
+                gn_math::Quat::IDENTITY,
+                (min + max) * 0.5,
+            ),
+        ),
+    }
 }
 
 /// Fusiona las primitivas de un modelo en una sola malla (los índices se
@@ -9112,9 +9203,9 @@ impl EditorApp {
     }
 
     /// Guarda el documento Lua en disco, re-deteca sus variables públicas
-    /// (las tarjetas Script de la escena que apunten al archivo se
-    /// actualizan conservando sus valores personalizados) y deja la
-    /// confirmación discreta en la barra de estado. Devuelve si se guardó.
+    /// (los componentes Script que apunten al archivo adoptan los valores
+    /// nuevos del código) y deja la confirmación discreta en la barra de
+    /// estado. Devuelve si se guardó.
     fn save_lua_tab(&mut self, index: usize, now: f64) -> bool {
         let Some(document) = self.lua_tabs.get(index) else {
             return false;
@@ -9130,7 +9221,7 @@ impl EditorApp {
                 if let Some(document) = self.lua_tabs.get_mut(index) {
                     document.saved_text = text;
                 }
-                self.refresh_script_vars_for(&path);
+                self.sync_script_vars_from_code(&path);
                 // Un guardado puede crear el archivo (se borró por fuera) o
                 // simplemente mantenerlo al día en el Explorador.
                 self.rescan_explorer();
@@ -9153,17 +9244,64 @@ impl EditorApp {
         }
     }
 
-    /// Re-detecta las variables públicas de `relative` y refresca la caché
-    /// que leen todas las tarjetas Script del Inspector: los valores ya
-    /// personalizados viven en la escena y no se tocan.
-    fn refresh_script_vars_for(&mut self, relative: &str) {
-        self.script_vars_cache.remove(relative);
+    /// Re-detecta las variables públicas de `relative` tras guardar (o
+    /// recargar) su `.lua` y propaga el código a todos los componentes Script
+    /// de la escena que usen el archivo:
+    /// - las variables que ya no existen en el fuente se eliminan,
+    /// - las que cambiaron de valor en el fuente se actualizan,
+    /// - las que no cambiaron conservan su valor personalizado del Inspector.
+    fn sync_script_vars_from_code(&mut self, relative: &str) {
+        let previous = self.script_vars_cache.remove(relative);
         let detected = self.detect_script_vars(relative);
         if let Err(error) = &detected {
             warn!("script: no se pudieron releer las variables de {relative}: {error}");
+            self.script_vars_cache
+                .insert(relative.to_string(), detected);
+            return;
         }
+        let vars = detected.unwrap_or_default();
+        let old_defaults: std::collections::HashMap<String, gn_script::ScriptValue> = previous
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|var| (var.name, var.default))
+            .collect();
         self.script_vars_cache
-            .insert(relative.to_string(), detected);
+            .insert(relative.to_string(), Ok(vars.clone()));
+        for entity in self.world.entities() {
+            let mut scripts = self.world.scripts_of(entity);
+            let mut changed = false;
+            for entry in &mut scripts {
+                if entry.path != relative {
+                    continue;
+                }
+                let before = entry.vars.clone();
+                // Fuera lo que el usuario borró del código.
+                entry
+                    .vars
+                    .retain(|name, _| vars.iter().any(|var| &var.name == name));
+                for var in &vars {
+                    if !entry.vars.contains_key(&var.name) {
+                        continue;
+                    }
+                    // Si el valor del código cambió (o no hay foto previa),
+                    // manda el código; si no cambió, se respeta la
+                    // personalización hecha en el Inspector.
+                    let code_changed = old_defaults
+                        .get(&var.name)
+                        .is_none_or(|old| *old != var.default);
+                    if code_changed {
+                        entry.vars.insert(var.name.clone(), script_var_default(var));
+                    }
+                }
+                changed |= entry.vars != before;
+            }
+            if changed {
+                let name = self.world.name_of(entity).unwrap_or_default();
+                let _ = self.world.set_scripts(entity, scripts);
+                info!("script: variables de {relative} actualizadas en {name}");
+            }
+        }
     }
 
     /// ¿La pestaña activa del área central es el editor de código de un
@@ -11268,45 +11406,63 @@ impl EditorApp {
         }
         // Contorno de las formas de colisión (opción del engranaje):
         // verde suave y con el mismo recorte seguro contra el plano
-        // cercano que el frustum. Primero se apunta qué dibujar mientras el
-        // mundo está prestado; después se resuelven las mallas (forma Malla)
-        // con las cachés del editor.
-        let mut colliders_to_draw: Vec<(
-            gn_scene::ColliderShape,
-            gn_math::Mat4,
-            Option<gn_scene::MeshSource>,
-        )> = Vec::new();
+        // cercano que el frustum. En el Modo Play sale del collider REAL de
+        // Rapier (fuente única): lo dibujado es lo que colisiona. En
+        // edición, de los componentes. Primero se apunta qué dibujar
+        // mientras el mundo está prestado; después se resuelven las mallas
+        // (forma Malla) con las cachés del editor.
+        let mut colliders_to_draw: Vec<ColliderToDraw> = Vec::new();
         if self.show_colliders {
-            for entity in inspected.entities() {
-                let Some(collider) = inspected.collider_of(entity) else {
-                    continue;
-                };
-                let Some(global) = inspected.global_transform_of(entity) else {
-                    continue;
-                };
-                let source = (collider.shape == gn_scene::ColliderShape::Mesh)
-                    .then(|| inspected.mesh_source_of(entity))
-                    .flatten();
-                // El contorno se dibuja con la transformación combinada:
-                // rotación/traslación de la entidad, offset en metros rotado
-                // por ella y escala métrica del collider (sin la escala de la
-                // entidad salvo en Malla), así se mueve y estira con el
-                // Inspector.
-                colliders_to_draw.push((collider.shape, collider.wireframe_matrix(global), source));
+            if let Some(play) = &self.play {
+                if let Some(physics) = &play.physics {
+                    for entity in play.world.entities() {
+                        if play.world.collider_of(entity).is_none() {
+                            continue;
+                        }
+                        if let Some(outline) = physics.collider_outline(entity) {
+                            colliders_to_draw.push(ColliderToDraw::Physics(outline));
+                        }
+                    }
+                }
+            } else {
+                for entity in self.world.entities() {
+                    let Some(collider) = self.world.collider_of(entity) else {
+                        continue;
+                    };
+                    let Some(global) = self.world.global_transform_of(entity) else {
+                        continue;
+                    };
+                    let source = (collider.shape == gn_scene::ColliderShape::Mesh)
+                        .then(|| self.world.mesh_source_of(entity))
+                        .flatten();
+                    // El contorno se dibuja con la transformación combinada:
+                    // rotación/traslación de la entidad, offset en metros
+                    // rotado por ella y escala métrica del collider (sin la
+                    // escala de la entidad salvo en Malla), así se mueve y
+                    // estira con el Inspector.
+                    colliders_to_draw.push(ColliderToDraw::Component(
+                        collider.shape,
+                        collider.wireframe_matrix(global),
+                        source,
+                    ));
+                }
             }
         }
         let mut collider_segments: Vec<(egui::Pos2, egui::Pos2)> = Vec::new();
-        for (shape, global, source) in colliders_to_draw {
-            let wireframe: Vec<(gn_math::Vec3, gn_math::Vec3)> = match (shape, &source) {
-                // Malla: sus aristas reales, escaladas por la global.
-                (gn_scene::ColliderShape::Mesh, Some(source)) => self
-                    .collision_edges_for(source)
-                    .into_iter()
-                    .map(|(a, b)| (global.transform_point3(a), global.transform_point3(b)))
-                    .collect(),
-                // Caja, esfera, cápsula (y malla sin datos): geometría
-                // analítica de la forma unitaria.
-                (shape, _) => collider_wireframe(shape, global),
+        for item in colliders_to_draw {
+            let wireframe: Vec<(gn_math::Vec3, gn_math::Vec3)> = match item {
+                ColliderToDraw::Physics(outline) => outline_wireframe(outline),
+                ColliderToDraw::Component(shape, global, source) => match (shape, &source) {
+                    // Malla: sus aristas reales, escaladas por la global.
+                    (gn_scene::ColliderShape::Mesh, Some(source)) => self
+                        .collision_edges_for(source)
+                        .into_iter()
+                        .map(|(a, b)| (global.transform_point3(a), global.transform_point3(b)))
+                        .collect(),
+                    // Caja, esfera, cápsula (y malla sin datos): geometría
+                    // analítica de la forma unitaria.
+                    (shape, _) => collider_wireframe(shape, global),
+                },
             };
             for (a, b) in wireframe {
                 let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b) else {
@@ -22818,6 +22974,51 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Guardar un `.lua` propaga sus valores nuevos a los componentes
+    /// Script de la escena y elimina las variables borradas del código.
+    #[test]
+    fn saving_a_lua_script_updates_the_script_component_vars() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let path = std::env::temp_dir().join(format!("gng_script_sync_{}.lua", std::process::id()));
+        std::fs::write(&path, "entidad_musica = \"music\"\nvolumen = 1.0\n")
+            .expect("escribir el script");
+        let key = path.to_string_lossy().to_string();
+        // Foto previa: la caché que llena el Inspector al abrir la tarjeta.
+        app.script_vars_for(&key).expect("detecta");
+        let entity = app.world.spawn();
+        let vars = std::collections::BTreeMap::from([
+            (
+                "entidad_musica".to_string(),
+                gn_scene::ScriptVarValue::String("music".into()),
+            ),
+            ("volumen".to_string(), gn_scene::ScriptVarValue::Number(1.0)),
+        ]);
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: key.clone(),
+                    vars,
+                }],
+            )
+            .expect("scripts");
+        // Guardar el .lua con el valor nuevo y sin `volumen`.
+        std::fs::write(&path, "entidad_musica = \"a\"\n").expect("reescribir el script");
+        app.sync_script_vars_from_code(&key);
+        let scripts = app.world.scripts_of(entity);
+        assert_eq!(
+            scripts[0].vars.get("entidad_musica"),
+            Some(&gn_scene::ScriptVarValue::String("a".into())),
+            "el valor del código manda"
+        );
+        assert!(
+            !scripts[0].vars.contains_key("volumen"),
+            "la variable borrada del código desaparece: {:?}",
+            scripts[0].vars
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Crear script escribe la plantilla en `assets/scripts/` del proyecto y
     /// no pisa un archivo existente.
     #[test]
@@ -23401,6 +23602,186 @@ mod tests {
             (max - min).x > 1.5,
             "la escala del script llega a Rapier: {:?}",
             max - min
+        );
+    }
+
+    /// PlayMode de un cubo con el script del usuario que en on_collision
+    /// escribe posición, escala y collider, ejecutado hasta la colisión.
+    fn play_with_user_collision_script() -> (PlayMode, gn_scene::Entity) {
+        let mut world = gn_scene::World::new();
+        let floor = world.spawn();
+        world.insert(floor, gn_scene::Transform::default()).unwrap();
+        world
+            .insert(
+                floor,
+                gn_scene::Collider {
+                    shape: gn_scene::ColliderShape::Plane,
+                    scale: gn_math::Vec3::new(10.0, 1.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cube = world.spawn();
+        world.insert(cube, gn_scene::Name("Cubo".into())).unwrap();
+        world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(0.0, 1.5, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, gn_scene::Collider::default()).unwrap();
+        world
+            .insert(
+                cube,
+                gn_scene::Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
+            &play.world,
+            &std::collections::HashMap::new(),
+        ));
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(cube.index()),
+            path: "assets/scripts/usuario.lua".into(),
+            source: r#"
+                function on_collision(other)
+                    entity.position = { x = 0, y = 0.3, z = 2 }
+                    entity.scale = { x = 1, y = 0.5, z = 1 }
+                    entity.collider.scale = { x = 1, y = 0.5, z = 1 }
+                    entity.collider.offset = { x = 0, y = 0.5, z = 0 }
+                end
+            "#
+            .into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        let expected_scale = gn_math::Vec3::new(1.0, 0.5, 1.0);
+        let mut collided = false;
+        for _ in 0..600 {
+            play.update(1.0 / 60.0);
+            if play
+                .world
+                .collider_of(cube)
+                .is_some_and(|collider| collider.scale == expected_scale)
+            {
+                collided = true;
+                break;
+            }
+        }
+        assert!(collided, "el script de on_collision llegó a ejecutarse");
+        (play, cube)
+    }
+
+    /// Reporte real: el script del usuario no deja dos colliders por entidad.
+    #[test]
+    fn a_collision_script_never_duplicates_the_collider() {
+        let (play, _cube) = play_with_user_collision_script();
+        // Invariante de Rapier: suelo + cubo, sin colliders extra.
+        let (in_rapier, mapped) = play
+            .physics
+            .as_ref()
+            .expect("simulación")
+            .collider_inventory();
+        assert_eq!(in_rapier, mapped, "ningún collider huérfano");
+        assert_eq!(in_rapier, 2, "un collider por entidad con Collider");
+    }
+
+    /// El wireframe verde del PlayMode sale del collider REAL de Rapier: el
+    /// centro y el tamaño de sus segmentos coinciden con su AABB.
+    #[test]
+    fn the_play_collider_wireframe_matches_rapier_after_script_edits() {
+        let (play, cube) = play_with_user_collision_script();
+        let physics = play.physics.as_ref().expect("simulación");
+        let outline = physics.collider_outline(cube).expect("contorno");
+        // La forma dibujada es la del componente Collider ya editado.
+        if let gn_physics::ColliderOutlineShape::Box { half_extents } = outline.shape {
+            let collider = play.world.collider_of(cube).expect("Collider");
+            assert!(
+                ((half_extents * 2.0) - collider.scale).length() < 1e-4,
+                "semiejes del collider real: {half_extents:?} vs componente {:?}",
+                collider.scale
+            );
+        } else {
+            panic!("el cubo tiene forma de caja: {:?}", outline.shape);
+        }
+        let segments = outline_wireframe(outline);
+        assert_eq!(segments.len(), 12, "wireframe de un único collider");
+        let mut wire_min = gn_math::Vec3::splat(f32::MAX);
+        let mut wire_max = gn_math::Vec3::splat(f32::MIN);
+        for (a, b) in &segments {
+            wire_min = wire_min.min(*a).min(*b);
+            wire_max = wire_max.max(*a).max(*b);
+        }
+        let (phys_min, phys_max) = physics.collider_aabb(cube).expect("AABB de Rapier");
+        let center_diff = ((wire_min + wire_max) * 0.5 - (phys_min + phys_max) * 0.5).length();
+        let size_diff = ((wire_max - wire_min) - (phys_max - phys_min)).length();
+        assert!(center_diff < 1e-4, "centro del wireframe: {center_diff}");
+        assert!(size_diff < 1e-4, "tamaño del wireframe: {size_diff}");
+    }
+
+    /// Un teletransporte por script (`entity.position`/`entity.scale`) mueve
+    /// también el cuerpo de Rapier de una entidad Fixed con Collider y sin
+    /// Physics dinámico: cero desfase entre la malla y el collider.
+    #[test]
+    fn a_script_teleport_moves_the_fixed_collider_body() {
+        let mut world = gn_scene::World::new();
+        let cube = world.spawn();
+        world.insert(cube, gn_scene::Name("Cubo".into())).unwrap();
+        world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(0.0, 0.5, 2.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, gn_scene::Collider::default()).unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
+            &play.world,
+            &std::collections::HashMap::new(),
+        ));
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(cube.index()),
+            path: "assets/scripts/teletransporte.lua".into(),
+            source: r#"
+                function update(dt)
+                    entity.position = { x = 0.0, y = 0.3, z = 2.0 }
+                    entity.scale = { x = 1.0, y = 0.5, z = 1.0 }
+                end
+            "#
+            .into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(1.0 / 60.0);
+        let expected = gn_math::Vec3::new(0.0, 0.3, 2.0);
+        let global = play.world.global_transform_of(cube).expect("global");
+        let (_, _, translation) = global.to_scale_rotation_translation();
+        assert!(
+            (translation - expected).length() < 1e-5,
+            "Transform global: {translation:?}"
+        );
+        let collider_center = play
+            .physics
+            .as_ref()
+            .expect("simulación")
+            .collider_outline(cube)
+            .expect("contorno")
+            .translation;
+        assert!(
+            (collider_center - expected).length() < 1e-5,
+            "centro del collider en Rapier: {collider_center:?}"
         );
     }
 
