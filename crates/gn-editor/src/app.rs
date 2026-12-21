@@ -12421,7 +12421,10 @@ impl EditorApp {
                 },
             );
         }
-        let right = format!("Zenith Engine {}  ·  Vulkan", env!("CARGO_PKG_VERSION"));
+        let right = format!(
+            "Zenith Engine {}  ·  Vulkan",
+            gn_i18n::display_version(env!("CARGO_PKG_VERSION"))
+        );
         ui.painter().text(
             egui::pos2(status.right() - 8.0, status.center().y),
             egui::Align2::RIGHT_CENTER,

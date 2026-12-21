@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "gn-app"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "ash",
  "gn-assets",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "gn-assets"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "base64",
  "gltf",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "gn-audio"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-log",
  "gn-math",
@@ -1164,14 +1164,14 @@ dependencies = [
 
 [[package]]
 name = "gn-core"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-math",
 ]
 
 [[package]]
 name = "gn-editor"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "eframe",
  "gn-assets",
@@ -1194,11 +1194,11 @@ dependencies = [
 
 [[package]]
 name = "gn-i18n"
-version = "0.1.0"
+version = "0.9.0-beta"
 
 [[package]]
 name = "gn-log"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -1206,14 +1206,14 @@ dependencies = [
 
 [[package]]
 name = "gn-math"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "glam 0.34.3",
 ]
 
 [[package]]
 name = "gn-physics"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-log",
  "gn-math",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "gn-platform"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-core",
  "gn-log",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "gn-project"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "serde",
  "serde_json",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "gn-rhi"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "ash",
  "ash-window",
@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "gn-runtime"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-assets",
  "gn-audio",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "gn-scene"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-core",
  "gn-math",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "gn-script"
-version = "0.1.0"
+version = "0.9.0-beta"
 dependencies = [
  "gn-log",
  "mlua",

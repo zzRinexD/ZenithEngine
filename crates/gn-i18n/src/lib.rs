@@ -492,6 +492,23 @@ impl TextKey {
     ];
 }
 
+/// Versión visible del motor a partir de la versión de Cargo.
+///
+/// Cargo exige `mayor.menor.parche` (con pre-release opcional), pero el
+/// producto se anuncia sin el parche cuando es 0: `"0.9.0-beta"` se muestra
+/// como `"0.9-beta"` y `"1.0.0"` como `"1.0"`.
+pub fn display_version(version: &str) -> String {
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let core = core.strip_suffix(".0").unwrap_or(core);
+    match pre {
+        Some(pre) => format!("{core}-{pre}"),
+        None => core.to_string(),
+    }
+}
+
 /// Traductor mínimo: resuelve [`TextKey`] a texto según el [`Locale`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct I18n {
@@ -705,6 +722,16 @@ mod tests {
                 "la clave {key:?} no tiene texto en español"
             );
         }
+    }
+
+    #[test]
+    fn version_visible_sin_parche_cero() {
+        assert_eq!(display_version("0.9.0-beta"), "0.9-beta");
+        assert_eq!(display_version("0.9.0"), "0.9");
+        assert_eq!(display_version("1.0.0"), "1.0");
+        // Un parche real no se toca.
+        assert_eq!(display_version("0.9.1-beta"), "0.9.1-beta");
+        assert_eq!(display_version("1.2.3"), "1.2.3");
     }
 
     #[test]
