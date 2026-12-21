@@ -15,6 +15,7 @@ use gn_script::InputSnapshot;
 /// vida, sin variables de ejemplo (las públicas se detectan del fuente
 /// cuando el usuario las escriba).
 pub const SCRIPT_TEMPLATE: &str = "isolation(0)\n\
+reach(0)\n\
 \n\
 function start()\n\
 end\n\
@@ -148,9 +149,9 @@ mod tests {
 
     #[test]
     fn the_template_has_only_the_lifecycle_functions() {
-        // isolation(0) explícito al principio: el nivel por defecto se ve
-        // en el fuente y se puede subir a mano.
-        assert!(SCRIPT_TEMPLATE.starts_with("isolation(0)"));
+        // isolation(0) y reach(0) explícitos al principio: los niveles por
+        // defecto se ven en el fuente y se pueden subir a mano.
+        assert!(SCRIPT_TEMPLATE.starts_with("isolation(0)\nreach(0)"));
         for function in [
             "function start()",
             "function update(dt)",
