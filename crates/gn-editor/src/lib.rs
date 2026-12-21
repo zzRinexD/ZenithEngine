@@ -9,6 +9,7 @@ pub mod app;
 pub mod code_editor;
 pub mod color_picker;
 pub mod explorer;
+pub mod export;
 pub mod gizmo;
 pub mod hierarchy;
 pub mod history;

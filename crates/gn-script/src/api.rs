@@ -69,6 +69,7 @@ pub(crate) fn install(
     env.set("audio", audio_table(lua, state.clone())?)?;
     env.set("isolation", isolation_function(lua, shared)?)?;
     env.set("reach", reach_function(lua, shared)?)?;
+    env.set("game", game_table(lua, state.clone())?)?;
     Ok(())
 }
 
@@ -787,6 +788,19 @@ fn audio_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
         "stop_all",
         lua.create_function(move |_, ()| {
             state.borrow_mut().commands.push(HostCommand::AudioStopAll);
+            Ok(())
+        })?,
+    )?;
+    Ok(table)
+}
+
+/// Tabla `game`: control del juego en marcha (`quit`).
+fn game_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set(
+        "quit",
+        lua.create_function(move |_, ()| {
+            state.borrow_mut().commands.push(HostCommand::Quit);
             Ok(())
         })?,
     )?;

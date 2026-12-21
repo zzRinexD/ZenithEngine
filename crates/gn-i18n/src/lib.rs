@@ -237,6 +237,36 @@ pub enum TextKey {
     OpenProject,
     /// Ítem «Nuevo proyecto…» del menú Archivo (crear proyecto).
     NewProject,
+    /// Ítem «Exportar…» del menú Archivo (empaquetar el juego).
+    ExportGame,
+    /// Título del modal de exportación.
+    ExportTitle,
+    /// Campo «Nombre del juego».
+    GameName,
+    /// Campo «Carpeta de salida».
+    OutputFolder,
+    /// Botón «Elegir…» de la carpeta de salida.
+    Browse,
+    /// Selector «Modo de ventana».
+    WindowMode,
+    /// Opción de ventana 1280x720.
+    WindowMode1280,
+    /// Opción de ventana 1920x1080.
+    WindowMode1920,
+    /// Opción de ventana maximizada.
+    WindowModeMaximized,
+    /// Opción de pantalla completa.
+    WindowModeFullscreen,
+    /// Botón «Exportar».
+    Export,
+    /// Estado: compilando el runtime.
+    ExportCompiling,
+    /// Estado: empaquetando.
+    ExportPackaging,
+    /// Estado: exportación terminada.
+    ExportDone,
+    /// Estado: la exportación falló.
+    ExportFailed,
     /// Botón «Descartar» del aviso de cambios sin guardar.
     Discard,
     /// Título del aviso de cambios sin guardar al cambiar de escena o proyecto.
@@ -319,7 +349,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 124] = [
+    pub const ALL: [TextKey; 139] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -405,6 +435,21 @@ impl TextKey {
         TextKey::OpenScene,
         TextKey::OpenProject,
         TextKey::NewProject,
+        TextKey::ExportGame,
+        TextKey::ExportTitle,
+        TextKey::GameName,
+        TextKey::OutputFolder,
+        TextKey::Browse,
+        TextKey::WindowMode,
+        TextKey::WindowMode1280,
+        TextKey::WindowMode1920,
+        TextKey::WindowModeMaximized,
+        TextKey::WindowModeFullscreen,
+        TextKey::Export,
+        TextKey::ExportCompiling,
+        TextKey::ExportPackaging,
+        TextKey::ExportDone,
+        TextKey::ExportFailed,
         TextKey::Discard,
         TextKey::UnsavedChanges,
         TextKey::NewScene,
@@ -590,6 +635,21 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::OpenScene => "Abrir",
         TextKey::OpenProject => "Abrir proyecto…",
         TextKey::NewProject => "Nuevo proyecto…",
+        TextKey::ExportGame => "Exportar…",
+        TextKey::ExportTitle => "Exportar juego",
+        TextKey::GameName => "Nombre del juego",
+        TextKey::OutputFolder => "Carpeta de salida",
+        TextKey::Browse => "Elegir…",
+        TextKey::WindowMode => "Modo de ventana",
+        TextKey::WindowMode1280 => "Ventana (1280×720)",
+        TextKey::WindowMode1920 => "Ventana (1920×1080)",
+        TextKey::WindowModeMaximized => "Maximizada",
+        TextKey::WindowModeFullscreen => "Pantalla completa",
+        TextKey::Export => "Exportar",
+        TextKey::ExportCompiling => "Compilando el runtime en release…",
+        TextKey::ExportPackaging => "Empaquetando el juego…",
+        TextKey::ExportDone => "Juego exportado",
+        TextKey::ExportFailed => "No se pudo exportar",
         TextKey::Discard => "Descartar",
         TextKey::UnsavedChanges => "Hay cambios sin guardar",
         TextKey::NewScene => "Nueva escena",

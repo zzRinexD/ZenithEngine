@@ -439,3 +439,27 @@ Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inve
   (el mensaje de mlua sí incluye la traza en consola para errores de ejecución).
 - **Validación en ventana real** del usuario: escribir scripts, verlos correr en
   Play y usar los controles del Inspector.
+
+## 11. Fase 7: Exportación de juegos (EN PROGRESO)
+
+- **HECHO (D124)**:
+  - `Archivo -> Exportar…`: modal con nombre del juego, carpeta de salida, modo
+    de ventana (1280x720, 1920x1080, maximizada o pantalla completa) y estado en
+    vivo; la compilación y el empaquetado corren en un hilo secundario sin
+    congelar el editor.
+  - Exportación: guarda la escena y el manifiesto, compila `gn-app` en release y
+    copia el ejecutable renombrado, `game.zenproj` con la configuración de
+    ventana, `scenes/` y `assets/` a la carpeta de salida.
+  - Runtime standalone en `gn-app`: `--game <ruta>` y auto-detección del
+    `.zenproj` junto al ejecutable, ventana con el título/tamaño/modo del
+    manifiesto, escena inicial y bucle de juego (scripts, física por paso fijo,
+    audio y eventos de colisión).
+  - `game.quit()` en Lua: en el editor detiene el Modo Play (la ventana del
+    editor sigue); en el runtime cierra la ventana y el proceso.
+  - `gn-project`: manifiesto del proyecto compartido por editor y runtime.
+- **PENDIENTE**:
+  - Empaquetado de otras plataformas (Android/móvil, Linux/macOS desde Windows).
+  - Runtime: texturas de la escena (hoy material por defecto), todas las
+    primitivas de un modelo (hoy la primera), mallas de colisión para Collider
+    de forma Malla y verificación en ventana real del camino con ventana (la
+    validación headless sí está probada).

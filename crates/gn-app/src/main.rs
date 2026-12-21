@@ -1,6 +1,7 @@
 //! Punto de entrada del motor. Subhito 2a: cubo girando con depth reverse-Z.
 
 mod cli;
+mod game;
 
 use std::{
     fs::File,
@@ -78,6 +79,12 @@ struct DemoApp {
     /// Escena `--scene shadows`: plano + dos cubos, construida en `on_start`.
     shadows_scene: bool,
     pending_model: Option<std::path::PathBuf>,
+    /// Juego standalone en marcha (runtime sin editor).
+    game: Option<game::GameSession>,
+    /// Proyecto exportado pendiente de cargar cuando el renderer exista.
+    pending_game: Option<game::GameProject>,
+    /// Teclas del frame anterior: calcula `keys_just_pressed` para los scripts.
+    previous_keys: std::collections::HashSet<winit::keyboard::KeyCode>,
     debug_no_model: bool,
     /// Handle fuerte del cubo integrado (slot 0 del almacén).
     cube_mesh: Option<Handle<Mesh>>,
@@ -187,6 +194,10 @@ impl App for DemoApp {
         };
         self.start_time = Some(std::time::Instant::now());
         self.renderer = Some(renderer);
+        // Juego exportado: cargar escena y sesión en cuanto hay renderer.
+        if let Some(project) = self.pending_game.take() {
+            self.start_game(project);
+        }
         if self.light_enabled {
             let dir = self.light_dir;
             let rotation =
@@ -262,6 +273,28 @@ impl App for DemoApp {
     }
 
     fn on_update(&mut self, dt_host: f32, input: &InputState) {
+        // Runtime de juego: scripts, física y audio; sin lógica de demo.
+        if self.game.is_some() {
+            let snapshot =
+                game::input_snapshot(&input.keys, &self.previous_keys, input.mouse_delta);
+            self.previous_keys = input.keys.clone();
+            if let Some(session) = &mut self.game {
+                session.set_input(snapshot);
+                session.update(dt_host.min(0.1));
+                if !session.running {
+                    info!("runtime: game.quit(): cerrando el juego");
+                    self.exit_requested = true;
+                }
+                let camera_rotation = gn_math::Quat::from_rotation_y(-self.camera.yaw)
+                    * gn_math::Quat::from_rotation_x(self.camera.pitch);
+                let listener =
+                    gn_audio::Listener::from_camera(self.camera.position, camera_rotation);
+                session.audio.set_listener(listener);
+                self.sync_game_camera();
+            }
+            self.scene_redraw_pending = true;
+            return;
+        }
         let _ = self.time.tick();
         let dt = dt_host;
         let now = std::time::Instant::now();
@@ -607,6 +640,166 @@ impl DemoApp {
         }
     }
 
+    /// Carga el proyecto exportado cuando ya hay renderer: mundo, recursos de
+    /// dibujo, cámara/luz de la escena y sesión de juego.
+    fn start_game(&mut self, project: game::GameProject) {
+        let text = match std::fs::read_to_string(&project.scene) {
+            Ok(text) => text,
+            Err(error) => {
+                error!(
+                    "runtime: no se pudo leer {}: {error}",
+                    project.scene.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let scene = match gn_scene::SceneFile::from_json(&text) {
+            Ok(scene) => scene,
+            Err(error) => {
+                error!("runtime: escena inválida: {error}");
+                std::process::exit(1);
+            }
+        };
+        let mut world = match gn_scene::World::from_scene(&scene) {
+            Ok(world) => world,
+            Err(error) => {
+                error!("runtime: no se pudo construir el mundo: {error}");
+                std::process::exit(1);
+            }
+        };
+        self.resolve_game_world(&mut world, &project.root);
+        if let Some(camera) = world.active_camera()
+            && let Some(global) = world.global_transform_of(camera)
+        {
+            let (_, rotation, translation) = global.to_scale_rotation_translation();
+            let forward = rotation * Vec3::NEG_Z;
+            self.camera.position = translation;
+            self.camera.yaw = forward.x.atan2(-forward.z);
+            self.camera.pitch = forward
+                .y
+                .asin()
+                .clamp(-89f32.to_radians(), 89f32.to_radians());
+        }
+        if let Some(light) = world.directional_lights().first() {
+            self.light_dir = light.direction;
+            self.light_color = light.color;
+            self.light_intensity = light.intensity;
+            self.light_enabled = true;
+        }
+        let mut session = game::GameSession::new(project.root.clone(), world);
+        session.start();
+        info!("runtime: juego «{}» iniciado", project.manifest.name);
+        self.game = Some(session);
+    }
+
+    /// Resuelve las mallas de la escena cargada a handles del renderer
+    /// (primitivas y primera primitiva de cada modelo; material por defecto).
+    fn resolve_game_world(&mut self, world: &mut gn_scene::World, root: &Path) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let material = renderer.default_material();
+        for entity in world.entities() {
+            let Some(source) = world.mesh_source_of(entity) else {
+                continue;
+            };
+            let mesh = match source {
+                gn_scene::MeshSource::Unassigned => continue,
+                gn_scene::MeshSource::Cube => renderer.cube_mesh(),
+                gn_scene::MeshSource::Plane => {
+                    let Some((vertices, indices)) = plane_mesh(1.0, 1.0, 1.0, 1.0) else {
+                        continue;
+                    };
+                    let indices: Vec<u32> = indices.into_iter().map(u32::from).collect();
+                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
+                        continue;
+                    };
+                    handle
+                }
+                gn_scene::MeshSource::Sphere => {
+                    let Some((vertices, indices)) = gn_rhi::sphere_mesh(0.5, 24, 16) else {
+                        continue;
+                    };
+                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
+                        continue;
+                    };
+                    handle
+                }
+                gn_scene::MeshSource::Capsule => {
+                    let Some((vertices, indices)) = gn_rhi::capsule_mesh(
+                        gn_scene::Collider::CAPSULE_RADIUS,
+                        gn_scene::Collider::CAPSULE_HALF_HEIGHT,
+                        24,
+                        8,
+                    ) else {
+                        continue;
+                    };
+                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
+                        continue;
+                    };
+                    handle
+                }
+                gn_scene::MeshSource::Model(relative) => {
+                    let path = root.join(&relative);
+                    let model = match gn_assets::load_gltf_cached(&path, &mut self.image_cache) {
+                        Ok(model) => model,
+                        Err(error) => {
+                            warn!("runtime: modelo {}: {error}", path.display());
+                            continue;
+                        }
+                    };
+                    let mut first = None;
+                    for primitive in &model.primitives {
+                        if let Ok(handle) = renderer.upload_mesh(
+                            &primitive.positions,
+                            &primitive.normals,
+                            &primitive.uvs,
+                            &primitive.indices,
+                        ) {
+                            first = Some(handle);
+                            break;
+                        }
+                    }
+                    let Some(handle) = first else {
+                        continue;
+                    };
+                    handle
+                }
+            };
+            if let Err(error) = world.insert(
+                entity,
+                gn_scene::MeshRenderer {
+                    mesh,
+                    material: material.clone(),
+                },
+            ) {
+                warn!("runtime: no se pudo asignar el material: {error}");
+            }
+        }
+    }
+
+    /// La cámara del juego sigue a la cámara principal de la escena (los
+    /// scripts pueden moverla).
+    fn sync_game_camera(&mut self) {
+        let Some(session) = &self.game else {
+            return;
+        };
+        let Some(entity) = session.world.active_camera() else {
+            return;
+        };
+        let Some(global) = session.world.global_transform_of(entity) else {
+            return;
+        };
+        let (_, rotation, translation) = global.to_scale_rotation_translation();
+        let forward = rotation * Vec3::NEG_Z;
+        self.camera.position = translation;
+        self.camera.yaw = forward.x.atan2(-forward.z);
+        self.camera.pitch = forward
+            .y
+            .asin()
+            .clamp(-89f32.to_radians(), 89f32.to_radians());
+    }
+
     /// Parsea el modelo (CPU) y prepara la línea base. En modo
     /// `--debug-reload` el modelo COMPLETO (malla+material+textura) se
     /// sube/suelta desde el bucle de frames.
@@ -851,6 +1044,19 @@ impl DemoApp {
         if self.debug_no_model || self.reload_phase == ReloadPhase::Hidden {
             return Vec::new();
         }
+        // Juego standalone: las instancias del mundo de la sesión.
+        if let Some(session) = &self.game {
+            return session
+                .world
+                .instances()
+                .into_iter()
+                .map(|(model, mesh, material)| DrawItem {
+                    mesh,
+                    material,
+                    model,
+                })
+                .collect();
+        }
         if let Some(scene) = self.scene.as_ref() {
             let mut items: Vec<DrawItem> = scene
                 .instances()
@@ -974,6 +1180,24 @@ impl DemoApp {
                 bytes.len()
             ),
             Err(err) => error!("no se pudo escribir {}: {err}", path.display()),
+        }
+    }
+}
+
+/// Sube una malla generada por gn-rhi (vértices + índices) al renderer.
+fn upload_mesh_vertices(
+    renderer: &mut Renderer,
+    vertices: &[gn_rhi::Vertex],
+    indices: &[u32],
+) -> Option<Handle<MeshTag>> {
+    let positions: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.position).collect();
+    let normals: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.normal).collect();
+    let uvs: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.uv).collect();
+    match renderer.upload_mesh(&positions, &normals, &uvs, indices) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            warn!("runtime: no se pudo subir la malla: {error}");
+            None
         }
     }
 }
@@ -1233,7 +1457,55 @@ fn main() {
         info!("tamaño solicitado: {width}x{height}");
     }
 
-    let (width, height) = args.size.unwrap_or((1280, 720));
+    // Runtime standalone: `--game <ruta>`, o auto-detección del .zenproj
+    // junto al ejecutable cuando no hay ningún argumento.
+    let auto_game = if args.game.is_none() && std::env::args_os().len() == 1 {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+            .and_then(|dir| game::find_project_file(&dir))
+    } else {
+        None
+    };
+    let game_path = args.game.clone().or(auto_game);
+    let game_project = match game_path {
+        Some(path) => match game::load_project(&path) {
+            Ok(project) => Some(project),
+            Err(err) => {
+                error!("runtime: {err}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    if args.validate {
+        let Some(project) = &game_project else {
+            cli::die("--validate necesita --game <ruta>");
+        };
+        match game::validate(project) {
+            Ok(validation) => {
+                info!(
+                    "runtime: paquete válido «{}»: escena {}, {} entidades, {} scripts",
+                    validation.name,
+                    validation.scene.display(),
+                    validation.entities,
+                    validation.scripts
+                );
+                return;
+            }
+            Err(err) => {
+                error!("runtime: paquete no válido: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let game_window = game_project
+        .as_ref()
+        .map(|project| project.window_config().window);
+    let (width, height) = args
+        .size
+        .or_else(|| game_window.map(|window| window.resolution()))
+        .unwrap_or((1280, 720));
     // Política de fondo (D50): por defecto Throttle(15); `off` = a tope, `0` = pausa.
     let background_fps = match args.background_fps.as_deref() {
         Some("off") => None,
@@ -1247,6 +1519,7 @@ fn main() {
     };
     let force_always = args.screenshot.is_some() || args.frames.is_some();
     let force_continuous = force_always
+        || game_project.is_some()
         || args.debug_reload.is_some()
         || args.debug_reload_fast.is_some()
         || args.debug_double_load
@@ -1262,9 +1535,14 @@ fn main() {
         args.redraw_mode
     };
     let desc = WindowDesc {
-        title: "GameNgine — 2d: cámara libre".into(),
+        title: game_project
+            .as_ref()
+            .map(|project| project.manifest.name.clone())
+            .unwrap_or_else(|| "GameNgine — 2d: cámara libre".into()),
         width,
         height,
+        maximized: game_window.is_some_and(|window| window.maximized()),
+        fullscreen: game_window.is_some_and(|window| window.fullscreen()),
         background_fps,
         force_always,
         debug_unfocused: args.debug_unfocused,
@@ -1360,6 +1638,9 @@ fn main() {
         scene_mode,
         shadows_scene,
         pending_model: args.model.clone(),
+        game: None,
+        pending_game: game_project,
+        previous_keys: std::collections::HashSet::new(),
         debug_no_model: args.debug_no_model,
         cube_mesh: None,
         material_handles: Vec::new(),

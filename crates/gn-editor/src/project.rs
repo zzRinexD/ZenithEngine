@@ -8,13 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-/// Nombre del manifiesto que identifica la carpeta como proyecto.
-pub const PROJECT_MANIFEST: &str = "project.zenproj";
-
-/// Versión del formato del manifiesto.
-pub const PROJECT_VERSION: u32 = 1;
+pub use gn_project::{
+    GameConfig, GameWindowMode, PROJECT_MANIFEST, PROJECT_VERSION, ProjectManifest,
+};
 
 /// Profundidad máxima del escaneo del Explorador: un proyecto colgado
 /// de una carpeta enorme no puede congelar el editor.
@@ -46,55 +42,6 @@ impl std::fmt::Display for ProjectError {
 }
 
 impl std::error::Error for ProjectError {}
-
-/// Contenido del manifiesto `project.zenproj`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectManifest {
-    /// Nombre visible del proyecto.
-    pub name: String,
-    /// Versión del formato del manifiesto.
-    pub version: u32,
-    /// Opciones del editor guardadas con el proyecto: ¿mostrar las formas
-    /// de colisión en el Viewport? (campo opcional: los manifiestos
-    /// anteriores cargan con el valor por defecto).
-    #[serde(default)]
-    pub show_colliders: bool,
-}
-
-impl ProjectManifest {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            version: PROJECT_VERSION,
-            show_colliders: false,
-        }
-    }
-
-    /// Serializa a JSON legible (diff amigable en git).
-    pub fn to_json(&self) -> Result<String, ProjectError> {
-        serde_json::to_string_pretty(self)
-            .map_err(|error| ProjectError::Malformed(format!("no se pudo serializar: {error}")))
-    }
-
-    /// Lee el manifiesto y comprueba su versión.
-    pub fn from_json(text: &str) -> Result<Self, ProjectError> {
-        let manifest: ProjectManifest = serde_json::from_str(text)
-            .map_err(|error| ProjectError::Malformed(format!("JSON no válido: {error}")))?;
-        manifest.check_version()?;
-        Ok(manifest)
-    }
-
-    fn check_version(&self) -> Result<(), ProjectError> {
-        if self.version == PROJECT_VERSION {
-            Ok(())
-        } else {
-            Err(ProjectError::Malformed(format!(
-                "versión de proyecto {} no soportada (se esperaba {PROJECT_VERSION})",
-                self.version
-            )))
-        }
-    }
-}
 
 /// Tipo de entrada del árbol, por extensión (las carpetas van aparte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -262,7 +209,11 @@ impl Project {
         }
         Self::ensure_layout(root)?;
         let manifest = ProjectManifest::new(name);
-        std::fs::write(&manifest_path, manifest.to_json()?).map_err(|error| {
+        std::fs::write(
+            &manifest_path,
+            manifest.to_json().map_err(ProjectError::Malformed)?,
+        )
+        .map_err(|error| {
             ProjectError::Io(format!(
                 "no se pudo escribir {}: {error}",
                 manifest_path.display()
@@ -285,7 +236,7 @@ impl Project {
                 manifest_path.display()
             ))
         })?;
-        let manifest = ProjectManifest::from_json(&text)?;
+        let manifest = ProjectManifest::from_json(&text).map_err(ProjectError::Malformed)?;
         Self::ensure_layout(root)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -316,6 +267,21 @@ impl Project {
         &self.manifest
     }
 
+    /// Escribe el manifiesto actual en disco (p. ej. antes de exportar).
+    pub fn save_manifest(&self) -> Result<(), ProjectError> {
+        let manifest_path = self.root.join(PROJECT_MANIFEST);
+        std::fs::write(
+            &manifest_path,
+            self.manifest.to_json().map_err(ProjectError::Malformed)?,
+        )
+        .map_err(|error| {
+            ProjectError::Io(format!(
+                "no se pudo escribir {}: {error}",
+                manifest_path.display()
+            ))
+        })
+    }
+
     /// Guarda en el manifiesto del proyecto la opción de mostrar las
     /// formas de colisión (la elección vive con el proyecto, no con el
     /// editor). Solo escribe si cambió.
@@ -325,7 +291,11 @@ impl Project {
         }
         self.manifest.show_colliders = show;
         let manifest_path = self.root.join(PROJECT_MANIFEST);
-        std::fs::write(&manifest_path, self.manifest.to_json()?).map_err(|error| {
+        std::fs::write(
+            &manifest_path,
+            self.manifest.to_json().map_err(ProjectError::Malformed)?,
+        )
+        .map_err(|error| {
             ProjectError::Io(format!(
                 "no se pudo escribir {}: {error}",
                 manifest_path.display()
@@ -750,8 +720,7 @@ mod tests {
     fn manifest_json_rejects_unknown_version() {
         let error =
             ProjectManifest::from_json(r#"{"name": "x", "version": 99}"#).expect_err("versión");
-        assert!(matches!(error, ProjectError::Malformed(_)));
-        assert!(error.to_string().contains("versión"));
+        assert!(error.contains("versión"), "{error}");
     }
 
     #[test]

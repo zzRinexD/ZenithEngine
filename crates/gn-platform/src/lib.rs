@@ -428,6 +428,10 @@ pub struct WindowDesc {
     pub width: u32,
     pub height: u32,
     pub resizable: bool,
+    /// Arranca maximizada (juegos exportados).
+    pub maximized: bool,
+    /// Arranca a pantalla completa sin bordes (juegos exportados).
+    pub fullscreen: bool,
     /// Política de fondo: `None` = a tope, `Some(0.0)` = pausa, `Some(n)` = throttle n fps.
     pub background_fps: Option<f32>,
     /// Fuerza render Always (captura/frames/tests).
@@ -455,6 +459,8 @@ impl Default for WindowDesc {
             width: 1280,
             height: 720,
             resizable: true,
+            maximized: false,
+            fullscreen: false,
             background_fps: None,
             force_always: false,
             debug_unfocused: false,
@@ -925,6 +931,12 @@ impl<A: App> ApplicationHandler for Host<A> {
         let window = event_loop
             .create_window(attrs)
             .expect("no se pudo crear la ventana");
+        if self.desc.maximized {
+            window.set_maximized(true);
+        }
+        if self.desc.fullscreen {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         self.update_device_listening(event_loop);
         self.app.on_start(&window);
         gn_log::info!(

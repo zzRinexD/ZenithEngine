@@ -1125,12 +1125,16 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "gn-assets",
+ "gn-audio",
  "gn-core",
  "gn-log",
  "gn-math",
+ "gn-physics",
  "gn-platform",
+ "gn-project",
  "gn-rhi",
  "gn-scene",
+ "gn-script",
  "png",
  "winit",
 ]
@@ -1178,6 +1182,7 @@ dependencies = [
  "gn-math",
  "gn-physics",
  "gn-platform",
+ "gn-project",
  "gn-rhi",
  "gn-scene",
  "gn-script",
@@ -1223,6 +1228,14 @@ dependencies = [
  "gn-core",
  "gn-log",
  "winit",
+]
+
+[[package]]
+name = "gn-project"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
