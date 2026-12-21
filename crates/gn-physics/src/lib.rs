@@ -56,6 +56,12 @@ pub struct PhysicsSimulation {
     /// Contactos y disparadores empezados en el último paso, pendientes de
     /// que el anfitrión los reparta a los scripts.
     collision_events: Vec<CollisionEvent>,
+    /// Contactos sólidos terminados en el último paso (los dos colliders
+    /// dejaron de tocarse): `on_collision_exit` en los scripts.
+    collision_exits: Vec<CollisionEvent>,
+    /// Solapamientos de disparador terminados en el último paso:
+    /// `on_trigger_exit` en los scripts.
+    trigger_exits: Vec<CollisionEvent>,
     /// Entidades Dynamic no empujables: cuerpos que el motor mantiene
     /// `Fixed` y cuyo ÚNICO movimiento propio es la gravedad, integrada a
     /// mano (ningún contacto ni impulso externo los mueve).
@@ -95,15 +101,19 @@ pub struct CollisionEvent {
     pub kind: CollisionKind,
 }
 
-/// Colector de eventos de Rapier: guarda los `Started` crudos con sus
-/// handles de collider; el paso los traduce a entidades.
+/// Evento crudo de Rapier antes de traducir sus handles a entidades:
+/// `(collider A, collider B, ¿es un disparador?, ¿empezó?)`.
+type RawCollision = (ColliderHandle, ColliderHandle, bool, bool);
+
+/// Colector de eventos de Rapier: guarda los `Started`/`Stopped` crudos con
+/// sus handles de collider; el paso los traduce a entidades.
 #[derive(Default)]
 struct CollisionCollector {
-    events: Mutex<Vec<(ColliderHandle, ColliderHandle, bool)>>,
+    events: Mutex<Vec<RawCollision>>,
 }
 
 impl CollisionCollector {
-    fn take(&self) -> Vec<(ColliderHandle, ColliderHandle, bool)> {
+    fn take(&self) -> Vec<RawCollision> {
         std::mem::take(&mut self.events.lock().unwrap_or_else(|poison| {
             // Un pánico anterior no puede perder los eventos ya recogidos.
             let mut guard = poison.into_inner();
@@ -121,11 +131,15 @@ impl EventHandler for CollisionCollector {
         event: rapier3d::prelude::CollisionEvent,
         _contact_pair: Option<&ContactPair>,
     ) {
-        if let rapier3d::prelude::CollisionEvent::Started(first, second, flags) = event {
-            let is_sensor = flags.contains(rapier3d::prelude::CollisionEventFlags::SENSOR);
-            if let Ok(mut events) = self.events.lock() {
-                events.push((first, second, is_sensor));
-            }
+        use rapier3d::prelude::CollisionEvent as RapierEvent;
+        let raw = match event {
+            RapierEvent::Started(first, second, flags) => (first, second, flags, true),
+            RapierEvent::Stopped(first, second, flags) => (first, second, flags, false),
+        };
+        let (first, second, flags, started) = raw;
+        let is_sensor = flags.contains(rapier3d::prelude::CollisionEventFlags::SENSOR);
+        if let Ok(mut events) = self.events.lock() {
+            events.push((first, second, is_sensor, started));
         }
     }
 
@@ -385,6 +399,8 @@ impl PhysicsSimulation {
             bodies,
             colliders,
             collision_events: Vec::new(),
+            collision_exits: Vec::new(),
+            trigger_exits: Vec::new(),
             non_pushable,
             falls,
             fall_speed: HashMap::new(),
@@ -580,6 +596,18 @@ impl PhysicsSimulation {
         std::mem::take(&mut self.collision_events)
     }
 
+    /// Contactos sólidos terminados en el último paso (los dos colliders
+    /// dejaron de tocarse), vaciando la cola.
+    pub fn drain_collision_exits(&mut self) -> Vec<CollisionEvent> {
+        std::mem::take(&mut self.collision_exits)
+    }
+
+    /// Solapamientos de disparador terminados en el último paso, vaciando
+    /// la cola.
+    pub fn drain_trigger_exits(&mut self) -> Vec<CollisionEvent> {
+        std::mem::take(&mut self.trigger_exits)
+    }
+
     /// Un paso fijo de 1/60 s:
     /// 1. los cuerpos cinemáticos toman la pose actual del Transform,
     /// 2. Rapier avanza la simulación con `dt`,
@@ -638,16 +666,18 @@ impl PhysicsSimulation {
             }
         }
         self.collision_events.clear();
+        self.collision_exits.clear();
+        self.trigger_exits.clear();
         let by_collider: HashMap<ColliderHandle, Entity> = self
             .colliders
             .iter()
             .map(|(entity, handle)| (*handle, *entity))
             .collect();
-        for (first, second, is_sensor) in collector.take() {
+        for (first, second, is_sensor, started) in collector.take() {
             let (Some(a), Some(b)) = (by_collider.get(&first), by_collider.get(&second)) else {
                 continue;
             };
-            self.collision_events.push(CollisionEvent {
+            let event = CollisionEvent {
                 a: *a,
                 b: *b,
                 kind: if is_sensor {
@@ -655,7 +685,17 @@ impl PhysicsSimulation {
                 } else {
                     CollisionKind::Contact
                 },
-            });
+            };
+            match (started, is_sensor) {
+                // Entradas: contactos y disparadores comparten lista (la
+                // distingue `kind`), como hasta ahora.
+                (true, _) => self.collision_events.push(event),
+                // Salidas: un contacto terminado no es lo mismo que un
+                // disparador abandonado; el anfitrión los reparte a
+                // `on_collision_exit` y `on_trigger_exit`.
+                (false, true) => self.trigger_exits.push(event),
+                (false, false) => self.collision_exits.push(event),
+            }
         }
         // 3. Dinámicos (y no empujables de caída manual): la simulación
         // manda; se escribe la pose de vuelta al Transform LOCAL conservando
@@ -1093,6 +1133,94 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == CollisionKind::Contact),
             "un disparador no genera contacto sólido: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_trigger_reports_its_exit_when_the_body_leaves() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        world
+            .insert(
+                cube,
+                Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let floor = world
+            .entities()
+            .into_iter()
+            .find(|entity| world.physics_of(*entity).is_none())
+            .expect("suelo");
+        world
+            .insert(
+                floor,
+                Collider {
+                    is_trigger: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        // El disparador no frena al cubo: cae a través y termina el
+        // solapamiento.
+        let mut exits = Vec::new();
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+            exits.extend(simulation.drain_trigger_exits());
+        }
+        assert!(
+            exits
+                .iter()
+                .any(|event| event.kind == CollisionKind::Trigger
+                    && ((event.a == cube && event.b == floor)
+                        || (event.a == floor && event.b == cube))),
+            "salida del disparador: {exits:?}"
+        );
+        assert!(
+            simulation.drain_trigger_exits().is_empty(),
+            "se entrega una vez"
+        );
+    }
+
+    #[test]
+    fn a_contact_reports_its_exit_when_the_bodies_separate() {
+        let (mut world, cube) = world_with_floor_and_falling_cube();
+        world
+            .insert(
+                cube,
+                Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        let mut contacts = Vec::new();
+        for _ in 0..240 {
+            simulation.step(&mut world, FIXED_STEP);
+            contacts.extend(simulation.drain_collision_events());
+        }
+        assert!(!contacts.is_empty(), "primero hay contacto");
+        assert!(simulation.drain_collision_exits().is_empty());
+        // Separar el cuerpo del suelo termina el contacto.
+        simulation.set_body_pose(cube, Vec3::new(0.0, 10.0, 0.0), Quat::IDENTITY);
+        let mut exits = Vec::new();
+        for _ in 0..5 {
+            simulation.step(&mut world, FIXED_STEP);
+            exits.extend(simulation.drain_collision_exits());
+        }
+        assert!(
+            exits
+                .iter()
+                .any(|event| event.kind == CollisionKind::Contact
+                    && (event.a == cube || event.b == cube)),
+            "salida del contacto: {exits:?}"
+        );
+        assert!(
+            simulation.drain_collision_exits().is_empty(),
+            "se entrega una vez"
         );
     }
 

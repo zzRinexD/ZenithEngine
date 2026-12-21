@@ -5,9 +5,11 @@ Motor de juegos 3D escrito desde cero en Rust, con Vulkan y editor visual.
 > Estado: **scripting Lua del Modo Play** (componente Script múltiple con variables
 > públicas en el Inspector y `gn-script` con mlua/Lua 5.4 embebida; D108),
 > **editor de código Lua integrado** en el área central junto a Viewport y
-> Cámara (resaltado, números de línea, Tab/auto-indentación y Ctrl+S; D117) y
-> **audio 2D/3D** con `gn-audio` (rodio) y la API `audio.*` en Lua (D118).
-> 66 tags locales.
+> Cámara (resaltado, números de línea, Tab/auto-indentación y Ctrl+S; D117),
+> **audio 2D/3D** con `gn-audio` (rodio) y la API `audio.*` en Lua (D118) y
+> **aislamiento entre scripts** (`isolation(0..4)`, `get_script`/`send` y
+> eventos de salida; D121).
+> 67 tags locales.
 
 ## Nombres (D65)
 
@@ -101,6 +103,7 @@ Los motivos completos están en [`docs/DECISIONES.md`](docs/DECISIONES.md). Las 
 - [x] **4e** — Varias luces direccionales (hasta 8 que se suman, una sombra propia por luz marcada con tope 4, mapas bajo demanda y caché de sombras) y editor multiluz con Inspector de luz editable y undo (D105).
 - [x] **5h** — Crear y eliminar entidades desde la Jerarquía (Cubo, Esfera, Cápsula, Plano y Luz direccional en la raíz a (0, 0.5, 0); borrado en cascada) con deshacer/rehacer exacto por instantáneas e ids estables (D106).
 - [x] **Scripting Lua** — Componente Script múltiple por entidad con variables públicas editables en el Inspector, `.zen` con ruta y overrides, y ejecución en Modo Play (`gn-script`, mlua/Lua 5.4 embebida; D108).
+- [x] **Aislamiento entre scripts** — `isolation(0..4)` por script (0 hermético por defecto), `entidad:get_script(ruta)` con proxy protegido, `entidad:send(msg, dato)` → `on_message` y eventos `on_collision_exit`/`on_trigger_exit` desde Rapier (D121).
 - [x] **Editor de código Lua** — Pestaña hermana de Viewport y Cámara: se abre con doble click en el Explorador o desde la tarjeta Script del Inspector, varias pestañas a la vez con • de cambios sin guardar, resaltado de sintaxis, números de línea, Tab de 4 espacios, auto-indentación y Ctrl+S con recarga de variables públicas (D117).
 - Pendientes anotados: contraste dinámico del outline (hoy blanco fijo, `OUTLINE_RGBA`).
 

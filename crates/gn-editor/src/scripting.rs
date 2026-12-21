@@ -10,10 +10,13 @@ use std::collections::BTreeSet;
 use eframe::egui;
 use gn_script::InputSnapshot;
 
-/// Plantilla del script nuevo (creado desde el Inspector): solo las tres
-/// funciones del ciclo de vida, sin variables de ejemplo (las públicas se
-/// detectan del fuente cuando el usuario las escriba).
-pub const SCRIPT_TEMPLATE: &str = "function start()\n\
+/// Plantilla del script nuevo (creado desde el Inspector): el nivel de
+/// aislamiento explícito (0, hermético) y las tres funciones del ciclo de
+/// vida, sin variables de ejemplo (las públicas se detectan del fuente
+/// cuando el usuario las escriba).
+pub const SCRIPT_TEMPLATE: &str = "isolation(0)\n\
+\n\
+function start()\n\
 end\n\
 \n\
 function update(dt)\n\
@@ -145,6 +148,9 @@ mod tests {
 
     #[test]
     fn the_template_has_only_the_lifecycle_functions() {
+        // isolation(0) explícito al principio: el nivel por defecto se ve
+        // en el fuente y se puede subir a mano.
+        assert!(SCRIPT_TEMPLATE.starts_with("isolation(0)"));
         for function in [
             "function start()",
             "function update(dt)",
