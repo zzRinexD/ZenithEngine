@@ -775,6 +775,11 @@ const HIERARCHY_ROW_HEIGHT: f32 = 18.0;
 /// Tamaño inicial pedido al crear la ventana (puntos de egui).
 const INITIAL_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
 
+/// Cada cuánto se compara el disco con el árbol del Explorador mientras la
+/// ventana tiene foco (D120): archivos externos aparecen casi al instante
+/// sin un watcher del sistema ni escanear en cada frame.
+const EXPLORER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Indentación por nivel de profundidad en la Jerarquía (5d).
 const HIERARCHY_INDENT: f32 = 10.0;
 
@@ -3776,6 +3781,9 @@ pub struct EditorApp {
     /// Aviso efímero de la barra de estado (p. ej. «Guardado: x.lua») y el
     /// instante de egui en que expira.
     status_notice: Option<(String, f64)>,
+    /// Último chequeo automático del árbol del Explorador (D120): cada
+    /// ~250 ms con la ventana enfocada se compara el disco con el árbol.
+    last_explorer_poll: std::time::Instant,
     /// Rectángulos de los campos X/Y/Z de la transformación local del
     /// Collider en la última pasada (tests de alineación).
     #[allow(dead_code)]
@@ -5790,6 +5798,7 @@ impl EditorApp {
             pending_lua_close: None,
             pending_open_script: None,
             status_notice: None,
+            last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
@@ -6549,6 +6558,37 @@ impl EditorApp {
         };
         self.explorer.prune(&tree);
         self.explorer_tree = Some(tree);
+    }
+
+    /// Refresco automático del Explorador (D120): cada
+    /// [`EXPLORER_POLL_INTERVAL`] con la ventana enfocada se re-escanea el
+    /// proyecto y solo se aplica si el árbol cambió. Así un archivo copiado
+    /// o creado desde fuera del editor aparece casi al instante.
+    fn poll_explorer(&mut self, ctx: &egui::Context) {
+        if self.project.is_none() {
+            return;
+        }
+        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(input.focused));
+        if !focused {
+            return;
+        }
+        let elapsed = self.last_explorer_poll.elapsed();
+        if elapsed < EXPLORER_POLL_INTERVAL {
+            ctx.request_repaint_after(EXPLORER_POLL_INTERVAL - elapsed);
+            return;
+        }
+        self.last_explorer_poll = std::time::Instant::now();
+        let Some(project) = &self.project else {
+            return;
+        };
+        let tree = project.scan();
+        if self.explorer_tree.as_ref() != Some(&tree) {
+            self.explorer.prune(&tree);
+            self.explorer_tree = Some(tree);
+            info!("explorador: árbol actualizado desde el disco");
+        }
+        // El siguiente chequeo necesita otro repintado aunque no haya eventos.
+        ctx.request_repaint_after(EXPLORER_POLL_INTERVAL);
     }
 
     /// Crea una escena vacía con nombre libre en `dir_relative` del
@@ -8178,7 +8218,10 @@ impl EditorApp {
     }
 
     /// Cambia el color del icono de una carpeta como UN comando del
-    /// historial ("" = estándar, nombre de paleta o "#RRGGBB").
+    /// historial ("" = estándar, nombre de paleta o "#RRGGBB"). Solo lo usan
+    /// los tests: en producción el popup previsualiza en el mundo y registra
+    /// el comando al cerrar (`close_folder_color_editor`).
+    #[cfg(test)]
     fn execute_folder_color_change(&mut self, entity: gn_scene::Entity, color: String) {
         let Some(before) = self.world.folder_color_of(entity) else {
             return;
@@ -8270,7 +8313,7 @@ impl EditorApp {
                 spread: 0,
                 color: egui::Color32::from_black_alpha(160),
             });
-        let area = egui::Area::new(egui::Id::new("folder_color_editor"))
+        let area = egui::Area::new(egui::Id::unique("folder_color_editor"))
             .order(egui::Order::Foreground)
             .fixed_pos(editor.pos)
             // Tamaño pedido del popup (212 de ancho): el contenido se limita a
@@ -8923,6 +8966,9 @@ impl EditorApp {
                     document.saved_text = text;
                 }
                 self.refresh_script_vars_for(&path);
+                // Un guardado puede crear el archivo (se borró por fuera) o
+                // simplemente mantenerlo al día en el Explorador.
+                self.rescan_explorer();
                 let name = crate::scripting::script_file_name(&path).unwrap_or(path.clone());
                 self.status_notice = Some((
                     format!("{}: {name}", self.i18n.t(TextKey::Saved)),
@@ -8953,6 +8999,13 @@ impl EditorApp {
         }
         self.script_vars_cache
             .insert(relative.to_string(), detected);
+    }
+
+    /// ¿La pestaña activa del área central es el editor de código de un
+    /// archivo Lua? Con su TextEdit con el foco, Ctrl+S es del editor de
+    /// código (lo consume `lua_editor`) y no del atajo global de escena.
+    fn code_tab_focused(&self) -> bool {
+        matches!(self.central_tab, CentralTab::Lua(_))
     }
 
     /// Pestaña de código activa: barra de herramientas, editor y guardado.
@@ -9011,6 +9064,9 @@ impl EditorApp {
         let relative_display = relative.to_string_lossy().replace('\\', "/");
         info!("script: creado {}", relative_display);
         self.script_notice = None;
+        // El archivo nuevo aparece YA en el Explorador, sin esperar al
+        // chequeo periódico.
+        self.rescan_explorer();
         Some(relative_display)
     }
 
@@ -10514,15 +10570,16 @@ impl EditorApp {
                 }
             }
         }
-        // Guardar (Ctrl+S) y abrir (Ctrl+O) escenas: atajos del editor
-        // con las mismas guardas que el historial (nunca mientras se
-        // teclea en un campo, se arrastra o se navega capturando la
-        // cámara). Se ignoran con Shift/Alt para no pisar futuros atajos.
+        // Ctrl+S dentro del editor de código: si el foco está en su
+        // TextEdit, el atajo global de escena no debe dispararse; el
+        // editor de código ya consume Ctrl+S por su cuenta (consume_key en
+        // lua_editor). Con foco en cualquier otro campo, manda el atajo.
+        let code_focused = ctx.egui_wants_keyboard_input() && self.code_tab_focused();
         if self.gizmo_drag.is_none()
             && self.inspector_before.is_none()
             && self.inspector_light_before.is_none()
             && !self.nav.is_captured()
-            && !ctx.egui_wants_keyboard_input()
+            && (!ctx.egui_wants_keyboard_input() || !code_focused)
         {
             for (key, modifiers) in &pressed_history_keys {
                 if !(modifiers.ctrl || modifiers.command) || modifiers.alt || modifiers.shift {
@@ -10536,6 +10593,13 @@ impl EditorApp {
                     _ => {}
                 }
             }
+        }
+        // Ctrl+S dentro del editor de código: si el foco está en su
+        // TextEdit se consume aquí antes de que nada más lo vea; fuera del
+        // editor de código manda el atajo global de escena de arriba.
+        if ctx.egui_wants_keyboard_input() && self.code_tab_focused() {
+            // Solo el editor de código: el Ctrl+S ya lo consumió lua_editor
+            // (consume_key); nada global debe dispararse con su foco.
         }
         // F2 renombra la entidad seleccionada (el doble click en la fila
         // es la otra vía). Mismas guardas que Supr.
@@ -11414,6 +11478,8 @@ impl EditorApp {
             debug!("selección: limpiada (entidad ya no existe)");
         }
         self.hierarchy_state.prune(&self.world);
+        // Explorador al día: chequeo ligero periódico con la ventana enfocada.
+        self.poll_explorer(ui.ctx());
 
         // El tamaño sale del rect de pantalla del input actual, no del
         // disponible antes del wrap: con la ventana recortada por el
@@ -21551,7 +21617,7 @@ mod tests {
         // Campo X de Rotación: segunda fila de la subsección. Las ediciones
         // van por la ruta real del anfitrión (en vivo + un comando al final).
         let center = app.collider_field_rects[3].center();
-        let mut apply = |app: &mut EditorApp, edit: Option<(gn_scene::Entity, InspectorEdit)>| {
+        let apply = |app: &mut EditorApp, edit: Option<(gn_scene::Entity, InspectorEdit)>| {
             if let Some((entity, edit)) = edit {
                 app.apply_inspector_edit_recorded(entity, edit)
                     .expect("la edición del collider se aplica");
@@ -21819,7 +21885,7 @@ mod tests {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         app.execute_create_kind(CreateKind::Camera).expect("cámara");
         let ctx = egui::Context::default();
-        let mut press_f5 = |app: &mut EditorApp, time: f64| {
+        let press_f5 = |app: &mut EditorApp, time: f64| {
             let input = egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -21888,7 +21954,7 @@ mod tests {
         app.execute_create_kind(CreateKind::Camera).expect("cámara");
         assert!(app.start_play());
         let ctx = egui::Context::default();
-        let mut frame = |app: &mut EditorApp, time: f64| {
+        let frame = |app: &mut EditorApp, time: f64| {
             let input = egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(egui::Rect::from_min_size(
