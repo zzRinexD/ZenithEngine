@@ -667,7 +667,7 @@ impl DemoApp {
                 std::process::exit(1);
             }
         };
-        self.resolve_game_world(&mut world, &project.root);
+        let collision_meshes = self.upload_game_assets(&project.root, &mut world);
         if let Some(camera) = world.active_camera()
             && let Some(global) = world.global_transform_of(camera)
         {
@@ -686,96 +686,81 @@ impl DemoApp {
             self.light_intensity = light.intensity;
             self.light_enabled = true;
         }
-        let mut session = game::GameSession::new(project.root.clone(), world);
+        let mut session =
+            game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
         session.start();
         info!("runtime: juego «{}» iniciado", project.manifest.name);
         self.game = Some(session);
     }
 
-    /// Resuelve las mallas de la escena cargada a handles del renderer
-    /// (primitivas y primera primitiva de cada modelo; material por defecto).
-    fn resolve_game_world(&mut self, world: &mut gn_scene::World, root: &Path) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
+    /// Sube a Vulkan lo que `game::prepare_assets` resolvió en CPU (mallas
+    /// completas, texturas y colliders de malla), con caché por fuente para
+    /// no duplicar subidas. Devuelve las mallas de colisión por entidad.
+    fn upload_game_assets(
+        &mut self,
+        root: &Path,
+        world: &mut gn_scene::World,
+    ) -> std::collections::HashMap<gn_scene::Entity, gn_physics::CollisionMesh> {
+        let prepared = match game::prepare_assets(root, world, &mut self.image_cache) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                error!("runtime: {error}");
+                std::process::exit(1);
+            }
         };
-        let material = renderer.default_material();
-        for entity in world.entities() {
-            let Some(source) = world.mesh_source_of(entity) else {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return std::collections::HashMap::new();
+        };
+        let default_material = renderer.default_material();
+        let mut mesh_cache: std::collections::HashMap<String, Handle<MeshTag>> =
+            std::collections::HashMap::new();
+        let mut material_cache: std::collections::HashMap<String, MaterialHandle> =
+            std::collections::HashMap::new();
+        let mut collision_meshes = std::collections::HashMap::new();
+        for (entity, entry) in prepared {
+            if let Some(collision) = entry.collision {
+                collision_meshes.insert(entity, collision);
+            }
+            let Some(mesh_key) = entry.mesh_key else {
                 continue;
             };
-            let mesh = match source {
-                gn_scene::MeshSource::Unassigned => continue,
-                gn_scene::MeshSource::Cube => renderer.cube_mesh(),
-                gn_scene::MeshSource::Plane => {
-                    let Some((vertices, indices)) = plane_mesh(1.0, 1.0, 1.0, 1.0) else {
+            let mesh = match mesh_cache.get(&mesh_key) {
+                Some(handle) => handle.clone(),
+                None => {
+                    let Some(prepared) = entry.mesh else {
                         continue;
                     };
-                    let indices: Vec<u32> = indices.into_iter().map(u32::from).collect();
-                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
+                    let Some(handle) = upload_prepared_mesh(renderer, &prepared) else {
                         continue;
                     };
-                    handle
-                }
-                gn_scene::MeshSource::Sphere => {
-                    let Some((vertices, indices)) = gn_rhi::sphere_mesh(0.5, 24, 16) else {
-                        continue;
-                    };
-                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
-                        continue;
-                    };
-                    handle
-                }
-                gn_scene::MeshSource::Capsule => {
-                    let Some((vertices, indices)) = gn_rhi::capsule_mesh(
-                        gn_scene::Collider::CAPSULE_RADIUS,
-                        gn_scene::Collider::CAPSULE_HALF_HEIGHT,
-                        24,
-                        8,
-                    ) else {
-                        continue;
-                    };
-                    let Some(handle) = upload_mesh_vertices(renderer, &vertices, &indices) else {
-                        continue;
-                    };
-                    handle
-                }
-                gn_scene::MeshSource::Model(relative) => {
-                    let path = root.join(&relative);
-                    let model = match gn_assets::load_gltf_cached(&path, &mut self.image_cache) {
-                        Ok(model) => model,
-                        Err(error) => {
-                            warn!("runtime: modelo {}: {error}", path.display());
-                            continue;
-                        }
-                    };
-                    let mut first = None;
-                    for primitive in &model.primitives {
-                        if let Ok(handle) = renderer.upload_mesh(
-                            &primitive.positions,
-                            &primitive.normals,
-                            &primitive.uvs,
-                            &primitive.indices,
-                        ) {
-                            first = Some(handle);
-                            break;
-                        }
-                    }
-                    let Some(handle) = first else {
-                        continue;
-                    };
+                    mesh_cache.insert(mesh_key, handle.clone());
                     handle
                 }
             };
-            if let Err(error) = world.insert(
-                entity,
-                gn_scene::MeshRenderer {
-                    mesh,
-                    material: material.clone(),
+            let material = match (entry.material_key, entry.material) {
+                (Some(key), Some(material)) => match material_cache.get(&key) {
+                    Some(handle) => handle.clone(),
+                    None => match renderer.upload_material(
+                        [1.0, 1.0, 1.0, 1.0],
+                        Some((&material.pixels, material.width, material.height)),
+                    ) {
+                        Ok(handle) => {
+                            material_cache.insert(key, handle.clone());
+                            handle
+                        }
+                        Err(error) => {
+                            warn!("runtime: no se pudo subir la textura: {error}");
+                            default_material.clone()
+                        }
+                    },
                 },
-            ) {
+                _ => default_material.clone(),
+            };
+            if let Err(error) = world.insert(entity, gn_scene::MeshRenderer { mesh, material }) {
                 warn!("runtime: no se pudo asignar el material: {error}");
             }
         }
+        collision_meshes
     }
 
     /// La cámara del juego sigue a la cámara principal de la escena (los
@@ -1184,16 +1169,12 @@ impl DemoApp {
     }
 }
 
-/// Sube una malla generada por gn-rhi (vértices + índices) al renderer.
-fn upload_mesh_vertices(
+/// Sube una malla preparada (vértices + índices) al renderer.
+fn upload_prepared_mesh(
     renderer: &mut Renderer,
-    vertices: &[gn_rhi::Vertex],
-    indices: &[u32],
+    mesh: &game::PreparedMesh,
 ) -> Option<Handle<MeshTag>> {
-    let positions: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.position).collect();
-    let normals: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.normal).collect();
-    let uvs: Vec<[f32; 2]> = vertices.iter().map(|vertex| vertex.uv).collect();
-    match renderer.upload_mesh(&positions, &normals, &uvs, indices) {
+    match renderer.upload_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices) {
         Ok(handle) => Some(handle),
         Err(error) => {
             warn!("runtime: no se pudo subir la malla: {error}");
@@ -1485,11 +1466,14 @@ fn main() {
         match game::validate(project) {
             Ok(validation) => {
                 info!(
-                    "runtime: paquete válido «{}»: escena {}, {} entidades, {} scripts",
+                    "runtime: paquete válido «{}»: escena {}, {} entidades, {} scripts, {} mallas, {} texturas, {} colliders de malla",
                     validation.name,
                     validation.scene.display(),
                     validation.entities,
-                    validation.scripts
+                    validation.scripts,
+                    validation.meshes,
+                    validation.textures,
+                    validation.collision_meshes
                 );
                 return;
             }

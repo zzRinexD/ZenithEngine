@@ -101,7 +101,185 @@ fn first_scene(dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no hay ninguna escena .zen en {}", dir.display()))
 }
 
-/// Resumen de una validación headless del paquete (tests y `--game --validate`).
+/// Malla en CPU lista para subir a la GPU.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PreparedMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// Textura en CPU (RGBA8) lista para subir a la GPU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedMaterial {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Recursos CPU resueltos de una entidad: malla visual (todas las
+/// primitivas del modelo unidas), textura del componente Texture y malla de
+/// colisión si el Collider es de forma Malla.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PreparedEntity {
+    /// Clave de caché de la malla (`cube`, `model:ruta`...).
+    pub mesh_key: Option<String>,
+    pub mesh: Option<PreparedMesh>,
+    /// Clave de caché del material (fuente de textura).
+    pub material_key: Option<String>,
+    pub material: Option<PreparedMaterial>,
+    pub collision: Option<gn_physics::CollisionMesh>,
+}
+
+/// Resuelve en CPU (sin GPU) lo que el runtime necesita de cada entidad:
+/// mallas visuales completas, texturas y geometría de colliders de malla.
+/// Es lo que sube luego a Vulkan y lo que comprueba `--validate`.
+pub fn prepare_assets(
+    root: &Path,
+    world: &gn_scene::World,
+    image_cache: &mut gn_assets::ImageCache,
+) -> Result<HashMap<gn_scene::Entity, PreparedEntity>, String> {
+    let mut prepared: HashMap<gn_scene::Entity, PreparedEntity> = HashMap::new();
+    let mut model_cache: HashMap<String, Option<PreparedMesh>> = HashMap::new();
+    for entity in world.entities() {
+        let mut entry = PreparedEntity::default();
+        if let Some(source) = world.mesh_source_of(entity) {
+            let mesh = match &source {
+                gn_scene::MeshSource::Model(relative) => {
+                    if let Some(cached) = model_cache.get(relative) {
+                        cached.clone()
+                    } else {
+                        let mesh = model_mesh(relative, root, image_cache)?;
+                        model_cache.insert(relative.clone(), mesh.clone());
+                        mesh
+                    }
+                }
+                primitive => primitive_mesh(primitive),
+            };
+            if let Some(mesh) = mesh {
+                entry.mesh_key = Some(match &source {
+                    gn_scene::MeshSource::Model(relative) => format!("model:{relative}"),
+                    gn_scene::MeshSource::Cube => "cube".into(),
+                    gn_scene::MeshSource::Sphere => "sphere".into(),
+                    gn_scene::MeshSource::Capsule => "capsule".into(),
+                    gn_scene::MeshSource::Plane => "plane".into(),
+                    gn_scene::MeshSource::Unassigned => "unassigned".into(),
+                });
+                // Collider de forma Malla: misma geometría que el editor.
+                if world
+                    .collider_of(entity)
+                    .is_some_and(|collider| collider.shape == gn_scene::ColliderShape::Mesh)
+                {
+                    entry.collision = Some(gn_physics::CollisionMesh {
+                        vertices: mesh.positions.clone(),
+                        indices: mesh
+                            .indices
+                            .chunks_exact(3)
+                            .map(|triangle| [triangle[0], triangle[1], triangle[2]])
+                            .collect(),
+                    });
+                }
+                entry.mesh = Some(mesh);
+            }
+        }
+        if let Some(texture) = world.texture_source_of(entity) {
+            match texture {
+                gn_scene::TextureSource::Unassigned => {}
+                gn_scene::TextureSource::Image(relative) => {
+                    let path = root.join(&relative);
+                    let image = gn_assets::load_image(&path)
+                        .map_err(|error| format!("textura {}: {error}", path.display()))?;
+                    entry.material_key = Some(format!("image:{relative}"));
+                    entry.material = Some(PreparedMaterial {
+                        pixels: image.pixels,
+                        width: image.width,
+                        height: image.height,
+                    });
+                }
+                gn_scene::TextureSource::Model(relative) => {
+                    let path = root.join(&relative);
+                    let model = gn_assets::load_gltf_cached(&path, image_cache)
+                        .map_err(|error| format!("textura {}: {error}", path.display()))?;
+                    if let Some(index) = model
+                        .materials
+                        .iter()
+                        .find_map(|material| material.base_color_texture)
+                        && let Some(image) = model.images.get(index)
+                    {
+                        entry.material_key = Some(format!("model:{relative}:{index}"));
+                        entry.material = Some(PreparedMaterial {
+                            pixels: image.pixels.clone(),
+                            width: image.width,
+                            height: image.height,
+                        });
+                    }
+                }
+            }
+        }
+        if entry.mesh.is_some() || entry.material.is_some() || entry.collision.is_some() {
+            prepared.insert(entity, entry);
+        }
+    }
+    Ok(prepared)
+}
+
+/// Malla en CPU de una primitiva del motor (None para Unassigned/Model).
+fn primitive_mesh(source: &gn_scene::MeshSource) -> Option<PreparedMesh> {
+    let (vertices, indices): (Vec<gn_rhi::Vertex>, Vec<u32>) = match source {
+        gn_scene::MeshSource::Cube => (
+            gn_rhi::cube_vertices().to_vec(),
+            gn_rhi::cube_indices()
+                .iter()
+                .map(|index| u32::from(*index))
+                .collect(),
+        ),
+        gn_scene::MeshSource::Plane => {
+            let (vertices, indices) = gn_rhi::plane_mesh(1.0, 1.0, 1.0, 1.0)?;
+            (vertices, indices.into_iter().map(u32::from).collect())
+        }
+        gn_scene::MeshSource::Sphere => gn_rhi::sphere_mesh(0.5, 24, 16)?,
+        gn_scene::MeshSource::Capsule => gn_rhi::capsule_mesh(
+            gn_scene::Collider::CAPSULE_RADIUS,
+            gn_scene::Collider::CAPSULE_HALF_HEIGHT,
+            24,
+            8,
+        )?,
+        gn_scene::MeshSource::Unassigned | gn_scene::MeshSource::Model(_) => return None,
+    };
+    Some(PreparedMesh {
+        positions: vertices.iter().map(|vertex| vertex.position).collect(),
+        normals: vertices.iter().map(|vertex| vertex.normal).collect(),
+        uvs: vertices.iter().map(|vertex| vertex.uv).collect(),
+        indices,
+    })
+}
+
+/// Malla en CPU de un modelo glTF/GLB con TODAS sus primitivas unidas en una
+/// sola (los índices se desplazan por primitiva), como hace el editor.
+fn model_mesh(
+    relative: &str,
+    root: &Path,
+    image_cache: &mut gn_assets::ImageCache,
+) -> Result<Option<PreparedMesh>, String> {
+    let path = root.join(relative);
+    let model = gn_assets::load_gltf_cached(&path, image_cache)
+        .map_err(|error| format!("modelo {}: {error}", path.display()))?;
+    let mut mesh = PreparedMesh::default();
+    for primitive in &model.primitives {
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&primitive.positions);
+        mesh.normals.extend_from_slice(&primitive.normals);
+        mesh.uvs.extend_from_slice(&primitive.uvs);
+        mesh.indices
+            .extend(primitive.indices.iter().map(|index| index + base));
+    }
+    if mesh.positions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(mesh))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validation {
     /// Nombre del proyecto.
@@ -112,10 +290,17 @@ pub struct Validation {
     pub entities: usize,
     /// Componentes Script de la escena.
     pub scripts: usize,
+    /// Mallas visuales resueltas.
+    pub meshes: usize,
+    /// Materiales con textura resueltos.
+    pub textures: usize,
+    /// Colliders de forma Malla con geometría lista.
+    pub collision_meshes: usize,
 }
 
 /// Carga el manifiesto y la escena inicial y comprueba que es un juego
-/// válido, sin abrir ventana.
+/// válido, resolviendo en CPU sus mallas, texturas y colliders de malla sin
+/// abrir ventana ni tocar la GPU.
 pub fn validate(project: &GameProject) -> Result<Validation, String> {
     let text = std::fs::read_to_string(&project.scene)
         .map_err(|error| format!("no se pudo leer {}: {error}", project.scene.display()))?;
@@ -126,11 +311,28 @@ pub fn validate(project: &GameProject) -> Result<Validation, String> {
         .into_iter()
         .map(|entity| world.scripts_of(entity).len())
         .sum();
+    let mut image_cache = gn_assets::ImageCache::new(2);
+    let prepared = prepare_assets(&project.root, &world, &mut image_cache)?;
+    let meshes = prepared
+        .values()
+        .filter(|entry| entry.mesh.is_some())
+        .count();
+    let textures = prepared
+        .values()
+        .filter(|entry| entry.material.is_some())
+        .count();
+    let collision_meshes = prepared
+        .values()
+        .filter(|entry| entry.collision.is_some())
+        .count();
     Ok(Validation {
         name: project.manifest.name.clone(),
         scene: project.scene.clone(),
         entities: world.entities().len(),
         scripts,
+        meshes,
+        textures,
+        collision_meshes,
     })
 }
 
@@ -260,12 +462,8 @@ pub struct GameSession {
 impl GameSession {
     /// Prepara la sesión sobre un mundo ya cargado y resuelto: crea la
     /// simulación, las máquinas de Lua de cada componente Script y el motor
-    /// de audio.
-    pub fn new(root: PathBuf, world: gn_scene::World) -> Self {
-        Self::with_collision_meshes(root, world, HashMap::new())
-    }
-
-    /// Igual que [`Self::new`] con las mallas de colisión del anfitrión.
+    /// de audio. `collision_meshes` lleva la geometría de los Collider de
+    /// forma Malla (como en el editor).
     pub fn with_collision_meshes(
         root: PathBuf,
         world: gn_scene::World,
@@ -901,10 +1099,102 @@ mod tests {
         )
         .unwrap();
         world.propagate();
-        let mut session = GameSession::new(dir.clone(), world);
+        let mut session = GameSession::with_collision_meshes(
+            dir.clone(),
+            world,
+            std::collections::HashMap::new(),
+        );
         session.start();
         session.update(1.0 / 60.0);
         assert!(!session.running, "game.quit cierra la sesión del runtime");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Una escena con textura, modelo de varias primitivas y Collider de
+    /// forma Malla se resuelve headless (--validate) sin errores.
+    #[test]
+    fn a_scene_with_texture_multiprimitive_model_and_mesh_collider_validates() {
+        let dir = temp_project("completo");
+        std::fs::create_dir_all(dir.join("assets/models")).unwrap();
+        std::fs::create_dir_all(dir.join("assets/textures")).unwrap();
+        // Modelo glTF con DOS primitivas y buffer externo.
+        let mut bin: Vec<u8> = Vec::new();
+        for value in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in [0u16, 1, 2] {
+            bin.extend_from_slice(&index.to_le_bytes());
+        }
+        std::fs::write(dir.join("assets/models/model.bin"), &bin).unwrap();
+        let gltf = r#"{
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "model.bin", "byteLength": __LEN__}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0}, "indices": 1},
+                {"attributes": {"POSITION": 0}, "indices": 1}
+            ]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        }"#
+        .replace("__LEN__", &bin.len().to_string());
+        std::fs::write(dir.join("assets/models/model.gltf"), gltf).unwrap();
+        // Textura real: un golden PNG válido del propio repo.
+        let png = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cube_900x600.png");
+        std::fs::copy(png, dir.join("assets/textures/tex.png")).unwrap();
+        // Escena con la entidad completa.
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn();
+        world
+            .insert(entity, gn_scene::Transform::default())
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::MeshSource::Model("assets/models/model.gltf".into()),
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::TextureSource::Image("assets/textures/tex.png".into()),
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::Collider {
+                    shape: gn_scene::ColliderShape::Mesh,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let json = world.to_scene(None).to_json().unwrap();
+        std::fs::write(dir.join("scenes/inicio.zen"), json).unwrap();
+        let project = load_project(&dir).expect("proyecto");
+        let validation = validate(&project).expect("paquete válido");
+        assert_eq!(validation.meshes, 1, "malla visual resuelta");
+        assert_eq!(validation.textures, 1, "textura resuelta");
+        assert_eq!(validation.collision_meshes, 1, "collider de malla resuelto");
+        // El modelo unió sus dos primitivas: 2 triángulos = 6 índices.
+        let mut image_cache = gn_assets::ImageCache::new(2);
+        let scene_text = std::fs::read_to_string(&project.scene).unwrap();
+        let scene = gn_scene::SceneFile::from_json(&scene_text).unwrap();
+        let world = gn_scene::World::from_scene(&scene).unwrap();
+        let prepared = prepare_assets(&project.root, &world, &mut image_cache).unwrap();
+        let entry = prepared.values().next().expect("recursos de la entidad");
+        assert_eq!(entry.mesh.as_ref().unwrap().indices.len(), 6);
+        assert_eq!(entry.collision.as_ref().unwrap().indices.len(), 2);
+        assert_eq!(entry.material.as_ref().unwrap().width, 900);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
