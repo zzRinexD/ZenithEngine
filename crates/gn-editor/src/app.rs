@@ -237,6 +237,9 @@ struct PlayMode {
     asset_root: std::path::PathBuf,
     /// Handle de audio repartido por Lua -> handle del motor de audio.
     audio_handles: std::collections::HashMap<u64, u64>,
+    /// Mallas de colisión en CPU de la copia del Play: si un script cambia el
+    /// Collider, el collider de Rapier se reconstruye con la misma forma.
+    collision_meshes: std::collections::HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
 }
 
 impl PlayMode {
@@ -255,6 +258,7 @@ impl PlayMode {
             audio: gn_audio::AudioEngine::new(),
             asset_root: std::path::PathBuf::new(),
             audio_handles: std::collections::HashMap::new(),
+            collision_meshes: std::collections::HashMap::new(),
         }
     }
 
@@ -298,6 +302,29 @@ impl PlayMode {
                             .as_ref()
                             .and_then(|physics| physics.body_velocity(entity))
                             .map(|velocity| velocity.to_array()),
+                        collider: self.world.collider_of(entity).map(|collider| {
+                            gn_script::ColliderState {
+                                offset: collider.offset.to_array(),
+                                scale: collider.scale.to_array(),
+                                is_trigger: collider.is_trigger,
+                            }
+                        }),
+                        light: self.world.directional_light_of(entity).map(|light| {
+                            gn_script::LightState {
+                                color: light.color,
+                                intensity: light.intensity,
+                                // Las DirectionalLight no tienen rango;
+                                // reservado para una futura PointLight.
+                                range: None,
+                            }
+                        }),
+                        physics: self.world.physics_of(entity).map(|physics| {
+                            gn_script::PhysicsState {
+                                use_gravity: physics.use_gravity,
+                                mass: physics.mass,
+                                pushable: physics.pushable,
+                            }
+                        }),
                     }
                 })
                 .collect(),
@@ -412,6 +439,81 @@ impl PlayMode {
                         physics.apply_force(entity, gn_math::Vec3::from_array(force));
                     }
                 }
+                gn_script::HostCommand::SetColliderOffset { entity, offset } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut collider) = self.world.collider_of(target)
+                    {
+                        collider.offset = gn_math::Vec3::from_array(offset);
+                        let _ = self.world.insert(target, collider);
+                        self.refresh_physics_collider(target);
+                    }
+                }
+                gn_script::HostCommand::SetColliderScale { entity, scale } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut collider) = self.world.collider_of(target)
+                    {
+                        collider.scale = gn_math::Vec3::from_array(scale);
+                        let _ = self.world.insert(target, collider);
+                        self.refresh_physics_collider(target);
+                    }
+                }
+                gn_script::HostCommand::SetColliderTrigger { entity, is_trigger } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut collider) = self.world.collider_of(target)
+                    {
+                        collider.is_trigger = is_trigger;
+                        let _ = self.world.insert(target, collider);
+                        self.refresh_physics_collider(target);
+                    }
+                }
+                gn_script::HostCommand::SetLightColor { entity, color } => {
+                    // El renderer relee las luces del mundo en cada frame:
+                    // cambiar el componente ya se ve en el Viewport.
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut light) = self.world.directional_light_of(target)
+                    {
+                        light.color = color;
+                        let _ = self.world.insert(target, light);
+                    }
+                }
+                gn_script::HostCommand::SetLightIntensity { entity, intensity } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut light) = self.world.directional_light_of(target)
+                    {
+                        light.intensity = intensity;
+                        let _ = self.world.insert(target, light);
+                    }
+                }
+                gn_script::HostCommand::SetPhysicsGravity {
+                    entity,
+                    use_gravity,
+                } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut body) = self.world.physics_of(target)
+                    {
+                        body.use_gravity = use_gravity;
+                        let _ = self.world.insert(target, body);
+                        self.refresh_physics_body(target);
+                    }
+                }
+                gn_script::HostCommand::SetPhysicsMass { entity, mass } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut body) = self.world.physics_of(target)
+                    {
+                        body.mass = mass;
+                        let _ = self.world.insert(target, body);
+                        self.refresh_physics_body(target);
+                    }
+                }
+                gn_script::HostCommand::SetPhysicsPushable { entity, pushable } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut body) = self.world.physics_of(target)
+                    {
+                        body.pushable = pushable;
+                        let _ = self.world.insert(target, body);
+                        self.refresh_physics_body(target);
+                    }
+                }
                 gn_script::HostCommand::AudioPlay {
                     handle,
                     path,
@@ -513,6 +615,21 @@ impl PlayMode {
         let (_, rotation, translation) = global.to_scale_rotation_translation();
         if let Some(physics) = &mut self.physics {
             physics.set_body_pose(entity, translation, rotation);
+        }
+    }
+
+    /// Reconstruye el collider de Rapier tras un cambio del componente
+    /// Collider hecho por un script (forma, offset, escala y sensor).
+    fn refresh_physics_collider(&mut self, entity: gn_scene::Entity) {
+        if let Some(physics) = &mut self.physics {
+            physics.refresh_collider(&self.world, entity, &self.collision_meshes);
+        }
+    }
+
+    /// Aplica al cuerpo de Rapier los cambios del componente Physics.
+    fn refresh_physics_body(&mut self, entity: gn_scene::Entity) {
+        if let Some(physics) = &mut self.physics {
+            physics.refresh_body(&self.world, entity);
         }
     }
 
@@ -6237,10 +6354,10 @@ impl EditorApp {
             .as_ref()
             .map(|project| project.root().to_path_buf())
             .unwrap_or_default();
-        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
-            &play.world,
-            &collision_meshes,
-        ));
+        play.collision_meshes = collision_meshes;
+        let physics =
+            gn_physics::PhysicsSimulation::from_world(&play.world, &play.collision_meshes);
+        play.physics = Some(physics);
         let (scripts, script_errors) = self.build_scripts_for(&play.world);
         play.scripts = scripts;
         if let Some(first) = script_errors.first() {
@@ -23207,6 +23324,84 @@ mod tests {
         assert_eq!(play.audio.active_count(), 0);
         assert!(play.audio_handles.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un script que escribe en entity.collider / entity.light /
+    /// entity.physics actualiza el mundo del Play y la simulación de Rapier
+    /// en el mismo paso (no solo la foto que ve Lua).
+    #[test]
+    fn script_component_writes_update_the_play_world_and_physics() {
+        let mut world = gn_scene::World::new();
+        let cube = world.spawn();
+        world.insert(cube, gn_scene::Name("Cubo".into())).unwrap();
+        world
+            .insert(
+                cube,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(0.0, 3.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(cube, gn_scene::Collider::default()).unwrap();
+        world
+            .insert(
+                cube,
+                gn_scene::Physics {
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(cube, gn_scene::DirectionalLight::default())
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.physics = Some(gn_physics::PhysicsSimulation::from_world(
+            &play.world,
+            &std::collections::HashMap::new(),
+        ));
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(cube.index()),
+            path: "assets/scripts/cubo.lua".into(),
+            source: r#"
+                function update(dt)
+                    entity.collider.scale = { x = 2, y = 2, z = 2 }
+                    entity.collider.is_trigger = true
+                    entity.light.intensity = 3.5
+                    entity.physics.use_gravity = false
+                end
+            "#
+            .into(),
+            vars: Default::default(),
+        });
+        play.start_scripts();
+        play.update(1.0 / 60.0);
+        // El mundo del Play refleja lo escrito por el script.
+        let collider = play.world.collider_of(cube).expect("Collider");
+        assert_eq!(collider.scale, gn_math::Vec3::splat(2.0));
+        assert!(collider.is_trigger);
+        assert_eq!(
+            play.world
+                .directional_light_of(cube)
+                .expect("luz")
+                .intensity,
+            3.5
+        );
+        assert!(!play.world.physics_of(cube).expect("Physics").use_gravity);
+        // Y el collider de Rapier se reconstruyó con la forma nueva.
+        let (min, max) = play
+            .physics
+            .as_ref()
+            .expect("simulación")
+            .collider_aabb(cube)
+            .expect("collider de Rapier");
+        assert!(
+            (max - min).x > 1.5,
+            "la escala del script llega a Rapier: {:?}",
+            max - min
+        );
     }
 
     /// El oyente 3D sigue a la cámara principal activa del Play: posición y

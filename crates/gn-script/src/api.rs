@@ -11,8 +11,8 @@ use std::{cell::RefCell, rc::Rc};
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::{
-    CALL_INSTRUCTION_LIMIT, CallState, HostCommand, LogLevel, MAX_ISOLATION, MAX_REACH,
-    PendingMessage, ScriptHost, ScriptShared, ScriptValue,
+    CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
+    MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -248,6 +248,27 @@ fn entity_table(
                     entity,
                     VectorField::Scale,
                 )?)),
+                // Sub-tablas de componentes: nil si la entidad no los tiene.
+                "collider" => match index_state.borrow().entity(entity).and_then(|e| e.collider) {
+                    Some(_) => Ok(Value::Table(collider_table(
+                        lua,
+                        index_state.clone(),
+                        entity,
+                    )?)),
+                    None => Ok(Value::Nil),
+                },
+                "light" => match index_state.borrow().entity(entity).and_then(|e| e.light) {
+                    Some(_) => Ok(Value::Table(light_table(lua, index_state.clone(), entity)?)),
+                    None => Ok(Value::Nil),
+                },
+                "physics" => match index_state.borrow().entity(entity).and_then(|e| e.physics) {
+                    Some(_) => Ok(Value::Table(physics_component_table(
+                        lua,
+                        index_state.clone(),
+                        entity,
+                    )?)),
+                    None => Ok(Value::Nil),
+                },
                 // Identidad de la entidad (la usa, p. ej., `audio.play_on`).
                 "id" => Ok(Value::Integer(entity as i64)),
                 "translate" => {
@@ -1118,6 +1139,432 @@ fn call_exported(
             Ok(MultiValue::new())
         }
     }
+}
+
+/// Eje por nombre dentro de una terna (`x/y/z` o `r/g/b`).
+fn axis_index_named(axis: &str, axes: &[&str; 3]) -> mlua::Result<usize> {
+    let lower = axis.to_ascii_lowercase();
+    axes.iter().position(|name| *name == lower).ok_or_else(|| {
+        mlua::Error::runtime(format!(
+            "eje desconocido: {axis} (se espera {}, {} o {})",
+            axes[0], axes[1], axes[2]
+        ))
+    })
+}
+
+/// Lee los ejes presentes de una tabla `{ eje = número }` con los nombres
+/// dados (los que falten se dejan como `None`).
+fn read_partial_vector_named(value: &Value, axes: [&str; 3]) -> mlua::Result<[Option<f32>; 3]> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::runtime(format!(
+            "se espera una tabla {{ {} = número, {} = número, {} = número }}",
+            axes[0], axes[1], axes[2]
+        )));
+    };
+    Ok([
+        table.get::<Option<f32>>(axes[0])?,
+        table.get::<Option<f32>>(axes[1])?,
+        table.get::<Option<f32>>(axes[2])?,
+    ])
+}
+
+/// Mezcla los ejes dados sobre el vector actual (los `None` se conservan).
+fn merge_partial(current: [f32; 3], partial: [Option<f32>; 3]) -> [f32; 3] {
+    let mut vector = current;
+    for (axis, value) in partial.iter().enumerate() {
+        if let Some(value) = value {
+            vector[axis] = *value;
+        }
+    }
+    vector
+}
+
+/// Número de un valor de Lua (entero, decimal o texto numérico).
+fn value_as_f32(value: &Value) -> mlua::Result<f32> {
+    match value {
+        Value::Integer(integer) => Ok(*integer as f32),
+        Value::Number(number) => Ok(*number as f32),
+        other => Err(mlua::Error::runtime(format!(
+            "se espera un número, llegó {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Booleano de un valor de Lua (sin conversiones implícitas).
+fn value_as_bool(value: &Value) -> mlua::Result<bool> {
+    match value {
+        Value::Boolean(boolean) => Ok(*boolean),
+        other => Err(mlua::Error::runtime(format!(
+            "se espera un booleano, llegó {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Campo vectorial de un componente: cómo leerlo de la foto, escribirlo en
+/// ella y qué orden pide al anfitrión.
+#[derive(Clone, Copy)]
+struct ComponentVector {
+    axes: [&'static str; 3],
+    read: fn(&EntityState) -> Option<[f32; 3]>,
+    write: fn(&mut EntityState, [f32; 3]),
+    command: fn(u64, [f32; 3]) -> HostCommand,
+}
+
+/// `entity.collider.offset`.
+const COLLIDER_OFFSET: ComponentVector = ComponentVector {
+    axes: ["x", "y", "z"],
+    read: |state| state.collider.map(|collider| collider.offset),
+    write: |state, vector| {
+        if let Some(collider) = &mut state.collider {
+            collider.offset = vector;
+        }
+    },
+    command: |entity, offset| HostCommand::SetColliderOffset { entity, offset },
+};
+
+/// `entity.collider.scale`.
+const COLLIDER_SCALE: ComponentVector = ComponentVector {
+    axes: ["x", "y", "z"],
+    read: |state| state.collider.map(|collider| collider.scale),
+    write: |state, vector| {
+        if let Some(collider) = &mut state.collider {
+            collider.scale = vector;
+        }
+    },
+    command: |entity, scale| HostCommand::SetColliderScale { entity, scale },
+};
+
+/// `entity.light.color` (`r/g/b`).
+const LIGHT_COLOR: ComponentVector = ComponentVector {
+    axes: ["r", "g", "b"],
+    read: |state| state.light.map(|light| light.color),
+    write: |state, vector| {
+        if let Some(light) = &mut state.light {
+            light.color = vector;
+        }
+    },
+    command: |entity, color| HostCommand::SetLightColor { entity, color },
+};
+
+/// Proxy de un vector de componente: `v.x` / `v.x = 1` (o r/g/b) en vivo.
+fn component_vector_proxy(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    vector: ComponentVector,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_, (_this, axis): (Table, String)| {
+            let index = axis_index_named(&axis, &vector.axes)?;
+            let value = read_state
+                .borrow()
+                .entity(entity)
+                .and_then(vector.read)
+                .map(|vector| vector[index])
+                .unwrap_or(0.0);
+            Ok(value as f64)
+        })?,
+    )?;
+    let write_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, axis, value): (Table, String, f32)| {
+            let index = axis_index_named(&axis, &vector.axes)?;
+            let mut current = write_state
+                .borrow()
+                .entity(entity)
+                .and_then(vector.read)
+                .unwrap_or([0.0; 3]);
+            current[index] = value;
+            let command = (vector.command)(entity, current);
+            let mut state = write_state.borrow_mut();
+            if let Some(entry) = state.entity_mut(entity) {
+                (vector.write)(entry, current);
+            }
+            state.commands.push(command);
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// Escribe un vector de componente desde Lua: mezcla los ejes con el valor
+/// actual, actualiza la foto y apila la orden.
+fn write_component_vector(
+    state: &Rc<RefCell<CallState>>,
+    entity: u64,
+    value: &Value,
+    vector: ComponentVector,
+) -> mlua::Result<()> {
+    let partial = read_partial_vector_named(value, vector.axes)?;
+    let current = state
+        .borrow()
+        .entity(entity)
+        .and_then(vector.read)
+        .unwrap_or([0.0; 3]);
+    let merged = merge_partial(current, partial);
+    {
+        let mut state = state.borrow_mut();
+        if let Some(entry) = state.entity_mut(entity) {
+            (vector.write)(entry, merged);
+        }
+    }
+    state
+        .borrow_mut()
+        .commands
+        .push((vector.command)(entity, merged));
+    Ok(())
+}
+
+/// Escribe un escalar de componente desde Lua: actualiza la foto y apila la
+/// orden ya construida por quien llama.
+fn write_component_scalar<T: Copy>(
+    state: &Rc<RefCell<CallState>>,
+    entity: u64,
+    value: T,
+    set: fn(&mut EntityState, T),
+    command: HostCommand,
+) {
+    {
+        let mut state = state.borrow_mut();
+        if let Some(entry) = state.entity_mut(entity) {
+            set(entry, value);
+        }
+    }
+    state.borrow_mut().commands.push(command);
+}
+
+/// `entity.collider`: offset, scale y is_trigger del componente Collider.
+fn collider_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |lua, (_this, key): (Table, String)| {
+            let current = read_state.borrow().entity(entity).and_then(|e| e.collider);
+            match key.as_str() {
+                "offset" => Ok(Value::Table(component_vector_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    COLLIDER_OFFSET,
+                )?)),
+                "scale" => Ok(Value::Table(component_vector_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    COLLIDER_SCALE,
+                )?)),
+                "is_trigger" => Ok(Value::Boolean(current.is_some_and(|c| c.is_trigger))),
+                other => Err(mlua::Error::runtime(format!(
+                    "entity.collider no tiene el campo {other} (usa offset, scale o is_trigger)"
+                ))),
+            }
+        })?,
+    )?;
+    let write_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            match key.as_str() {
+                "offset" => write_component_vector(&write_state, entity, &value, COLLIDER_OFFSET)?,
+                "scale" => write_component_vector(&write_state, entity, &value, COLLIDER_SCALE)?,
+                "is_trigger" => {
+                    let flag = value_as_bool(&value)?;
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        flag,
+                        |state, flag| {
+                            if let Some(collider) = &mut state.collider {
+                                collider.is_trigger = flag;
+                            }
+                        },
+                        HostCommand::SetColliderTrigger {
+                            entity,
+                            is_trigger: flag,
+                        },
+                    );
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.collider no tiene el campo {other} (usa offset, scale o is_trigger)"
+                    )));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// `entity.light`: color e intensidad de la luz. `range` solo existe en
+/// luces puntuales (el motor aún no las tiene): leerlo da nil y escribirlo
+/// avisa sin efecto.
+fn light_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |lua, (_this, key): (Table, String)| {
+            let current = read_state.borrow().entity(entity).and_then(|e| e.light);
+            match key.as_str() {
+                "color" => Ok(Value::Table(component_vector_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    LIGHT_COLOR,
+                )?)),
+                "intensity" => Ok(Value::Number(
+                    current.map(|light| light.intensity).unwrap_or(0.0) as f64,
+                )),
+                "range" => Ok(match current.and_then(|light| light.range) {
+                    Some(range) => Value::Number(range as f64),
+                    None => Value::Nil,
+                }),
+                other => Err(mlua::Error::runtime(format!(
+                    "entity.light no tiene el campo {other} (usa color, intensity o range)"
+                ))),
+            }
+        })?,
+    )?;
+    let write_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            match key.as_str() {
+                "color" => write_component_vector(&write_state, entity, &value, LIGHT_COLOR)?,
+                "intensity" => {
+                    let intensity = value_as_f32(&value)?;
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        intensity,
+                        |state, intensity| {
+                            if let Some(light) = &mut state.light {
+                                light.intensity = intensity;
+                            }
+                        },
+                        HostCommand::SetLightIntensity { entity, intensity },
+                    );
+                }
+                "range" => {
+                    write_state.borrow_mut().log(
+                        LogLevel::Warn,
+                        "entity.light.range solo aplica a PointLight (el motor aún no tiene luces puntuales)"
+                            .into(),
+                    );
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.light no tiene el campo {other} (usa color, intensity o range)"
+                    )));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// `entity.physics`: gravedad, masa y empujable del componente Physics.
+fn physics_component_table(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_, (_this, key): (Table, String)| {
+            let current = read_state.borrow().entity(entity).and_then(|e| e.physics);
+            match key.as_str() {
+                "use_gravity" => Ok(Value::Boolean(current.is_some_and(|p| p.use_gravity))),
+                "mass" => Ok(Value::Number(current.map(|p| p.mass).unwrap_or(0.0) as f64)),
+                "pushable" => Ok(Value::Boolean(current.is_some_and(|p| p.pushable))),
+                other => Err(mlua::Error::runtime(format!(
+                    "entity.physics no tiene el campo {other} (usa use_gravity, mass o pushable)"
+                ))),
+            }
+        })?,
+    )?;
+    let write_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            match key.as_str() {
+                "use_gravity" => {
+                    let flag = value_as_bool(&value)?;
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        flag,
+                        |state, flag| {
+                            if let Some(physics) = &mut state.physics {
+                                physics.use_gravity = flag;
+                            }
+                        },
+                        HostCommand::SetPhysicsGravity {
+                            entity,
+                            use_gravity: flag,
+                        },
+                    );
+                }
+                "mass" => {
+                    let mass = value_as_f32(&value)?;
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        mass,
+                        |state, mass| {
+                            if let Some(physics) = &mut state.physics {
+                                physics.mass = mass;
+                            }
+                        },
+                        HostCommand::SetPhysicsMass { entity, mass },
+                    );
+                }
+                "pushable" => {
+                    let flag = value_as_bool(&value)?;
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        flag,
+                        |state, flag| {
+                            if let Some(physics) = &mut state.physics {
+                                physics.pushable = flag;
+                            }
+                        },
+                        HostCommand::SetPhysicsPushable {
+                            entity,
+                            pushable: flag,
+                        },
+                    );
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.physics no tiene el campo {other} (usa use_gravity, mass o pushable)"
+                    )));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
 }
 
 #[cfg(test)]

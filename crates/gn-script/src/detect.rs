@@ -84,6 +84,25 @@ fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
         entity.set(field, vector)?;
     }
     entity.set("name", "")?;
+    // Sub-tablas de componentes inertes: el nivel superior puede leerlas o
+    // escribirlas sin fallar al inspeccionar (la API real las expone en Play).
+    for component in ["collider", "light", "physics"] {
+        let table = lua.create_table()?;
+        for field in ["offset", "scale", "color"] {
+            let vector = lua.create_table()?;
+            for axis in ["x", "y", "z", "r", "g", "b"] {
+                vector.set(axis, 0.0)?;
+            }
+            table.set(field, vector)?;
+        }
+        for field in ["is_trigger", "use_gravity", "pushable"] {
+            table.set(field, false)?;
+        }
+        for field in ["intensity", "range", "mass"] {
+            table.set(field, 0.0)?;
+        }
+        entity.set(component, table)?;
+    }
     env.set("entity", entity)?;
 
     let physics = lua.create_table()?;
