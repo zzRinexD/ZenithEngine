@@ -440,16 +440,16 @@ Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inve
 - **Validación en ventana real** del usuario: escribir scripts, verlos correr en
   Play y usar los controles del Inspector.
 
-## 11. Fase 7: Exportación de juegos (EN PROGRESO)
+## 11. Fase 7: Exportación de juegos (CERRADA PARA PC: Windows/Linux)
 
 - **HECHO (D124)**:
   - `Archivo -> Exportar…`: modal con nombre del juego, carpeta de salida, modo
     de ventana (1280x720, 1920x1080, maximizada o pantalla completa) y estado en
     vivo; la compilación y el empaquetado corren en un hilo secundario sin
     congelar el editor.
-  - Exportación: guarda la escena y el manifiesto, compila `gn-app` en release y
-    copia el ejecutable renombrado, `game.zenproj` con la configuración de
-    ventana, `scenes/` y `assets/` a la carpeta de salida.
+  - Exportación: guarda la escena y el manifiesto, compila `gn-runtime` en
+    release y copia el ejecutable renombrado, `game.zenproj` con la
+    configuración de ventana, `scenes/` y `assets/` a la carpeta de salida.
   - Runtime standalone dedicado `gn-runtime` (D126): ejecutor limpio del
     juego exportado (sin rejilla, ejes, cámara libre, captura de cursor ni
     límite de FPS en segundo plano), con `--game`, `--validate` y
@@ -464,7 +464,10 @@ Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inve
     Texture subidas a VRAM con caché por fuente, todas las primitivas de un
     modelo unidas en una sola malla y colliders de forma Malla con su
     geometría de triángulos.
+- **CIERRE PC (D126)**: Fase 7 cerrada para PC (**Windows y Linux nativo**).
+  El runtime es el mismo binario Rust en ambas plataformas y la exportación es
+  de la plataforma anfitriona. Con esto, **Zenith Engine 1.0** para PC.
 - **PENDIENTE**:
-  - Empaquetado de otras plataformas (Android/móvil, Linux/macOS desde Windows).
+  - Empaquetado móvil (Android) y cross-compilación desde Windows.
   - Verificación en ventana real del camino con ventana (la validación
     headless sí está probada).
