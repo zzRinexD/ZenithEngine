@@ -7,7 +7,9 @@ resolver = "2"
 opt-level = 3
 
 [workspace.package]
-version = "0.1.0"
+# 0.9-beta: Cargo exige semver completo, así que la versión publicada es
+# 0.9.0-beta; la UI muestra «0.9-beta» (gn_i18n::display_version).
+version = "0.9.0-beta"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
