@@ -1254,6 +1254,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gn-runtime"
+version = "0.1.0"
+dependencies = [
+ "gn-assets",
+ "gn-audio",
+ "gn-core",
+ "gn-log",
+ "gn-math",
+ "gn-physics",
+ "gn-platform",
+ "gn-project",
+ "gn-rhi",
+ "gn-scene",
+ "gn-script",
+ "winit",
+]
+
+[[package]]
 name = "gn-scene"
 version = "0.1.0"
 dependencies = [

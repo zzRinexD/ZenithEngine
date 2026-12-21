@@ -1,0 +1,449 @@
+//! Runtime standalone de Zenith Engine: ejecuta un juego exportado sin
+//! herramientas de editor.
+//!
+//! Uso:
+//!   gn-runtime                     Auto-detecta el `.zenproj` junto al .exe.
+//!   gn-runtime --game <ruta>       Carpeta del juego o su `.zenproj`.
+//!   gn-runtime --game <ruta> --validate   Valida el paquete sin ventana.
+//!
+//! La ventana del juego no tiene rejilla, ejes, cámara libre ni captura de
+//! cursor: solo el nombre del juego como título. El bucle ejecuta la escena
+//! con `gn-script`, `gn-physics` y `gn-audio`.
+
+// En Windows release no se abre una consola negra al ejecutar el .exe.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod game;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    process,
+    sync::Arc,
+};
+
+use gn_core::{
+    Camera,
+    redraw::RedrawMode,
+    store::{Handle, MeshTag},
+};
+use gn_log::{assert_clean, error, info, warn};
+use gn_math::Vec3;
+use gn_platform::{App, InputState, WindowDesc};
+use gn_rhi::{Context, DrawItem, MaterialHandle, Renderer};
+use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
+
+const HELP: &str = "\
+gn-runtime: ejecuta un juego exportado de Zenith Engine
+
+Uso:
+  gn-runtime [--game <carpeta|.zenproj>] [--validate]
+
+Opciones:
+  --game <ruta>   Carpeta del juego exportado o su archivo .zenproj.
+                  Sin argumento se busca el .zenproj junto al ejecutable.
+  --validate      Carga el manifiesto y la escena, resuelve texturas,
+                  modelos y colliders, e informa sin abrir ventana.
+  -h, --help      Muestra esta ayuda.
+";
+
+/// Argumentos del runtime.
+#[derive(Debug, Default)]
+struct Args {
+    game: Option<PathBuf>,
+    validate: bool,
+    help: bool,
+}
+
+fn parse_args() -> Args {
+    let mut args = Args::default();
+    let mut iter = std::env::args_os().skip(1);
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        match text.as_ref() {
+            "-h" | "--help" => args.help = true,
+            "--validate" => args.validate = true,
+            "--game" => {
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| die("--game necesita una ruta"));
+                args.game = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--game=") => {
+                args.game = Some(PathBuf::from(&other["--game=".len()..]));
+            }
+            other => die(&format!("argumento desconocido: {other}")),
+        }
+    }
+    args
+}
+
+fn die(message: &str) -> ! {
+    eprintln!("error: {message}\n\n{HELP}");
+    process::exit(2);
+}
+
+/// Sin argumentos: el `.zenproj` que haya junto al ejecutable.
+fn auto_detect() -> Option<PathBuf> {
+    if std::env::args_os().len() != 1 {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    game::find_project_file(exe.parent()?)
+}
+
+fn main() {
+    let args = parse_args();
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    gn_log::init();
+    let project_path = args.game.clone().or_else(auto_detect);
+    let project = match project_path {
+        Some(path) => match game::load_project(&path) {
+            Ok(project) => project,
+            Err(err) => {
+                error!("runtime: {err}");
+                process::exit(1);
+            }
+        },
+        None => {
+            die("no hay ningún juego: usa --game <ruta> o coloca el .zenproj junto al ejecutable")
+        }
+    };
+    if args.validate {
+        match game::validate(&project) {
+            Ok(validation) => {
+                info!(
+                    "runtime: paquete válido «{}»: escena {}, {} entidades, {} scripts, {} mallas, {} texturas, {} colliders de malla",
+                    validation.name,
+                    validation.scene.display(),
+                    validation.entities,
+                    validation.scripts,
+                    validation.meshes,
+                    validation.textures,
+                    validation.collision_meshes
+                );
+                return;
+            }
+            Err(err) => {
+                error!("runtime: paquete no válido: {err}");
+                process::exit(1);
+            }
+        }
+    }
+    let window = project.window_config().window;
+    let (width, height) = window.resolution();
+    let desc = WindowDesc {
+        title: project.manifest.name.clone(),
+        width,
+        height,
+        maximized: window.maximized(),
+        fullscreen: window.fullscreen(),
+        // Un juego no captura el cursor con el botón derecho.
+        capture_mouse: false,
+        // Sin límite de 15 FPS al perder el foco.
+        background_fps: None,
+        redraw: RedrawMode::Continuous,
+        ..WindowDesc::default()
+    };
+    let app = RuntimeApp::new(project);
+    if let Err(err) = gn_platform::run(desc, app) {
+        error!("runtime: no se pudo abrir la ventana: {err}");
+        process::exit(1);
+    }
+}
+
+/// Aplicación mínima del juego: renderer Vulkan + sesión de juego.
+struct RuntimeApp {
+    project: game::GameProject,
+    renderer: Option<Renderer>,
+    context: Option<Arc<Context>>,
+    session: Option<game::GameSession>,
+    camera: Camera,
+    size: (u32, u32),
+    minimized: bool,
+    exit_requested: bool,
+    previous_keys: HashSet<KeyCode>,
+}
+
+impl RuntimeApp {
+    fn new(project: game::GameProject) -> Self {
+        Self {
+            project,
+            renderer: None,
+            context: None,
+            session: None,
+            camera: Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3),
+            size: (1280, 720),
+            minimized: false,
+            exit_requested: false,
+            previous_keys: HashSet::new(),
+        }
+    }
+
+    /// Carga la escena inicial y arranca su sesión de juego.
+    fn start_game(&mut self) {
+        let project = self.project.clone();
+        let text = match std::fs::read_to_string(&project.scene) {
+            Ok(text) => text,
+            Err(err) => {
+                error!(
+                    "runtime: no se pudo leer {}: {err}",
+                    project.scene.display()
+                );
+                process::exit(1);
+            }
+        };
+        let scene = match gn_scene::SceneFile::from_json(&text) {
+            Ok(scene) => scene,
+            Err(err) => {
+                error!("runtime: escena inválida: {err}");
+                process::exit(1);
+            }
+        };
+        let mut world = match gn_scene::World::from_scene(&scene) {
+            Ok(world) => world,
+            Err(err) => {
+                error!("runtime: no se pudo construir el mundo: {err}");
+                process::exit(1);
+            }
+        };
+        let collision_meshes = self.upload_game_assets(&project.root, &mut world);
+        sync_camera(&mut self.camera, &world);
+        let mut session =
+            game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
+        session.start();
+        info!("runtime: juego «{}» iniciado", project.manifest.name);
+        self.session = Some(session);
+    }
+
+    /// Sube a Vulkan lo resuelto en CPU por `game::prepare_assets` con caché
+    /// por fuente. Devuelve las mallas de colisión por entidad.
+    fn upload_game_assets(
+        &mut self,
+        root: &Path,
+        world: &mut gn_scene::World,
+    ) -> HashMap<gn_scene::Entity, gn_physics::CollisionMesh> {
+        let mut image_cache = gn_assets::ImageCache::new(2);
+        let prepared = match game::prepare_assets(root, world, &mut image_cache) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                error!("runtime: {err}");
+                process::exit(1);
+            }
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return HashMap::new();
+        };
+        let default_material = renderer.default_material();
+        let mut mesh_cache: HashMap<String, Handle<MeshTag>> = HashMap::new();
+        let mut material_cache: HashMap<String, MaterialHandle> = HashMap::new();
+        let mut collision_meshes = HashMap::new();
+        for (entity, entry) in prepared {
+            if let Some(collision) = entry.collision {
+                collision_meshes.insert(entity, collision);
+            }
+            let Some(mesh_key) = entry.mesh_key else {
+                continue;
+            };
+            let mesh = match mesh_cache.get(&mesh_key) {
+                Some(handle) => handle.clone(),
+                None => {
+                    let Some(prepared) = entry.mesh else {
+                        continue;
+                    };
+                    let Some(handle) = upload_prepared_mesh(renderer, &prepared) else {
+                        continue;
+                    };
+                    mesh_cache.insert(mesh_key, handle.clone());
+                    handle
+                }
+            };
+            let material = match (entry.material_key, entry.material) {
+                (Some(key), Some(material)) => match material_cache.get(&key) {
+                    Some(handle) => handle.clone(),
+                    None => match renderer.upload_material(
+                        [1.0, 1.0, 1.0, 1.0],
+                        Some((&material.pixels, material.width, material.height)),
+                    ) {
+                        Ok(handle) => {
+                            material_cache.insert(key, handle.clone());
+                            handle
+                        }
+                        Err(err) => {
+                            warn!("runtime: no se pudo subir la textura: {err}");
+                            default_material.clone()
+                        }
+                    },
+                },
+                _ => default_material.clone(),
+            };
+            if let Err(err) = world.insert(entity, gn_scene::MeshRenderer { mesh, material }) {
+                warn!("runtime: no se pudo asignar el material: {err}");
+            }
+        }
+        collision_meshes
+    }
+}
+
+/// La cámara sigue a la cámara principal de la escena.
+fn sync_camera(camera: &mut Camera, world: &gn_scene::World) {
+    let Some(entity) = world.active_camera() else {
+        return;
+    };
+    let Some(global) = world.global_transform_of(entity) else {
+        return;
+    };
+    let (_, rotation, translation) = global.to_scale_rotation_translation();
+    let forward = rotation * Vec3::NEG_Z;
+    camera.position = translation;
+    camera.yaw = forward.x.atan2(-forward.z);
+    camera.pitch = forward
+        .y
+        .asin()
+        .clamp(-89f32.to_radians(), 89f32.to_radians());
+}
+
+impl App for RuntimeApp {
+    fn on_start(&mut self, window: &Window) {
+        let size = window.inner_size();
+        self.size = (size.width, size.height);
+        self.minimized = size.width == 0 || size.height == 0;
+        let context = match Context::new(window) {
+            Ok(context) => Arc::new(context),
+            Err(err) => {
+                error!("runtime: no se pudo inicializar Vulkan: {err}");
+                process::exit(1);
+            }
+        };
+        // Sin rejilla, sin ejes y sin helpers de editor.
+        let renderer = match Renderer::new(
+            context.clone(),
+            size.width,
+            size.height,
+            false,
+            true,
+            true,
+            false,
+        ) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                error!("runtime: no se pudo crear el renderer: {err}");
+                process::exit(1);
+            }
+        };
+        self.context = Some(context);
+        self.renderer = Some(renderer);
+        self.start_game();
+        assert_clean("inicio del runtime");
+    }
+
+    fn on_event(&mut self, _event: &WindowEvent, _window: &Window) {}
+
+    fn on_update(&mut self, dt: f32, input: &InputState) {
+        let snapshot = game::input_snapshot(&input.keys, &self.previous_keys, input.mouse_delta);
+        self.previous_keys = input.keys.clone();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.set_input(snapshot);
+        session.update(dt.min(0.1));
+        if !session.running {
+            info!("runtime: game.quit(): cerrando el juego");
+            self.exit_requested = true;
+        }
+        let camera_rotation = gn_math::Quat::from_rotation_y(-self.camera.yaw)
+            * gn_math::Quat::from_rotation_x(self.camera.pitch);
+        session.audio.set_listener(gn_audio::Listener::from_camera(
+            self.camera.position,
+            camera_rotation,
+        ));
+        sync_camera(&mut self.camera, &session.world);
+    }
+
+    fn on_render(&mut self, window: &Window) {
+        let (width, height) = self.size;
+        if self.minimized || window.is_minimized().unwrap_or(false) || width == 0 || height == 0 {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let items: Vec<DrawItem> = session
+            .world
+            .instances()
+            .into_iter()
+            .map(|(model, mesh, material)| DrawItem {
+                mesh,
+                material,
+                model,
+            })
+            .collect();
+        let lights: Vec<gn_rhi::DirectionalLightData> = session
+            .world
+            .directional_lights()
+            .into_iter()
+            .map(|light| gn_rhi::DirectionalLightData {
+                direction: light.direction,
+                color: light.color,
+                intensity: light.intensity,
+                casts_shadow: light.casts_shadow,
+            })
+            .collect();
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        renderer.set_lights(&lights, 0.15);
+        if let Err(err) = renderer.render(width, height, false, &self.camera, &items, false) {
+            error!("runtime: error al renderizar: {err}");
+        }
+    }
+
+    fn on_resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            self.minimized = true;
+            return;
+        }
+        if (width, height) == self.size {
+            return;
+        }
+        self.size = (width, height);
+        if let Some(renderer) = self.renderer.as_mut()
+            && let Err(err) = renderer.recreate(width, height, false)
+        {
+            error!("runtime: no se pudo recrear el swapchain: {err}");
+        }
+    }
+
+    fn on_occlusion(&mut self, occluded: bool) {
+        self.minimized = occluded;
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit_requested
+    }
+
+    fn on_exit(&mut self) {
+        info!("runtime: juego cerrado");
+        self.session = None;
+        self.renderer = None;
+        self.context = None;
+        assert_clean("salida del runtime");
+    }
+}
+
+/// Sube una malla preparada al renderer.
+fn upload_prepared_mesh(
+    renderer: &mut Renderer,
+    mesh: &game::PreparedMesh,
+) -> Option<Handle<MeshTag>> {
+    match renderer.upload_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!("runtime: no se pudo subir la malla: {err}");
+            None
+        }
+    }
+}

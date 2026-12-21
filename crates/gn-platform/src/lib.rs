@@ -432,6 +432,9 @@ pub struct WindowDesc {
     pub maximized: bool,
     /// Arranca a pantalla completa sin bordes (juegos exportados).
     pub fullscreen: bool,
+    /// ¿El clic derecho captura el cursor? Los juegos exportados navegan sin
+    /// captura; el editor y el visor de gn-app la mantienen.
+    pub capture_mouse: bool,
     /// Política de fondo: `None` = a tope, `Some(0.0)` = pausa, `Some(n)` = throttle n fps.
     pub background_fps: Option<f32>,
     /// Fuerza render Always (captura/frames/tests).
@@ -461,6 +464,7 @@ impl Default for WindowDesc {
             resizable: true,
             maximized: false,
             fullscreen: false,
+            capture_mouse: true,
             background_fps: None,
             force_always: false,
             debug_unfocused: false,
@@ -753,6 +757,9 @@ impl<A: App> Host<A> {
 
     #[allow(clippy::collapsible_if)]
     fn set_mouse_captured(&mut self, captured: bool) {
+        if captured && !self.desc.capture_mouse {
+            return;
+        }
         if captured {
             let trace = self.desc.debug_key_trace;
             let mut grab_error = None;
@@ -856,7 +863,11 @@ impl<A: App> Host<A> {
     /// ventana tiene foco. Se llama al mover el ratón y al recuperar el foco;
     /// el intervalo mínimo evita repetir `set_cursor_grab` en cada evento.
     fn retry_capture(&mut self, now: Instant) {
-        if self.input.mouse_captured || !self.raw_right_down || !self.focused {
+        if !self.desc.capture_mouse
+            || self.input.mouse_captured
+            || !self.raw_right_down
+            || !self.focused
+        {
             return;
         }
         if self
