@@ -457,9 +457,11 @@ Lo implementado está en D108; esto es lo que queda anotado, sin fase nueva inve
   - `game.quit()` en Lua: en el editor detiene el Modo Play (la ventana del
     editor sigue); en el runtime cierra la ventana y el proceso.
   - `gn-project`: manifiesto del proyecto compartido por editor y runtime.
+  - Paridad visual y física del runtime (D125): texturas del componente
+    Texture subidas a VRAM con caché por fuente, todas las primitivas de un
+    modelo unidas en una sola malla y colliders de forma Malla con su
+    geometría de triángulos.
 - **PENDIENTE**:
   - Empaquetado de otras plataformas (Android/móvil, Linux/macOS desde Windows).
-  - Runtime: texturas de la escena (hoy material por defecto), todas las
-    primitivas de un modelo (hoy la primera), mallas de colisión para Collider
-    de forma Malla y verificación en ventana real del camino con ventana (la
-    validación headless sí está probada).
+  - Verificación en ventana real del camino con ventana (la validación
+    headless sí está probada).
