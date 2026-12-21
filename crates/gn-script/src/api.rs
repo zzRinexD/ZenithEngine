@@ -732,6 +732,22 @@ fn audio_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
             Ok(())
         })?,
     )?;
+    // Pausa y reanuda sin destruir el canal (conserva su posición).
+    for (name, pause) in [("pause", true), ("resume", false)] {
+        let state = state.clone();
+        table.set(
+            name,
+            lua.create_function(move |_, handle: u64| {
+                let command = if pause {
+                    HostCommand::AudioPause { handle }
+                } else {
+                    HostCommand::AudioResume { handle }
+                };
+                state.borrow_mut().commands.push(command);
+                Ok(())
+            })?,
+        )?;
+    }
     let volume_state = state.clone();
     table.set(
         "set_volume",

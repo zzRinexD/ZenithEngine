@@ -154,6 +154,10 @@ pub enum HostCommand {
     },
     /// Detener un canal de audio por su handle.
     AudioStop { handle: u64 },
+    /// Pausar un canal de audio por su handle (conserva su posición).
+    AudioPause { handle: u64 },
+    /// Reanudar un canal de audio pausado por su handle.
+    AudioResume { handle: u64 },
     /// Ajustar el volumen (0..1) de un canal de audio.
     AudioSetVolume { handle: u64, volume: f32 },
     /// Detener todos los canales de audio en curso.
@@ -1237,6 +1241,8 @@ mod tests {
                 local hum = audio.play_on("assets/audio/hum.ogg", entity, { volume = 0.9 })
                 local wind = audio.loop_on("assets/audio/wind.ogg", world.find("Enemigo").id)
                 audio.set_volume(music, 0.2)
+                audio.pause(music)
+                audio.resume(steps)
                 audio.stop(steps)
                 audio.stop_all()
             end
@@ -1287,6 +1293,8 @@ mod tests {
                     handle: 0,
                     volume: 0.2,
                 },
+                HostCommand::AudioPause { handle: 0 },
+                HostCommand::AudioResume { handle: 1 },
                 HostCommand::AudioStop { handle: 1 },
                 HostCommand::AudioStopAll,
             ]

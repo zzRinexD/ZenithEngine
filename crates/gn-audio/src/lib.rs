@@ -125,6 +125,9 @@ struct ActiveSound {
     follow: Option<u64>,
     /// Suena en bucle hasta detenerlo (los puntuales se podan al acabar).
     looping: bool,
+    /// Pausado por su handle (`pause`/`resume`), independiente de la pausa
+    /// global del Modo Play.
+    paused: bool,
 }
 
 /// Motor de audio del Modo Play: mezclador, caché de muestras y oyente.
@@ -327,6 +330,7 @@ impl AudioEngine {
                 position,
                 follow,
                 looping,
+                paused: false,
             },
         );
         Some(handle)
@@ -449,6 +453,46 @@ impl AudioEngine {
         true
     }
 
+    /// Pausa un canal por su handle sin destruirlo: conserva su posición.
+    /// Devuelve si el canal existía.
+    pub fn pause(&mut self, handle: u64) -> bool {
+        let Some(sound) = self.sounds.get_mut(&handle) else {
+            return false;
+        };
+        sound.paused = true;
+        match &sound.channel {
+            Channel::Flat(player) => player.pause(),
+            Channel::Spatial(player) => player.pause(),
+            Channel::Silent => {}
+        }
+        true
+    }
+
+    /// Reanuda un canal pausado desde donde estaba. Con el Modo Play entero
+    /// en pausa solo se levanta la pausa individual (el silencio global
+    /// sigue mandando). Devuelve si el canal existía.
+    pub fn resume(&mut self, handle: u64) -> bool {
+        let global_pause = self.paused;
+        let Some(sound) = self.sounds.get_mut(&handle) else {
+            return false;
+        };
+        sound.paused = false;
+        if global_pause {
+            return true;
+        }
+        match &sound.channel {
+            Channel::Flat(player) => player.play(),
+            Channel::Spatial(player) => player.play(),
+            Channel::Silent => {}
+        }
+        true
+    }
+
+    /// ¿Está pausado un canal por su handle? (None si no existe).
+    pub fn is_paused(&self, handle: u64) -> Option<bool> {
+        self.sounds.get(&handle).map(|sound| sound.paused)
+    }
+
     /// Ajusta el volumen (0.0..=1.0) de un canal en tiempo real.
     pub fn set_volume(&mut self, handle: u64, volume: f32) {
         if let Some(sound) = self.sounds.get_mut(&handle) {
@@ -472,18 +516,20 @@ impl AudioEngine {
         }
         self.paused = paused;
         for sound in self.sounds.values() {
+            // La pausa individual de un canal se respeta al reanudar.
+            let play = !paused && !sound.paused;
             match &sound.channel {
                 Channel::Flat(player) => {
                     if paused {
                         player.pause();
-                    } else {
+                    } else if play {
                         player.play();
                     }
                 }
                 Channel::Spatial(player) => {
                     if paused {
                         player.pause();
-                    } else {
+                    } else if play {
                         player.play();
                     }
                 }
@@ -654,6 +700,33 @@ mod tests {
         engine.stop_all();
         assert_eq!(engine.active_count(), 0);
         let _ = third;
+    }
+
+    /// La pausa y la reanudación son por handle: solo afectan al canal
+    /// pedido y sobreviven a la pausa global del Modo Play.
+    #[test]
+    fn pause_and_resume_are_per_handle() {
+        let path = temp_wav("pause");
+        let mut engine = AudioEngine::silent();
+        let first = engine.play(&path, 1.0).expect("canal 2D");
+        let second = engine.play(&path, 1.0).expect("canal 2D");
+        assert_eq!(engine.is_paused(first), Some(false));
+        assert!(engine.pause(first));
+        assert_eq!(engine.is_paused(first), Some(true));
+        assert_eq!(engine.is_paused(second), Some(false), "solo el pedido");
+        assert!(engine.resume(first));
+        assert_eq!(engine.is_paused(first), Some(false));
+        assert!(!engine.pause(999), "handle inexistente");
+        assert!(!engine.resume(999), "handle inexistente");
+        // La pausa global no borra la individual al reanudar.
+        engine.pause(second);
+        engine.set_paused(true);
+        engine.set_paused(false);
+        assert_eq!(engine.is_paused(second), Some(true));
+        // Un canal pausado se puede parar y desaparece.
+        assert!(engine.stop(second));
+        assert_eq!(engine.is_paused(second), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// La posición de los sonidos ligados a una entidad se refresca en cada

@@ -476,6 +476,16 @@ impl PlayMode {
                         self.audio.stop(engine);
                     }
                 }
+                gn_script::HostCommand::AudioPause { handle } => {
+                    if let Some(engine) = self.audio_handles.get(&handle) {
+                        self.audio.pause(*engine);
+                    }
+                }
+                gn_script::HostCommand::AudioResume { handle } => {
+                    if let Some(engine) = self.audio_handles.get(&handle) {
+                        self.audio.resume(*engine);
+                    }
+                }
                 gn_script::HostCommand::AudioSetVolume { handle, volume } => {
                     if let Some(engine) = self.audio_handles.get(&handle) {
                         self.audio.set_volume(*engine, volume);
@@ -23165,6 +23175,8 @@ mod tests {
                 handle: 1,
                 volume: 0.25,
             },
+            gn_script::HostCommand::AudioPause { handle: 1 },
+            gn_script::HostCommand::AudioResume { handle: 3 },
             gn_script::HostCommand::AudioStop { handle: 2 },
         ]);
         assert_eq!(play.audio.active_count(), 2, "quedan los canales 1 y 3");
@@ -23180,6 +23192,16 @@ mod tests {
             "play_on crea un canal espacial"
         );
         assert_eq!(play.audio.volume_of(engine_one), Some(0.25));
+        assert_eq!(
+            play.audio.is_paused(engine_one),
+            Some(true),
+            "pause por handle"
+        );
+        assert_eq!(
+            play.audio.is_paused(engine_three),
+            Some(false),
+            "resume por handle"
+        );
         assert!(!play.audio_handles.contains_key(&2), "stop retira el mapeo");
         play.apply_script_commands(vec![gn_script::HostCommand::AudioStopAll]);
         assert_eq!(play.audio.active_count(), 0);
