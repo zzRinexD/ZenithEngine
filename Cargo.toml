@@ -21,8 +21,10 @@ raw-window-handle = "0.6"
 # Windowing / UI
 winit = "0.30"
 # Editor (D80): egui vía eframe con backend wgpu (Vulkan). Sin features por
-# defecto para no arrastrar acceso a ficheros/clipboard/portapapeles del SO.
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
+# defecto para no arrastrar acceso a ficheros/clipboard/portapapeles del SO...
+# salvo `clipboard`: sin ella egui-winit no integra el portapapeles y Ctrl+V
+# no pega nada en los campos de texto (el editor de código incluido).
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 # Diálogos nativos de archivo (guardar/abrir escenas): Rust puro sobre las
 # APIs del sistema. Sin features por defecto: en Windows el backend nativo
 # no necesita ninguna.
