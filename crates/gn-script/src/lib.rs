@@ -1135,6 +1135,10 @@ mod tests {
                 vertical: 1.0,
                 mouse_delta: [3.0, -4.0],
                 mouse_buttons_down: BTreeSet::from(["Left".to_string()]),
+                cursor: Some([10.0, 20.0]),
+                left_down: true,
+                left_pressed: false,
+                left_released: false,
             },
             entities: vec![
                 EntityState {

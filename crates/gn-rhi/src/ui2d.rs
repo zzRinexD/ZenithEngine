@@ -107,6 +107,26 @@ pub fn text_start_x(alignment: UiTextAlignment, half_width: f32, total_width: f3
     }
 }
 
+/// Invierte la V de un rect UV. Los bitmaps de glifos de `ab_glyph` se
+/// almacenan de abajo arriba y Vulkan muestrea las texturas con V hacia
+/// abajo (D129): sin esto el texto sale boca abajo.
+pub fn flip_v(uv: [f32; 4]) -> [f32; 4] {
+    [uv[0], uv[3], uv[2], uv[1]]
+}
+
+/// Posición inicial del cursor para cada carácter de una línea: siempre se
+/// suma el avance métrico, también en glifos sin bitmap como el espacio ' '
+/// (su caja mide 0 pero su avance es positivo).
+pub fn pen_positions(advances: &[f32]) -> Vec<f32> {
+    let mut positions = Vec::with_capacity(advances.len());
+    let mut pen = 0.0;
+    for advance in advances {
+        positions.push(pen);
+        pen += advance;
+    }
+    positions
+}
+
 /// Vértice de UI (formato del `ui2d.wgsl`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -304,7 +324,20 @@ impl UiAtlas {
         let glyph_id = font.glyph_id(character);
         let advance = scaled.h_advance(glyph_id);
         let glyph = glyph_id.with_scale_and_position(scale, point(0.0, scaled.ascent()));
-        let outlined = font.outline_glyph(glyph)?;
+        // El espacio (y otros glifos sin contorno) no tiene bitmap, pero sí
+        // avance: se devuelve una entrada vacía para no perderlo.
+        let Some(outlined) = font.outline_glyph(glyph) else {
+            return Some(GlyphEntry {
+                rect: AtlasRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                advance,
+                bearing: [0.0, 0.0],
+            });
+        };
         let bounds = outlined.px_bounds();
         let width = bounds.width().ceil() as u32;
         let height = bounds.height().ceil() as u32;
@@ -420,19 +453,24 @@ impl UiAtlas {
         // Línea centrada verticalmente: la base queda a media altura de la
         // caja de la fuente respecto al centro del rectángulo (Y hacia abajo).
         let baseline = (ascent + descent) * 0.5;
-        let mut pen = text_start_x(item.alignment, half.x, total);
-        for (character, advance) in item.text.chars().zip(advances) {
+        let start = text_start_x(item.alignment, half.x, total);
+        // El cursor suma siempre el avance métrico: el espacio ' ' no tiene
+        // bitmap pero sí avance, y debe separar palabras.
+        let positions = pen_positions(&advances);
+        for (character, pen) in item.text.chars().zip(positions) {
             let Some(glyph) = self.glyph(character, px) else {
                 continue;
             };
             if glyph.rect.width > 0 && glyph.rect.height > 0 {
-                let min = Vec2::new(pen + glyph.bearing[0], baseline + glyph.bearing[1]);
+                let min = Vec2::new(start + pen + glyph.bearing[0], baseline + glyph.bearing[1]);
                 let glyph_half = Vec2::new(
                     glyph.rect.width as f32 * 0.5,
                     glyph.rect.height as f32 * 0.5,
                 );
                 let glyph_center = min + glyph_half;
-                let uv = glyph.rect.uv(self.size);
+                // Los bitmaps de glifos van de abajo arriba: V invertida para
+                // que el texto salga derecho en pantalla.
+                let uv = flip_v(glyph.rect.uv(self.size));
                 push_quad(
                     out,
                     center + rotate_point(glyph_center, item.rotation),
@@ -448,7 +486,6 @@ impl UiAtlas {
                     height,
                 );
             }
-            pen += advance;
         }
     }
 
@@ -683,5 +720,15 @@ mod tests {
         assert!(!vertices.is_empty());
         assert!(vertices.iter().all(|vertex| vertex.mode == 1.0));
         assert_eq!(vertices[0].color, [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    /// D129: los glifos se muestrean con la V invertida (los bitmaps de
+    /// ab_glyph van de abajo arriba) y el espacio avanza el cursor aunque no
+    /// tenga bitmap.
+    #[test]
+    fn glyph_uvs_are_flipped_and_spaces_advance() {
+        assert_eq!(flip_v([0.1, 0.2, 0.3, 0.4]), [0.1, 0.4, 0.3, 0.2]);
+        // "a b": el avance del espacio (3) separa los dos glifos (5).
+        assert_eq!(pen_positions(&[5.0, 3.0, 5.0]), vec![0.0, 5.0, 8.0]);
     }
 }

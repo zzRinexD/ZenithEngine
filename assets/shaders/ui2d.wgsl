@@ -58,8 +58,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let aa = max(fwidth(d), 0.0001);
     let outer = 1.0 - smoothstep(-aa, aa, d);
     let border = clamp(input.border_width, 0.0, min(input.half_size.x, input.half_size.y));
-    let fill = 1.0 - smoothstep(-aa, aa, d + border);
-    var color = mix(input.border_color, input.color, fill);
+    // Sin borde no se mezcla border_color (evita oscurecer el antialiasing);
+    // con borde, la banda exterior es border_color y el interior color.
+    var color = input.color;
+    if (border > 0.0) {
+        let fill = 1.0 - smoothstep(-aa, aa, d + border);
+        color = mix(input.border_color, input.color, fill);
+    }
     color.a *= outer;
     if (input.mode > 0.5) {
         let tex = textureSample(atlas, atlas_sampler, input.uv);
