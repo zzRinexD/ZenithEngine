@@ -1187,6 +1187,7 @@ dependencies = [
  "gn-rhi",
  "gn-scene",
  "gn-script",
+ "image",
  "rfd",
  "serde",
  "serde_json",
