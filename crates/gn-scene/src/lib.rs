@@ -157,12 +157,31 @@ impl Default for Transform2D {
 
 /// Transformación 2D global calculada: posición y rotación acumuladas y el
 /// punto de anclaje 3D cuando una UI diegética cuelga de una entidad 3D.
+///
+/// `position` es la **esquina superior izquierda** del rectángulo (origen de
+/// la entidad 2D); el rect se dibuja desde ahí hacia la derecha y abajo y se
+/// gira alrededor de su centro (D130).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GlobalTransform2D {
     pub position: Vec2,
     pub rotation: f32,
     /// Posición mundial del padre 3D como punto de anclaje (cero si no hay).
     pub anchor: Vec3,
+}
+
+impl GlobalTransform2D {
+    /// Centro del rectángulo de tamaño `size`: esquina superior izquierda más
+    /// la mitad girada por la rotación. Es el punto de dibujo, hit-test y
+    /// pivote de rotación.
+    pub fn rect_center(&self, size: Vec2) -> Vec2 {
+        self.position + rotate_2d(size * 0.5, self.rotation)
+    }
+}
+
+/// Gira un vector 2D `degrees` grados (Y hacia abajo, la convención de la UI).
+pub fn rotate_2d(point: Vec2, degrees: f32) -> Vec2 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    Vec2::new(cos * point.x - sin * point.y, sin * point.x + cos * point.y)
 }
 
 /// Referencia al padre.
@@ -1281,12 +1300,8 @@ impl World {
                 };
                 if let Some(parent) = parent {
                     if let Some(parent_global) = self.global_2d_of(parent.0) {
-                        let (sin, cos) = parent_global.rotation.to_radians().sin_cos();
                         next.position = parent_global.position
-                            + Vec2::new(
-                                cos * local.position.x - sin * local.position.y,
-                                sin * local.position.x + cos * local.position.y,
-                            );
+                            + rotate_2d(local.position, parent_global.rotation);
                         next.rotation = parent_global.rotation + local.rotation;
                         next.anchor = parent_global.anchor;
                     } else if ui.is_some_and(|ui| ui.presence == UiPresence::Diegetic)
@@ -2797,6 +2812,31 @@ mod editor_api_tests {
         assert_eq!(
             input.update(&rects, Some(Vec2::new(50.0, 0.0)), false, false, true),
             vec![UiInputEvent::HoverExit(top), UiInputEvent::Released(top)]
+        );
+    }
+
+    /// D130: `position` es la esquina superior izquierda; el centro del
+    /// rectángulo suma la mitad del tamaño girada.
+    #[test]
+    fn rect_center_offsets_half_the_size_rotated() {
+        let global = GlobalTransform2D {
+            position: Vec2::new(10.0, 20.0),
+            rotation: 0.0,
+            anchor: Vec3::ZERO,
+        };
+        assert_eq!(
+            global.rect_center(Vec2::new(100.0, 40.0)),
+            Vec2::new(60.0, 40.0)
+        );
+        let rotated = GlobalTransform2D {
+            rotation: 90.0,
+            ..global
+        };
+        let center = rotated.rect_center(Vec2::new(100.0, 40.0));
+        // (50, 20) girado 90° con Y hacia abajo = (-20, 50).
+        assert!(
+            (center - Vec2::new(-10.0, 70.0)).length() < 1e-4,
+            "{center:?}"
         );
     }
 }

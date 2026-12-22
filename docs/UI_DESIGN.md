@@ -55,12 +55,13 @@ Los planos eligen qué dos ejes del mundo forman el plano de dibujo:
 La rotación es siempre una sola: el eje que no pertenece al plano es la normal
 y no se expone como ángulo separado.
 
-Convenciones espaciales (D127/D128): `position` es el **centro** del
-rectángulo (pivote de la rotación) y `size` su tamaño completo. La UI
-incidental usa el espacio de píxeles de la vista del juego con origen en la
-esquina **superior izquierda**, X a la derecha e Y hacia abajo (el mismo que
-entrega el cursor la ventana). Los planos diegéticos usan la base del plano
-correspondiente.
+Convenciones espaciales (D127/D128/D130): `position` es la **esquina
+superior izquierda** del rectángulo y `size` su tamaño completo; el rect se
+dibuja desde ahí hacia la derecha y abajo, y rota alrededor de su **centro**
+(`GlobalTransform2D::rect_center`). La UI incidental usa el espacio de
+píxeles de la vista del juego con origen en la esquina **superior
+izquierda**, X a la derecha e Y hacia abajo (el mismo que entrega el cursor
+la ventana). Los planos diegéticos usan la base del plano correspondiente.
 
 ## GlobalTransform2D y propagación
 
