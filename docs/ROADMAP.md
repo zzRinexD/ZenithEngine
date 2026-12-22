@@ -92,6 +92,9 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       SDF (relleno, borde, esquinas redondeadas), atlas RGBA de glifos e
       imágenes, texto alineado con la fuente del sistema y orden de dibujo
       estricto (D128/D129).
+- [x] **Unión UI-Viewport (D131).** Previsualización completa en edición desde
+      los scripts, interruptor global «Mostrar UI» y casilla por entidad
+      (`Ui.show_in_viewport`), con tests de filtrado y extracción.
 - [x] **Fase 3: herramientas del editor y validación.** Previsualización de la
       UI incidental en el Viewport en modo edición (con marco por defecto y
       marco de selección), gizmo 2D interactivo en pantalla (Mover X/Y/centro,

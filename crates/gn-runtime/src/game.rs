@@ -1093,28 +1093,30 @@ impl GameSession {
                 }
                 gn_script::HostCommand::SetUiLayer { entity, layer } => {
                     if let Some(entity) = self.entity_by_id(entity) {
-                        let presence = self
-                            .world
-                            .ui_of(entity)
-                            .map(|ui| ui.presence)
-                            .unwrap_or(gn_scene::UiPresence::Incidental);
+                        let current = self.world.ui_of(entity).unwrap_or_default();
                         let _ = self.world.insert(
                             entity,
                             gn_scene::Ui {
-                                presence,
                                 layer: layer.max(gn_scene::Ui::MIN_LAYER),
+                                ..current
                             },
                         );
                     }
                 }
                 gn_script::HostCommand::SetUiPresence { entity, presence } => {
                     if let Some(entity) = self.entity_by_id(entity) {
-                        let layer = self.world.ui_of(entity).map(|ui| ui.layer).unwrap_or(1);
+                        let current = self.world.ui_of(entity).unwrap_or_default();
                         let presence = match presence {
                             gn_script::UiPresence::Incidental => gn_scene::UiPresence::Incidental,
                             gn_script::UiPresence::Diegetic => gn_scene::UiPresence::Diegetic,
                         };
-                        let _ = self.world.insert(entity, gn_scene::Ui { presence, layer });
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                presence,
+                                ..current
+                            },
+                        );
                     }
                 }
                 gn_script::HostCommand::SetTransform2D { entity, transform } => {

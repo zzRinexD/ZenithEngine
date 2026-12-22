@@ -107,6 +107,9 @@ pub struct Ui {
     pub presence: UiPresence,
     /// Capa de dibujo: 1 es la base y los números mayores se dibujan encima.
     pub layer: u32,
+    /// ¿Se previsualiza en el Viewport del editor (D131)? No afecta al Modo
+    /// Play ni al runtime: solo a la vista de edición y a la selección 2D.
+    pub show_in_viewport: bool,
 }
 
 impl Ui {
@@ -119,6 +122,7 @@ impl Ui {
         Self {
             presence,
             layer: layer.max(Self::MIN_LAYER),
+            show_in_viewport: true,
         }
     }
 }
@@ -128,6 +132,7 @@ impl Default for Ui {
         Self {
             presence: UiPresence::Incidental,
             layer: Self::MIN_LAYER,
+            show_in_viewport: true,
         }
     }
 }
@@ -2645,6 +2650,7 @@ mod editor_api_tests {
                 Ui {
                     presence: UiPresence::Diegetic,
                     layer: 0,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();
@@ -2670,6 +2676,7 @@ mod editor_api_tests {
                 Ui {
                     presence: UiPresence::Incidental,
                     layer: 2,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();

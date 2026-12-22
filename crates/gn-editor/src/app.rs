@@ -364,21 +364,6 @@ impl PlayMode {
         }
     }
 
-    /// Rutas únicas de textura pedidas por las UI (para subirlas al atlas una
-    /// sola vez por ruta).
-    fn ui_texture_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = Vec::new();
-        for (_, visual) in self.scripts.ui_visuals() {
-            if let Some(key) = visual.texture
-                && !key.is_empty()
-                && !keys.contains(&key)
-            {
-                keys.push(key);
-            }
-        }
-        keys
-    }
-
     /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
     /// para el renderer. Solo UI incidental en esta fase.
     fn ui_render_items(&self, i18n: I18n) -> Vec<gn_rhi::UiItem> {
@@ -794,28 +779,30 @@ impl PlayMode {
                 }
                 gn_script::HostCommand::SetUiLayer { entity, layer } => {
                     if let Some(entity) = self.entity_by_id(entity) {
-                        let presence = self
-                            .world
-                            .ui_of(entity)
-                            .map(|ui| ui.presence)
-                            .unwrap_or(gn_scene::UiPresence::Incidental);
+                        let current = self.world.ui_of(entity).unwrap_or_default();
                         let _ = self.world.insert(
                             entity,
                             gn_scene::Ui {
-                                presence,
                                 layer: layer.max(gn_scene::Ui::MIN_LAYER),
+                                ..current
                             },
                         );
                     }
                 }
                 gn_script::HostCommand::SetUiPresence { entity, presence } => {
                     if let Some(entity) = self.entity_by_id(entity) {
-                        let layer = self.world.ui_of(entity).map(|ui| ui.layer).unwrap_or(1);
+                        let current = self.world.ui_of(entity).unwrap_or_default();
                         let presence = match presence {
                             gn_script::UiPresence::Incidental => gn_scene::UiPresence::Incidental,
                             gn_script::UiPresence::Diegetic => gn_scene::UiPresence::Diegetic,
                         };
-                        let _ = self.world.insert(entity, gn_scene::Ui { presence, layer });
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                presence,
+                                ..current
+                            },
+                        );
                     }
                 }
                 gn_script::HostCommand::SetTransform2D { entity, transform } => {
@@ -1274,6 +1261,50 @@ struct Gizmo2DDrag {
     start_transform: gn_scene::Transform2D,
     /// Foto de componentes al agarrar (para el comando).
     before: crate::history::EntityComponents,
+}
+
+/// Claves de textura únicas de una lista de elementos de UI.
+fn unique_texture_keys(items: &[gn_rhi::UiItem]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for item in items {
+        if let Some(key) = &item.texture
+            && !keys.contains(key)
+        {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
+/// Aplica un override simple del Inspector a la previsualización de UI
+/// (D131). Los colores son tablas y no caben en `ScriptVarValue`.
+fn apply_preview_override(
+    visual: &mut gn_script::UiVisual,
+    name: &str,
+    value: &gn_scene::ScriptVarValue,
+) {
+    match (name, value) {
+        ("visible", gn_scene::ScriptVarValue::Boolean(flag)) => visual.visible = *flag,
+        ("enabled", gn_scene::ScriptVarValue::Boolean(flag)) => visual.enabled = *flag,
+        ("layer", gn_scene::ScriptVarValue::Number(number)) => {
+            visual.layer = (*number as u32).max(1);
+        }
+        ("text", gn_scene::ScriptVarValue::String(text)) => visual.text = text.clone(),
+        ("text_key", gn_scene::ScriptVarValue::String(text)) => {
+            visual.text_key = Some(text.clone());
+        }
+        ("font_size", gn_scene::ScriptVarValue::Number(number)) => {
+            visual.font_size = (*number as f32).max(1.0);
+        }
+        ("alignment", gn_scene::ScriptVarValue::String(text)) => {
+            visual.alignment = match text.as_str() {
+                "center" => gn_script::UiAlignment::Center,
+                "right" => gn_script::UiAlignment::Right,
+                _ => gn_script::UiAlignment::Left,
+            };
+        }
+        _ => {}
+    }
 }
 
 /// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
@@ -4528,6 +4559,9 @@ pub struct EditorApp {
     /// Opción del engranaje: dibujar el contorno de las formas de
     /// colisión en el Viewport.
     show_colliders: bool,
+    /// Interruptor global «Mostrar UI» del Viewport (D131): apaga la
+    /// previsualización y los gizmos 2D sin tocar la escena ni el Play.
+    show_ui: bool,
     /// Aristas locales por fuente de malla, para el contorno de los
     /// colliders de forma Malla (no se recargan en cada frame).
     collision_edges_cache: std::collections::HashMap<String, Vec<(gn_math::Vec3, gn_math::Vec3)>>,
@@ -4541,6 +4575,10 @@ pub struct EditorApp {
     /// Imágenes de UI ya decodificadas (ruta -> RGBA8), para no releerlas ni
     /// decodificarlas en cada frame; el atlas del renderer las cachea.
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    /// Previsualización de UI por ruta de script y fecha de modificación: se
+    /// recalcula sola al guardar el `.lua` (D131).
+    ui_preview_cache:
+        std::collections::HashMap<String, (std::time::SystemTime, gn_script::UiVisual)>,
     /// Último aviso del componente Script (crear, asignar, error).
     script_notice: Option<String>,
     /// Popup de creación de script abierto, si lo hay.
@@ -5564,6 +5602,15 @@ impl EditorApp {
                             commit = true;
                         }
                     });
+                    if ui
+                        .checkbox(
+                            &mut edited.show_in_viewport,
+                            i18n.t(TextKey::ShowInViewport),
+                        )
+                        .changed()
+                    {
+                        commit = true;
+                    }
                     commit.then_some(edited)
                 },
             );
@@ -6752,6 +6799,7 @@ impl EditorApp {
             export: ExportDialog::default(),
             last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
+            show_ui: true,
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
             collision_edges_cache: std::collections::HashMap::new(),
@@ -6759,6 +6807,7 @@ impl EditorApp {
             play_notice: None,
             script_vars_cache: std::collections::HashMap::new(),
             ui_texture_cache: std::collections::HashMap::new(),
+            ui_preview_cache: std::collections::HashMap::new(),
             script_notice: None,
             creating_script: None,
             script_var_before: None,
@@ -11609,10 +11658,62 @@ impl EditorApp {
     /// Vista previa de la cámara activa: escena limpia (sin rejilla, ejes
     /// ni contorno), con su Transform y su proyección. Sin cámara activa
     /// no se toca Vulkan.
+    /// Propiedades visuales declaradas por un script para la previsualización
+    /// de edición, con caché por fecha de modificación (se recalcula al
+    /// guardar el `.lua`, D131). Los overrides del Inspector van aparte.
+    fn preview_visual(&mut self, relative: &str, ui: gn_scene::Ui) -> gn_script::UiVisual {
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        };
+        let stamp = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if let Some((cached_stamp, visual)) = self.ui_preview_cache.get(relative)
+            && *cached_stamp == stamp
+        {
+            return visual.clone();
+        }
+        let presence = match ui.presence {
+            gn_scene::UiPresence::Incidental => gn_script::UiPresence::Incidental,
+            gn_scene::UiPresence::Diegetic => gn_script::UiPresence::Diegetic,
+        };
+        let visual = match std::fs::read_to_string(&path) {
+            Ok(source) => match gn_script::preview_ui_visual(&source, ui.layer, presence) {
+                Ok(visual) => visual,
+                Err(error) => {
+                    warn!("ui: no se pudo previsualizar {relative}: {error}");
+                    gn_script::UiVisual::default()
+                }
+            },
+            Err(error) => {
+                warn!("ui: no se pudo leer {relative}: {error}");
+                gn_script::UiVisual::default()
+            }
+        };
+        // Se cachea también el fallo (stamp de época): sin spam de avisos, y
+        // se reintenta solo si el archivo aparece o cambia.
+        self.ui_preview_cache
+            .insert(relative.to_string(), (stamp, visual.clone()));
+        visual
+    }
+
+    /// Decodifica una textura de UI una sola vez (caché por ruta).
+    fn ensure_ui_texture(&mut self, key: &str, root: &std::path::Path) {
+        if self.ui_texture_cache.contains_key(key) {
+            return;
+        }
+        let decoded = gn_assets::load_image(&root.join(key))
+            .ok()
+            .map(|image| (image.width, image.height, image.pixels));
+        if decoded.is_none() {
+            warn!("ui: no se pudo cargar la textura {key}");
+        }
+        self.ui_texture_cache.insert(key.to_string(), decoded);
+    }
+
     /// Datos 2D de cada entidad UI incidental en edición (sin Play): rect de
-    /// hit-test y propiedades declaradas simples leídas de sus scripts (la
-    /// detección de D108 cachea por ruta). Los colores son tablas y no se
-    /// detectan: su tarjeta se previsualiza como marco.
+    /// hit-test y propiedades completas declaradas en sus scripts.
     fn ui_preview(&mut self) -> Vec<(gn_scene::UiHitRect, gn_script::UiVisual)> {
         let mut preview = Vec::new();
         for (index, entity) in self.world.draw_order().into_iter().enumerate() {
@@ -11622,67 +11723,28 @@ impl EditorApp {
             if ui.presence != gn_scene::UiPresence::Incidental {
                 continue;
             }
+            // Visibilidad de edición: interruptor global «Mostrar UI» y
+            // casilla «Mostrar en Viewport» de la entidad (D131).
+            if !self.show_ui || !ui.show_in_viewport {
+                continue;
+            }
             let Some(transform) = self.world.transform2d_of(entity) else {
                 continue;
             };
             let Some(global) = self.world.global_transform2d_of(entity) else {
                 continue;
             };
-            let mut vars = Vec::new();
+            // Se evalúa el nivel superior de cada script adjunto (con caché
+            // por fecha del archivo) y gana la última instancia; después se
+            // aplican los overrides simples del Inspector.
+            let mut visual = gn_script::UiVisual::default();
             for entry in self.world.scripts_of(entity) {
-                if let Ok(list) = self.script_vars_for(&entry.path) {
-                    vars.extend(list);
+                visual = self.preview_visual(&entry.path, ui);
+                for (name, value) in &entry.vars {
+                    apply_preview_override(&mut visual, name, value);
                 }
             }
-            let number = |name: &str| {
-                vars.iter().rev().find_map(|var| {
-                    if var.name != name {
-                        return None;
-                    }
-                    match &var.default {
-                        gn_script::ScriptValue::Number(value) => Some(*value as f32),
-                        _ => None,
-                    }
-                })
-            };
-            let boolean = |name: &str| {
-                vars.iter().rev().find_map(|var| {
-                    if var.name != name {
-                        return None;
-                    }
-                    match &var.default {
-                        gn_script::ScriptValue::Boolean(value) => Some(*value),
-                        _ => None,
-                    }
-                })
-            };
-            let text = |name: &str| {
-                vars.iter().rev().find_map(|var| {
-                    if var.name != name {
-                        return None;
-                    }
-                    match &var.default {
-                        gn_script::ScriptValue::String(value) => Some(value.clone()),
-                        _ => None,
-                    }
-                })
-            };
-            let visual = gn_script::UiVisual {
-                visible: boolean("visible").unwrap_or(true),
-                enabled: boolean("enabled").unwrap_or(true),
-                text: text("text").unwrap_or_default(),
-                text_key: text("text_key"),
-                font_size: number("font_size").unwrap_or(18.0).max(1.0),
-                alignment: match text("alignment").as_deref() {
-                    Some("center") => gn_script::UiAlignment::Center,
-                    Some("right") => gn_script::UiAlignment::Right,
-                    _ => gn_script::UiAlignment::Left,
-                },
-                ..Default::default()
-            };
-            let layer = number("layer")
-                .map(|layer| layer.max(1.0) as u32)
-                .unwrap_or(ui.layer);
+            let layer = visual.layer.max(1);
             preview.push((
                 gn_scene::UiHitRect {
                     entity,
@@ -11714,7 +11776,11 @@ impl EditorApp {
                 let selected_here = selected == Some(rect.entity);
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
-                let frame_only = text.is_empty();
+                // Sin relleno, textura ni texto: marco sutil para que siga
+                // siendo visible y agarrable con el gizmo.
+                let frame_only = text.is_empty()
+                    && visual.texture.is_none()
+                    && visual.background_color[3] <= 0.0;
                 gn_rhi::UiItem {
                     position: rect.position.to_array(),
                     size: rect.size.to_array(),
@@ -11737,7 +11803,7 @@ impl EditorApp {
                         visual.border_width
                     },
                     corner_radius: visual.corner_radius,
-                    texture: None,
+                    texture: visual.texture.clone(),
                     tint_color: visual.tint_color,
                     text,
                     font_size: visual.font_size,
@@ -11777,22 +11843,18 @@ impl EditorApp {
     /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
     /// listas vacías, para que no quede UI pegada de un frame anterior.
     fn play_ui_frame(&mut self) -> (Vec<gn_rhi::UiItem>, Vec<String>) {
-        let Some(play) = &self.play else {
+        let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) else {
             return (Vec::new(), Vec::new());
         };
-        let items = play.ui_render_items(self.i18n);
-        let keys = play.ui_texture_keys();
+        let i18n = self.i18n;
+        let items = self
+            .play
+            .as_ref()
+            .map(|play| play.ui_render_items(i18n))
+            .unwrap_or_default();
+        let keys = unique_texture_keys(&items);
         for key in &keys {
-            if !self.ui_texture_cache.contains_key(key) {
-                let path = play.asset_path(key);
-                let decoded = gn_assets::load_image(&path)
-                    .ok()
-                    .map(|image| (image.width, image.height, image.pixels));
-                if decoded.is_none() {
-                    warn!("ui: no se pudo cargar la textura {key}");
-                }
-                self.ui_texture_cache.insert(key.clone(), decoded);
-            }
+            self.ensure_ui_texture(key, &asset_root);
         }
         (items, keys)
     }
@@ -11931,7 +11993,17 @@ impl EditorApp {
         let (ui_items, texture_keys) = if playing {
             self.play_ui_frame()
         } else {
-            (self.ui_preview_items(), Vec::new())
+            let items = self.ui_preview_items();
+            let keys = unique_texture_keys(&items);
+            let root = self
+                .project
+                .as_ref()
+                .map(|project| project.root().to_path_buf())
+                .unwrap_or_default();
+            for key in &keys {
+                self.ensure_ui_texture(key, &root);
+            }
+            (items, keys)
         };
         let snapshot_items: Vec<DrawItem>;
         let draw_items: &[DrawItem] = if let Some(play) = &self.play {
@@ -12050,7 +12122,9 @@ impl EditorApp {
                     .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(10));
                 let mut show = self.show_colliders;
+                let mut show_ui = self.show_ui;
                 let mut toggled = false;
+                let mut ui_toggled = false;
                 egui::Popup::menu(&gear).frame(frame).show(|ui| {
                     ui.set_width(200.0);
                     ui.label(
@@ -12059,14 +12133,19 @@ impl EditorApp {
                             .color(crate::theme::TEXT_MUTED),
                     );
                     ui.add_space(6.0);
-                    // Opciones del área: por ahora, el contorno de colisiones.
-                    // Las siguientes se añaden aquí como filas del mismo menú.
+                    // Opciones del área: contorno de colisiones y UI.
                     toggled = settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
                         .clicked();
+                    ui_toggled =
+                        settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowUi)).clicked();
                 });
                 if toggled {
                     self.show_colliders = show;
                     persist_colliders = true;
+                }
+                if ui_toggled {
+                    self.show_ui = show_ui;
+                    self.viewport_dirty = true;
                 }
             });
         });
@@ -12689,6 +12768,7 @@ impl EditorApp {
         }
         let ppp = ctx.pixels_per_point();
         let gizmo2d_rect = if self.play.is_none()
+            && self.show_ui
             && let Some(entity) = self.selection.selected()
             && self.world.ui_of(entity).is_some()
             && self.world.transform2d_of(entity).is_some()
@@ -16074,6 +16154,7 @@ mod tests {
                 gn_scene::Ui {
                     presence: gn_scene::UiPresence::Incidental,
                     layer: 5,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();
@@ -16201,6 +16282,121 @@ mod tests {
             (icon.width * icon.height * 4) as usize,
             "RGBA8 del tamaño declarado"
         );
+    }
+
+    /// D131: el interruptor global «Mostrar UI» y `Ui.show_in_viewport`
+    /// filtran la previsualización y la selección 2D en edición.
+    #[test]
+    fn ui_preview_respects_global_and_per_entity_visibility() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let shown = app.world.spawn_empty();
+        app.world.insert(shown, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(
+                shown,
+                gn_scene::Transform2D {
+                    size: gn_math::Vec2::new(40.0, 20.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let hidden = app.world.spawn_empty();
+        app.world
+            .insert(
+                hidden,
+                gn_scene::Ui {
+                    show_in_viewport: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world
+            .insert(
+                hidden,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(100.0, 100.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+
+        let preview = app.ui_preview();
+        assert_eq!(
+            preview.len(),
+            1,
+            "show_in_viewport = false no se previsualiza"
+        );
+        assert_eq!(preview[0].0.entity, shown);
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        // La oculta tampoco intercepta clicks 2D (su centro sería 150,120).
+        assert_eq!(app.ui_at(rect, egui::pos2(150.0, 120.0), 1.0), None);
+        // La visible sí.
+        assert_eq!(app.ui_at(rect, egui::pos2(20.0, 10.0), 1.0), Some(shown));
+
+        // Interruptor global apagado: nada se previsualiza ni se selecciona.
+        app.show_ui = false;
+        assert!(app.ui_preview().is_empty());
+        assert_eq!(app.ui_at(rect, egui::pos2(20.0, 10.0), 1.0), None);
+    }
+
+    /// D131: la previsualización de edición extrae colores, radio, textura y
+    /// texto del script, y resuelve `text_key` al construir el elemento.
+    #[test]
+    fn ui_preview_extracts_full_visual_properties_from_the_script() {
+        let dir = std::env::temp_dir().join(format!("gng_ui_preview_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panel.lua");
+        std::fs::write(
+            &path,
+            r#"
+            background_color = { 0.14, 0.18, 0.28, 0.92 }
+            border_color = { r = 1, g = 0.5, b = 0, a = 1 }
+            border_width = 2
+            corner_radius = 9
+            texture = "assets/ui/panel.png"
+            text = "Hola"
+            text_key = "Hierarchy"
+            font_size = 22
+            alignment = "center"
+            "#,
+        )
+        .unwrap();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.world.insert(entity, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .unwrap();
+        app.world
+            .insert(
+                entity,
+                gn_scene::Scripts(vec![gn_scene::ScriptEntry {
+                    path: path.to_string_lossy().replace('\\', "/"),
+                    vars: Default::default(),
+                }]),
+            )
+            .unwrap();
+        app.world.propagate();
+
+        let preview = app.ui_preview();
+        let visual = &preview[0].1;
+        assert_eq!(visual.background_color, [0.14, 0.18, 0.28, 0.92]);
+        assert_eq!(visual.border_color, [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(visual.border_width, 2.0);
+        assert_eq!(visual.corner_radius, 9.0);
+        assert_eq!(visual.texture.as_deref(), Some("assets/ui/panel.png"));
+        assert_eq!(visual.text, "Hola");
+        assert_eq!(visual.font_size, 22.0);
+        assert_eq!(visual.alignment, gn_script::UiAlignment::Center);
+
+        // text_key manda sobre text al construir el elemento visual.
+        let items = app.ui_preview_items();
+        assert_eq!(items[0].text, "Jerarquía");
+        assert_eq!(items[0].texture.as_deref(), Some("assets/ui/panel.png"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Como `ui()` ante una edición: un error de las operaciones puras
@@ -25879,6 +26075,7 @@ mod play_light_tests {
             gn_scene::Ui {
                 presence: gn_scene::UiPresence::Diegetic,
                 layer: 5,
+                show_in_viewport: true,
             },
         );
         edit_transform(
@@ -25922,6 +26119,7 @@ mod play_light_tests {
             gn_scene::Ui {
                 presence: gn_scene::UiPresence::Incidental,
                 layer: 5,
+                show_in_viewport: true,
             },
         );
         assert_eq!(
@@ -26003,6 +26201,7 @@ mod play_light_tests {
                 gn_scene::Ui {
                     presence: gn_scene::UiPresence::Incidental,
                     layer: 2,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();
