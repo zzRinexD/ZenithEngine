@@ -1639,20 +1639,33 @@ fn color_table(lua: &Lua, color: UiColor) -> mlua::Result<Table> {
     Ok(table)
 }
 
-/// Lee un color de una tabla Lua parcial (`{ r = ... }`): lo ausente
-/// conserva `default` y cada canal se recorta a 0..1.
+/// Lee un color de una tabla Lua: por claves (`{ r = ..., a = ... }`) o
+/// posicional (`{ 0.1, 0.2, 0.3, 0.4 }`), con 3 o 4 componentes. Lo ausente
+/// conserva `default`, cada canal se recorta a 0..1 y una tabla de tres
+/// componentes sin alfa es opaca.
 fn read_color(value: &Value, default: UiColor) -> mlua::Result<UiColor> {
     let Value::Table(table) = value else {
         return Err(mlua::Error::runtime(format!(
-            "se esperaba un color {{r, g, b, a}}, llegó {}",
+            "se esperaba un color {{r, g, b, a}} (o posicional), llegó {}",
             value.type_name()
         )));
     };
     let mut color = default;
+    let mut provided = 0;
+    let mut has_alpha = false;
     for (index, key) in ["r", "g", "b", "a"].iter().enumerate() {
-        if let Ok(Some(channel)) = table.get::<Option<f32>>(*key) {
+        // Acepta ambos formatos: índice 1..4 y clave por nombre.
+        let channel = table
+            .get::<Option<f32>>((index + 1) as i64)?
+            .or(table.get::<Option<f32>>(*key)?);
+        if let Some(channel) = channel {
             color[index] = channel.clamp(0.0, 1.0);
+            provided += 1;
+            has_alpha |= index == 3;
         }
+    }
+    if provided == 3 && !has_alpha {
+        color[3] = 1.0;
     }
     Ok(color)
 }
@@ -2084,6 +2097,36 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D129: los colores aceptan tabla posicional y por claves, con 3 o 4
+    /// componentes (3 = opaco) y parciales que conservan el resto.
+    #[test]
+    fn colors_accept_positional_and_keyed_tables() {
+        let lua = Lua::new();
+        let eval = |source: &str| lua.load(source).eval::<Value>().unwrap();
+        assert_eq!(
+            read_color(&eval("return { 0.14, 0.18, 0.28, 0.92 }"), [0.0; 4]).unwrap(),
+            [0.14, 0.18, 0.28, 0.92]
+        );
+        assert_eq!(
+            read_color(
+                &eval("return { r = 0.1, g = 0.2, b = 0.3, a = 0.4 }"),
+                [0.0; 4]
+            )
+            .unwrap(),
+            [0.1, 0.2, 0.3, 0.4]
+        );
+        assert_eq!(
+            read_color(&eval("return { 1, 0, 0 }"), [0.0, 0.0, 0.0, 0.5]).unwrap(),
+            [1.0, 0.0, 0.0, 1.0],
+            "tres componentes = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { g = 0.5 }"), [0.1, 0.1, 0.1, 0.7]).unwrap(),
+            [0.1, 0.5, 0.1, 0.7],
+            "parcial conserva lo no dado"
+        );
+    }
 
     #[test]
     fn key_names_normalize_to_canonical_forms() {
