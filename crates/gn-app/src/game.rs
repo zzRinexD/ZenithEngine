@@ -641,7 +641,9 @@ impl GameSession {
             let visual = visuals.get(&entity);
             rects.push(gn_scene::UiHitRect {
                 entity,
-                position: global.position,
+                // La posición del Transform2D es la esquina superior
+                // izquierda; el hit-test usa el centro del rectángulo.
+                position: global.rect_center(transform.size),
                 size: transform.size,
                 rotation: global.rotation,
                 layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
@@ -711,7 +713,7 @@ impl GameSession {
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
                 Some(gn_rhi::UiItem {
-                    position: global.position.to_array(),
+                    position: global.rect_center(transform.size).to_array(),
                     size: transform.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),

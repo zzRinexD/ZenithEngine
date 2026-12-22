@@ -316,7 +316,9 @@ impl PlayMode {
             let visual = visuals.get(&entity);
             rects.push(gn_scene::UiHitRect {
                 entity,
-                position: global.position,
+                // `Transform2D.position` es la esquina superior izquierda; el
+                // hit-test trabaja con el centro del rectángulo.
+                position: global.rect_center(transform.size),
                 size: transform.size,
                 rotation: global.rotation,
                 layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
@@ -402,7 +404,7 @@ impl PlayMode {
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
                 Some(gn_rhi::UiItem {
-                    position: global.position.to_array(),
+                    position: global.rect_center(transform.size).to_array(),
                     size: transform.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),
@@ -11684,7 +11686,9 @@ impl EditorApp {
             preview.push((
                 gn_scene::UiHitRect {
                     entity,
-                    position: global.position,
+                    // La posición del Transform2D es la esquina superior
+                    // izquierda; el hit-test usa el centro del rectángulo.
+                    position: global.rect_center(transform.size),
                     size: transform.size,
                     rotation: global.rotation,
                     layer,
@@ -12692,7 +12696,7 @@ impl EditorApp {
             let global = self.world.global_transform2d_of(entity).unwrap_or_default();
             let size = self.world.transform2d_of(entity).unwrap_or_default().size;
             Some(crate::gizmo::Gizmo2DRect {
-                center: gn_math::Vec2::new(global.position.x, global.position.y),
+                center: global.rect_center(size),
                 half: size * 0.5,
                 rotation: global.rotation,
             })
@@ -16091,6 +16095,49 @@ mod tests {
             Some(front),
             "a igual capa gana el dibujado después"
         );
+    }
+
+    /// La posición de un elemento UI sale SIEMPRE de su Transform2D: el
+    /// script no la declara y el dato llega al elemento dibujado, en
+    /// edición y en Play.
+    #[test]
+    fn ui_position_comes_from_transform2d_when_the_script_does_not_set_it() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.world.insert(entity, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(
+                entity,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(220.0, 140.0),
+                    size: gn_math::Vec2::new(320.0, 120.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+        let preview = app.ui_preview_items();
+        // La esquina (220,140) más la mitad del tamaño = centro del quad.
+        assert_eq!(preview[0].position, [380.0, 200.0], "preview en edición");
+        assert_eq!(preview[0].size, [320.0, 120.0]);
+
+        // En Play, el mundo efímero conserva el Transform2D y el script no lo
+        // toca: el elemento sigue en la misma posición.
+        let scene = app.world.to_scene(None);
+        let world = gn_scene::World::from_scene(&scene).unwrap();
+        let mut play = PlayMode::new(world);
+        let entity = play.world.entities()[0];
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(entity.index()),
+            path: "panel.lua".into(),
+            source: "background_color = { 0.14, 0.18, 0.28, 0.92 }".into(),
+            vars: Default::default(),
+            ui: true,
+        });
+        play.start_scripts();
+        let items = play.ui_render_items(I18n::spanish());
+        assert_eq!(items[0].position, [380.0, 200.0], "posición en Play");
+        assert_eq!(items[0].size, [320.0, 120.0]);
     }
 
     /// D130: un arrastre del gizmo 2D actualiza el Transform2D y deja UN
