@@ -55,6 +55,13 @@ Los planos eligen qué dos ejes del mundo forman el plano de dibujo:
 La rotación es siempre una sola: el eje que no pertenece al plano es la normal
 y no se expone como ángulo separado.
 
+Convenciones espaciales (D127/D128): `position` es el **centro** del
+rectángulo (pivote de la rotación) y `size` su tamaño completo. La UI
+incidental usa el espacio de píxeles de la vista del juego con origen en la
+esquina **superior izquierda**, X a la derecha e Y hacia abajo (el mismo que
+entrega el cursor la ventana). Los planos diegéticos usan la base del plano
+correspondiente.
+
 ## GlobalTransform2D y propagación
 
 `GlobalTransform2D` es el estado derivado que se recalcula en
@@ -127,7 +134,11 @@ El input recorre la UI **al revés** que el dibujo:
    perder el foco o cambiar de escena lo libera.
 
 El hit-test usa `size` y `GlobalTransform2D` (posición y rotación), no la
-geometría de la malla. Todavía no hay input de UI implementado (Fases 2-3).
+geometría de la malla. `gn_scene::hit_test_ui` decide el ganador (capa y orden)
+y `gn_scene::UiInputState` mantiene el hover y la pulsación entre frames,
+emitiendo `HoverEnter`, `HoverExit`, `Pressed`, `Released` y `Click`. En el
+editor y en el runtime ya se reparten a los scripts; el dibujo 2D aún no
+existe.
 
 ## Propiedades y eventos declarativos en Lua
 
@@ -216,9 +227,12 @@ compatibilidad). Una entidad sin esos campos carga exactamente como antes.
    `Transform2D`, exclusión 2D/3D, `GlobalTransform2D` con jerarquía 2D y
    anclaje diegético, serialización `.zen`, Inspector con añadir/quitar y
    undo/redo, y «Entidad UI» en la Jerarquía.
-2. **Fase 2: dibujo.** Rectángulos e imágenes como primitivas 2D del renderer,
-   orden de capas y jerarquía, recorte por padre (`clip`) y texto con la fuente
-   del editor. El Viewport y el runtime dibujan lo mismo.
+2. **Fase 2 (en curso): dibujo y eventos.** Entregado en 2a: propiedades
+   declarativas y eventos de ratón en Lua, hit-test inverso con capas y
+   jerarquía, y reparto en editor (también en pausa) y runtime. Pendiente: el
+   pase 2D en Vulkan (rectángulos, bordes, esquinas redondeadas, textura,
+   texto con atlas de glifos) para que el Viewport y el runtime dibujen lo
+   mismo.
 3. **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
    teclado, captura durante arrastre, cursor por hit-test y desactivación
    (`visible`).

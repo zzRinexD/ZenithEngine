@@ -448,6 +448,8 @@ pub struct GameSession {
     pub elapsed: f64,
     /// Entrada del frame (el runtime la rellena desde la ventana).
     pub input: gn_script::InputSnapshot,
+    /// Estado de hover/pulsación de la UI entre frames (D128).
+    ui_input: gn_scene::UiInputState,
     /// ¿Sigue el juego en marcha? `game.quit()` lo pone a `false`.
     pub running: bool,
     /// Último error de script (se muestra en la consola).
@@ -490,7 +492,7 @@ impl GameSession {
                         continue;
                     }
                 };
-                let vars = entry
+                let mut vars: std::collections::BTreeMap<String, gn_script::ScriptValue> = entry
                     .vars
                     .iter()
                     .map(|(name, value)| {
@@ -508,11 +510,25 @@ impl GameSession {
                         (name.clone(), value)
                     })
                     .collect();
+                // La UI arranca con su capa y presencia reales (D128).
+                if let Some(ui) = world.ui_of(entity) {
+                    vars.entry("layer".into())
+                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.layer)));
+                    vars.entry("presence".into())
+                        .or_insert(gn_script::ScriptValue::String(
+                            match ui.presence {
+                                gn_scene::UiPresence::Incidental => "incidental",
+                                gn_scene::UiPresence::Diegetic => "diegetic",
+                            }
+                            .into(),
+                        ));
+                }
                 scripts.add(gn_script::ScriptSpec {
                     entity: u64::from(entity.index()),
                     path: entry.path.clone(),
                     source,
                     vars,
+                    ui: world.ui_of(entity).is_some(),
                 });
             }
         }
@@ -524,6 +540,7 @@ impl GameSession {
             asset_root: root,
             elapsed: 0.0,
             input: gn_script::InputSnapshot::default(),
+            ui_input: gn_scene::UiInputState::default(),
             running: true,
             last_script_error: None,
             accumulator: 0.0,
@@ -545,11 +562,12 @@ impl GameSession {
         self.handle_reports(reports);
     }
 
-    /// Avanza un frame: `update(dt)` y los pasos fijos que toquen.
+    /// Avanza un frame: eventos de UI, `update(dt)` y los pasos fijos.
     pub fn update(&mut self, dt: f32) {
         if !self.running {
             return;
         }
+        self.update_ui_events();
         self.elapsed += f64::from(dt);
         let context = self.context(dt);
         let reports = self.scripts.update(&context);
@@ -586,6 +604,86 @@ impl GameSession {
         self.dispatch_collision_exits(contact_exits, false);
         self.dispatch_collision_exits(trigger_exits, true);
         self.fixed_steps += 1;
+    }
+
+    /// Rectángulos de hit-test de las UI incidentales: geometría del mundo
+    /// (`GlobalTransform2D` y tamaño), estado visual de los scripts
+    /// (visible/enabled/layer) y orden jerárquico de dibujo (D128).
+    fn ui_hit_rects(&self) -> Vec<gn_scene::UiHitRect> {
+        let mut visuals: HashMap<gn_scene::Entity, gn_script::UiVisual> = HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let order: HashMap<gn_scene::Entity, u32> = self
+            .world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity)| (entity, index as u32))
+            .collect();
+        let mut rects = Vec::new();
+        for entity in self.world.entities() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            // Fase 2: solo UI incidental; la diegética llega en la Fase 5.
+            if ui.presence != gn_scene::UiPresence::Incidental {
+                continue;
+            }
+            let Some(transform) = self.world.transform2d_of(entity) else {
+                continue;
+            };
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            let visual = visuals.get(&entity);
+            rects.push(gn_scene::UiHitRect {
+                entity,
+                position: global.position,
+                size: transform.size,
+                rotation: global.rotation,
+                layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
+                order: order.get(&entity).copied().unwrap_or(0),
+                visible: visual.map(|visual| visual.visible).unwrap_or(true),
+                enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
+            });
+        }
+        rects
+    }
+
+    /// Reparte los eventos de ratón de la UI a los scripts de cada entidad.
+    fn update_ui_events(&mut self) {
+        let rects = self.ui_hit_rects();
+        let cursor = self.input.cursor.map(gn_math::Vec2::from);
+        let events = self.ui_input.update(
+            &rects,
+            cursor,
+            self.input.left_down,
+            self.input.left_pressed,
+            self.input.left_released,
+        );
+        for event in events {
+            let (entity, event) = match event {
+                gn_scene::UiInputEvent::HoverEnter(entity) => {
+                    (entity, gn_script::UiEvent::HoverEnter)
+                }
+                gn_scene::UiInputEvent::HoverExit(entity) => {
+                    (entity, gn_script::UiEvent::HoverExit)
+                }
+                gn_scene::UiInputEvent::Pressed(entity) => (entity, gn_script::UiEvent::Pressed),
+                gn_scene::UiInputEvent::Released(entity) => (entity, gn_script::UiEvent::Released),
+                gn_scene::UiInputEvent::Click(entity) => (entity, gn_script::UiEvent::Click),
+            };
+            let context = self.context(0.0);
+            let reports = self.scripts.event(
+                u64::from(entity.index()),
+                &gn_script::ScriptEvent::Ui(event),
+                &context,
+            );
+            self.handle_reports(reports);
+        }
     }
 
     /// Foto del mundo que ven los scripts en esta llamada.
@@ -640,6 +738,24 @@ impl GameSession {
                                 use_gravity: physics.use_gravity,
                                 mass: physics.mass,
                                 pushable: physics.pushable,
+                            }
+                        }),
+                        ui: self.world.ui_of(entity).map(|ui| gn_script::UiState {
+                            presence: match ui.presence {
+                                gn_scene::UiPresence::Incidental => {
+                                    gn_script::UiPresence::Incidental
+                                }
+                                gn_scene::UiPresence::Diegetic => gn_script::UiPresence::Diegetic,
+                            },
+                            layer: ui.layer,
+                            visible: true,
+                            enabled: true,
+                        }),
+                        transform2d: self.world.transform2d_of(entity).map(|transform| {
+                            gn_script::Transform2DState {
+                                position: transform.position.to_array(),
+                                size: transform.size.to_array(),
+                                rotation: transform.rotation,
                             }
                         }),
                     }
@@ -907,6 +1023,50 @@ impl GameSession {
                 gn_script::HostCommand::AudioStopAll => {
                     self.audio.stop_all();
                     self.audio_handles.clear();
+                }
+                gn_script::HostCommand::SetUiLayer { entity, layer } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let presence = self
+                            .world
+                            .ui_of(entity)
+                            .map(|ui| ui.presence)
+                            .unwrap_or(gn_scene::UiPresence::Incidental);
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                presence,
+                                layer: layer.max(gn_scene::Ui::MIN_LAYER),
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiPresence { entity, presence } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let layer = self.world.ui_of(entity).map(|ui| ui.layer).unwrap_or(1);
+                        let presence = match presence {
+                            gn_script::UiPresence::Incidental => gn_scene::UiPresence::Incidental,
+                            gn_script::UiPresence::Diegetic => gn_scene::UiPresence::Diegetic,
+                        };
+                        let _ = self.world.insert(entity, gn_scene::Ui { presence, layer });
+                    }
+                }
+                gn_script::HostCommand::SetTransform2D { entity, transform } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let plane = self
+                            .world
+                            .transform2d_of(entity)
+                            .map(|transform| transform.plane)
+                            .unwrap_or(gn_scene::UiPlane::Xy);
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Transform2D {
+                                position: gn_math::Vec2::from(transform.position),
+                                size: gn_math::Vec2::from(transform.size),
+                                rotation: transform.rotation,
+                                plane,
+                            },
+                        );
+                    }
                 }
             }
         }

@@ -91,6 +91,153 @@ pub struct EntityState {
     pub light: Option<LightState>,
     /// Componente Physics, si la entidad lo tiene.
     pub physics: Option<PhysicsState>,
+    /// Componente UI, si la entidad lo tiene.
+    pub ui: Option<UiState>,
+    /// Componente Transform2D, si la entidad lo tiene.
+    pub transform2d: Option<Transform2DState>,
+}
+
+/// Presencia de una UI tal como la ve Lua (`"incidental"` o `"diegetic"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiPresence {
+    /// HUD de pantalla, plano XY fijo.
+    #[default]
+    Incidental,
+    /// UI dentro del mundo 3D, con plano elegible.
+    Diegetic,
+}
+
+impl UiPresence {
+    /// Texto que ve Lua.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiPresence::Incidental => "incidental",
+            UiPresence::Diegetic => "diegetic",
+        }
+    }
+
+    /// Lee el texto canónico de Lua (`"incidental"`/`"diegetic"`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "incidental" => Some(UiPresence::Incidental),
+            "diegetic" => Some(UiPresence::Diegetic),
+            _ => None,
+        }
+    }
+}
+
+/// Componente UI visible desde Lua: presencia, capa y estado de dibujo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiState {
+    pub presence: UiPresence,
+    pub layer: u32,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            presence: UiPresence::Incidental,
+            layer: 1,
+            visible: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Transform2D visible desde Lua: posición, tamaño y rotación en el plano.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2DState {
+    pub position: [f32; 2],
+    pub size: [f32; 2],
+    /// Grados sobre la normal del plano.
+    pub rotation: f32,
+}
+
+impl Default for Transform2DState {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 2],
+            size: [100.0, 40.0],
+            rotation: 0.0,
+        }
+    }
+}
+
+/// Color RGBA 0..1.
+pub type UiColor = [f32; 4];
+
+/// Alineación del texto de una UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl UiAlignment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiAlignment::Left => "left",
+            UiAlignment::Center => "center",
+            UiAlignment::Right => "right",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "left" => Some(UiAlignment::Left),
+            "center" => Some(UiAlignment::Center),
+            "right" => Some(UiAlignment::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Propiedades visuales declarativas de una UI: la foto que el host usa
+/// para dibujar y hacer hit-test. Salen de las globales reservadas del script
+/// (`background_color`, `text`...), que el Inspector puede editar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiVisual {
+    pub visible: bool,
+    pub enabled: bool,
+    pub layer: u32,
+    pub presence: UiPresence,
+    pub background_color: UiColor,
+    pub border_color: UiColor,
+    pub border_width: f32,
+    pub corner_radius: f32,
+    pub texture: Option<String>,
+    pub tint_color: UiColor,
+    pub text: String,
+    pub text_key: Option<String>,
+    pub font_size: f32,
+    pub color: UiColor,
+    pub alignment: UiAlignment,
+}
+
+impl Default for UiVisual {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            enabled: true,
+            layer: 1,
+            presence: UiPresence::Incidental,
+            background_color: [0.0; 4],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            corner_radius: 0.0,
+            texture: None,
+            tint_color: [1.0; 4],
+            text: String::new(),
+            text_key: None,
+            font_size: 18.0,
+            color: [1.0; 4],
+            alignment: UiAlignment::Left,
+        }
+    }
 }
 
 /// Propiedades de un Collider visibles (y editables) desde Lua.
@@ -141,6 +288,15 @@ pub struct InputSnapshot {
     pub mouse_delta: [f32; 2],
     /// Botones del ratón mantenidos: "Left", "Right", "Middle".
     pub mouse_buttons_down: BTreeSet<String>,
+    /// Cursor en el espacio 2D de la UI (píxeles, origen arriba-izquierda),
+    /// si está sobre la vista del juego.
+    pub cursor: Option<[f32; 2]>,
+    /// Botón izquierdo mantenido.
+    pub left_down: bool,
+    /// Flanco de pulsación del botón izquierdo.
+    pub left_pressed: bool,
+    /// Flanco de suelta del botón izquierdo.
+    pub left_released: bool,
 }
 
 /// Orden que un script pide al anfitrión que aplique al mundo o a la física.
@@ -221,6 +377,15 @@ pub enum HostCommand {
     AudioSetVolume { handle: u64, volume: f32 },
     /// Detener todos los canales de audio en curso.
     AudioStopAll,
+    /// Fijar la capa del componente UI (sincroniza `UI.layer`).
+    SetUiLayer { entity: u64, layer: u32 },
+    /// Fijar la presencia del componente UI.
+    SetUiPresence { entity: u64, presence: UiPresence },
+    /// Fijar el Transform2D completo (posición, tamaño y rotación).
+    SetTransform2D {
+        entity: u64,
+        transform: Transform2DState,
+    },
 }
 
 /// Gravedad de un mensaje de `log`.
@@ -282,6 +447,36 @@ pub enum ScriptEvent {
     CollisionExit { other: String },
     /// Un solapamiento de disparador terminó.
     TriggerExit { other: String },
+    /// Evento de ratón sobre la UI de la entidad.
+    Ui(UiEvent),
+}
+
+/// Evento de ratón de una UI (callbacks reservados en Lua, D128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    /// El cursor entró en el rectángulo.
+    HoverEnter,
+    /// El cursor salió del rectángulo.
+    HoverExit,
+    /// Clic izquierdo pulsado dentro.
+    Pressed,
+    /// Clic izquierdo soltado.
+    Released,
+    /// Pulsado y soltado dentro del mismo elemento.
+    Click,
+}
+
+impl UiEvent {
+    /// Nombre del callback en Lua.
+    pub fn function(self) -> &'static str {
+        match self {
+            UiEvent::HoverEnter => "on_hover_enter",
+            UiEvent::HoverExit => "on_hover_exit",
+            UiEvent::Pressed => "on_pressed",
+            UiEvent::Released => "on_released",
+            UiEvent::Click => "on_click",
+        }
+    }
 }
 
 /// Lo que el anfitrión da para crear una instancia: ruta relativa,
@@ -296,6 +491,9 @@ pub struct ScriptSpec {
     pub source: String,
     /// Valores personalizados de variables públicas.
     pub vars: BTreeMap<String, ScriptValue>,
+    /// ¿La entidad tiene UI? Solo entonces se inyectan las globales
+    /// reservadas de UI (`visible`, `background_color`, `text`...).
+    pub ui: bool,
 }
 
 /// Error de carga o de sintaxis de un script.
@@ -556,6 +754,19 @@ impl ScriptInstance {
             instance.fail(format!("{}: {err}", spec.path));
             return instance;
         }
+        // Entidad con UI: globales reservadas con sus valores por defecto si
+        // el script no las definió. Son la fuente de `UiVisual` y el
+        // Inspector las lista como variables públicas.
+        if spec.ui
+            && let Ok(defaults) = api::ui_default_globals(&instance.lua)
+        {
+            for (name, value) in defaults {
+                let missing = matches!(instance.env.get::<Value>(name), Ok(Value::Nil) | Err(_));
+                if missing {
+                    let _ = instance.env.set(name, value);
+                }
+            }
+        }
         // Overrides del Inspector después de ejecutar el nivel superior:
         // el script ya definió sus valores por defecto y este es el último.
         for (name, value) in &spec.vars {
@@ -773,18 +984,19 @@ impl ScriptManager {
         event: &ScriptEvent,
         context: &FrameContext,
     ) -> Vec<CallReport> {
-        let (function, other) = match event {
-            ScriptEvent::Collision { other } => ("on_collision", other),
-            ScriptEvent::Trigger { other } => ("on_trigger", other),
-            ScriptEvent::CollisionExit { other } => ("on_collision_exit", other),
-            ScriptEvent::TriggerExit { other } => ("on_trigger_exit", other),
+        let (function, args) = match event {
+            ScriptEvent::Collision { other } => ("on_collision", LuaArgs::Name(other)),
+            ScriptEvent::Trigger { other } => ("on_trigger", LuaArgs::Name(other)),
+            ScriptEvent::CollisionExit { other } => ("on_collision_exit", LuaArgs::Name(other)),
+            ScriptEvent::TriggerExit { other } => ("on_trigger_exit", LuaArgs::Name(other)),
+            ScriptEvent::Ui(event) => (event.function(), LuaArgs::None),
         };
         let mut reports = Vec::new();
         for index in 0..self.instances.len() {
             if self.instances[index].entity != entity {
                 continue;
             }
-            let report = self.instances[index].call(function, context, LuaArgs::Name(other));
+            let report = self.instances[index].call(function, context, args);
             reports.push(report);
             reports.extend(self.deliver_messages(context));
         }
@@ -859,6 +1071,20 @@ impl ScriptManager {
         reports
     }
 
+    /// Propiedades visuales declaradas por cada instancia de entidad UI, en
+    /// orden de creación. Las globales reservadas del script son la fuente;
+    /// si una entidad tiene varios scripts UI, el host decide la fusión
+    /// (se documenta que la última instancia gana).
+    pub fn ui_visuals(&self) -> Vec<(u64, UiVisual)> {
+        self.instances
+            .iter()
+            .filter(|instance| !instance.is_failed())
+            .filter_map(|instance| {
+                api::read_ui_visual(&instance.env).map(|visual| (instance.entity, visual))
+            })
+            .collect()
+    }
+
     /// Destruye todas las instancias y sus máquinas de Lua (parar el Play).
     pub fn clear(&mut self) {
         self.instances.clear();
@@ -894,6 +1120,7 @@ mod tests {
             path: format!("assets/scripts/script_{entity}.lua"),
             source: source.to_string(),
             vars: BTreeMap::new(),
+            ui: false,
         }
     }
 
@@ -931,6 +1158,17 @@ mod tests {
                         use_gravity: true,
                         mass: 1.0,
                         pushable: false,
+                    }),
+                    ui: Some(crate::UiState {
+                        presence: crate::UiPresence::Diegetic,
+                        layer: 2,
+                        visible: true,
+                        enabled: true,
+                    }),
+                    transform2d: Some(crate::Transform2DState {
+                        position: [10.0, 20.0],
+                        size: [100.0, 40.0],
+                        rotation: 15.0,
                     }),
                 },
                 EntityState {
@@ -1628,5 +1866,149 @@ mod tests {
         assert_eq!(manager.len(), 1);
         manager.clear();
         assert!(manager.is_empty());
+    }
+
+    /// D128: un script de entidad UI recibe las globales reservadas con sus
+    /// valores por defecto, y `UiVisual` las lee (con override del script).
+    #[test]
+    fn ui_scripts_get_reserved_defaults_and_visuals() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                1,
+                "visible = false\ntext = 'Hola'\nbackground_color = { r = 1, g = 0.5 }",
+            )
+        });
+        let visuals = manager.ui_visuals();
+        assert_eq!(visuals.len(), 1, "solo las entidades UI producen visual");
+        let (entity, visual) = &visuals[0];
+        assert_eq!(*entity, 1);
+        assert!(!visual.visible, "override del script");
+        assert_eq!(visual.text, "Hola");
+        assert_eq!(visual.background_color, [1.0, 0.5, 0.0, 0.0]);
+        // Lo no declarado usa el default reservado.
+        assert_eq!(visual.font_size, 18.0);
+        assert_eq!(visual.alignment, UiAlignment::Left);
+        assert_eq!(visual.tint_color, [1.0; 4]);
+        assert_eq!(visual.layer, 1);
+
+        // Un script sin UI no produce visual aunque defina `text`.
+        let mut plain = ScriptManager::new();
+        plain.add(spec(2, "text = 'no soy UI'"));
+        assert!(plain.ui_visuals().is_empty());
+    }
+
+    /// D128: `entity.ui.*` de la propia UI escribe las globales y
+    /// `entity.transform2d.*` apila órdenes para el mundo.
+    #[test]
+    fn entity_ui_and_transform2d_are_writable_from_lua() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                7,
+                r#"
+                function update(dt)
+                    entity.ui.visible = false
+                    entity.ui.layer = 4
+                    entity.ui.background_color = { r = 0.25 }
+                    entity.transform2d.position.x = 3
+                    entity.transform2d.rotation = 45
+                end
+                "#,
+            )
+        });
+        let mut context = context();
+        context.entities.push(EntityState {
+            id: 7,
+            ui: Some(UiState::default()),
+            transform2d: Some(Transform2DState::default()),
+            ..Default::default()
+        });
+        let reports = manager.update(&context);
+        assert!(reports.iter().all(|report| report.error.is_none()));
+        let commands: Vec<HostCommand> = reports
+            .iter()
+            .flat_map(|report| report.commands.clone())
+            .collect();
+        assert!(commands.contains(&HostCommand::SetUiLayer {
+            entity: 7,
+            layer: 4
+        }));
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            HostCommand::SetTransform2D { entity: 7, transform }
+                if transform.position == [3.0, 0.0] && transform.rotation == 45.0
+        )));
+
+        let visuals = manager.ui_visuals();
+        let visual = &visuals[0].1;
+        assert!(!visual.visible);
+        assert_eq!(visual.layer, 4);
+        assert_eq!(visual.background_color[0], 0.25);
+    }
+
+    /// D128: los callbacks reservados de ratón se llaman por su evento.
+    #[test]
+    fn ui_events_call_reserved_callbacks() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                9,
+                r#"
+                function on_hover_enter() text = text .. "H" end
+                function on_hover_exit() text = text .. "X" end
+                function on_pressed() text = text .. "P" end
+                function on_released() text = text .. "R" end
+                function on_click() text = text .. "C" end
+                "#,
+            )
+        });
+        let context = context();
+        for event in [
+            UiEvent::HoverEnter,
+            UiEvent::HoverExit,
+            UiEvent::Pressed,
+            UiEvent::Released,
+            UiEvent::Click,
+        ] {
+            manager.event(9, &ScriptEvent::Ui(event), &context);
+        }
+        let visuals = manager.ui_visuals();
+        assert_eq!(visuals[0].1.text, "HXPRC");
+    }
+
+    /// D128: `entity.ui` de otra entidad lee su foto y rechaza escrituras.
+    #[test]
+    fn entity_ui_of_another_entity_is_read_only() {
+        let mut manager = ScriptManager::new();
+        manager.add(spec(
+            1,
+            r#"
+            function update(dt)
+                local other = world.find("Otra")
+                assert(other.ui.layer == 3)
+                local ok = pcall(function() other.ui.layer = 9 end)
+                assert(not ok, "escribir la UI ajena debe fallar")
+            end
+            "#,
+        ));
+        let mut context = context();
+        context.entities.push(EntityState {
+            id: 2,
+            name: "Otra".into(),
+            ui: Some(UiState {
+                layer: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let reports = manager.update(&context);
+        assert!(
+            reports.iter().all(|report| report.error.is_none()),
+            "{reports:?}"
+        );
     }
 }

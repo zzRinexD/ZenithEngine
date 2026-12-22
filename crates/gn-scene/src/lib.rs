@@ -520,6 +520,130 @@ pub fn normal_matrix(model: Mat4) -> Mat4 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Name(pub String);
 
+/// Rectángulo 2D que participa en el hit-test de UI, con su orden de dibujo.
+///
+/// `position` es el centro del rectángulo (pivote de la rotación) en el
+/// espacio 2D de su plano; `order` es el índice en el recorrido jerárquico de
+/// dibujo (mayor = dibujado después = encima).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiHitRect {
+    pub entity: Entity,
+    pub position: Vec2,
+    pub size: Vec2,
+    /// Rotación en grados sobre la normal del plano.
+    pub rotation: f32,
+    /// Capa macro: mayor se dibuja encima.
+    pub layer: u32,
+    /// Desempate dentro de la capa por orden jerárquico.
+    pub order: u32,
+    /// ¿Se dibuja?
+    pub visible: bool,
+    /// ¿Acepta eventos?
+    pub enabled: bool,
+}
+
+impl UiHitRect {
+    /// ¿El punto cae dentro del rectángulo rotado?
+    pub fn contains(&self, point: Vec2) -> bool {
+        if self.size.x <= 0.0 || self.size.y <= 0.0 {
+            return false;
+        }
+        // Se lleva el punto al espacio local girando -rotation.
+        let (sin, cos) = (-self.rotation).to_radians().sin_cos();
+        let local = point - self.position;
+        let rotated = Vec2::new(cos * local.x - sin * local.y, sin * local.x + cos * local.y);
+        rotated.x.abs() <= self.size.x * 0.5 && rotated.y.abs() <= self.size.y * 0.5
+    }
+}
+
+/// Entidad que recibe el puntero en `point`: la de capa mayor y, a igual
+/// capa, la dibujada después (orden jerárquico). Ignora las invisibles o
+/// deshabilitadas (D128).
+pub fn hit_test_ui(rects: &[UiHitRect], point: Vec2) -> Option<Entity> {
+    rects
+        .iter()
+        .filter(|rect| rect.visible && rect.enabled && rect.contains(point))
+        .max_by_key(|rect| (rect.layer, rect.order))
+        .map(|rect| rect.entity)
+}
+
+/// Evento de ratón de UI generado por [`UiInputState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiInputEvent {
+    /// El cursor entró en la entidad.
+    HoverEnter(Entity),
+    /// El cursor salió de la entidad.
+    HoverExit(Entity),
+    /// Clic izquierdo pulsado dentro.
+    Pressed(Entity),
+    /// Clic izquierdo soltado (en la entidad que lo recibió).
+    Released(Entity),
+    /// Pulsado y soltado dentro de la misma entidad.
+    Click(Entity),
+}
+
+/// Estado de la interacción de ratón con la UI entre frames: qué elemento
+/// está bajo el cursor y cuál recibió la pulsación. La tubería es inversa a
+/// la del dibujo (D128): el elemento superior consume el evento.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiInputState {
+    hovered: Option<Entity>,
+    pressed: Option<Entity>,
+}
+
+impl UiInputState {
+    /// Elemento bajo el cursor en el último frame.
+    pub fn hovered(&self) -> Option<Entity> {
+        self.hovered
+    }
+
+    /// Elemento que recibió la última pulsación sin soltar.
+    pub fn pressed(&self) -> Option<Entity> {
+        self.pressed
+    }
+
+    /// Procesa un frame de ratón y devuelve los eventos en orden de entrega.
+    ///
+    /// `cursor` es la posición en el espacio 2D (None si el cursor salió de
+    /// la ventana); `left_down` es el estado del botón y `left_pressed`/
+    /// `left_released` sus flancos. Los rectángulos vienen en orden de dibujo.
+    pub fn update(
+        &mut self,
+        rects: &[UiHitRect],
+        cursor: Option<Vec2>,
+        left_down: bool,
+        left_pressed: bool,
+        left_released: bool,
+    ) -> Vec<UiInputEvent> {
+        let hovered = cursor.and_then(|point| hit_test_ui(rects, point));
+        let mut events = Vec::new();
+        if hovered != self.hovered {
+            if let Some(previous) = self.hovered {
+                events.push(UiInputEvent::HoverExit(previous));
+            }
+            if let Some(current) = hovered {
+                events.push(UiInputEvent::HoverEnter(current));
+            }
+            self.hovered = hovered;
+        }
+        if left_pressed && let Some(entity) = hovered {
+            events.push(UiInputEvent::Pressed(entity));
+            self.pressed = Some(entity);
+        }
+        if left_released && let Some(entity) = self.pressed.take() {
+            events.push(UiInputEvent::Released(entity));
+            if hovered == Some(entity) {
+                events.push(UiInputEvent::Click(entity));
+            }
+        }
+        // El botón manda: si ya no está pulsado, no hay pulsación pendiente.
+        if !left_down && !left_released {
+            self.pressed = None;
+        }
+        events
+    }
+}
+
 /// Marca de Carpeta (Folder): entidad solo organizativa, sin componentes
 /// espaciales ni de dibujo. Sus hijos conservan sus coordenadas de mundo
 /// (una carpeta es transparente en la propagación, igual que una entidad
@@ -1282,6 +1406,22 @@ impl World {
             .into_iter()
             .filter(|entity| self.parent_of(*entity).is_none())
             .collect()
+    }
+
+    /// Entidades en orden de dibujo jerárquico: recorrido en profundidad
+    /// desde las raíces, padres antes que hijos y hermanos en su orden real.
+    /// Es el desempate de la UI cuando dos elementos comparten capa
+    /// (D127/D128): el que aparece después se dibuja encima.
+    pub fn draw_order(&self) -> Vec<Entity> {
+        let mut ordered = Vec::new();
+        let mut stack: Vec<Entity> = self.roots().into_iter().rev().collect();
+        while let Some(entity) = stack.pop() {
+            ordered.push(entity);
+            for child in self.children(entity).into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        ordered
     }
 
     /// Hijos directos de `entity` en el orden en que se emparentaron.
@@ -2522,6 +2662,141 @@ mod editor_api_tests {
             world.transform2d_of(ui).unwrap().plane,
             UiPlane::Xy,
             "volver a incidental vuelve a fijar XY"
+        );
+    }
+
+    /// D128: el hit-test respeta capa y, a igual capa, el orden jerárquico;
+    /// ignora invisibles/deshabilitadas y tiene en cuenta la rotación.
+    #[test]
+    fn hit_test_respects_layer_order_visibility_and_rotation() {
+        let mut world = World::new();
+        let bottom = world.spawn_empty();
+        let top = world.spawn_empty();
+        let rect = |entity, layer, order, visible, enabled| UiHitRect {
+            entity,
+            position: Vec2::ZERO,
+            size: Vec2::new(100.0, 50.0),
+            rotation: 0.0,
+            layer,
+            order,
+            visible,
+            enabled,
+        };
+        assert_eq!(
+            hit_test_ui(
+                &[rect(bottom, 1, 10, true, true), rect(top, 2, 0, true, true)],
+                Vec2::ZERO
+            ),
+            Some(top),
+            "la capa manda sobre el orden"
+        );
+        assert_eq!(
+            hit_test_ui(
+                &[rect(bottom, 1, 0, true, true), rect(top, 1, 5, true, true)],
+                Vec2::ZERO
+            ),
+            Some(top),
+            "misma capa: gana el dibujado después"
+        );
+        assert_eq!(
+            hit_test_ui(&[rect(top, 2, 0, false, true)], Vec2::ZERO),
+            None,
+            "invisible no captura"
+        );
+        assert_eq!(
+            hit_test_ui(&[rect(top, 2, 0, true, false)], Vec2::ZERO),
+            None,
+            "deshabilitada no captura"
+        );
+        assert_eq!(
+            hit_test_ui(&[rect(top, 2, 0, true, true)], Vec2::new(60.0, 0.0)),
+            None,
+            "fuera del rectángulo"
+        );
+        // Rotada 90 grados: el alto (50) pasa a ser el ancho y viceversa.
+        let rotated = UiHitRect {
+            rotation: 90.0,
+            ..rect(top, 1, 0, true, true)
+        };
+        assert_eq!(hit_test_ui(&[rotated], Vec2::new(0.0, 45.0)), Some(top));
+        assert_eq!(hit_test_ui(&[rotated], Vec2::new(45.0, 0.0)), None);
+    }
+
+    /// D128: el orden de dibujo es en profundidad desde las raíces y es el
+    /// desempate entre elementos de la misma capa.
+    #[test]
+    fn draw_order_is_depth_first_and_ties_are_broken_by_it() {
+        let mut world = World::new();
+        let first = world.spawn_empty();
+        let child = world.spawn_empty();
+        let second = world.spawn_empty();
+        world.set_parent(child, first).unwrap();
+        assert_eq!(world.draw_order(), vec![first, child, second]);
+        let rect = |entity, order| UiHitRect {
+            entity,
+            position: Vec2::ZERO,
+            size: Vec2::splat(10.0),
+            rotation: 0.0,
+            layer: 1,
+            order,
+            visible: true,
+            enabled: true,
+        };
+        assert_eq!(
+            hit_test_ui(&[rect(first, 0), rect(child, 1)], Vec2::ZERO),
+            Some(child)
+        );
+        assert_eq!(
+            hit_test_ui(
+                &[rect(first, 0), rect(child, 1), rect(second, 2)],
+                Vec2::ZERO
+            ),
+            Some(second)
+        );
+    }
+
+    /// D128: la máquina de entrada emite hover, pulsación, suelta y click
+    /// solo al elemento superior, y no hay click si se suelta fuera.
+    #[test]
+    fn ui_input_state_emits_hover_press_release_and_click() {
+        let mut world = World::new();
+        let bottom = world.spawn_empty();
+        let top = world.spawn_empty();
+        let rect = |entity, layer| UiHitRect {
+            entity,
+            position: Vec2::ZERO,
+            size: Vec2::splat(10.0),
+            rotation: 0.0,
+            layer,
+            order: 0,
+            visible: true,
+            enabled: true,
+        };
+        let rects = [rect(bottom, 1), rect(top, 2)];
+        let mut input = UiInputState::default();
+        assert_eq!(
+            input.update(&rects, Some(Vec2::ZERO), false, false, false),
+            vec![UiInputEvent::HoverEnter(top)]
+        );
+        assert_eq!(
+            input.update(&rects, Some(Vec2::ZERO), true, true, false),
+            vec![UiInputEvent::Pressed(top)]
+        );
+        assert_eq!(
+            input.update(&rects, Some(Vec2::ZERO), false, false, true),
+            vec![UiInputEvent::Released(top), UiInputEvent::Click(top)]
+        );
+        assert_eq!(
+            input.update(&rects, Some(Vec2::new(50.0, 0.0)), false, false, false),
+            vec![UiInputEvent::HoverExit(top)]
+        );
+
+        // Pulsar dentro y soltar fuera: suelta sin click.
+        let _ = input.update(&rects, Some(Vec2::ZERO), false, false, false);
+        let _ = input.update(&rects, Some(Vec2::ZERO), true, true, false);
+        assert_eq!(
+            input.update(&rects, Some(Vec2::new(50.0, 0.0)), false, false, true),
+            vec![UiInputEvent::HoverExit(top), UiInputEvent::Released(top)]
         );
     }
 }

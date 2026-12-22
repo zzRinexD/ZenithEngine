@@ -219,6 +219,8 @@ struct PlayMode {
     scripts: gn_script::ScriptManager,
     /// Entrada congelada del frame que ven los scripts (vacía en pausa).
     input: gn_script::InputSnapshot,
+    /// Estado de hover/pulsación de la UI entre frames (D128).
+    ui_input: gn_scene::UiInputState,
     /// Reloj acumulado de la simulación en segundos (`time.elapsed`).
     elapsed: f64,
     /// Último error de script, que el editor enseña en la barra de estado.
@@ -256,6 +258,7 @@ impl PlayMode {
             physics: None,
             scripts: gn_script::ScriptManager::new(),
             input: gn_script::InputSnapshot::default(),
+            ui_input: gn_scene::UiInputState::default(),
             elapsed: 0.0,
             last_script_error: None,
             previous_tab: CentralTab::Viewport,
@@ -271,9 +274,92 @@ impl PlayMode {
     }
 
     /// Guarda la entrada del frame (el editor la captura de egui; en pausa
-    /// llega vacía). Los scripts la ven como `input`.
+    /// llega vacía salvo el puntero). Los scripts la ven como `input`.
     fn set_input(&mut self, input: gn_script::InputSnapshot) {
         self.input = input;
+    }
+
+    /// Rectángulos de hit-test de las UI incidentales: geometría del mundo
+    /// (`GlobalTransform2D` y tamaño), estado visual de los scripts
+    /// (visible/enabled/layer) y orden jerárquico de dibujo (D128).
+    fn ui_hit_rects(&self) -> Vec<gn_scene::UiHitRect> {
+        // Si una entidad tiene varios scripts UI, gana la última instancia.
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let order: std::collections::HashMap<gn_scene::Entity, u32> = self
+            .world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity)| (entity, index as u32))
+            .collect();
+        let mut rects = Vec::new();
+        for entity in self.world.entities() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            // Fase 2: solo UI incidental; la diegética llega en la Fase 5.
+            if ui.presence != gn_scene::UiPresence::Incidental {
+                continue;
+            }
+            let Some(transform) = self.world.transform2d_of(entity) else {
+                continue;
+            };
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            let visual = visuals.get(&entity);
+            rects.push(gn_scene::UiHitRect {
+                entity,
+                position: global.position,
+                size: transform.size,
+                rotation: global.rotation,
+                layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
+                order: order.get(&entity).copied().unwrap_or(0),
+                visible: visual.map(|visual| visual.visible).unwrap_or(true),
+                enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
+            });
+        }
+        rects
+    }
+
+    /// Reparte los eventos de ratón de la UI a los scripts de cada entidad.
+    /// Se llama también en pausa: la UI incidental sigue activa (D128).
+    fn update_ui_events(&mut self) {
+        let rects = self.ui_hit_rects();
+        let cursor = self.input.cursor.map(gn_math::Vec2::from);
+        let events = self.ui_input.update(
+            &rects,
+            cursor,
+            self.input.left_down,
+            self.input.left_pressed,
+            self.input.left_released,
+        );
+        for event in events {
+            let (entity, event) = match event {
+                gn_scene::UiInputEvent::HoverEnter(entity) => {
+                    (entity, gn_script::UiEvent::HoverEnter)
+                }
+                gn_scene::UiInputEvent::HoverExit(entity) => {
+                    (entity, gn_script::UiEvent::HoverExit)
+                }
+                gn_scene::UiInputEvent::Pressed(entity) => (entity, gn_script::UiEvent::Pressed),
+                gn_scene::UiInputEvent::Released(entity) => (entity, gn_script::UiEvent::Released),
+                gn_scene::UiInputEvent::Click(entity) => (entity, gn_script::UiEvent::Click),
+            };
+            let context = self.script_context(0.0);
+            let reports = self.scripts.event(
+                u64::from(entity.index()),
+                &gn_script::ScriptEvent::Ui(event),
+                &context,
+            );
+            self.handle_script_reports(reports);
+        }
     }
 
     /// Estado de las entidades tal como lo ven los scripts: Transform
@@ -331,6 +417,24 @@ impl PlayMode {
                                 use_gravity: physics.use_gravity,
                                 mass: physics.mass,
                                 pushable: physics.pushable,
+                            }
+                        }),
+                        ui: self.world.ui_of(entity).map(|ui| gn_script::UiState {
+                            presence: match ui.presence {
+                                gn_scene::UiPresence::Incidental => {
+                                    gn_script::UiPresence::Incidental
+                                }
+                                gn_scene::UiPresence::Diegetic => gn_script::UiPresence::Diegetic,
+                            },
+                            layer: ui.layer,
+                            visible: true,
+                            enabled: true,
+                        }),
+                        transform2d: self.world.transform2d_of(entity).map(|transform| {
+                            gn_script::Transform2DState {
+                                position: transform.position.to_array(),
+                                size: transform.size.to_array(),
+                                rotation: transform.rotation,
                             }
                         }),
                     }
@@ -621,6 +725,50 @@ impl PlayMode {
                     self.audio.stop_all();
                     self.audio_handles.clear();
                 }
+                gn_script::HostCommand::SetUiLayer { entity, layer } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let presence = self
+                            .world
+                            .ui_of(entity)
+                            .map(|ui| ui.presence)
+                            .unwrap_or(gn_scene::UiPresence::Incidental);
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                presence,
+                                layer: layer.max(gn_scene::Ui::MIN_LAYER),
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiPresence { entity, presence } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let layer = self.world.ui_of(entity).map(|ui| ui.layer).unwrap_or(1);
+                        let presence = match presence {
+                            gn_script::UiPresence::Incidental => gn_scene::UiPresence::Incidental,
+                            gn_script::UiPresence::Diegetic => gn_scene::UiPresence::Diegetic,
+                        };
+                        let _ = self.world.insert(entity, gn_scene::Ui { presence, layer });
+                    }
+                }
+                gn_script::HostCommand::SetTransform2D { entity, transform } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let plane = self
+                            .world
+                            .transform2d_of(entity)
+                            .map(|transform| transform.plane)
+                            .unwrap_or(gn_scene::UiPlane::Xy);
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Transform2D {
+                                position: gn_math::Vec2::from(transform.position),
+                                size: gn_math::Vec2::from(transform.size),
+                                rotation: transform.rotation,
+                                plane,
+                            },
+                        );
+                    }
+                }
             }
         }
         self.world.propagate();
@@ -749,6 +897,8 @@ impl PlayMode {
     fn update(&mut self, dt: f32) {
         // La pausa del Play pausa también los sonidos activos.
         self.audio.set_paused(self.paused);
+        // La UI incidental responde al ratón aunque el mundo 3D esté en pausa.
+        self.update_ui_events();
         if self.paused {
             // En pausa el reloj de simulación no corre.
             return;
@@ -6941,15 +7091,38 @@ impl EditorApp {
     /// inspeccionar con la cámara libre (WASD, Espacio) no mueva al jugador.
     fn apply_play_input(&mut self, ctx: &egui::Context) {
         let camera_tab = self.central_tab == CentralTab::Camera;
+        let viewport = self.viewport_rect;
         let Some(play) = &mut self.play else {
             return;
         };
         let focused = ctx.input(|input| input.viewport().focused.unwrap_or(input.focused));
-        if crate::scripting::play_captures_input(camera_tab, focused, play.paused) {
-            play.set_input(crate::scripting::input_snapshot(ctx));
+        // En pausa los scripts no reciben teclas, pero la UI incidental sigue
+        // respondiendo al ratón (D128).
+        let mut snapshot = if !play.paused
+            && crate::scripting::play_captures_input(camera_tab, focused, play.paused)
+        {
+            crate::scripting::input_snapshot(ctx)
         } else {
-            play.set_input(gn_script::InputSnapshot::default());
+            gn_script::InputSnapshot::default()
+        };
+        if focused {
+            let (position, left_down, left_pressed, left_released) = ctx.input(|input| {
+                (
+                    input.pointer.hover_pos(),
+                    input.pointer.button_down(egui::PointerButton::Primary),
+                    input.pointer.button_pressed(egui::PointerButton::Primary),
+                    input.pointer.button_released(egui::PointerButton::Primary),
+                )
+            });
+            snapshot.cursor = viewport
+                .zip(position)
+                .filter(|(rect, pos)| rect.contains(*pos))
+                .map(|(rect, pos)| [pos.x - rect.left(), pos.y - rect.top()]);
+            snapshot.left_down = left_down;
+            snapshot.left_pressed = left_pressed;
+            snapshot.left_released = left_released;
         }
+        play.set_input(snapshot);
     }
 
     /// Arranca el Modo Play sobre una copia efímera de la escena: el mundo
@@ -7046,7 +7219,7 @@ impl EditorApp {
                         continue;
                     }
                 };
-                let vars = entry
+                let mut vars: std::collections::BTreeMap<String, gn_script::ScriptValue> = entry
                     .vars
                     .iter()
                     .map(|(name, value)| {
@@ -7064,11 +7237,25 @@ impl EditorApp {
                         (name.clone(), value)
                     })
                     .collect();
+                // La UI arranca con su capa y presencia reales (D128).
+                if let Some(ui) = world.ui_of(entity) {
+                    vars.entry("layer".into())
+                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.layer)));
+                    vars.entry("presence".into())
+                        .or_insert(gn_script::ScriptValue::String(
+                            match ui.presence {
+                                gn_scene::UiPresence::Incidental => "incidental",
+                                gn_scene::UiPresence::Diegetic => "diegetic",
+                            }
+                            .into(),
+                        ));
+                }
                 manager.add(gn_script::ScriptSpec {
                     entity: u64::from(entity.index()),
                     path: entry.path.clone(),
                     source,
                     vars,
+                    ui: world.ui_of(entity).is_some(),
                 });
                 count += 1;
             }
@@ -23567,6 +23754,7 @@ mod tests {
             path: "actor.lua".into(),
             source: "function update(dt) entity:translate(1, 0, 0) end".into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(0.1);
@@ -23595,12 +23783,14 @@ mod tests {
             path: "roto.lua".into(),
             source: "function update(dt) error('boom') end".into(),
             vars: Default::default(),
+            ui: false,
         });
         play.scripts.add(gn_script::ScriptSpec {
             entity: u64::from(entity.index()),
             path: "bueno.lua".into(),
             source: "function update(dt) entity:translate(0, 1, 0) end".into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(0.1);
@@ -23794,6 +23984,7 @@ mod tests {
             path: "assets/scripts/jugador.lua".into(),
             source: "function fixed_update(dt)\n  local v = physics.get_velocity()\n  physics.set_velocity(6.0, v and v.y or 0.0, 0.0)\nend".into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         let mut max_pos_y = f32::MIN;
@@ -24094,6 +24285,7 @@ mod tests {
             path: "assets/scripts/blip.lua".into(),
             source: "local played = false\nfunction fixed_update(dt)\n  if played then return end\n  played = true\n  handle = audio.play(\"assets/audio/blip.wav\", 0.7)\nend".into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(1.0 / 60.0);
@@ -24244,6 +24436,7 @@ mod tests {
             "#
             .into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(1.0 / 60.0);
@@ -24329,6 +24522,7 @@ mod tests {
             "#
             .into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         let expected_scale = gn_math::Vec3::new(1.0, 0.5, 1.0);
@@ -24430,6 +24624,7 @@ mod tests {
             "#
             .into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(1.0 / 60.0);
@@ -24624,6 +24819,7 @@ mod play_light_tests {
                 path: "assets/scripts/salir.lua".into(),
                 source: "function update(dt) game.quit() end".into(),
                 vars: Default::default(),
+                ui: false,
             });
         frame(&ctx, &mut app, Vec::new(), &mut time);
         assert!(app.play.is_none(), "game.quit() detiene el Play");
@@ -24659,6 +24855,7 @@ mod play_light_tests {
                 "function fixed_update(dt)\n  entity.rotation = { y = entity.rotation.y + 10 }\nend"
                     .into(),
             vars: Default::default(),
+            ui: false,
         });
         play.start_scripts();
         play.update(1.0 / 60.0);
@@ -24786,6 +24983,56 @@ mod play_light_tests {
         assert_eq!(
             app.world.transform2d_of(entity).unwrap().plane,
             gn_scene::UiPlane::Xy
+        );
+    }
+
+    /// D128: la UI incidental sigue recibiendo eventos de ratón con el mundo
+    /// 3D en pausa (F6).
+    #[test]
+    fn incidental_ui_keeps_receiving_events_while_paused() {
+        let mut world = gn_scene::World::new();
+        let ui = world.spawn_empty();
+        world.insert(ui, gn_scene::Ui::default()).unwrap();
+        world
+            .insert(
+                ui,
+                gn_scene::Transform2D {
+                    size: gn_math::Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(ui.index()),
+            path: "ui.lua".into(),
+            source: "function on_click() text = 'clic' end".into(),
+            vars: Default::default(),
+            ui: true,
+        });
+        play.start_scripts();
+        play.paused = true;
+
+        // Cursor dentro y clic completo mientras la simulación está parada.
+        play.set_input(gn_script::InputSnapshot {
+            cursor: Some([10.0, 10.0]),
+            left_down: true,
+            left_pressed: true,
+            ..Default::default()
+        });
+        play.update(0.0);
+        play.set_input(gn_script::InputSnapshot {
+            cursor: Some([10.0, 10.0]),
+            left_released: true,
+            ..Default::default()
+        });
+        play.update(0.0);
+
+        let visuals = play.scripts.ui_visuals();
+        assert_eq!(
+            visuals[0].1.text, "clic",
+            "el callback corre aunque el Play esté en pausa"
         );
     }
 }

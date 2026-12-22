@@ -12,7 +12,8 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
-    MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue,
+    MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, Transform2DState,
+    UiAlignment, UiColor, UiPresence, UiState, UiVisual,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -270,6 +271,40 @@ fn entity_table(
                     )?)),
                     None => Ok(Value::Nil),
                 },
+                "ui" => {
+                    let has_ui = index_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.ui)
+                        .is_some();
+                    let ui_self = is_ui_self(entity, &caller);
+                    if has_ui || ui_self {
+                        Ok(Value::Table(ui_table(
+                            lua,
+                            index_state.clone(),
+                            entity,
+                            caller.clone(),
+                        )?))
+                    } else {
+                        Ok(Value::Nil)
+                    }
+                }
+                "transform2d" => {
+                    let has_transform = index_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.transform2d)
+                        .is_some();
+                    if has_transform || is_ui_self(entity, &caller) {
+                        Ok(Value::Table(transform2d_table(
+                            lua,
+                            index_state.clone(),
+                            entity,
+                        )?))
+                    } else {
+                        Ok(Value::Nil)
+                    }
+                }
                 // Identidad de la entidad (la usa, p. ej., `audio.play_on`).
                 "id" => Ok(Value::Integer(entity as i64)),
                 "translate" => {
@@ -1574,6 +1609,471 @@ fn physics_component_table(
                     )));
                 }
             }
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// ¿La entidad es la del propio script y tiene la marca de UI?
+fn is_ui_self(entity: u64, caller: &ScriptShared) -> bool {
+    entity == caller.entity && matches!(caller.env.get::<Value>("_ui"), Ok(Value::Boolean(true)))
+}
+
+/// Color por defecto de una propiedad visual.
+fn color_default(name: &str) -> UiColor {
+    match name {
+        "tint_color" | "color" => [1.0; 4],
+        _ => [0.0; 4],
+    }
+}
+
+/// Tabla Lua `{ r, g, b, a }`.
+fn color_table(lua: &Lua, color: UiColor) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("r", color[0])?;
+    table.set("g", color[1])?;
+    table.set("b", color[2])?;
+    table.set("a", color[3])?;
+    Ok(table)
+}
+
+/// Lee un color de una tabla Lua parcial (`{ r = ... }`): lo ausente
+/// conserva `default` y cada canal se recorta a 0..1.
+fn read_color(value: &Value, default: UiColor) -> mlua::Result<UiColor> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::runtime(format!(
+            "se esperaba un color {{r, g, b, a}}, llegó {}",
+            value.type_name()
+        )));
+    };
+    let mut color = default;
+    for (index, key) in ["r", "g", "b", "a"].iter().enumerate() {
+        if let Ok(Some(channel)) = table.get::<Option<f32>>(*key) {
+            color[index] = channel.clamp(0.0, 1.0);
+        }
+    }
+    Ok(color)
+}
+
+fn color_from_env(env: &Table, name: &str, default: UiColor) -> UiColor {
+    env.get::<Value>(name)
+        .ok()
+        .and_then(|value| read_color(&value, default).ok())
+        .unwrap_or(default)
+}
+
+fn text_from_env(env: &Table, name: &str) -> Option<String> {
+    env.get::<String>(name).ok().filter(|text| !text.is_empty())
+}
+
+/// Globales reservadas de UI con sus valores por defecto (solo se inyectan
+/// en scripts de entidades con UI, D128).
+pub(crate) fn ui_default_globals(lua: &Lua) -> mlua::Result<Vec<(&'static str, Value)>> {
+    let mut values = vec![
+        ("_ui", Value::Boolean(true)),
+        ("visible", Value::Boolean(true)),
+        ("enabled", Value::Boolean(true)),
+        ("layer", Value::Integer(1)),
+        ("presence", Value::String(lua.create_string("incidental")?)),
+        ("border_width", Value::Number(0.0)),
+        ("corner_radius", Value::Number(0.0)),
+        ("font_size", Value::Number(18.0)),
+        ("texture", Value::String(lua.create_string("")?)),
+        ("text", Value::String(lua.create_string("")?)),
+        ("text_key", Value::String(lua.create_string("")?)),
+        ("alignment", Value::String(lua.create_string("left")?)),
+    ];
+    for (name, color) in [
+        ("background_color", [0.0; 4]),
+        ("border_color", [0.0; 4]),
+        ("tint_color", [1.0; 4]),
+        ("color", [1.0; 4]),
+    ] {
+        values.push((name, Value::Table(color_table(lua, color)?)));
+    }
+    Ok(values)
+}
+
+/// Foto visual de una instancia de script de UI, leída de sus globales
+/// reservadas. `None` si el script no es de una entidad UI.
+pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
+    if !matches!(env.get::<Value>("_ui"), Ok(Value::Boolean(true))) {
+        return None;
+    }
+    let mut visual = UiVisual::default();
+    if let Ok(value) = env.get::<bool>("visible") {
+        visual.visible = value;
+    }
+    if let Ok(value) = env.get::<bool>("enabled") {
+        visual.enabled = value;
+    }
+    if let Ok(value) = env.get::<i64>("layer") {
+        visual.layer = value.max(1) as u32;
+    }
+    if let Ok(Some(presence)) = env.get::<Option<String>>("presence")
+        && let Some(presence) = UiPresence::parse(&presence)
+    {
+        visual.presence = presence;
+    }
+    visual.background_color = color_from_env(env, "background_color", visual.background_color);
+    visual.border_color = color_from_env(env, "border_color", visual.border_color);
+    if let Ok(value) = env.get::<f32>("border_width")
+        && value.is_finite()
+    {
+        visual.border_width = value.max(0.0);
+    }
+    if let Ok(value) = env.get::<f32>("corner_radius")
+        && value.is_finite()
+    {
+        visual.corner_radius = value.max(0.0);
+    }
+    visual.texture = text_from_env(env, "texture");
+    visual.tint_color = color_from_env(env, "tint_color", visual.tint_color);
+    visual.text = env.get::<String>("text").unwrap_or_default();
+    visual.text_key = text_from_env(env, "text_key");
+    if let Ok(value) = env.get::<f32>("font_size")
+        && value.is_finite()
+        && value > 0.0
+    {
+        visual.font_size = value;
+    }
+    visual.color = color_from_env(env, "color", visual.color);
+    if let Ok(Some(alignment)) = env.get::<Option<String>>("alignment")
+        && let Some(alignment) = UiAlignment::parse(&alignment)
+    {
+        visual.alignment = alignment;
+    }
+    Some(visual)
+}
+
+/// `entity.ui`: presencia, capa y propiedades visuales. Para la propia entidad
+/// UI lee y escribe sus globales reservadas; para otra entidad es de solo
+/// lectura (foto del mundo).
+fn ui_table(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    caller: Rc<ScriptShared>,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    let read_caller = caller.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_lua, (_this, key): (Table, String)| {
+            if entity == read_caller.entity
+                && let Ok(value) = read_caller.env.get::<Value>(key.as_str())
+                && !matches!(value, Value::Nil)
+            {
+                return Ok(value);
+            }
+            let current = read_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.ui)
+                .unwrap_or_default();
+            Ok(match key.as_str() {
+                "visible" => Value::Boolean(current.visible),
+                "enabled" => Value::Boolean(current.enabled),
+                "layer" => Value::Integer(i64::from(current.layer)),
+                "presence" => {
+                    Value::String(read_caller.lua.create_string(current.presence.as_str())?)
+                }
+                // El resto de propiedades visuales solo existen en el script
+                // dueño de la entidad UI.
+                _ => Value::Nil,
+            })
+        })?,
+    )?;
+    let write_state = state;
+    let write_caller = caller;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            if entity != write_caller.entity {
+                return Err(mlua::Error::runtime(
+                    "entity.ui de otra entidad es de solo lectura: solo la propia UI se escribe",
+                ));
+            }
+            let normalized = match key.as_str() {
+                "visible" | "enabled" => Value::Boolean(value_as_bool(&value)?),
+                "layer" => {
+                    let layer = value_as_f32(&value)?.max(1.0).round() as u32;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiLayer { entity, layer });
+                    Value::Integer(i64::from(layer))
+                }
+                "presence" => {
+                    let Value::String(text) = &value else {
+                        return Err(mlua::Error::runtime(
+                            "entity.ui.presence espera \"incidental\" o \"diegetic\"",
+                        ));
+                    };
+                    let text = text.to_string_lossy().to_string();
+                    let presence = UiPresence::parse(&text).ok_or_else(|| {
+                        mlua::Error::runtime(
+                            "entity.ui.presence espera \"incidental\" o \"diegetic\"",
+                        )
+                    })?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiPresence { entity, presence });
+                    Value::String(write_caller.lua.create_string(&text)?)
+                }
+                "background_color" | "border_color" | "tint_color" | "color" => {
+                    let current = color_from_env(
+                        &write_caller.env,
+                        key.as_str(),
+                        color_default(key.as_str()),
+                    );
+                    let color = read_color(&value, current)?;
+                    Value::Table(color_table(&write_caller.lua, color)?)
+                }
+                "border_width" | "corner_radius" | "font_size" => {
+                    let number = value_as_f32(&value)?;
+                    if !number.is_finite() {
+                        return Err(mlua::Error::runtime(format!(
+                            "entity.ui.{key} espera un número finito"
+                        )));
+                    }
+                    let number = if key == "font_size" {
+                        number.max(1.0)
+                    } else {
+                        number.max(0.0)
+                    };
+                    Value::Number(f64::from(number))
+                }
+                "texture" | "text" | "text_key" => match value {
+                    Value::String(text) => Value::String(text),
+                    Value::Nil => Value::String(write_caller.lua.create_string("")?),
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "entity.ui.{key} espera texto, llegó {}",
+                            other.type_name()
+                        )));
+                    }
+                },
+                "alignment" => {
+                    let Value::String(text) = &value else {
+                        return Err(mlua::Error::runtime(
+                            "entity.ui.alignment espera \"left\", \"center\" o \"right\"",
+                        ));
+                    };
+                    let text = text.to_string_lossy().to_string();
+                    if UiAlignment::parse(&text).is_none() {
+                        return Err(mlua::Error::runtime(
+                            "entity.ui.alignment espera \"left\", \"center\" o \"right\"",
+                        ));
+                    }
+                    Value::String(write_caller.lua.create_string(&text)?)
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.ui no tiene el campo {other}"
+                    )));
+                }
+            };
+            write_caller.env.set(key.as_str(), normalized)?;
+            // La foto de la llamada refleja el cambio para lecturas posteriores.
+            if let Some(entry) = write_state.borrow_mut().entity_mut(entity) {
+                let visual = read_ui_visual(&write_caller.env).unwrap_or_default();
+                entry.ui = Some(UiState {
+                    presence: visual.presence,
+                    layer: visual.layer,
+                    visible: visual.visible,
+                    enabled: visual.enabled,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// Campo del Transform2D que se comporta como vector `{x, y}`.
+#[derive(Debug, Clone, Copy)]
+enum Transform2DField {
+    Position,
+    Size,
+}
+
+impl Transform2DField {
+    fn read(self, transform: &Transform2DState) -> [f32; 2] {
+        match self {
+            Transform2DField::Position => transform.position,
+            Transform2DField::Size => transform.size,
+        }
+    }
+
+    fn write(self, transform: &mut Transform2DState, values: [f32; 2]) {
+        match self {
+            Transform2DField::Position => transform.position = values,
+            Transform2DField::Size => transform.size = values,
+        }
+    }
+}
+
+/// Aplica un Transform2D nuevo a la foto de la llamada y pide al anfitrión
+/// que lo escriba en el mundo.
+fn write_transform2d(state: &Rc<RefCell<CallState>>, entity: u64, transform: Transform2DState) {
+    let mut state = state.borrow_mut();
+    if let Some(entry) = state.entity_mut(entity) {
+        entry.transform2d = Some(transform);
+    }
+    state
+        .commands
+        .push(HostCommand::SetTransform2D { entity, transform });
+}
+
+/// Lee una tabla parcial `{x, y}` de un vector 2D.
+fn read_partial_vec2(value: &Value) -> mlua::Result<[Option<f32>; 2]> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::runtime(format!(
+            "se esperaba un vector {{x, y}}, llegó {}",
+            value.type_name()
+        )));
+    };
+    Ok([
+        table.get::<Option<f32>>("x")?,
+        table.get::<Option<f32>>("y")?,
+    ])
+}
+
+/// Proxy `{ x, y }` de position/size de Transform2D.
+fn vec2_proxy(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    field: Transform2DField,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let index_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_, (_this, axis): (Table, String)| {
+            let index = match axis.as_str() {
+                "x" => 0,
+                "y" => 1,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "el vector 2D no tiene el eje {other} (usa x o y)"
+                    )));
+                }
+            };
+            let value = index_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.transform2d)
+                .map(|transform| field.read(&transform)[index])
+                .unwrap_or(0.0);
+            Ok(Value::Number(f64::from(value)))
+        })?,
+    )?;
+    let newindex_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, axis, value): (Table, String, f32)| {
+            let index = match axis.as_str() {
+                "x" => 0,
+                "y" => 1,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "el vector 2D no tiene el eje {other} (usa x o y)"
+                    )));
+                }
+            };
+            let mut transform = newindex_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.transform2d)
+                .unwrap_or_default();
+            let mut values = field.read(&transform);
+            values[index] = value;
+            field.write(&mut transform, values);
+            write_transform2d(&newindex_state, entity, transform);
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// `entity.transform2d`: posición, tamaño y rotación del componente 2D.
+fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(
+            move |lua, (_this, key): (Table, String)| match key.as_str() {
+                "position" => Ok(Value::Table(vec2_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    Transform2DField::Position,
+                )?)),
+                "size" => Ok(Value::Table(vec2_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    Transform2DField::Size,
+                )?)),
+                "rotation" => Ok(Value::Number(
+                    read_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.transform2d)
+                        .map(|transform| transform.rotation)
+                        .unwrap_or(0.0) as f64,
+                )),
+                other => Err(mlua::Error::runtime(format!(
+                    "entity.transform2d no tiene el campo {other} (usa position, size o rotation)"
+                ))),
+            },
+        )?,
+    )?;
+    let write_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            let mut transform = write_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.transform2d)
+                .unwrap_or_default();
+            match key.as_str() {
+                "position" | "size" => {
+                    let partial = read_partial_vec2(&value)?;
+                    let field = if key == "position" {
+                        Transform2DField::Position
+                    } else {
+                        Transform2DField::Size
+                    };
+                    let mut values = field.read(&transform);
+                    for (axis, value) in partial.iter().enumerate() {
+                        if let Some(value) = value {
+                            values[axis] = *value;
+                        }
+                    }
+                    field.write(&mut transform, values);
+                }
+                "rotation" => transform.rotation = value_as_f32(&value)?,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.transform2d no tiene el campo {other} (usa position, size o rotation)"
+                    )));
+                }
+            }
+            write_transform2d(&write_state, entity, transform);
             Ok(())
         })?,
     )?;

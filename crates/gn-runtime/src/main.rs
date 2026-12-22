@@ -166,6 +166,10 @@ struct RuntimeApp {
     minimized: bool,
     exit_requested: bool,
     previous_keys: HashSet<KeyCode>,
+    /// Botón izquierdo mantenido y sus flancos, para la UI (D128).
+    left_down: bool,
+    left_pressed: bool,
+    left_released: bool,
 }
 
 impl RuntimeApp {
@@ -180,6 +184,9 @@ impl RuntimeApp {
             minimized: false,
             exit_requested: false,
             previous_keys: HashSet::new(),
+            left_down: false,
+            left_pressed: false,
+            left_released: false,
         }
     }
 
@@ -340,10 +347,32 @@ impl App for RuntimeApp {
         assert_clean("inicio del runtime");
     }
 
-    fn on_event(&mut self, _event: &WindowEvent, _window: &Window) {}
+    fn on_event(&mut self, event: &WindowEvent, _window: &Window) {
+        if let WindowEvent::MouseInput { state, button, .. } = event
+            && *button == winit::event::MouseButton::Left
+        {
+            match state {
+                winit::event::ElementState::Pressed => {
+                    self.left_down = true;
+                    self.left_pressed = true;
+                }
+                winit::event::ElementState::Released => {
+                    self.left_down = false;
+                    self.left_released = true;
+                }
+            }
+        }
+    }
 
     fn on_update(&mut self, dt: f32, input: &InputState) {
-        let snapshot = game::input_snapshot(&input.keys, &self.previous_keys, input.mouse_delta);
+        let mut snapshot =
+            game::input_snapshot(&input.keys, &self.previous_keys, input.mouse_delta);
+        // El puntero alimenta el hit-test de la UI: coordenadas de ventana
+        // (origen arriba-izquierda) y flancos del botón izquierdo.
+        snapshot.cursor = Some([input.cursor_pos.0 as f32, input.cursor_pos.1 as f32]);
+        snapshot.left_down = self.left_down;
+        snapshot.left_pressed = std::mem::take(&mut self.left_pressed);
+        snapshot.left_released = std::mem::take(&mut self.left_released);
         self.previous_keys = input.keys.clone();
         let Some(session) = &mut self.session else {
             return;
