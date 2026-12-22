@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.svg" width="104" alt="Zenith Engine">
+  <img src="docs/logo.png" width="104" alt="Zenith Engine">
 </p>
 
 <h1 align="center">Zenith Engine <code>0.9-beta</code></h1>
