@@ -1192,10 +1192,11 @@ enum InspectorEdit {
     SetCollider(gn_scene::Collider),
     /// Physics editado en el Inspector (un comando por interacción).
     SetPhysics(gn_scene::Physics),
-    /// Componente UI editado en el Inspector (un comando por interacción).
-    SetUi(gn_scene::Ui),
-    /// Transform2D editado en el Inspector (un comando por interacción).
-    SetTransform2D(gn_scene::Transform2D),
+    /// Componente UI editado en vivo; el comando se registra al terminar la
+    /// interacción (o en el acto si es instantánea, como un combo).
+    UiLive(gn_scene::Ui),
+    /// Transform2D editado en vivo, con la misma agrupación en historial.
+    Transform2DLive(gn_scene::Transform2D),
     /// Lista completa de componentes Script tras una acción de sus tarjetas
     /// (asignar archivo, crear, recargar, borrar, duplicar, reordenar o
     /// editar una variable): un solo comando de historial.
@@ -4272,6 +4273,11 @@ pub struct EditorApp {
     /// interacción (los valores intermedios se aplican en vivo).
     inspector_collider_before: Option<(gn_scene::Entity, gn_scene::Collider)>,
     inspector_collider_end_pending: bool,
+    /// Foto inicial de una interacción en las tarjetas UI/Transform2D: un
+    /// solo comando de historial al soltar o confirmar (D129).
+    inspector_2d_before: Option<(gn_scene::Entity, crate::history::EntityComponents)>,
+    /// La interacción 2D terminó: cerrar el comando tras aplicar el valor.
+    inspector_2d_end_pending: bool,
     /// Texto en edición del nombre de una carpeta en la cabecera del Inspector
     /// (se conserva entre frames mientras se teclea).
     inspector_folder_name: Option<(gn_scene::Entity, String)>,
@@ -4930,6 +4936,9 @@ impl EditorApp {
         if self.inspector_collider_end_pending {
             self.finish_collider_interaction();
         }
+        if self.inspector_2d_end_pending {
+            self.finish_2d_interaction();
+        }
         self.inspector_field_rects.clear();
         let mut pending_add: Option<crate::inspector::ComponentKind> = None;
         match self.selection.selected() {
@@ -5399,12 +5408,22 @@ impl EditorApp {
                                 .max_decimals(0)
                                 .update_while_editing(false),
                         );
-                        // Un comando por interacción: al confirmar o soltar,
-                        // nunca por cada frame del arrastre.
-                        if response.drag_stopped()
-                            || response.lost_focus()
-                            || (response.changed() && !response.dragged())
-                        {
+                        // Se aplica en vivo (para que el arrastre no vuelva
+                        // atrás); el historial se cierra al soltar/confirmar.
+                        if response.drag_started() || response.gained_focus() {
+                            if self.inspector_2d_before.is_none() {
+                                self.inspector_2d_before = Some((
+                                    entity,
+                                    crate::history::EntityComponents::of(&self.world, entity),
+                                ));
+                            }
+                        }
+                        if response.drag_stopped() || response.lost_focus() {
+                            if self.inspector_2d_before.is_some() {
+                                self.inspector_2d_end_pending = true;
+                            }
+                            commit = true;
+                        } else if response.changed() {
                             commit = true;
                         }
                     });
@@ -5412,7 +5431,7 @@ impl EditorApp {
                 },
             );
             if let Some(edited) = section.body.flatten() {
-                return Some((entity, InspectorEdit::SetUi(edited)));
+                return Some((entity, InspectorEdit::UiLive(edited)));
             }
             if section.remove {
                 return Some((
@@ -5446,7 +5465,7 @@ impl EditorApp {
                     let mut position = edited.position.to_array();
                     let mut size = edited.size.to_array();
                     let mut rects = Vec::new();
-                    let (changed, _started, ended) = vec2_edit_row(
+                    let (changed, started, ended) = vec2_edit_row(
                         ui,
                         i18n,
                         TextKey::Position,
@@ -5454,8 +5473,17 @@ impl EditorApp {
                         &mut position,
                         &mut rects,
                     );
-                    commit |= changed.is_some() && ended;
-                    let (changed, _started, ended) = vec2_edit_row(
+                    if started && self.inspector_2d_before.is_none() {
+                        self.inspector_2d_before = Some((
+                            entity,
+                            crate::history::EntityComponents::of(&self.world, entity),
+                        ));
+                    }
+                    if ended && self.inspector_2d_before.is_some() {
+                        self.inspector_2d_end_pending = true;
+                    }
+                    commit |= changed.is_some() || ended;
+                    let (changed, started, ended) = vec2_edit_row(
                         ui,
                         i18n,
                         TextKey::UiSize,
@@ -5463,12 +5491,30 @@ impl EditorApp {
                         &mut size,
                         &mut rects,
                     );
-                    commit |= changed.is_some() && ended;
+                    if started && self.inspector_2d_before.is_none() {
+                        self.inspector_2d_before = Some((
+                            entity,
+                            crate::history::EntityComponents::of(&self.world, entity),
+                        ));
+                    }
+                    if ended && self.inspector_2d_before.is_some() {
+                        self.inspector_2d_end_pending = true;
+                    }
+                    commit |= changed.is_some() || ended;
                     ui.horizontal(|ui| {
                         ui.label(i18n.t(TextKey::Rotation));
-                        let (changed, _started, ended) =
+                        let (changed, started, ended) =
                             scalar_field(ui, &mut edited.rotation, 56.0, &mut rects);
-                        commit |= changed && ended;
+                        if started && self.inspector_2d_before.is_none() {
+                            self.inspector_2d_before = Some((
+                                entity,
+                                crate::history::EntityComponents::of(&self.world, entity),
+                            ));
+                        }
+                        if ended && self.inspector_2d_before.is_some() {
+                            self.inspector_2d_end_pending = true;
+                        }
+                        commit |= changed || ended;
                     });
                     ui.add_enabled_ui(presence == gn_scene::UiPresence::Diegetic, |ui| {
                         ui.horizontal(|ui| {
@@ -5503,7 +5549,7 @@ impl EditorApp {
                 },
             );
             if let Some(edited) = section.body.flatten() {
-                return Some((entity, InspectorEdit::SetTransform2D(edited)));
+                return Some((entity, InspectorEdit::Transform2DLive(edited)));
             }
             if section.remove {
                 return Some((
@@ -6526,6 +6572,8 @@ impl EditorApp {
             inspector_light_end_pending: false,
             inspector_collider_before: None,
             inspector_collider_end_pending: false,
+            inspector_2d_before: None,
+            inspector_2d_end_pending: false,
             inspector_folder_name: None,
             folder_color_editor: None,
             transform_row_layout: None,
@@ -9694,9 +9742,17 @@ impl EditorApp {
             InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
             InspectorEdit::SetCollider(collider) => self.apply_collider_live(entity, collider)?,
             InspectorEdit::SetPhysics(physics) => self.apply_physics_change(entity, physics)?,
-            InspectorEdit::SetUi(ui) => self.apply_ui_change(entity, ui)?,
-            InspectorEdit::SetTransform2D(transform) => {
-                self.apply_transform2d_change(entity, transform)?
+            InspectorEdit::UiLive(ui) => {
+                let before = crate::history::EntityComponents::of(&self.world, entity);
+                let changed = self.apply_ui_live(entity, ui)?;
+                self.track_2d_edit(entity, before, changed);
+                changed
+            }
+            InspectorEdit::Transform2DLive(transform) => {
+                let before = crate::history::EntityComponents::of(&self.world, entity);
+                let changed = self.apply_transform2d_live(entity, transform)?;
+                self.track_2d_edit(entity, before, changed);
+                changed
             }
             InspectorEdit::SetScripts(scripts) => self.apply_scripts_change(entity, scripts)?,
         };
@@ -9829,32 +9885,79 @@ impl EditorApp {
         Ok(self.commit_components_change(entity, before, after))
     }
 
-    /// Aplica un cambio del componente UI como un comando del historial
-    /// (un paso por interacción confirmada, D127).
-    fn apply_ui_change(
+    /// Aplica en vivo el componente UI (la tarjeta agrupa el historial).
+    fn apply_ui_live(
         &mut self,
         entity: gn_scene::Entity,
         ui: gn_scene::Ui,
     ) -> Result<bool, crate::inspector::EditError> {
-        let before = crate::history::EntityComponents::of(&self.world, entity);
-        let mut after = before.clone();
-        after.ui = Some(ui);
-        after.normalize_2d();
-        Ok(self.commit_components_change(entity, before, after))
+        let changed = self.world.ui_of(entity) != Some(ui);
+        if changed {
+            let _ = self.world.insert(entity, ui);
+            self.refresh_after_transform_edit(true);
+        }
+        Ok(changed)
     }
 
-    /// Aplica un cambio del Transform2D como un comando del historial
-    /// (un paso por interacción confirmada, D127).
-    fn apply_transform2d_change(
+    /// Aplica en vivo el Transform2D (la tarjeta agrupa el historial).
+    fn apply_transform2d_live(
         &mut self,
         entity: gn_scene::Entity,
         transform: gn_scene::Transform2D,
     ) -> Result<bool, crate::inspector::EditError> {
-        let before = crate::history::EntityComponents::of(&self.world, entity);
-        let mut after = before.clone();
-        after.transform2d = Some(transform);
-        after.normalize_2d();
-        Ok(self.commit_components_change(entity, before, after))
+        let changed = self.world.transform2d_of(entity) != Some(transform);
+        if changed {
+            let _ = self.world.insert(entity, transform);
+            self.refresh_after_transform_edit(true);
+        }
+        Ok(changed)
+    }
+
+    /// Cierra la interacción abierta de las tarjetas 2D en un solo comando.
+    fn finish_2d_interaction(&mut self) {
+        self.inspector_2d_end_pending = false;
+        let Some((entity, before)) = self.inspector_2d_before.take() else {
+            return;
+        };
+        let after = crate::history::EntityComponents::of(&self.world, entity);
+        let id = self.stable_id_for(entity);
+        if let Some(command) = crate::history::Command::set_components(id, before, after)
+            && self.history.push(command)
+        {
+            info!(
+                "historial: UI/Transform2D actualizados en {}",
+                self.world.name_of(entity).unwrap_or_default()
+            );
+        }
+    }
+
+    /// Decide el historial de una edición 2D: cierra la interacción agrupada
+    /// o registra un cambio instantáneo (combo) con su foto previa.
+    fn track_2d_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        before: crate::history::EntityComponents,
+        changed: bool,
+    ) {
+        if self.inspector_2d_before.is_some() {
+            if self.inspector_2d_end_pending {
+                self.finish_2d_interaction();
+            }
+            return;
+        }
+        if !changed {
+            return;
+        }
+        let after = crate::history::EntityComponents::of(&self.world, entity);
+        let id = self.stable_id_for(entity);
+        if let Some(command) = crate::history::Command::set_components(id, before, after)
+            && self.history.push(command)
+        {
+            info!(
+                "historial: UI/Transform2D actualizados en {}",
+                self.world.name_of(entity).unwrap_or_default()
+            );
+        }
     }
 
     /// Aplica un cambio de propiedades de la cámara como un comando del
@@ -15260,9 +15363,17 @@ mod tests {
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
                 InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
-                InspectorEdit::SetUi(ui) => app.apply_ui_change(entity, ui),
-                InspectorEdit::SetTransform2D(transform) => {
-                    app.apply_transform2d_change(entity, transform)
+                InspectorEdit::UiLive(ui) => {
+                    let before = crate::history::EntityComponents::of(&app.world, entity);
+                    let changed = app.apply_ui_live(entity, ui);
+                    app.track_2d_edit(entity, before, changed.unwrap_or(false));
+                    changed
+                }
+                InspectorEdit::Transform2DLive(transform) => {
+                    let before = crate::history::EntityComponents::of(&app.world, entity);
+                    let changed = app.apply_transform2d_live(entity, transform);
+                    app.track_2d_edit(entity, before, changed.unwrap_or(false));
+                    changed
                 }
             };
             assert!(
@@ -15411,9 +15522,17 @@ mod tests {
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
                 InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
-                InspectorEdit::SetUi(ui) => app.apply_ui_change(entity, ui),
-                InspectorEdit::SetTransform2D(transform) => {
-                    app.apply_transform2d_change(entity, transform)
+                InspectorEdit::UiLive(ui) => {
+                    let before = crate::history::EntityComponents::of(&app.world, entity);
+                    let changed = app.apply_ui_live(entity, ui);
+                    app.track_2d_edit(entity, before, changed.unwrap_or(false));
+                    changed
+                }
+                InspectorEdit::Transform2DLive(transform) => {
+                    let before = crate::history::EntityComponents::of(&app.world, entity);
+                    let changed = app.apply_transform2d_live(entity, transform);
+                    app.track_2d_edit(entity, before, changed.unwrap_or(false));
+                    changed
                 }
             };
             let _ = result;
@@ -25014,26 +25133,41 @@ mod play_light_tests {
     /// con el historial, y la regla del plano se aplica también aquí.
     #[test]
     fn inspector_ui_and_transform2d_edits_undo_and_redo() {
+        fn edit_ui(app: &mut EditorApp, entity: gn_scene::Entity, ui: gn_scene::Ui) {
+            let before = crate::history::EntityComponents::of(&app.world, entity);
+            app.apply_ui_live(entity, ui).unwrap();
+            app.track_2d_edit(entity, before, true);
+        }
+        fn edit_transform(
+            app: &mut EditorApp,
+            entity: gn_scene::Entity,
+            transform: gn_scene::Transform2D,
+        ) {
+            let before = crate::history::EntityComponents::of(&app.world, entity);
+            app.apply_transform2d_live(entity, transform).unwrap();
+            app.track_2d_edit(entity, before, true);
+        }
+
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let entity = app.world.spawn_empty();
         app.apply_component_change(entity, crate::inspector::ComponentKind::Ui, true)
             .unwrap();
-        app.apply_ui_change(
+        edit_ui(
+            &mut app,
             entity,
             gn_scene::Ui {
                 presence: gn_scene::UiPresence::Diegetic,
                 layer: 5,
             },
-        )
-        .unwrap();
-        app.apply_transform2d_change(
+        );
+        edit_transform(
+            &mut app,
             entity,
             gn_scene::Transform2D {
                 plane: gn_scene::UiPlane::Xz,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         assert_eq!(app.world.ui_of(entity).unwrap().layer, 5);
         assert_eq!(
             app.world.transform2d_of(entity).unwrap().plane,
@@ -25061,14 +25195,14 @@ mod play_light_tests {
         );
 
         // Volver a incidental fija el plano XY.
-        app.apply_ui_change(
+        edit_ui(
+            &mut app,
             entity,
             gn_scene::Ui {
                 presence: gn_scene::UiPresence::Incidental,
                 layer: 5,
             },
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.world.transform2d_of(entity).unwrap().plane,
             gn_scene::UiPlane::Xy

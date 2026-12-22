@@ -107,13 +107,6 @@ pub fn text_start_x(alignment: UiTextAlignment, half_width: f32, total_width: f3
     }
 }
 
-/// Invierte la V de un rect UV. Los bitmaps de glifos de `ab_glyph` se
-/// almacenan de abajo arriba y Vulkan muestrea las texturas con V hacia
-/// abajo (D129): sin esto el texto sale boca abajo.
-pub fn flip_v(uv: [f32; 4]) -> [f32; 4] {
-    [uv[0], uv[3], uv[2], uv[1]]
-}
-
 /// Posición inicial del cursor para cada carácter de una línea: siempre se
 /// suma el avance métrico, también en glifos sin bitmap como el espacio ' '
 /// (su caja mide 0 pero su avance es positivo).
@@ -468,9 +461,9 @@ impl UiAtlas {
                     glyph.rect.height as f32 * 0.5,
                 );
                 let glyph_center = min + glyph_half;
-                // Los bitmaps de glifos van de abajo arriba: V invertida para
-                // que el texto salga derecho en pantalla.
-                let uv = flip_v(glyph.rect.uv(self.size));
+                // Los bitmaps de ab_glyph ya están en orientación de pantalla
+                // (fila 0 = arriba), como Vulkan muestrea la textura.
+                let uv = glyph.rect.uv(self.size);
                 push_quad(
                     out,
                     center + rotate_point(glyph_center, item.rotation),
@@ -548,11 +541,13 @@ fn push_quad(
     }
 }
 
-/// Píxeles (origen arriba-izquierda) a NDC de Vulkan.
+/// Píxeles (origen arriba-izquierda, Y hacia abajo) a NDC con Y hacia arriba,
+/// la convención con la que el renderer dibuja (el mismo espacio que la
+/// proyección 3D): la fila 0 de la vista queda en NDC y = +1.
 pub fn to_ndc(point: Vec2, width: u32, height: u32) -> [f32; 2] {
     [
         2.0 * point.x / width as f32 - 1.0,
-        2.0 * point.y / height as f32 - 1.0,
+        1.0 - 2.0 * point.y / height as f32,
     ]
 }
 
@@ -694,10 +689,13 @@ mod tests {
     }
 
     #[test]
-    fn ndc_maps_the_screen_corners() {
-        assert_eq!(to_ndc(Vec2::ZERO, 100, 50), [-1.0, -1.0]);
-        assert_eq!(to_ndc(Vec2::new(100.0, 50.0), 100, 50), [1.0, 1.0]);
+    fn ndc_maps_the_screen_corners_with_y_up() {
+        // Origen arriba-izquierda de la vista -> NDC con Y hacia arriba.
+        assert_eq!(to_ndc(Vec2::ZERO, 100, 50), [-1.0, 1.0]);
+        assert_eq!(to_ndc(Vec2::new(100.0, 50.0), 100, 50), [1.0, -1.0]);
         assert_eq!(to_ndc(Vec2::new(50.0, 25.0), 100, 50), [0.0, 0.0]);
+        // Un punto de la mitad superior de la vista tiene NDC y positivo.
+        assert!(to_ndc(Vec2::new(0.0, 10.0), 100, 50)[1] > 0.0);
     }
 
     /// Una imagen subida al atlas ocupa su rect y un elemento con esa textura
@@ -722,12 +720,36 @@ mod tests {
         assert_eq!(vertices[0].color, [0.5, 0.5, 0.5, 1.0]);
     }
 
-    /// D129: los glifos se muestrean con la V invertida (los bitmaps de
-    /// ab_glyph van de abajo arriba) y el espacio avanza el cursor aunque no
-    /// tenga bitmap.
+    /// D129: la parte superior del quad 2D muestrea la parte superior del
+    /// atlas (ab_glyph ya rasteriza en orientación de pantalla) y el espacio
+    /// avanza el cursor aunque no tenga bitmap.
     #[test]
-    fn glyph_uvs_are_flipped_and_spaces_advance() {
-        assert_eq!(flip_v([0.1, 0.2, 0.3, 0.4]), [0.1, 0.4, 0.3, 0.2]);
+    fn glyph_quads_map_uv_top_to_top_and_spaces_advance() {
+        let mut vertices = Vec::new();
+        push_quad(
+            &mut vertices,
+            Vec2::ZERO,
+            Vec2::splat(5.0),
+            0.0,
+            [1.0; 4],
+            [0.0; 4],
+            0.0,
+            0.0,
+            Some([0.25, 0.1, 0.75, 0.3]),
+            1.0,
+            100,
+            100,
+        );
+        let top = vertices
+            .iter()
+            .find(|vertex| vertex.local[1] < 0.0)
+            .expect("vértice superior");
+        assert_eq!(top.uv[1], 0.1, "arriba del quad = arriba del atlas");
+        let bottom = vertices
+            .iter()
+            .find(|vertex| vertex.local[1] > 0.0)
+            .expect("vértice inferior");
+        assert_eq!(bottom.uv[1], 0.3);
         // "a b": el avance del espacio (3) separa los dos glifos (5).
         assert_eq!(pen_positions(&[5.0, 3.0, 5.0]), vec![0.0, 5.0, 8.0]);
     }
