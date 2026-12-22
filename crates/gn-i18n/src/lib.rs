@@ -123,6 +123,36 @@ pub enum TextKey {
     ComponentCollider,
     /// Nombre del componente Physics en el Inspector.
     ComponentPhysics,
+    /// Nombre del componente UI en el Inspector.
+    ComponentUi,
+    /// Nombre del componente Transform2D en el Inspector.
+    ComponentTransform2D,
+    /// Etiqueta de la presencia de una UI (incidental o diegética).
+    UiPresence,
+    /// UI de pantalla (HUD), siempre en el plano XY.
+    UiPresenceIncidental,
+    /// UI dentro del mundo 3D, con plano elegible.
+    UiPresenceDiegetic,
+    /// Capa de dibujo de la UI.
+    UiLayer,
+    /// Tamaño del rectángulo 2D.
+    UiSize,
+    /// Plano de dibujo de la UI.
+    UiPlane,
+    /// Plano XY (pantalla).
+    UiPlaneXy,
+    /// Plano XZ (suelo).
+    UiPlaneXz,
+    /// Plano ZY (lateral).
+    UiPlaneZy,
+    /// Ancho del rectángulo 2D.
+    UiWidth,
+    /// Alto del rectángulo 2D.
+    UiHeight,
+    /// Entidad UI creable desde la Jerarquía.
+    DemoUi,
+    /// Aviso al intentar mezclar componentes 2D y 3D.
+    IncompatibleSpatial,
     /// Etiqueta de la forma del collider.
     ColliderShape,
     /// Forma caja del collider.
@@ -349,7 +379,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 139] = [
+    pub const ALL: [TextKey; 154] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -381,6 +411,21 @@ impl TextKey {
         TextKey::ComponentCamera,
         TextKey::ComponentCollider,
         TextKey::ComponentPhysics,
+        TextKey::ComponentUi,
+        TextKey::ComponentTransform2D,
+        TextKey::UiPresence,
+        TextKey::UiPresenceIncidental,
+        TextKey::UiPresenceDiegetic,
+        TextKey::UiLayer,
+        TextKey::UiSize,
+        TextKey::UiPlane,
+        TextKey::UiPlaneXy,
+        TextKey::UiPlaneXz,
+        TextKey::UiPlaneZy,
+        TextKey::UiWidth,
+        TextKey::UiHeight,
+        TextKey::DemoUi,
+        TextKey::IncompatibleSpatial,
         TextKey::ColliderShape,
         TextKey::ShapeBox,
         TextKey::ShapeSphere,
@@ -593,6 +638,23 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentCamera => "Cámara",
         TextKey::ComponentCollider => "Collider",
         TextKey::ComponentPhysics => "Physics",
+        TextKey::ComponentUi => "UI",
+        TextKey::ComponentTransform2D => "Transform 2D",
+        TextKey::UiPresence => "Presencia",
+        TextKey::UiPresenceIncidental => "Incidental",
+        TextKey::UiPresenceDiegetic => "Diegética",
+        TextKey::UiLayer => "Capa",
+        TextKey::UiSize => "Tamaño",
+        TextKey::UiPlane => "Plano",
+        TextKey::UiPlaneXy => "XY",
+        TextKey::UiPlaneXz => "XZ",
+        TextKey::UiPlaneZy => "ZY",
+        TextKey::UiWidth => "Ancho",
+        TextKey::UiHeight => "Alto",
+        TextKey::DemoUi => "Entidad UI",
+        TextKey::IncompatibleSpatial => {
+            "No se pueden mezclar componentes 2D (UI) con 3D en la misma entidad"
+        }
         TextKey::ColliderShape => "Forma",
         TextKey::ShapeBox => "Caja",
         TextKey::ShapeSphere => "Esfera",

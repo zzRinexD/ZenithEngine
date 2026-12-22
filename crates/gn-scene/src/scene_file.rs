@@ -15,7 +15,10 @@ use std::path::Path;
 use gn_math::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::{DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, World};
+use crate::{
+    DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, Transform2D, Ui, UiPlane,
+    UiPresence, World,
+};
 
 /// Versión del formato de archivo de escena. Se rechaza cualquier otra.
 pub const SCENE_VERSION: u32 = 1;
@@ -391,6 +394,109 @@ impl From<PhysicsFile> for crate::Physics {
     }
 }
 
+/// Presencia de UI serializada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPresenceFile {
+    #[default]
+    Incidental,
+    Diegetic,
+}
+
+/// Plano de UI serializado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPlaneFile {
+    #[default]
+    Xy,
+    Xz,
+    Zy,
+}
+
+/// Componente UI serializado (2D, D127).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UiFile {
+    #[serde(default)]
+    pub presence: UiPresenceFile,
+    #[serde(default = "default_ui_layer")]
+    pub layer: u32,
+}
+
+fn default_ui_layer() -> u32 {
+    Ui::MIN_LAYER
+}
+
+fn default_ui_size() -> [f32; 2] {
+    Transform2D::default().size.to_array()
+}
+
+/// Transform2D serializado (2D, D127).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Transform2DFile {
+    #[serde(default)]
+    pub position: [f32; 2],
+    #[serde(default = "default_ui_size")]
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub rotation: f32,
+    #[serde(default)]
+    pub plane: UiPlaneFile,
+}
+
+impl From<Ui> for UiFile {
+    fn from(ui: Ui) -> Self {
+        Self {
+            presence: match ui.presence {
+                UiPresence::Incidental => UiPresenceFile::Incidental,
+                UiPresence::Diegetic => UiPresenceFile::Diegetic,
+            },
+            layer: ui.layer.max(Ui::MIN_LAYER),
+        }
+    }
+}
+
+impl From<UiFile> for Ui {
+    fn from(ui: UiFile) -> Self {
+        Ui::new(
+            match ui.presence {
+                UiPresenceFile::Incidental => UiPresence::Incidental,
+                UiPresenceFile::Diegetic => UiPresence::Diegetic,
+            },
+            ui.layer,
+        )
+    }
+}
+
+impl From<Transform2D> for Transform2DFile {
+    fn from(transform: Transform2D) -> Self {
+        Self {
+            position: transform.position.to_array(),
+            size: transform.size.to_array(),
+            rotation: transform.rotation,
+            plane: match transform.plane {
+                UiPlane::Xy => UiPlaneFile::Xy,
+                UiPlane::Xz => UiPlaneFile::Xz,
+                UiPlane::Zy => UiPlaneFile::Zy,
+            },
+        }
+    }
+}
+
+impl From<Transform2DFile> for Transform2D {
+    fn from(transform: Transform2DFile) -> Self {
+        Self {
+            position: transform.position.into(),
+            size: transform.size.into(),
+            rotation: transform.rotation,
+            plane: match transform.plane {
+                UiPlaneFile::Xy => UiPlane::Xy,
+                UiPlaneFile::Xz => UiPlane::Xz,
+                UiPlaneFile::Zy => UiPlane::Zy,
+            },
+        }
+    }
+}
+
 /// Una entidad del archivo. `id` es el índice de entidad de origen y solo
 /// se usa dentro del archivo (`parent` referencia ids del propio archivo).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -425,6 +531,12 @@ pub struct EntityFile {
     /// Physics (dinámica del cuerpo rígido), si lo tiene.
     #[serde(default)]
     pub physics: Option<PhysicsFile>,
+    /// Componente UI (2D), si lo tiene.
+    #[serde(default)]
+    pub ui: Option<UiFile>,
+    /// Transform2D (2D), si lo tiene.
+    #[serde(default)]
+    pub transform2d: Option<Transform2DFile>,
     /// Componentes Script (múltiples), cada uno con su ruta y variables.
     #[serde(default)]
     pub scripts: Vec<crate::ScriptEntry>,
@@ -473,6 +585,23 @@ impl SceneFile {
             )))
         }
     }
+}
+
+/// ¿La entidad del archivo es 2D? (tiene UI o Transform2D)
+fn is_2d_file(file: &EntityFile) -> bool {
+    file.ui.is_some() || file.transform2d.is_some()
+}
+
+/// ¿La entidad del archivo tiene algún componente exclusivo del espacio 3D?
+/// (malla, luz, cámara, collider, physics o corrección de emparentado)
+fn is_3d_file(file: &EntityFile) -> bool {
+    file.mesh.is_some()
+        || file.texture.is_some()
+        || file.light.is_some()
+        || file.camera.is_some()
+        || file.collider.is_some()
+        || file.physics.is_some()
+        || file.parent_inverse.is_some()
 }
 
 impl World {
@@ -528,6 +657,8 @@ impl World {
             camera: self.camera_of(entity).map(CameraFile::from),
             collider: self.collider_of(entity).map(ColliderFile::from),
             physics: self.physics_of(entity).map(PhysicsFile::from),
+            ui: self.ui_of(entity).map(UiFile::from),
+            transform2d: self.transform2d_of(entity).map(Transform2DFile::from),
             scripts: self.scripts_of(entity),
             is_folder: self.is_folder(entity),
             folder_color: self.folder_color_of(entity).unwrap_or_default(),
@@ -539,6 +670,16 @@ impl World {
     /// editor resuelve el `MeshRenderer` real tras cargar.
     pub fn from_scene(scene: &SceneFile) -> Result<Self, SceneError> {
         scene.check_version()?;
+        // Una entidad es 2D o 3D, nunca las dos (D127): se valida el archivo
+        // entero antes de crear nada.
+        for file in &scene.entities {
+            if is_2d_file(file) && is_3d_file(file) {
+                return Err(SceneError::Malformed(format!(
+                    "la entidad {} mezcla componentes espaciales 2D (UI/Transform2D) con 3D",
+                    file.id
+                )));
+            }
+        }
         let mut world = World::new();
         let mut by_id: HashMap<u32, Entity> = HashMap::new();
         for file in &scene.entities {
@@ -548,25 +689,42 @@ impl World {
                     file.id
                 )));
             }
-            let entity = world.spawn();
+            // Una entidad 2D no lleva el Transform 3D que trae `spawn`.
+            let entity = if is_2d_file(file) {
+                world.spawn_empty()
+            } else {
+                world.spawn()
+            };
             by_id.insert(file.id, entity);
         }
         for file in &scene.entities {
             let entity = by_id[&file.id];
             world.insert(entity, Name(file.name.clone()))?;
-            world.insert(
-                entity,
-                Transform {
-                    translation: Vec3::from(file.translation),
-                    rotation: Quat::from_xyzw(
-                        file.rotation[0],
-                        file.rotation[1],
-                        file.rotation[2],
-                        file.rotation[3],
-                    ),
-                    scale: Vec3::from(file.scale),
-                },
-            )?;
+            if is_2d_file(file) {
+                if let Some(ui) = file.ui {
+                    world.insert(entity, Ui::from(ui))?;
+                }
+                if let Some(transform) = file.transform2d {
+                    world.insert(entity, Transform2D::from(transform))?;
+                } else if file.ui.is_some() {
+                    // Invariante del editor: una UI siempre lleva Transform2D.
+                    world.insert(entity, Transform2D::default())?;
+                }
+            } else {
+                world.insert(
+                    entity,
+                    Transform {
+                        translation: Vec3::from(file.translation),
+                        rotation: Quat::from_xyzw(
+                            file.rotation[0],
+                            file.rotation[1],
+                            file.rotation[2],
+                            file.rotation[3],
+                        ),
+                        scale: Vec3::from(file.scale),
+                    },
+                )?;
+            }
             if let Some(columns) = file.parent_inverse {
                 world.insert(entity, ParentInverse(Mat4::from_cols_array(&columns)))?;
             }
@@ -650,7 +808,7 @@ impl World {
 mod tests {
     use super::*;
     use gn_core::store::{MaterialTag, MeshTag, Store};
-    use gn_math::Quat;
+    use gn_math::{Quat, Vec2};
 
     fn test_world() -> World {
         let mut world = World::new();
@@ -1006,6 +1164,8 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    ui: None,
+                    transform2d: None,
                     scripts: Vec::new(),
                     is_folder: false,
                     folder_color: String::new(),
@@ -1024,6 +1184,8 @@ mod tests {
                     light: None,
                     collider: None,
                     physics: None,
+                    ui: None,
+                    transform2d: None,
                     scripts: Vec::new(),
                     is_folder: false,
                     folder_color: String::new(),
@@ -1053,6 +1215,8 @@ mod tests {
                 light: None,
                 collider: None,
                 physics: None,
+                ui: None,
+                transform2d: None,
                 scripts: Vec::new(),
                 is_folder: false,
                 folder_color: String::new(),
@@ -1078,6 +1242,8 @@ mod tests {
             light: None,
             collider: None,
             physics: None,
+            ui: None,
+            transform2d: None,
             scripts: Vec::new(),
             is_folder: false,
             folder_color: String::new(),
@@ -1241,5 +1407,141 @@ mod tests {
                 .contains("\"folder_color\": \"\""),
             "color por defecto vacío"
         );
+    }
+
+    /// UI + Transform2D viajan en el .zen y la jerarquía 2D se propaga:
+    /// el hijo hereda posición (rotada por el padre) y rotación.
+    #[test]
+    fn scene_roundtrips_ui_entities_and_2d_hierarchy() {
+        let mut world = World::new();
+        let parent = world.spawn_empty();
+        world.insert(parent, Name("Panel".into())).unwrap();
+        world.insert(parent, Ui::default()).unwrap();
+        world
+            .insert(
+                parent,
+                Transform2D {
+                    position: Vec2::new(10.0, 20.0),
+                    rotation: 30.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn_empty();
+        world.insert(child, Name("Texto".into())).unwrap();
+        world
+            .insert(
+                child,
+                Ui {
+                    presence: UiPresence::Diegetic,
+                    layer: 3,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                child,
+                Transform2D {
+                    position: Vec2::new(5.0, 0.0),
+                    plane: UiPlane::Xz,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"ui\""), "{json}");
+        assert!(json.contains("\"transform2d\""), "{json}");
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        let parent = by_name(&loaded, "Panel");
+        let child = by_name(&loaded, "Texto");
+        assert_eq!(loaded.ui_of(parent), Some(Ui::default()));
+        assert!(
+            loaded.transform_of(parent).is_none(),
+            "una entidad UI no lleva Transform 3D"
+        );
+        let parent_global = loaded.global_transform2d_of(parent).unwrap();
+        assert_eq!(parent_global.rotation, 30.0);
+
+        let child_global = loaded.global_transform2d_of(child).unwrap();
+        let (sin, cos) = 30f32.to_radians().sin_cos();
+        let expected = Vec2::new(10.0, 20.0) + Vec2::new(cos * 5.0, sin * 5.0);
+        assert!(
+            (child_global.position - expected).length() < 1e-4,
+            "posición 2D heredada y rotada: {:?}",
+            child_global.position
+        );
+        assert_eq!(child_global.rotation, 30.0);
+        assert_eq!(
+            loaded.transform2d_of(child).unwrap().plane,
+            UiPlane::Xz,
+            "el plano diegético no se fuerza a XY"
+        );
+    }
+
+    /// Una UI diegética hija de una entidad 3D hereda la posición mundial del
+    /// padre como anclaje, conserva su plano y sobrevive al viaje por .zen.
+    #[test]
+    fn diegetic_ui_anchors_to_its_3d_parent() {
+        let mut world = World::new();
+        let anchor = world.spawn();
+        world
+            .insert(
+                anchor,
+                Transform {
+                    translation: Vec3::new(4.0, 5.0, 6.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ui = world.spawn_empty();
+        world
+            .insert(
+                ui,
+                Ui {
+                    presence: UiPresence::Diegetic,
+                    layer: 2,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                ui,
+                Transform2D {
+                    position: Vec2::new(1.0, 2.0),
+                    plane: UiPlane::Zy,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(ui, anchor).unwrap();
+        world.propagate();
+        let global = world.global_transform2d_of(ui).unwrap();
+        assert_eq!(global.anchor, Vec3::new(4.0, 5.0, 6.0));
+        assert_eq!(global.position, Vec2::new(1.0, 2.0));
+
+        let json = world.to_scene(None).to_json().unwrap();
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        let ui = loaded
+            .entities()
+            .into_iter()
+            .find(|entity| loaded.ui_of(*entity).is_some())
+            .expect("la UI vuelve");
+        let global = loaded.global_transform2d_of(ui).unwrap();
+        assert_eq!(global.anchor, Vec3::new(4.0, 5.0, 6.0));
+        assert_eq!(loaded.transform2d_of(ui).unwrap().plane, UiPlane::Zy);
+    }
+
+    /// Mezclar en el archivo componentes 2D y 3D se rechaza con un error
+    /// claro, no se carga a medias (D127).
+    #[test]
+    fn scene_rejects_mixing_2d_and_3d_components() {
+        let json = r#"{"version":1,"entities":[{"id":0,"name":"Mixta","ui":{"presence":"incidental","layer":1},"mesh":"cube"}]}"#;
+        let scene = SceneFile::from_json(json).unwrap();
+        let error = load_error(&scene);
+        assert!(matches!(error, SceneError::Malformed(_)), "{error:?}");
+        assert!(error.to_string().contains("2D"), "{error}");
     }
 }

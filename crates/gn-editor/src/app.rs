@@ -143,6 +143,8 @@ enum CreateKind {
     Folder,
     /// Cámara: Transform + componente Camera.
     Camera,
+    /// Entidad UI: componente UI + Transform2D (sin Transform 3D).
+    Ui,
     Cube,
     Sphere,
     Capsule,
@@ -158,6 +160,7 @@ impl CreateKind {
             CreateKind::Empty => None,
             CreateKind::Folder => None,
             CreateKind::Camera => None,
+            CreateKind::Ui => None,
             CreateKind::Cube => Some(gn_scene::MeshSource::Cube),
             CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
             CreateKind::Capsule => Some(gn_scene::MeshSource::Capsule),
@@ -910,6 +913,7 @@ fn hierarchy_create_menu(
     item(ui, CreateKind::Empty, TextKey::DemoEmpty);
     item(ui, CreateKind::Folder, TextKey::DemoFolder);
     item(ui, CreateKind::Camera, TextKey::DemoCamera);
+    item(ui, CreateKind::Ui, TextKey::DemoUi);
     item(ui, CreateKind::Cube, TextKey::PrimitiveCube);
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
     item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
@@ -973,6 +977,10 @@ enum InspectorEdit {
     SetCollider(gn_scene::Collider),
     /// Physics editado en el Inspector (un comando por interacción).
     SetPhysics(gn_scene::Physics),
+    /// Componente UI editado en el Inspector (un comando por interacción).
+    SetUi(gn_scene::Ui),
+    /// Transform2D editado en el Inspector (un comando por interacción).
+    SetTransform2D(gn_scene::Transform2D),
     /// Lista completa de componentes Script tras una acción de sus tarjetas
     /// (asignar archivo, crear, recargar, borrar, duplicar, reordenar o
     /// editar una variable): un solo comando de historial.
@@ -2902,6 +2910,8 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
     use crate::inspector::ComponentKind;
     match kind {
         ComponentKind::Transform => TextKey::ComponentTransform,
+        ComponentKind::Ui => TextKey::ComponentUi,
+        ComponentKind::Transform2D => TextKey::ComponentTransform2D,
         ComponentKind::Mesh => TextKey::ComponentMesh,
         ComponentKind::Texture => TextKey::ComponentTexture,
         ComponentKind::Camera => TextKey::ComponentCamera,
@@ -3893,6 +3903,44 @@ fn vec3_edit_row(
     }
 }
 
+/// Fila de dos campos numéricos del Inspector (tarjetas 2D, D127): la misma
+/// interacción que `vec3_edit_row` (letra de eje coloreada + `DragValue`),
+/// para las filas de posición y tamaño de `Transform2D`.
+fn vec2_edit_row(
+    ui: &mut egui::Ui,
+    i18n: I18n,
+    label: TextKey,
+    axis_labels: [TextKey; 2],
+    values: &mut [f32; 2],
+    rects: &mut Vec<egui::Rect>,
+) -> (Option<(usize, f32)>, bool, bool) {
+    let mut changed = None;
+    let mut started = false;
+    let mut ended = false;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = INSPECTOR_ROW_GAP;
+        ui.label(
+            egui::RichText::new(i18n.t(label))
+                .color(crate::theme::TEXT_MUTED)
+                .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
+        );
+        for (axis, value) in values.iter_mut().enumerate() {
+            ui.label(
+                egui::RichText::new(format!("{} ", i18n.t(axis_labels[axis])))
+                    .color(axis_color(axis))
+                    .font(egui::FontId::proportional(INSPECTOR_ROW_FONT)),
+            );
+            let (field_changed, field_started, field_ended) = scalar_field(ui, value, 56.0, rects);
+            if field_changed {
+                changed = Some((axis, *value));
+            }
+            started |= field_started;
+            ended |= field_ended;
+        }
+    });
+    (changed, started, ended)
+}
+
 pub struct EditorApp {
     i18n: I18n,
     // Orden de declaración = orden de destrucción: el renderer (con el
@@ -4674,6 +4722,8 @@ impl EditorApp {
                 } else {
                     let addable = crate::inspector::addable_components(
                         self.world.transform_of(entity).is_some(),
+                        self.world.ui_of(entity).is_some(),
+                        self.world.transform2d_of(entity).is_some(),
                         self.world.mesh_source_of(entity).is_some()
                             || self.world.mesh_renderer_of(entity).is_some(),
                         self.world.directional_light_of(entity).is_some(),
@@ -5075,6 +5125,173 @@ impl EditorApp {
             }
             if let Some(edit) = transform_edit.flatten() {
                 return Some((entity, edit));
+            }
+        }
+
+        // Tarjeta UI (D127): presencia y capa.
+        if let Some(ui_component) = self.world.ui_of(entity) {
+            let i18n = self.i18n;
+            let mut edited = ui_component;
+            let mut commit = false;
+            let section = collapsible_section(
+                ui,
+                "inspector_ui",
+                crate::theme::ACCENT_TEXT,
+                SectionIcon::Square,
+                i18n.t(TextKey::ComponentUi),
+                None,
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::UiPresence));
+                        egui::ComboBox::from_id_salt("ui_presence")
+                            .selected_text(match edited.presence {
+                                gn_scene::UiPresence::Incidental => {
+                                    i18n.t(TextKey::UiPresenceIncidental)
+                                }
+                                gn_scene::UiPresence::Diegetic => {
+                                    i18n.t(TextKey::UiPresenceDiegetic)
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                for (presence, key) in [
+                                    (
+                                        gn_scene::UiPresence::Incidental,
+                                        TextKey::UiPresenceIncidental,
+                                    ),
+                                    (gn_scene::UiPresence::Diegetic, TextKey::UiPresenceDiegetic),
+                                ] {
+                                    if ui
+                                        .selectable_label(edited.presence == presence, i18n.t(key))
+                                        .clicked()
+                                        && edited.presence != presence
+                                    {
+                                        edited.presence = presence;
+                                        commit = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::UiLayer));
+                        let response = ui.add(
+                            egui::DragValue::new(&mut edited.layer)
+                                .speed(0.1)
+                                .range(gn_scene::Ui::MIN_LAYER..=u32::MAX)
+                                .max_decimals(0)
+                                .update_while_editing(false),
+                        );
+                        // Un comando por interacción: al confirmar o soltar,
+                        // nunca por cada frame del arrastre.
+                        if response.drag_stopped()
+                            || response.lost_focus()
+                            || (response.changed() && !response.dragged())
+                        {
+                            commit = true;
+                        }
+                    });
+                    commit.then_some(edited)
+                },
+            );
+            if let Some(edited) = section.body.flatten() {
+                return Some((entity, InspectorEdit::SetUi(edited)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Ui),
+                ));
+            }
+        }
+
+        // Tarjeta Transform2D (D127): posición, tamaño, rotación y plano.
+        if let Some(transform2d) = self.world.transform2d_of(entity) {
+            let i18n = self.i18n;
+            let presence = self
+                .world
+                .ui_of(entity)
+                .map(|ui| ui.presence)
+                .unwrap_or(gn_scene::UiPresence::Diegetic);
+            let mut edited = transform2d;
+            let mut commit = false;
+            // Sin UI se puede quitar el Transform2D; con UI, primero la UI.
+            let removable = self.world.ui_of(entity).is_none();
+            let section = collapsible_section(
+                ui,
+                "inspector_transform2d",
+                crate::theme::ACCENT_TEXT,
+                SectionIcon::Move,
+                i18n.t(TextKey::ComponentTransform2D),
+                None,
+                removable,
+                |ui| {
+                    let mut position = edited.position.to_array();
+                    let mut size = edited.size.to_array();
+                    let mut rects = Vec::new();
+                    let (changed, _started, ended) = vec2_edit_row(
+                        ui,
+                        i18n,
+                        TextKey::Position,
+                        [TextKey::AxisX, TextKey::AxisY],
+                        &mut position,
+                        &mut rects,
+                    );
+                    commit |= changed.is_some() && ended;
+                    let (changed, _started, ended) = vec2_edit_row(
+                        ui,
+                        i18n,
+                        TextKey::UiSize,
+                        [TextKey::UiWidth, TextKey::UiHeight],
+                        &mut size,
+                        &mut rects,
+                    );
+                    commit |= changed.is_some() && ended;
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::Rotation));
+                        let (changed, _started, ended) =
+                            scalar_field(ui, &mut edited.rotation, 56.0, &mut rects);
+                        commit |= changed && ended;
+                    });
+                    ui.add_enabled_ui(presence == gn_scene::UiPresence::Diegetic, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(i18n.t(TextKey::UiPlane));
+                            egui::ComboBox::from_id_salt("ui_plane")
+                                .selected_text(match edited.plane {
+                                    gn_scene::UiPlane::Xy => i18n.t(TextKey::UiPlaneXy),
+                                    gn_scene::UiPlane::Xz => i18n.t(TextKey::UiPlaneXz),
+                                    gn_scene::UiPlane::Zy => i18n.t(TextKey::UiPlaneZy),
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (plane, key) in [
+                                        (gn_scene::UiPlane::Xy, TextKey::UiPlaneXy),
+                                        (gn_scene::UiPlane::Xz, TextKey::UiPlaneXz),
+                                        (gn_scene::UiPlane::Zy, TextKey::UiPlaneZy),
+                                    ] {
+                                        if ui
+                                            .selectable_label(edited.plane == plane, i18n.t(key))
+                                            .clicked()
+                                            && edited.plane != plane
+                                        {
+                                            edited.plane = plane;
+                                            commit = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    edited.position = position.into();
+                    edited.size = size.into();
+                    commit.then_some(edited)
+                },
+            );
+            if let Some(edited) = section.body.flatten() {
+                return Some((entity, InspectorEdit::SetTransform2D(edited)));
+            }
+            if section.remove {
+                return Some((
+                    entity,
+                    InspectorEdit::RemoveComponent(crate::inspector::ComponentKind::Transform2D),
+                ));
             }
         }
 
@@ -8331,6 +8548,9 @@ impl EditorApp {
             CreateKind::Camera => Err(gn_rhi::RhiError::MissingRequirement(
                 "una cámara no tiene malla".into(),
             )),
+            CreateKind::Ui => Err(gn_rhi::RhiError::MissingRequirement(
+                "una entidad UI no tiene malla".into(),
+            )),
         }
     }
 
@@ -8528,6 +8748,8 @@ impl EditorApp {
             id,
             name: name.clone(),
             transform: Some(gn_scene::Transform::default()),
+            ui: None,
+            transform2d: None,
             mesh: Some(gn_scene::MeshRenderer { mesh, material }),
             mesh_source: Some(gn_scene::MeshSource::Model(display)),
             texture: None,
@@ -8629,6 +8851,7 @@ impl EditorApp {
             CreateKind::Empty => (None, None, TextKey::DemoEmpty),
             CreateKind::Folder => (None, None, TextKey::DemoFolder),
             CreateKind::Camera => (None, None, TextKey::DemoCamera),
+            CreateKind::Ui => (None, None, TextKey::DemoUi),
             CreateKind::Light => (
                 None,
                 Some(gn_scene::DirectionalLight {
@@ -8646,6 +8869,7 @@ impl EditorApp {
         let transform = match kind {
             CreateKind::Empty => None,
             CreateKind::Folder => None,
+            CreateKind::Ui => None,
             CreateKind::Plane => Some(gn_scene::Transform {
                 translation: gn_math::Vec3::new(0.0, 0.5, 0.0),
                 scale: gn_math::Vec3::new(10.0, 0.2, 10.0),
@@ -8660,6 +8884,8 @@ impl EditorApp {
             id: self.registry.next_id(),
             name: name.clone(),
             transform,
+            ui: (kind == CreateKind::Ui).then(gn_scene::Ui::default),
+            transform2d: (kind == CreateKind::Ui).then(gn_scene::Transform2D::default),
             mesh,
             mesh_source: kind.mesh_source(),
             texture: None,
@@ -8712,6 +8938,8 @@ impl EditorApp {
             id: self.stable_id_for(entity),
             name: self.world.name_of(entity).unwrap_or_default(),
             transform: self.world.transform_of(entity),
+            ui: self.world.ui_of(entity),
+            transform2d: self.world.transform2d_of(entity),
             mesh: self.world.mesh_renderer_of(entity),
             mesh_source: self.world.mesh_source_of(entity),
             texture: self.world.texture_source_of(entity),
@@ -9210,6 +9438,10 @@ impl EditorApp {
             InspectorEdit::SetCamera(camera) => self.apply_camera_change(entity, camera)?,
             InspectorEdit::SetCollider(collider) => self.apply_collider_live(entity, collider)?,
             InspectorEdit::SetPhysics(physics) => self.apply_physics_change(entity, physics)?,
+            InspectorEdit::SetUi(ui) => self.apply_ui_change(entity, ui)?,
+            InspectorEdit::SetTransform2D(transform) => {
+                self.apply_transform2d_change(entity, transform)?
+            }
             InspectorEdit::SetScripts(scripts) => self.apply_scripts_change(entity, scripts)?,
         };
         if changed
@@ -9247,6 +9479,30 @@ impl EditorApp {
         if self.world.is_folder(entity) {
             debug!("inspector: la carpeta no admite componentes ({kind:?})");
             return Ok(false);
+        }
+        // Una entidad es 2D o 3D, nunca las dos (D127). El menú ya filtra la
+        // familia contraria, pero la regla se aplica también por código.
+        if add {
+            let kind_2d = matches!(kind, ComponentKind::Ui | ComponentKind::Transform2D);
+            let kind_3d = matches!(
+                kind,
+                ComponentKind::Transform
+                    | ComponentKind::Mesh
+                    | ComponentKind::Texture
+                    | ComponentKind::Camera
+                    | ComponentKind::Light
+                    | ComponentKind::Collider
+                    | ComponentKind::Physics
+            );
+            if (kind_2d && self.world.has_spatial_3d(entity))
+                || (kind_3d && self.world.has_spatial_2d(entity))
+            {
+                warn!(
+                    "inspector: {} no se puede añadir a una entidad de la otra familia espacial (D127)",
+                    self.i18n.t(component_text_key(kind))
+                );
+                return Ok(false);
+            }
         }
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let mut after = before.clone();
@@ -9291,6 +9547,20 @@ impl EditorApp {
             ComponentKind::Physics => {
                 after.physics = add.then(gn_scene::Physics::default);
             }
+            ComponentKind::Ui => {
+                if add {
+                    after.ui = Some(gn_scene::Ui::default());
+                    // Invariante del editor: UI y Transform2D van juntos.
+                    if after.transform2d.is_none() {
+                        after.transform2d = Some(gn_scene::Transform2D::default());
+                    }
+                } else {
+                    after.ui = None;
+                }
+            }
+            ComponentKind::Transform2D => {
+                after.transform2d = add.then(gn_scene::Transform2D::default);
+            }
             ComponentKind::Script => {
                 if add {
                     after.scripts.push(gn_scene::ScriptEntry::default());
@@ -9299,6 +9569,35 @@ impl EditorApp {
                 }
             }
         }
+        after.normalize_2d();
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica un cambio del componente UI como un comando del historial
+    /// (un paso por interacción confirmada, D127).
+    fn apply_ui_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        ui: gn_scene::Ui,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.ui = Some(ui);
+        after.normalize_2d();
+        Ok(self.commit_components_change(entity, before, after))
+    }
+
+    /// Aplica un cambio del Transform2D como un comando del historial
+    /// (un paso por interacción confirmada, D127).
+    fn apply_transform2d_change(
+        &mut self,
+        entity: gn_scene::Entity,
+        transform: gn_scene::Transform2D,
+    ) -> Result<bool, crate::inspector::EditError> {
+        let before = crate::history::EntityComponents::of(&self.world, entity);
+        let mut after = before.clone();
+        after.transform2d = Some(transform);
+        after.normalize_2d();
         Ok(self.commit_components_change(entity, before, after))
     }
 
@@ -14685,6 +14984,10 @@ mod tests {
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
                 InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
+                InspectorEdit::SetUi(ui) => app.apply_ui_change(entity, ui),
+                InspectorEdit::SetTransform2D(transform) => {
+                    app.apply_transform2d_change(entity, transform)
+                }
             };
             assert!(
                 result.is_ok(),
@@ -14832,6 +15135,10 @@ mod tests {
                 InspectorEdit::SetCollider(collider) => app.apply_collider_live(entity, collider),
                 InspectorEdit::SetPhysics(physics) => app.apply_physics_change(entity, physics),
                 InspectorEdit::SetScripts(scripts) => app.apply_scripts_change(entity, scripts),
+                InspectorEdit::SetUi(ui) => app.apply_ui_change(entity, ui),
+                InspectorEdit::SetTransform2D(transform) => {
+                    app.apply_transform2d_change(entity, transform)
+                }
             };
             let _ = result;
         }
@@ -24359,6 +24666,126 @@ mod play_light_tests {
         assert!(
             after.dot(before).abs() < 0.9999,
             "el script sí gira la luz: {before:?} -> {after:?}"
+        );
+    }
+
+    /// D127: añadir UI a una entidad vacía crea también Transform2D, y la
+    /// familia 2D bloquea la 3D (menú y código).
+    #[test]
+    fn ui_component_auto_adds_transform2d_and_blocks_3d() {
+        use crate::inspector::ComponentKind;
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        assert!(
+            app.apply_component_change(entity, ComponentKind::Ui, true)
+                .unwrap()
+        );
+        assert!(app.world.ui_of(entity).is_some());
+        assert!(
+            app.world.transform2d_of(entity).is_some(),
+            "UI añade Transform2D"
+        );
+        assert!(
+            app.world.transform_of(entity).is_none(),
+            "una UI no lleva Transform 3D"
+        );
+
+        // El menú ya no ofrece nada 3D...
+        let addable = crate::inspector::addable_components(
+            app.world.transform_of(entity).is_some(),
+            app.world.ui_of(entity).is_some(),
+            app.world.transform2d_of(entity).is_some(),
+            app.world.mesh_source_of(entity).is_some()
+                || app.world.mesh_renderer_of(entity).is_some(),
+            app.world.directional_light_of(entity).is_some(),
+            app.world.texture_source_of(entity).is_some(),
+            app.world.camera_of(entity).is_some(),
+            app.world.collider_of(entity).is_some(),
+            app.world.physics_of(entity).is_some(),
+        );
+        assert!(!addable.contains(&ComponentKind::Mesh));
+        assert!(!addable.contains(&ComponentKind::Transform));
+        // ...y el código también lo rechaza.
+        assert!(
+            !app.apply_component_change(entity, ComponentKind::Mesh, true)
+                .unwrap()
+        );
+        assert!(
+            !app.apply_component_change(entity, ComponentKind::Transform, true)
+                .unwrap()
+        );
+
+        // Al revés: una entidad 3D no admite UI.
+        let cube = app.world.spawn();
+        assert!(
+            !app.apply_component_change(cube, ComponentKind::Ui, true)
+                .unwrap()
+        );
+        assert!(app.world.ui_of(cube).is_none());
+    }
+
+    /// D127: editar UI/Transform2D desde el Inspector se deshace y rehace
+    /// con el historial, y la regla del plano se aplica también aquí.
+    #[test]
+    fn inspector_ui_and_transform2d_edits_undo_and_redo() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.apply_component_change(entity, crate::inspector::ComponentKind::Ui, true)
+            .unwrap();
+        app.apply_ui_change(
+            entity,
+            gn_scene::Ui {
+                presence: gn_scene::UiPresence::Diegetic,
+                layer: 5,
+            },
+        )
+        .unwrap();
+        app.apply_transform2d_change(
+            entity,
+            gn_scene::Transform2D {
+                plane: gn_scene::UiPlane::Xz,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(app.world.ui_of(entity).unwrap().layer, 5);
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().plane,
+            gn_scene::UiPlane::Xz
+        );
+
+        app.history.undo(&mut app.world, &mut app.registry).unwrap();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().plane,
+            gn_scene::UiPlane::Xy
+        );
+        app.history.undo(&mut app.world, &mut app.registry).unwrap();
+        assert_eq!(app.world.ui_of(entity).unwrap().layer, 1);
+        assert_eq!(
+            app.world.ui_of(entity).unwrap().presence,
+            gn_scene::UiPresence::Incidental
+        );
+
+        app.history.redo(&mut app.world, &mut app.registry).unwrap();
+        app.history.redo(&mut app.world, &mut app.registry).unwrap();
+        assert_eq!(app.world.ui_of(entity).unwrap().layer, 5);
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().plane,
+            gn_scene::UiPlane::Xz
+        );
+
+        // Volver a incidental fija el plano XY.
+        app.apply_ui_change(
+            entity,
+            gn_scene::Ui {
+                presence: gn_scene::UiPresence::Incidental,
+                layer: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().plane,
+            gn_scene::UiPlane::Xy
         );
     }
 }
