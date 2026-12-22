@@ -3846,6 +3846,11 @@ impl Renderer {
         self.ui_atlas.add_image(key, width, height, rgba)
     }
 
+    /// ¿La textura de UI ya está en el atlas? Evita volver a copiar sus bytes.
+    pub fn has_ui_texture(&self, key: &str) -> bool {
+        self.ui_atlas.has_image(key)
+    }
+
     /// Genera los vértices del frame y sube a VRAM el atlas si cambió.
     fn prepare_ui(&mut self, frame: usize, width: u32, height: u32) -> Result<()> {
         let vertices = self.ui_atlas.build_vertices(&self.ui_items, width, height);

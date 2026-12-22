@@ -5543,6 +5543,9 @@ impl EditorApp {
                                 });
                         });
                     });
+                    // Los rects quedan expuestos para tests de interacción
+                    // (igual que los campos del Transform 3D).
+                    self.inspector_field_rects.extend(rects);
                     edited.position = position.into();
                     edited.size = size.into();
                     commit.then_some(edited)
@@ -11415,6 +11418,30 @@ impl EditorApp {
     /// Vista previa de la cámara activa: escena limpia (sin rejilla, ejes
     /// ni contorno), con su Transform y su proyección. Sin cámara activa
     /// no se toca Vulkan.
+    /// Elementos de UI del frame y claves de sus texturas: decodifica las que
+    /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
+    /// listas vacías, para que no quede UI pegada de un frame anterior.
+    fn play_ui_frame(&mut self) -> (Vec<gn_rhi::UiItem>, Vec<String>) {
+        let Some(play) = &self.play else {
+            return (Vec::new(), Vec::new());
+        };
+        let items = play.ui_render_items(self.i18n);
+        let keys = play.ui_texture_keys();
+        for key in &keys {
+            if !self.ui_texture_cache.contains_key(key) {
+                let path = play.asset_path(key);
+                let decoded = gn_assets::load_image(&path)
+                    .ok()
+                    .map(|image| (image.width, image.height, image.pixels));
+                if decoded.is_none() {
+                    warn!("ui: no se pudo cargar la textura {key}");
+                }
+                self.ui_texture_cache.insert(key.clone(), decoded);
+            }
+        }
+        (items, keys)
+    }
+
     fn render_camera_preview(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let Some(entity) = self.world.active_camera() else {
             return;
@@ -11433,6 +11460,8 @@ impl EditorApp {
             return;
         };
         renderer.set_lights(&lights, 0.15);
+        // Sin Play no hay UI: limpia la del frame anterior.
+        renderer.set_ui_items(&[]);
         match renderer.render_offscreen_from_matrices(
             width,
             height,
@@ -11507,23 +11536,13 @@ impl EditorApp {
                 model,
             })
             .collect();
-        let ui_items = play.ui_render_items(self.i18n);
-        let texture_keys = play.ui_texture_keys();
+        let (ui_items, texture_keys) = self.play_ui_frame();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        // Texturas de UI: se decodifica una vez por ruta y el atlas del
-        // renderer las cachea (no se recargan por frame).
         for key in texture_keys {
-            if !self.ui_texture_cache.contains_key(&key) {
-                let path = play.asset_path(&key);
-                let decoded = gn_assets::load_image(&path)
-                    .ok()
-                    .map(|image| (image.width, image.height, image.pixels));
-                if decoded.is_none() {
-                    warn!("ui: no se pudo cargar la textura {key}");
-                }
-                self.ui_texture_cache.insert(key.clone(), decoded);
+            if renderer.has_ui_texture(&key) {
+                continue;
             }
             if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
                 renderer.upload_ui_texture(&key, *width, *height, pixels);
@@ -11550,6 +11569,9 @@ impl EditorApp {
         // editor, que está congelado.
         let playing = self.play.is_some();
         let lights = directional_lights_for_renderer(self.inspected_world());
+        // La UI se recalcula también en esta pestaña: si no, el pase 2D seguiría
+        // dibujando la última lista fijada (p. ej. al editar Transform2D).
+        let (ui_items, texture_keys) = self.play_ui_frame();
         let snapshot_items: Vec<DrawItem>;
         let draw_items: &[DrawItem] = if let Some(play) = &self.play {
             snapshot_items = play
@@ -11579,6 +11601,15 @@ impl EditorApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        for key in texture_keys {
+            if renderer.has_ui_texture(&key) {
+                continue;
+            }
+            if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
+                renderer.upload_ui_texture(&key, *width, *height, pixels);
+            }
+        }
+        renderer.set_ui_items(&ui_items);
         renderer.set_lights(&lights, 0.15);
         match renderer.render_offscreen_with_outline(
             width,
@@ -15480,6 +15511,88 @@ mod tests {
             "arrastrar el campo X debe mover el cubo en el mundo: antes {before:?}, después {after:?}"
         );
         gn_log::assert_clean("test dragging_the_position_x_field_changes_the_world");
+    }
+
+    /// D127/D129: arrastrar el campo X de Posición del Transform2D en el
+    /// Inspector real mueve la entidad y deja un único comando de historial.
+    #[test]
+    fn dragging_the_transform2d_position_field_changes_the_world() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.world.insert(entity, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .unwrap();
+        app.world.propagate();
+        app.selection.select(Some(entity));
+
+        let ctx = egui::Context::default();
+        for step in 0..3 {
+            let _ = inspector_frame(&ctx, &mut app, Vec::new(), step as f64 * 0.016);
+        }
+        let _ = inspector_frame(&ctx, &mut app, Vec::new(), 0.064);
+        let center = app
+            .inspector_field_rects
+            .first()
+            .map(|rect| rect.center())
+            .expect("el campo X de Transform2D debe registrarse");
+        let modifiers = egui::Modifiers::default();
+        let _ = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            0.08,
+        );
+        let (edit, _) = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.096,
+        );
+        apply_inspector_edit(&mut app, edit);
+        for step in 1..=10 {
+            let pos = center + egui::vec2(8.0 * step as f32, 0.0);
+            let (edit, _) = inspector_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos)],
+                0.096 + step as f64 * 0.016,
+            );
+            apply_inspector_edit(&mut app, edit);
+        }
+        let (edit, _) = inspector_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: center + egui::vec2(80.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.3,
+        );
+        apply_inspector_edit(&mut app, edit);
+
+        let after = app.world.transform2d_of(entity).expect("Transform2D vivo");
+        assert!(
+            after.position.x > 0.5,
+            "arrastrar X debe cambiar el mundo: {after:?}"
+        );
+        assert!(app.history.undo_len() > 0, "deja un comando de historial");
+        app.history.undo(&mut app.world, &mut app.registry).unwrap();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().position.x,
+            0.0,
+            "deshacer vuelve al valor inicial"
+        );
+        gn_log::assert_clean("test dragging_the_transform2d_position_field_changes_the_world");
     }
 
     /// Como `ui()` ante una edición: un error de las operaciones puras
