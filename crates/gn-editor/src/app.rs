@@ -13628,21 +13628,39 @@ impl eframe::App for EditorApp {
     }
 }
 
+/// Icono de la ventana del editor: el `zenith.ico` de la raíz del proyecto,
+/// decodificado en tiempo de ejecución.
+fn window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../zenith.ico");
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico)
+        .ok()?
+        .to_rgba8();
+    Some(egui::IconData {
+        rgba: image.as_raw().clone(),
+        width: image.width(),
+        height: image.height(),
+    })
+}
+
 /// Arranca la ventana del editor. El título y los paneles salen de
 /// `gn-i18n`; el backend gráfico de la UI es wgpu/Vulkan (D80).
 pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
     let i18n = I18n::spanish();
+    // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho y 1/3 del
+    // alto para el Explorador; el mínimo 1200x720 garantiza laterales de
+    // 300 pt o más cuando se recalcula. Arranca maximizado (revisión de
+    // interfaz); el tamaño inicial queda como respaldo si el sistema no lo
+    // maximiza. El icono es el logo del proyecto.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(INITIAL_WINDOW_SIZE)
+        .with_maximized(true)
+        .with_min_inner_size([1200.0, 720.0])
+        .with_title(i18n.t(TextKey::AppTitle));
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho
-            // y 1/3 del alto para el Explorador; el mínimo 1200x720
-            // garantiza laterales de 300 pt o mas cuando se recalcula.
-            // Arranca maximizado (revisión de interfaz); el tamaño
-            // inicial queda como respaldo si el sistema no lo maximiza.
-            .with_inner_size(INITIAL_WINDOW_SIZE)
-            .with_maximized(true)
-            .with_min_inner_size([1200.0, 720.0])
-            .with_title(i18n.t(TextKey::AppTitle)),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -16170,6 +16188,18 @@ mod tests {
         assert_eq!(
             app.world.transform2d_of(entity).unwrap().position,
             gn_math::Vec2::ZERO
+        );
+    }
+
+    /// El icono de la ventana sale del `zenith.ico` del proyecto.
+    #[test]
+    fn the_window_icon_decodes_from_the_project_ico() {
+        let icon = window_icon().expect("zenith.ico debe decodificar");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(
+            icon.rgba.len(),
+            (icon.width * icon.height * 4) as usize,
+            "RGBA8 del tamaño declarado"
         );
     }
 
