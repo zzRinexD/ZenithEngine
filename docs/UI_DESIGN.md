@@ -222,6 +222,28 @@ Una entidad con `ui`/`transform2d` no escribe `Transform` 3D al cargar (aunque
 el formato guarde los campos `translation`/`rotation`/`scale` por
 compatibilidad). Una entidad sin esos campos carga exactamente como antes.
 
+## Previsualización y visibilidad en el editor (D131)
+
+En modo edición el Viewport dibuja las UI incidentales con el mismo pase 2D y
+las mismas propiedades que en Play: evalúa el nivel superior de cada script
+adjunto (con caché por fecha del archivo) y lee `background_color`,
+`border_color`, `border_width`, `corner_radius`, `texture`, `tint_color`,
+`text`, `text_key`, `font_size`, `color`, `alignment`, `visible` y `layer`.
+Las entidades sin script, o sin relleno/textura/texto, se dibujan como marco
+(gris; azul si están seleccionadas) para seguir siendo visibles y agarrables
+con el gizmo 2D.
+
+Dos filtros, independientes del Play:
+
+- **«Mostrar UI»** (menú de ajustes del Viewport, activo por defecto): apaga
+  toda la previsualización y los gizmos 2D de edición.
+- **`Ui.show_in_viewport`** (casilla del Inspector, activa por defecto): apaga
+  solo esa entidad en edición y su selección 2D por click; seleccionada desde
+  la Jerarquía conserva su gizmo.
+
+Ninguno de los dos altera la escena guardada ni lo que se ejecuta con F5 o en
+`gn-runtime`.
+
 ## Fases
 
 1. **Fase 1 (D127, hecha): cimientos espaciales.** Componentes `Ui` y

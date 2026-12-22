@@ -69,7 +69,7 @@ pub fn detect_public_vars(source: &str) -> Result<Vec<PublicVar>, ScriptError> {
 
 /// API inerte para que el nivel superior de un script normal no falle al
 /// inspeccionarlo: métodos vacíos y campos neutros.
-fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
+pub(crate) fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
     let noop = || lua.create_function(|_, _: mlua::MultiValue| Ok(mlua::MultiValue::new()));
 
     let entity = lua.create_table()?;
@@ -103,6 +103,36 @@ fn install_stubs(lua: &Lua, env: &Table) -> mlua::Result<()> {
         }
         entity.set(component, table)?;
     }
+    // Sub-tablas 2D inertes (D131): el script puede leerlas o escribirlas en
+    // su nivel superior sin fallar al previsualizar.
+    let ui = lua.create_table()?;
+    for field in ["presence", "text", "text_key", "texture", "alignment"] {
+        ui.set(field, "")?;
+    }
+    ui.set("layer", 1)?;
+    for field in ["visible", "enabled"] {
+        ui.set(field, true)?;
+    }
+    for field in ["background_color", "border_color", "tint_color", "color"] {
+        let color = lua.create_table()?;
+        for channel in ["r", "g", "b", "a"] {
+            color.set(channel, 1.0)?;
+        }
+        ui.set(field, color)?;
+    }
+    for field in ["border_width", "corner_radius", "font_size"] {
+        ui.set(field, 0.0)?;
+    }
+    entity.set("ui", ui)?;
+    let transform2d = lua.create_table()?;
+    for field in ["position", "size"] {
+        let vector = lua.create_table()?;
+        vector.set("x", 0.0)?;
+        vector.set("y", 0.0)?;
+        transform2d.set(field, vector)?;
+    }
+    transform2d.set("rotation", 0.0)?;
+    entity.set("transform2d", transform2d)?;
     env.set("entity", entity)?;
 
     let physics = lua.create_table()?;

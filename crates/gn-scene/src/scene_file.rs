@@ -420,6 +420,9 @@ pub struct UiFile {
     pub presence: UiPresenceFile,
     #[serde(default = "default_ui_layer")]
     pub layer: u32,
+    /// Escenas anteriores al campo cargan con true (D131).
+    #[serde(default = "default_true")]
+    pub show_in_viewport: bool,
 }
 
 fn default_ui_layer() -> u32 {
@@ -451,19 +454,22 @@ impl From<Ui> for UiFile {
                 UiPresence::Diegetic => UiPresenceFile::Diegetic,
             },
             layer: ui.layer.max(Ui::MIN_LAYER),
+            show_in_viewport: ui.show_in_viewport,
         }
     }
 }
 
 impl From<UiFile> for Ui {
     fn from(ui: UiFile) -> Self {
-        Ui::new(
+        let mut loaded = Ui::new(
             match ui.presence {
                 UiPresenceFile::Incidental => UiPresence::Incidental,
                 UiPresenceFile::Diegetic => UiPresence::Diegetic,
             },
             ui.layer,
-        )
+        );
+        loaded.show_in_viewport = ui.show_in_viewport;
+        loaded
     }
 }
 
@@ -1435,6 +1441,7 @@ mod tests {
                 Ui {
                     presence: UiPresence::Diegetic,
                     layer: 3,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();
@@ -1503,6 +1510,7 @@ mod tests {
                 Ui {
                     presence: UiPresence::Diegetic,
                     layer: 2,
+                    show_in_viewport: true,
                 },
             )
             .unwrap();
@@ -1543,5 +1551,34 @@ mod tests {
         let error = load_error(&scene);
         assert!(matches!(error, SceneError::Malformed(_)), "{error:?}");
         assert!(error.to_string().contains("2D"), "{error}");
+    }
+
+    /// D131: show_in_viewport viaja en el .zen; las escenas antiguas sin el
+    /// campo cargan con true y un false explícito se conserva.
+    #[test]
+    fn ui_show_in_viewport_serializes_and_old_scenes_default_true() {
+        let old = r#"{"version":1,"entities":[{"id":0,"name":"Vieja","ui":{"presence":"incidental","layer":1},"transform2d":{}}]}"#;
+        let loaded = World::from_scene(&SceneFile::from_json(old).unwrap()).unwrap();
+        let ui = loaded
+            .ui_of(loaded.entities()[0])
+            .expect("UI de la escena vieja");
+        assert!(ui.show_in_viewport, "sin el campo, true");
+
+        let mut world = World::new();
+        let entity = world.spawn_empty();
+        world
+            .insert(
+                entity,
+                Ui {
+                    show_in_viewport: false,
+                    layer: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let json = world.to_scene(None).to_json().unwrap();
+        assert!(json.contains("\"show_in_viewport\": false"), "{json}");
+        let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
+        assert!(!loaded.ui_of(loaded.entities()[0]).unwrap().show_in_viewport);
     }
 }

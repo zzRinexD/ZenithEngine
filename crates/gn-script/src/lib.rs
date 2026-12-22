@@ -344,6 +344,49 @@ pub struct PhysicsState {
     pub pushable: bool,
 }
 
+/// Ejecuta el nivel superior de un script en un entorno aislado (stubs de la
+/// API + defaults reservados de UI) y devuelve sus propiedades visuales.
+/// Es lo que previsualiza el editor en modo edición sin arrancar el Play
+/// (D131): `layer`/`presence` iniciales salen del componente UI de la entidad.
+pub fn preview_ui_visual(
+    source: &str,
+    layer: u32,
+    presence: UiPresence,
+) -> Result<UiVisual, ScriptError> {
+    let lua = Lua::new();
+    api::sandbox(&lua);
+    let env = lua
+        .create_table()
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    detect::install_stubs(&lua, &env).map_err(|error| ScriptError::Lua(error.to_string()))?;
+    for (name, value) in
+        api::ui_default_globals(&lua).map_err(|error| ScriptError::Lua(error.to_string()))?
+    {
+        env.set(name, value)
+            .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    }
+    env.set("layer", layer.max(1))
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    env.set("presence", presence.as_str())
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    let _ = lua.set_hook(
+        mlua::HookTriggers::new().every_nth_instruction(1_000_000),
+        |_lua, _debug| {
+            Err(mlua::Error::runtime(
+                "límite de instrucciones excedido al previsualizar el script",
+            ))
+        },
+    );
+    let result = lua
+        .load(source)
+        .set_name("script")
+        .set_environment(env.clone())
+        .exec();
+    lua.remove_hook();
+    result.map_err(|error| ScriptError::Lua(error.to_string()))?;
+    Ok(api::read_ui_visual(&env).unwrap_or_default())
+}
+
 /// Entrada de ventana congelada para un frame (nombres ya normalizados).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InputSnapshot {
@@ -2137,5 +2180,51 @@ mod tests {
                 ("on_hover".to_string(), "on_hover_enter/on_hover_exit"),
             ]
         );
+    }
+
+    /// D131: la previsualización de edición extrae TODAS las propiedades
+    /// visuales del script (colores, radio, textura, texto...), y arranca
+    /// con la capa/presencia del componente UI de la entidad.
+    #[test]
+    fn preview_extracts_full_visual_properties() {
+        let visual = preview_ui_visual(
+            r#"
+            visible = false
+            layer = 3
+            background_color = { 0.14, 0.18, 0.28, 0.92 }
+            border_color = { r = 1, g = 0.5, b = 0, a = 1 }
+            border_width = 2
+            corner_radius = 8
+            texture = "assets/ui/panel.png"
+            tint_color = { 0.5, 0.5, 0.5, 1 }
+            text = "Hola"
+            text_key = "Hierarchy"
+            font_size = 24
+            color = { 1, 0, 0, 1 }
+            alignment = "center"
+            "#,
+            1,
+            UiPresence::Incidental,
+        )
+        .expect("previsualiza");
+        assert!(!visual.visible);
+        assert_eq!(visual.layer, 3);
+        assert_eq!(visual.background_color, [0.14, 0.18, 0.28, 0.92]);
+        assert_eq!(visual.border_color, [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(visual.border_width, 2.0);
+        assert_eq!(visual.corner_radius, 8.0);
+        assert_eq!(visual.texture.as_deref(), Some("assets/ui/panel.png"));
+        assert_eq!(visual.tint_color, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(visual.text, "Hola");
+        assert_eq!(visual.text_key.as_deref(), Some("Hierarchy"));
+        assert_eq!(visual.font_size, 24.0);
+        assert_eq!(visual.color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(visual.alignment, UiAlignment::Center);
+
+        // El anfitrión inyecta la capa/presencia del componente si el script
+        // no las fija.
+        let defaults = preview_ui_visual("text = 'x'", 7, UiPresence::Diegetic).unwrap();
+        assert_eq!(defaults.layer, 7);
+        assert_eq!(defaults.presence, UiPresence::Diegetic);
     }
 }

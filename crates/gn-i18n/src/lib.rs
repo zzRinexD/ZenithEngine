@@ -129,6 +129,10 @@ pub enum TextKey {
     ComponentTransform2D,
     /// Etiqueta de la presencia de una UI (incidental o diegética).
     UiPresence,
+    /// Interruptor global: mostrar la previsualización de UI en el Viewport.
+    ShowUi,
+    /// Casilla por entidad: mostrar esta UI en el Viewport en edición.
+    ShowInViewport,
     /// UI de pantalla (HUD), siempre en el plano XY.
     UiPresenceIncidental,
     /// UI dentro del mundo 3D, con plano elegible.
@@ -379,7 +383,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 154] = [
+    pub const ALL: [TextKey; 156] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -414,6 +418,8 @@ impl TextKey {
         TextKey::ComponentUi,
         TextKey::ComponentTransform2D,
         TextKey::UiPresence,
+        TextKey::ShowUi,
+        TextKey::ShowInViewport,
         TextKey::UiPresenceIncidental,
         TextKey::UiPresenceDiegetic,
         TextKey::UiLayer,
@@ -662,6 +668,8 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentUi => "UI",
         TextKey::ComponentTransform2D => "Transform 2D",
         TextKey::UiPresence => "Presencia",
+        TextKey::ShowUi => "Mostrar UI",
+        TextKey::ShowInViewport => "Mostrar en Viewport",
         TextKey::UiPresenceIncidental => "Incidental",
         TextKey::UiPresenceDiegetic => "Diegética",
         TextKey::UiLayer => "Capa",
