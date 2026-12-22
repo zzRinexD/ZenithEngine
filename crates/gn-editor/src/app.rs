@@ -1296,6 +1296,12 @@ fn apply_preview_override(
         ("font_size", gn_scene::ScriptVarValue::Number(number)) => {
             visual.font_size = (*number as f32).max(1.0);
         }
+        ("rotation", gn_scene::ScriptVarValue::Number(number)) => {
+            let rotation = *number as f32;
+            if rotation.is_finite() {
+                visual.transform.rotation = Some(rotation);
+            }
+        }
         ("alignment", gn_scene::ScriptVarValue::String(text)) => {
             visual.alignment = match text.as_str() {
                 "center" => gn_script::UiAlignment::Center,
@@ -4575,10 +4581,11 @@ pub struct EditorApp {
     /// Imágenes de UI ya decodificadas (ruta -> RGBA8), para no releerlas ni
     /// decodificarlas en cada frame; el atlas del renderer las cachea.
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
-    /// Previsualización de UI por ruta de script y fecha de modificación: se
-    /// recalcula sola al guardar el `.lua` (D131).
+    /// Previsualización de UI por ruta de script, fecha de modificación,
+    /// capa y presencia: se recalcula sola al guardar el `.lua` o cambiar
+    /// la capa/presencia de la entidad (D131/D132).
     ui_preview_cache:
-        std::collections::HashMap<String, (std::time::SystemTime, gn_script::UiVisual)>,
+        std::collections::HashMap<String, (std::time::SystemTime, u32, bool, gn_script::UiVisual)>,
     /// Último aviso del componente Script (crear, asignar, error).
     script_notice: Option<String>,
     /// Popup de creación de script abierto, si lo hay.
@@ -10099,6 +10106,9 @@ impl EditorApp {
         if changed {
             let _ = self.world.insert(entity, transform);
             self.refresh_after_transform_edit(true);
+            // D132: actualizar los literales del .lua adjunto si este
+            // declara position/size/rotation.
+            self.sync_lua_transform_from_world(entity);
         }
         Ok(changed)
     }
@@ -10188,6 +10198,8 @@ impl EditorApp {
                 self.history.undo_len()
             );
         }
+        // D132: reflejar el transform final en los literales del .lua.
+        self.sync_lua_transform_from_world(drag.entity);
     }
 
     /// Aplica un cambio de propiedades de la cámara como un comando del
@@ -10343,6 +10355,101 @@ impl EditorApp {
         gn_script::detect_public_vars(&source).map_err(|error| format!("{relative}: {error}"))
     }
 
+    /// Lee el `.lua` de `relative` y previsualiza su nivel superior, de
+    /// modo edición (capa/presencia neutros). Sirve para extraer el
+    /// transform declarativo (position/size/rotation) sin depender del
+    /// componente UI.
+    fn script_visual_from_source(&self, relative: &str) -> Option<gn_script::UiVisual> {
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        };
+        let source = std::fs::read_to_string(&path).ok()?;
+        gn_script::preview_ui_visual(&source, 1, gn_script::UiPresence::Incidental).ok()
+    }
+
+    /// Lee el texto de un `.lua` de `relative` desde el disco.
+    fn read_script_source(&self, relative: &str) -> Option<String> {
+        let path = match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        };
+        std::fs::read_to_string(&path).ok()
+    }
+
+    /// Reescribe los literales de position/size/rotation de los `.lua`
+    /// adjuntos a `entity` con el transform actual del mundo (D132).
+    /// Solo toca el archivo si el `.lua` declara esos globales y algún
+    /// literal cambia; la pestaña abierta sin cambios se recarga
+    /// conservando el cursor y sin marcar el documento como sucio.
+    fn sync_lua_transform_from_world(&mut self, entity: gn_scene::Entity) {
+        let Some(transform) = self.world.transform2d_of(entity) else {
+            return;
+        };
+        let ui_transform = gn_script::UiTransform {
+            position: Some(transform.position.to_array()),
+            size: Some(transform.size.to_array()),
+            rotation: Some(transform.rotation),
+        };
+        let paths: Vec<String> = self
+            .world
+            .scripts_of(entity)
+            .into_iter()
+            .map(|entry| entry.path)
+            .filter(|path| !path.trim().is_empty())
+            .collect();
+        let mut changed_paths = Vec::new();
+        for relative in paths {
+            let Some(source) = self.read_script_source(&relative) else {
+                continue;
+            };
+            let Some(rewritten) =
+                crate::lua_transform::rewrite_transform_literals(&source, &ui_transform)
+            else {
+                // Sin declaraciones (o sin cambios reales): no se toca el
+                // archivo ni se invalida nada.
+                continue;
+            };
+            let absolute = match &self.project {
+                Some(project) => project.absolute(std::path::Path::new(&relative)),
+                None => std::path::PathBuf::from(&relative),
+            };
+            if let Err(error) = std::fs::write(&absolute, &rewritten.text) {
+                warn!(
+                    "script: no se pudieron actualizar los literales de {}: {error}",
+                    absolute.display()
+                );
+                continue;
+            }
+            // Pestaña abierta y limpia: recargar el texto en memoria y
+            // mapear el cursor al nuevo índice para que egui lo recolque
+            // en el siguiente frame. `text == saved_text` sigue siendo
+            // cierto: la pestaña no queda sucia.
+            if let Some(document) = self.lua_tabs.iter_mut().find(|tab| tab.path == relative)
+                && !document.is_modified()
+            {
+                let old_char = crate::code_editor::char_index_for_line_column(
+                    &document.text,
+                    document.cursor.0,
+                    document.cursor.1,
+                );
+                let new_char = rewritten.map_char_index(&document.text, old_char);
+                document.text = rewritten.text.clone();
+                document.saved_text = rewritten.text;
+                document.cursor = crate::code_editor::line_column(&document.text, new_char);
+                document.pending_cursor = Some(new_char);
+            }
+            changed_paths.push(relative);
+        }
+        // Re-detectar variables públicas (p. ej. `rotation` es un número
+        // de nivel superior) sin perder las personalizaciones del Inspector
+        // (la caché previa da los valores por defecto viejos) e invalidar
+        // las cachés de previsualización de los `.lua` reescritos.
+        for relative in changed_paths {
+            self.sync_script_vars_from_code(&relative);
+        }
+    }
+
     /// Descarta todas las pestañas de código abiertas (cambio de proyecto:
     /// sus rutas relativas ya no significan lo mismo).
     fn reset_lua_tabs(&mut self) {
@@ -10479,6 +10586,7 @@ impl EditorApp {
     /// - las que no cambiaron conservan su valor personalizado del Inspector.
     fn sync_script_vars_from_code(&mut self, relative: &str) {
         let previous = self.script_vars_cache.remove(relative);
+        self.ui_preview_cache.remove(relative);
         let detected = self.detect_script_vars(relative);
         if let Err(error) = &detected {
             warn!("script: no se pudieron releer las variables de {relative}: {error}");
@@ -10493,6 +10601,10 @@ impl EditorApp {
             .into_iter()
             .map(|var| (var.name, var.default))
             .collect();
+        // D132: el código del archivo puede declarar position/size/
+        // rotation; se previsualiza una vez y se aplica a las
+        // entidades con scripts de ese archivo.
+        let declared_visual = self.script_visual_from_source(relative);
         self.script_vars_cache
             .insert(relative.to_string(), Ok(vars.clone()));
         for entity in self.world.entities() {
@@ -10527,6 +10639,27 @@ impl EditorApp {
                 let name = self.world.name_of(entity).unwrap_or_default();
                 let _ = self.world.set_scripts(entity, scripts);
                 info!("script: variables de {relative} actualizadas en {name}");
+            }
+        }
+        // D132: si el código declara position/size/rotation, se aplica al
+        // Transform2D de las entidades que usan este archivo.
+        let entities: Vec<gn_scene::Entity> = self
+            .world
+            .entities()
+            .into_iter()
+            .filter(|entity| {
+                self.world.ui_of(*entity).is_some()
+                    && self.world.transform2d_of(*entity).is_some()
+                    && self
+                        .world
+                        .scripts_of(*entity)
+                        .iter()
+                        .any(|entry| entry.path == relative)
+            })
+            .collect();
+        if let Some(visual) = declared_visual {
+            for entity in entities {
+                self.apply_visual_transform(entity, &visual);
             }
         }
     }
@@ -10692,7 +10825,7 @@ impl EditorApp {
                             };
                             draw_reset_icon(ui.painter(), rect, color);
                             if response.on_hover_text(i18n.t(TextKey::Reload)).clicked() {
-                                self.script_vars_cache.remove(&path);
+                                self.sync_script_vars_from_code(&path);
                             }
                             // Abre el .lua asignado en una pestaña del área
                             // central (se aplica tras la pasada del panel).
@@ -11669,17 +11802,23 @@ impl EditorApp {
         let stamp = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if let Some((cached_stamp, visual)) = self.ui_preview_cache.get(relative)
+        let layer = ui.layer.max(1);
+        let diegetic = ui.presence == gn_scene::UiPresence::Diegetic;
+        if let Some((cached_stamp, cached_layer, cached_diegetic, visual)) =
+            self.ui_preview_cache.get(relative)
             && *cached_stamp == stamp
+            && *cached_layer == layer
+            && *cached_diegetic == diegetic
         {
             return visual.clone();
         }
-        let presence = match ui.presence {
-            gn_scene::UiPresence::Incidental => gn_script::UiPresence::Incidental,
-            gn_scene::UiPresence::Diegetic => gn_script::UiPresence::Diegetic,
+        let presence = if diegetic {
+            gn_script::UiPresence::Diegetic
+        } else {
+            gn_script::UiPresence::Incidental
         };
         let visual = match std::fs::read_to_string(&path) {
-            Ok(source) => match gn_script::preview_ui_visual(&source, ui.layer, presence) {
+            Ok(source) => match gn_script::preview_ui_visual(&source, layer, presence) {
                 Ok(visual) => visual,
                 Err(error) => {
                     warn!("ui: no se pudo previsualizar {relative}: {error}");
@@ -11693,8 +11832,10 @@ impl EditorApp {
         };
         // Se cachea también el fallo (stamp de época): sin spam de avisos, y
         // se reintenta solo si el archivo aparece o cambia.
-        self.ui_preview_cache
-            .insert(relative.to_string(), (stamp, visual.clone()));
+        self.ui_preview_cache.insert(
+            relative.to_string(),
+            (stamp, layer, diegetic, visual.clone()),
+        );
         visual
     }
 
@@ -11710,6 +11851,38 @@ impl EditorApp {
             warn!("ui: no se pudo cargar la textura {key}");
         }
         self.ui_texture_cache.insert(key.to_string(), decoded);
+    }
+
+    /// Sincroniza el transform declarativo (`visual.transform`) del script
+    /// con el `Transform2D` de la entidad (D132): si el script declara
+    /// position/size/rotation, se mezcla sobre el transform actual y se
+    /// inserta en el mundo si cambió.
+    fn apply_visual_transform(&mut self, entity: gn_scene::Entity, visual: &gn_script::UiVisual) {
+        if visual.transform.is_empty() {
+            return;
+        }
+        let Some(current_transform) = self.world.transform2d_of(entity) else {
+            return;
+        };
+        let current = gn_script::Transform2DState {
+            position: current_transform.position.to_array(),
+            size: current_transform.size.to_array(),
+            rotation: current_transform.rotation,
+        };
+        let next = visual.transform.merged(current);
+        if next == current {
+            return;
+        }
+        let _ = self.world.insert(
+            entity,
+            gn_scene::Transform2D {
+                position: gn_math::Vec2::from(next.position),
+                size: gn_math::Vec2::from(next.size),
+                rotation: next.rotation,
+                plane: current_transform.plane,
+            },
+        );
+        self.refresh_after_transform_edit(true);
     }
 
     /// Datos 2D de cada entidad UI incidental en edición (sin Play): rect de
@@ -11728,12 +11901,6 @@ impl EditorApp {
             if !self.show_ui || !ui.show_in_viewport {
                 continue;
             }
-            let Some(transform) = self.world.transform2d_of(entity) else {
-                continue;
-            };
-            let Some(global) = self.world.global_transform2d_of(entity) else {
-                continue;
-            };
             // Se evalúa el nivel superior de cada script adjunto (con caché
             // por fecha del archivo) y gana la última instancia; después se
             // aplican los overrides simples del Inspector.
@@ -11744,6 +11911,24 @@ impl EditorApp {
                     apply_preview_override(&mut visual, name, value);
                 }
             }
+            // D132: el transform declarativo del script (position/size/
+            // rotation) se sincroniza con el Transform2D de la entidad.
+            // Durante un arrastre del gizmo 2D manda el mundo (el arrastre
+            // es el que fija la posición provisional; el `.lua` se
+            // actualiza al soltar).
+            let dragging = self
+                .gizmo2d_drag
+                .as_ref()
+                .is_some_and(|drag| drag.entity == entity);
+            if !dragging {
+                self.apply_visual_transform(entity, &visual);
+            }
+            let Some(transform) = self.world.transform2d_of(entity) else {
+                continue;
+            };
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
             let layer = visual.layer.max(1);
             preview.push((
                 gn_scene::UiHitRect {
@@ -16397,6 +16582,395 @@ mod tests {
         assert_eq!(items[0].text, "Jerarquía");
         assert_eq!(items[0].texture.as_deref(), Some("assets/ui/panel.png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: guardar un `.lua` con `position`/`size`/`rotation` declarados
+    /// actualiza de inmediato el `Transform2D` de la entidad UI+Transform2D
+    /// que lo usa, y la previsualización lo refleja.
+    #[test]
+    fn saving_lua_with_transform_updates_entity_transform2d() {
+        let dir = temp_project_dir("d132_save_transform");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/scripts")).expect("carpeta de scripts");
+        let relative = "assets/scripts/panel.lua";
+        std::fs::write(dir.join(relative), "function update(dt)\nend\n")
+            .expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.world.spawn_empty();
+        app.world
+            .insert(entity, gn_scene::Ui::default())
+            .expect("componente UI");
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .expect("Transform2D");
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: relative.into(),
+                    vars: Default::default(),
+                }],
+            )
+            .expect("componente Script");
+        app.world.propagate();
+        app.open_lua_tab(relative);
+        app.lua_tabs[0].text = "\
+position = { 150, 90 }
+size = { 300, 80 }
+rotation = 30
+function update(dt)
+end
+"
+        .into();
+        assert!(app.save_lua_tab(0, 0.0), "guardar el .lua");
+
+        let transform = app.world.transform2d_of(entity).expect("Transform2D vivo");
+        assert_eq!(transform.position, gn_math::Vec2::new(150.0, 90.0));
+        assert_eq!(transform.size, gn_math::Vec2::new(300.0, 80.0));
+        assert_eq!(transform.rotation, 30.0);
+
+        let preview = app.ui_preview();
+        assert_eq!(preview[0].0.size, gn_math::Vec2::new(300.0, 80.0));
+        // Centro = esquina (150,90) + mitad del tamaño girada 30°.
+        let expected_center = gn_scene::rotate_2d(gn_math::Vec2::new(150.0, 40.0), 30.0)
+            + gn_math::Vec2::new(150.0, 90.0);
+        assert!(
+            (preview[0].0.position - expected_center).length() < 0.01,
+            "centro de la UI: {:?}",
+            preview[0].0.position
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: evaluar un `.lua` en edición (sin guardar desde la pestaña)
+    /// también sincroniza `position`/`size`/`rotation` con el `Transform2D`.
+    #[test]
+    fn ui_preview_applies_script_transform_to_transform2d() {
+        let dir = temp_project_dir("d132_preview_transform");
+        std::fs::create_dir_all(&dir).expect("carpeta temporal");
+        let path = dir.join("panel.lua");
+        std::fs::write(
+            &path,
+            "position = { x = 150, y = 90 }\nsize = { w = 300, h = 80 }\n",
+        )
+        .expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.world
+            .insert(entity, gn_scene::Ui::default())
+            .expect("componente UI");
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .expect("Transform2D");
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: path.to_string_lossy().replace('\\', "/"),
+                    vars: Default::default(),
+                }],
+            )
+            .expect("componente Script");
+        app.world.propagate();
+
+        let preview = app.ui_preview();
+        let transform = app.world.transform2d_of(entity).expect("Transform2D vivo");
+        assert_eq!(transform.position, gn_math::Vec2::new(150.0, 90.0));
+        assert_eq!(transform.size, gn_math::Vec2::new(300.0, 80.0));
+        assert_eq!(preview[0].0.position, gn_math::Vec2::new(300.0, 130.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: editar Transform2D en el Inspector reescribe solo los literales
+    /// declarados del `.lua` adjunto, conserva el resto del archivo, recarga
+    /// la pestaña abierta sin marcarla sucia y preserva la posición del
+    /// cursor (también tras pintar el editor).
+    #[test]
+    fn editing_transform2d_rewrites_only_existing_lua_literals() {
+        let dir = temp_project_dir("d132_edit_literals");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/scripts")).expect("carpeta de scripts");
+        let relative = "assets/scripts/panel.lua";
+        let source = "\
+-- cabecera
+position = { x = 10, y = 20 }
+size = { w = 100, h = 40 }
+function update(dt)
+    position = { x = 1, y = 2 }
+end
+";
+        std::fs::write(dir.join(relative), source).expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.world.spawn_empty();
+        app.world
+            .insert(entity, gn_scene::Ui::default())
+            .expect("componente UI");
+        app.world
+            .insert(
+                entity,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(10.0, 20.0),
+                    size: gn_math::Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .expect("Transform2D");
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: relative.into(),
+                    vars: Default::default(),
+                }],
+            )
+            .expect("componente Script");
+        app.world.propagate();
+        app.open_lua_tab(relative);
+        app.lua_tabs[0].cursor = (5, 9);
+
+        let updated = gn_scene::Transform2D {
+            position: gn_math::Vec2::new(150.0, 90.0),
+            size: gn_math::Vec2::new(300.0, 80.0),
+            rotation: 25.0,
+            ..Default::default()
+        };
+        assert!(
+            app.apply_transform2d_live(entity, updated)
+                .expect("aplicar Transform2D")
+        );
+
+        let on_disk = std::fs::read_to_string(dir.join(relative)).expect("leer el .lua reescrito");
+        assert!(
+            on_disk.contains("position = { x = 150, y = 90 }"),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains("size = { w = 300, h = 80 }"), "{on_disk}");
+        assert!(
+            on_disk.contains("    position = { x = 1, y = 2 }"),
+            "la asignación dentro de update no se toca: {on_disk}"
+        );
+        assert!(on_disk.contains("-- cabecera"), "se conserva el comentario");
+        assert!(
+            !on_disk.contains("rotation ="),
+            "rotation no estaba declarada: no se inyecta: {on_disk}"
+        );
+
+        let document = &app.lua_tabs[0];
+        assert_eq!(document.text, on_disk, "la pestaña abierta se recarga");
+        assert!(
+            !document.is_modified(),
+            "recargar no debe marcar la pestaña como sucia"
+        );
+        assert_eq!(document.cursor, (5, 9), "el cursor lógico se conserva");
+        assert!(
+            document.pending_cursor.is_some(),
+            "queda pendiente aplicar el cursor a egui"
+        );
+
+        // Un frame real del editor consume el cursor pendiente y lo deja en
+        // la misma línea/columna tras el reemplazo.
+        let ctx = egui::Context::default();
+        let _ = viewport_frame(&ctx, &mut app, Vec::new(), 0.016);
+        assert!(app.lua_tabs[0].pending_cursor.is_none());
+        assert_eq!(app.lua_tabs[0].cursor, (5, 9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: si el `.lua` no declara position/size/rotation (aunque los
+    /// mencione en comentarios o cadenas), editar Transform2D no toca el
+    /// archivo ni la pestaña abierta.
+    #[test]
+    fn editing_transform2d_does_not_touch_lua_without_declarations() {
+        let dir = temp_project_dir("d132_no_declarations");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/scripts")).expect("carpeta de scripts");
+        let relative = "assets/scripts/panel.lua";
+        let source = "\
+-- position = { x = 1, y = 2 }
+text = \"rotation = 45\"
+function update(dt)
+end
+";
+        std::fs::write(dir.join(relative), source).expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.world.spawn_empty();
+        app.world
+            .insert(entity, gn_scene::Ui::default())
+            .expect("componente UI");
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .expect("Transform2D");
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: relative.into(),
+                    vars: Default::default(),
+                }],
+            )
+            .expect("componente Script");
+        app.world.propagate();
+        app.open_lua_tab(relative);
+        app.lua_tabs[0].cursor = (2, 4);
+
+        let updated = gn_scene::Transform2D {
+            position: gn_math::Vec2::new(200.0, 120.0),
+            size: gn_math::Vec2::new(250.0, 70.0),
+            rotation: 18.0,
+            ..Default::default()
+        };
+        assert!(
+            app.apply_transform2d_live(entity, updated)
+                .expect("aplicar Transform2D")
+        );
+        let on_disk = std::fs::read_to_string(dir.join(relative)).expect("leer el .lua");
+        assert_eq!(
+            on_disk, source,
+            "el archivo sin declaraciones queda intacto"
+        );
+        let document = &app.lua_tabs[0];
+        assert_eq!(document.text, source, "la pestaña no se recarga");
+        assert!(!document.is_modified());
+        assert_eq!(document.cursor, (2, 4));
+        assert!(document.pending_cursor.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: arrastrar el gizmo 2D no reescribe el `.lua` en cada frame;
+    /// al soltar actualiza solo el literal declarado (`position`) y la
+    /// previsualización no revierte el arrastre mientras se mueve.
+    #[test]
+    fn gizmo2d_drag_rewrites_declared_lua_literal_on_finish() {
+        let dir = temp_project_dir("d132_gizmo_literal");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/scripts")).expect("carpeta de scripts");
+        let relative = "assets/scripts/panel.lua";
+        let source = "position = { x = 10, y = 20 }\nfunction update(dt)\nend\n";
+        std::fs::write(dir.join(relative), source).expect("escribir el script");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let entity = app.world.spawn_empty();
+        app.world
+            .insert(entity, gn_scene::Ui::default())
+            .expect("componente UI");
+        let start_transform = gn_scene::Transform2D {
+            position: gn_math::Vec2::new(10.0, 20.0),
+            size: gn_math::Vec2::new(100.0, 40.0),
+            ..Default::default()
+        };
+        app.world
+            .insert(entity, start_transform)
+            .expect("Transform2D");
+        app.world
+            .set_scripts(
+                entity,
+                vec![gn_scene::ScriptEntry {
+                    path: relative.into(),
+                    vars: Default::default(),
+                }],
+            )
+            .expect("componente Script");
+        app.world.propagate();
+        app.open_lua_tab(relative);
+        // Llenar la caché de previsualización con el valor viejo del script.
+        let _ = app.ui_preview();
+
+        let drag = Gizmo2DDrag {
+            entity,
+            handle: crate::gizmo::Gizmo2DHandle::MoveFree,
+            start_pointer: gn_math::Vec2::ZERO,
+            start_transform,
+            before: crate::history::EntityComponents::of(&app.world, entity),
+        };
+        app.apply_gizmo2d_drag(&drag, gn_math::Vec2::new(15.0, -5.0), gn_math::Vec2::ZERO);
+        app.gizmo2d_drag = Some(drag);
+        // Durante el arrastre el archivo no se toca y el preview no revierte
+        // la posición provisional.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(relative)).expect("leer el .lua"),
+            source
+        );
+        let _ = app.ui_preview();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().position,
+            gn_math::Vec2::new(25.0, 15.0),
+            "el arrastre manda mientras el gizmo está activo"
+        );
+        app.finish_gizmo2d_drag();
+        let on_disk = std::fs::read_to_string(dir.join(relative)).expect("leer el .lua");
+        assert!(
+            on_disk.contains("position = { x = 25, y = 15 }"),
+            "{on_disk}"
+        );
+        assert!(!on_disk.contains("size ="), "size no se inyecta: {on_disk}");
+        assert!(
+            !on_disk.contains("rotation ="),
+            "rotation no se inyecta: {on_disk}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: en PlayMode, declarar position/size/rotation en el nivel
+    /// superior los aplica al arrancar y cambiarlos en `update` mueve,
+    /// redimensiona y rota la UI en el mismo frame.
+    #[test]
+    fn play_mode_applies_lua_ui_transform_in_real_time() {
+        let mut world = gn_scene::World::new();
+        let ui = world.spawn_empty();
+        world.insert(ui, gn_scene::Ui::default()).unwrap();
+        world
+            .insert(
+                ui,
+                gn_scene::Transform2D {
+                    size: gn_math::Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(ui.index()),
+            path: "panel.lua".into(),
+            source: "\
+position = { 150, 90 }
+size = { 300, 80 }
+function update(dt)
+    position = { 170, 100 }
+    size = { 320, 90 }
+    rotation = 15
+end
+"
+            .into(),
+            vars: Default::default(),
+            ui: true,
+        });
+        play.start_scripts();
+        let transform = play.world.transform2d_of(ui).expect("Transform2D en Play");
+        assert_eq!(transform.position, gn_math::Vec2::new(150.0, 90.0));
+        assert_eq!(transform.size, gn_math::Vec2::new(300.0, 80.0));
+        let items = play.ui_render_items(I18n::spanish());
+        assert_eq!(items[0].position, [300.0, 130.0]);
+        assert_eq!(items[0].size, [300.0, 80.0]);
+
+        play.update(1.0 / 60.0);
+        let transform = play.world.transform2d_of(ui).expect("Transform2D en Play");
+        assert_eq!(transform.position, gn_math::Vec2::new(170.0, 100.0));
+        assert_eq!(transform.size, gn_math::Vec2::new(320.0, 90.0));
+        assert_eq!(transform.rotation, 15.0);
+        let items = play.ui_render_items(I18n::spanish());
+        assert_eq!(items[0].size, [320.0, 90.0]);
+        assert_eq!(items[0].rotation, 15.0);
+        let expected_center = gn_scene::rotate_2d(gn_math::Vec2::new(160.0, 45.0), 15.0)
+            + gn_math::Vec2::new(170.0, 100.0);
+        assert!(
+            (gn_math::Vec2::from(items[0].position) - expected_center).length() < 0.01,
+            "centro dibujado: {:?}",
+            items[0].position
+        );
     }
 
     /// Como `ui()` ante una edición: un error de las operaciones puras

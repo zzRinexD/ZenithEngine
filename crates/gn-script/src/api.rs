@@ -13,7 +13,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
     MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, Transform2DState,
-    UiAlignment, UiColor, UiPresence, UiState, UiVisual,
+    UiAlignment, UiColor, UiPresence, UiState, UiTransform, UiVisual,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -1709,6 +1709,77 @@ pub(crate) fn ui_default_globals(lua: &Lua) -> mlua::Result<Vec<(&'static str, V
     Ok(values)
 }
 
+/// Lee un componente numérico finito de una tabla Lua bajo una de sus
+/// claves. Devuelve `None` si la clave no existe o el valor no es un
+/// número finito.
+fn table_f32(table: &Table, key: &str) -> Option<f32> {
+    match table.get::<Option<f32>>(key) {
+        Ok(Some(value)) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+/// Lee un componente numérico finito de una tabla Lua por índice entero
+/// (1-based), para las tablas posicionales `{ x, y }`.
+fn table_index_f32(table: &Table, index: usize) -> Option<f32> {
+    match table.get::<Option<f32>>(index as i64) {
+        Ok(Some(value)) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+/// Lee un vector 2D declarado en una tabla: por claves (`{ x = ..., y = ... }`)
+/// o posicional (`{ ..., ... }`). `first`/`second` son las claves que
+/// nombran cada componente (en orden); si ninguna existe, se usa el
+/// índice posicional 1 y 2. Requiere ambos componentes presentes y
+/// numéricos; si falta alguno, `None`.
+fn read_declared_vec2(table: &Table, first: &[&str], second: &[&str]) -> Option<[f32; 2]> {
+    let mut values: [Option<f32>; 2] = [None, None];
+    for (index, aliases) in [first, second].iter().enumerate() {
+        let mut value = None;
+        for alias in *aliases {
+            if let Some(v) = table_f32(table, alias) {
+                value = Some(v);
+                break;
+            }
+        }
+        if value.is_none() {
+            if let Some(v) = table_index_f32(table, index + 1) {
+                value = Some(v);
+            }
+        }
+        let component = value?;
+        values[index] = Some(component);
+    }
+    Some([values[0]?, values[1]?])
+}
+
+/// Lee el transform declarativo (`position`, `size`, `rotation`) de los
+/// globales del entorno. Solo acepta tablas para position/size y un
+/// número para rotation; cualquier otro tipo se ignora (sin el campo).
+pub(crate) fn read_ui_transform(env: &Table) -> UiTransform {
+    let mut transform = UiTransform::default();
+    if let Ok(Value::Table(table)) = env.get::<Value>("position") {
+        if let Some(vec) = read_declared_vec2(&table, &["x"], &["y"]) {
+            transform.position = Some(vec);
+        }
+    }
+    if let Ok(Value::Table(table)) = env.get::<Value>("size") {
+        if let Some(vec) = read_declared_vec2(&table, &["w", "width"], &["h", "height"]) {
+            transform.size = Some(vec);
+        }
+    }
+    if let Ok(value) = env.get::<Value>("rotation") {
+        if let Some(rotation) = value_as_f32(&value)
+            .ok()
+            .filter(|rotation| rotation.is_finite())
+        {
+            transform.rotation = Some(rotation);
+        }
+    }
+    transform
+}
+
 /// Foto visual de una instancia de script de UI, leída de sus globales
 /// reservadas. `None` si el script no es de una entidad UI.
 pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
@@ -1758,6 +1829,7 @@ pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
     {
         visual.alignment = alignment;
     }
+    visual.transform = read_ui_transform(env);
     Some(visual)
 }
 

@@ -244,6 +244,46 @@ Dos filtros, independientes del Play:
 Ninguno de los dos altera la escena guardada ni lo que se ejecuta con F5 o en
 `gn-runtime`.
 
+## Sincronización bidireccional Transform2D ↔ Lua (D132)
+
+Las entidades UI pueden declarar su transform espacial en el nivel superior del
+script, junto a las propiedades visuales:
+
+```lua
+position = { 150, 90 }       -- también { x = 150, y = 90 }
+size = { 300, 80 }           -- { w, h }, { width, height } o posicional
+rotation = 30                -- grados
+```
+
+- **Opcionales**: si un global no existe, el `Transform2D` conserva ese campo
+  tal cual; no se inyectan valores por defecto. Solo se aceptan números
+  finitos.
+- **Play / runtime**: al arrancar se aplican las declaraciones; después, en
+  cada llamada (`update`, `fixed_update`, eventos), si el script cambia
+  `position`/`size`/`rotation` en el ámbito global, se mezcla solo lo cambiado
+  sobre el `Transform2D` actual y se emite `HostCommand::SetTransform2D` en el
+  mismo frame. El plano se conserva y `world.propagate()` actualiza
+  `GlobalTransform2D`, el dibujo y el hit-test.
+- **Edición, código → `Transform2D`**: guardar el `.lua` (Ctrl+S), pulsar ↻ en
+  la tarjeta Script o previsualizar la UI reevalúa el nivel superior y aplica
+  `position`/`size`/`rotation` al `Transform2D` de las entidades UI que usan
+  ese archivo. Durante un arrastre del gizmo 2D manda el mundo para no
+  revertir el gesto.
+- **Edición, `Transform2D` → código**: editar `Transform2D` en el Inspector o
+  soltar un arrastre del gizmo 2D reescribe **solo** los literales numéricos
+  ya declarados de `position`/`size`/`rotation` en asignaciones de nivel
+  superior. El reescritor (`lua_transform`) ignora comentarios, cadenas,
+  tablas anidadas, funciones, bloques y declaraciones `local`; no toca
+  expresiones no literales y no inyecta líneas si el global no estaba
+  declarado. Si no hay cambios reales, el archivo no se escribe.
+- **Pestaña abierta**: si el `.lua` reescrito está abierto y limpio, el texto se
+  recarga sin marcarlo sucio y el cursor se mapea por las ediciones para
+  conservar su línea/columna (`TextEditState` de egui); si el archivo no
+  declara transform, ni el archivo ni la pestaña se tocan.
+
+Límite conocido: el literal reescrito se formatea con 3 decimales y un script
+compartido por varias entidades UI aplica sus declaraciones a todas ellas.
+
 ## Fases
 
 1. **Fase 1 (D127, hecha): cimientos espaciales.** Componentes `Ui` y
