@@ -13,7 +13,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
     MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, Transform2DState,
-    UiAlignment, UiColor, UiPresence, UiState, UiTransform, UiVisual,
+    UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform, UiVisual,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -1681,8 +1681,64 @@ fn text_from_env(env: &Table, name: &str) -> Option<String> {
     env.get::<String>(name).ok().filter(|text| !text.is_empty())
 }
 
+fn anchor_to_lua(lua: &Lua, anchor: UiAnchor) -> mlua::Result<Value> {
+    if let Some(name) = anchor.name() {
+        return Ok(Value::String(lua.create_string(name)?));
+    }
+    let table = lua.create_table()?;
+    table.set("x", anchor.x)?;
+    table.set("y", anchor.y)?;
+    Ok(Value::Table(table))
+}
+
+fn read_anchor(value: &Value) -> mlua::Result<UiAnchor> {
+    match value {
+        Value::String(text) => {
+            let text = text.to_string_lossy().to_string();
+            UiAnchor::from_name(&text).ok_or_else(|| {
+                mlua::Error::runtime(
+                    "anchor debe ser un nombre (top_left, center, bottom_right...) o {x,y}",
+                )
+            })
+        }
+        Value::Table(table) => {
+            let x = table
+                .get::<Option<f32>>("x")?
+                .or(table.get::<Option<f32>>(1)?);
+            let y = table
+                .get::<Option<f32>>("y")?
+                .or(table.get::<Option<f32>>(2)?);
+            match (x, y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok(UiAnchor {
+                    x: x.clamp(0.0, 1.0),
+                    y: y.clamp(0.0, 1.0),
+                }),
+                _ => Err(mlua::Error::runtime("anchor {x,y} espera números finitos")),
+            }
+        }
+        other => Err(mlua::Error::runtime(format!(
+            "anchor espera string o tabla {{x,y}}, llegó {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn read_dock(value: &Value) -> mlua::Result<UiDock> {
+    let Value::String(text) = value else {
+        return Err(mlua::Error::runtime(
+            "dock espera \"none\", \"top\", \"bottom\", \"left\", \"right\" o \"fill\"",
+        ));
+    };
+    let text = text.to_string_lossy().to_string();
+    UiDock::parse(&text).ok_or_else(|| {
+        mlua::Error::runtime(
+            "dock espera \"none\", \"top\", \"bottom\", \"left\", \"right\" o \"fill\"",
+        )
+    })
+}
+
 /// Globales reservadas de UI con sus valores por defecto (solo se inyectan
-/// en scripts de entidades con UI, D128).
+/// en scripts de entidades con UI, D128/D133).
 pub(crate) fn ui_default_globals(lua: &Lua) -> mlua::Result<Vec<(&'static str, Value)>> {
     let mut values = vec![
         ("_ui", Value::Boolean(true)),
@@ -1697,6 +1753,11 @@ pub(crate) fn ui_default_globals(lua: &Lua) -> mlua::Result<Vec<(&'static str, V
         ("text", Value::String(lua.create_string("")?)),
         ("text_key", Value::String(lua.create_string("")?)),
         ("alignment", Value::String(lua.create_string("left")?)),
+        ("anchor", Value::String(lua.create_string("top_left")?)),
+        ("dock", Value::String(lua.create_string("none")?)),
+        ("tab_stop", Value::Boolean(false)),
+        ("tab_index", Value::Integer(0)),
+        ("focused", Value::Boolean(false)),
     ];
     for (name, color) in [
         ("background_color", [0.0; 4]),
@@ -1829,6 +1890,25 @@ pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
     {
         visual.alignment = alignment;
     }
+    if let Ok(value) = env.get::<Value>("anchor")
+        && let Ok(anchor) = read_anchor(&value)
+    {
+        visual.anchor = anchor;
+    }
+    if let Ok(value) = env.get::<Value>("dock")
+        && let Ok(dock) = read_dock(&value)
+    {
+        visual.dock = dock;
+    }
+    if let Ok(value) = env.get::<bool>("tab_stop") {
+        visual.tab_stop = Some(value);
+    }
+    if let Ok(value) = env.get::<i64>("tab_index") {
+        visual.tab_index = value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    }
+    if let Ok(value) = env.get::<bool>("focused") {
+        visual.focused = value;
+    }
     visual.transform = read_ui_transform(env);
     Some(visual)
 }
@@ -1849,11 +1929,23 @@ fn ui_table(
     metatable.set(
         "__index",
         lua.create_function(move |_lua, (_this, key): (Table, String)| {
-            if entity == read_caller.entity
-                && let Ok(value) = read_caller.env.get::<Value>(key.as_str())
-                && !matches!(value, Value::Nil)
-            {
-                return Ok(value);
+            if entity == read_caller.entity {
+                // El foco lo gestiona el host (Tab/clic/Lua): la foto de la
+                // llamada es la fuente de verdad, no el global del script.
+                if key == "focused" {
+                    let focused = read_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|entry| entry.ui)
+                        .map(|ui| ui.focused)
+                        .unwrap_or(false);
+                    return Ok(Value::Boolean(focused));
+                }
+                if let Ok(value) = read_caller.env.get::<Value>(key.as_str())
+                    && !matches!(value, Value::Nil)
+                {
+                    return Ok(value);
+                }
             }
             let current = read_state
                 .borrow()
@@ -1867,6 +1959,11 @@ fn ui_table(
                 "presence" => {
                     Value::String(read_caller.lua.create_string(current.presence.as_str())?)
                 }
+                "focused" => Value::Boolean(current.focused),
+                "tab_stop" => Value::Boolean(current.tab_stop),
+                "tab_index" => Value::Integer(i64::from(current.tab_index)),
+                "anchor" => anchor_to_lua(&read_caller.lua, current.anchor)?,
+                "dock" => Value::String(read_caller.lua.create_string(current.dock.as_str())?),
                 // El resto de propiedades visuales solo existen en el script
                 // dueño de la entidad UI.
                 _ => Value::Nil,
@@ -1958,6 +2055,49 @@ fn ui_table(
                     }
                     Value::String(write_caller.lua.create_string(&text)?)
                 }
+                "anchor" => {
+                    let anchor = read_anchor(&value)?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiAnchor { entity, anchor });
+                    anchor_to_lua(&write_caller.lua, anchor)?
+                }
+                "dock" => {
+                    let dock = read_dock(&value)?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiDock { entity, dock });
+                    Value::String(write_caller.lua.create_string(dock.as_str())?)
+                }
+                "tab_stop" => {
+                    let tab_stop = value_as_bool(&value)?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiTabStop { entity, tab_stop });
+                    Value::Boolean(tab_stop)
+                }
+                "tab_index" => {
+                    let tab_index = value_as_f32(&value)?
+                        .round()
+                        .clamp(i32::MIN as f32, i32::MAX as f32)
+                        as i32;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiTabIndex { entity, tab_index });
+                    Value::Integer(i64::from(tab_index))
+                }
+                "focused" => {
+                    let focused = value_as_bool(&value)?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiFocus { entity, focused });
+                    Value::Boolean(focused)
+                }
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "entity.ui no tiene el campo {other}"
@@ -1973,6 +2113,11 @@ fn ui_table(
                     layer: visual.layer,
                     visible: visual.visible,
                     enabled: visual.enabled,
+                    focused: visual.focused,
+                    tab_stop: visual.tab_stop.unwrap_or(false),
+                    tab_index: visual.tab_index,
+                    anchor: visual.anchor,
+                    dock: visual.dock,
                 });
             }
             Ok(())

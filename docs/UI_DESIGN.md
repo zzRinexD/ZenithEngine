@@ -302,9 +302,13 @@ compartido por varias entidades UI aplica sus declaraciones a todas ellas.
    undo por arrastre, selección por click 2D con la tubería inversa y avisos de
    erratas en nombres reservados de UI. El foco de teclado fino y la captura
    avanzada quedan para la Fase 5.
-4. **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`, eventos
-   `on_ui_*`, utilidades declarativas y composición de widgets en Lua (sin
-   widgets del motor).
+4. **Fase 4: API Lua, layout responsivo y foco (D133).** `anchor` (string o
+   `{x,y}` normalizado; presets top_left…bottom_right) y `dock`
+   (none/top/bottom/left/right/fill) en `Ui`, con `GlobalTransform2D.size`
+   resuelto y `World::set_ui_viewport`; foco de teclado con `tab_stop`/
+   `tab_index`, `entity.ui.focused`, callbacks `on_focus`/`on_blur` y
+   activación con Enter/Space → `on_click`; Tab/Shift+Tab ciclan los tab_stop
+   visibles/habilitados.
 5. **Fase 5: diegético y pulido.** Proyección de planos XZ/ZY, anclaje a
    objetos 3D con su orientación, input en espacio mundo, culling, editor de UI
    en GameDitor (mover/redimensionar en el Viewport) y pruebas de integración

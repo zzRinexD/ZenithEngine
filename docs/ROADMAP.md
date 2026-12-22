@@ -109,9 +109,15 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       reescriben solo los literales declarados del `.lua`, recargando la
       pestaña limpia sin perder el cursor ni tocar archivos sin
       declaraciones.
-- [ ] **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`,
-      eventos `on_ui_*` y composición de widgets en Lua (sin widgets del
-      motor).
+- [x] **Fase 4: layout responsivo y foco (D133).** `anchor` (string o
+      `{x,y}` normalizado; presets top_left…bottom_right) y `dock`
+      (none/top/bottom/left/right/fill) en `Ui`, con `GlobalTransform2D.size`
+      resuelto y `set_ui_viewport` en `World`; foco de teclado con
+      `tab_stop`/`tab_index`, `entity.ui.focused`, callbacks `on_focus`/
+      `on_blur` y activación con Enter/Space → `on_click`; Tab/Shift+Tab
+      ciclan los tab_stop visibles/habilitados. Tests en gn-scene, gn-script,
+      gn-editor y gn-runtime. El foco fino y la captura avanzada quedan para
+      la Fase 5.
 - [ ] **Fase 5: diegético y pulido.** Proyección de planos XZ/ZY, anclaje a
       objetos 3D con su orientación, input en espacio mundo, culling, edición
       de UI en el Viewport de GameDitor y pruebas con el runtime exportado.

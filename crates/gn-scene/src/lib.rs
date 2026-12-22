@@ -99,6 +99,122 @@ impl UiPlane {
     }
 }
 
+/// Punto de anclaje normalizado (0.0..1.0) dentro del contenedor (D133).
+/// `(0,0)` es la esquina superior izquierda y `(1,1)` la inferior derecha.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiAnchor(pub Vec2);
+
+impl UiAnchor {
+    pub const TOP_LEFT: Self = Self(Vec2::new(0.0, 0.0));
+    pub const TOP_CENTER: Self = Self(Vec2::new(0.5, 0.0));
+    pub const TOP_RIGHT: Self = Self(Vec2::new(1.0, 0.0));
+    pub const CENTER_LEFT: Self = Self(Vec2::new(0.0, 0.5));
+    pub const CENTER: Self = Self(Vec2::new(0.5, 0.5));
+    pub const CENTER_RIGHT: Self = Self(Vec2::new(1.0, 0.5));
+    pub const BOTTOM_LEFT: Self = Self(Vec2::new(0.0, 1.0));
+    pub const BOTTOM_CENTER: Self = Self(Vec2::new(0.5, 1.0));
+    pub const BOTTOM_RIGHT: Self = Self(Vec2::new(1.0, 1.0));
+
+    /// Nombre canónico del ancla, si coincide con uno predefinido.
+    pub fn name(self) -> Option<&'static str> {
+        let p = self.0;
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        Some(if close(p.x, 0.0) && close(p.y, 0.0) {
+            "top_left"
+        } else if close(p.x, 0.5) && close(p.y, 0.0) {
+            "top_center"
+        } else if close(p.x, 1.0) && close(p.y, 0.0) {
+            "top_right"
+        } else if close(p.x, 0.0) && close(p.y, 0.5) {
+            "center_left"
+        } else if close(p.x, 0.5) && close(p.y, 0.5) {
+            "center"
+        } else if close(p.x, 1.0) && close(p.y, 0.5) {
+            "center_right"
+        } else if close(p.x, 0.0) && close(p.y, 1.0) {
+            "bottom_left"
+        } else if close(p.x, 0.5) && close(p.y, 1.0) {
+            "bottom_center"
+        } else if close(p.x, 1.0) && close(p.y, 1.0) {
+            "bottom_right"
+        } else {
+            return None;
+        })
+    }
+
+    /// Parsea un nombre canónico de ancla.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "top_left" => Self::TOP_LEFT,
+            "top_center" => Self::TOP_CENTER,
+            "top_right" => Self::TOP_RIGHT,
+            "center_left" => Self::CENTER_LEFT,
+            "center" => Self::CENTER,
+            "center_right" => Self::CENTER_RIGHT,
+            "bottom_left" => Self::BOTTOM_LEFT,
+            "bottom_center" => Self::BOTTOM_CENTER,
+            "bottom_right" => Self::BOTTOM_RIGHT,
+            _ => return None,
+        })
+    }
+
+    /// Crea un ancla a partir de componentes normalizados (0.0..1.0).
+    pub fn from_xy(x: f32, y: f32) -> Self {
+        Self(Vec2::new(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+    }
+}
+
+impl Default for UiAnchor {
+    fn default() -> Self {
+        Self::TOP_LEFT
+    }
+}
+
+/// Acoplamiento de una UI a su contenedor (D133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiDock {
+    /// Sin acoplamiento: la posición se resuelve por ancla.
+    #[default]
+    None,
+    /// Borde superior: estira el ancho al contenedor.
+    Top,
+    /// Borde inferior: estira el ancho al contenedor.
+    Bottom,
+    /// Borde izquierdo: estira el alto al contenedor.
+    Left,
+    /// Borde derecho: estira el alto al contenedor.
+    Right,
+    /// Rellena el contenedor completo.
+    Fill,
+}
+
+impl UiDock {
+    /// Nombre canónico para Lua/serialización.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiDock::None => "none",
+            UiDock::Top => "top",
+            UiDock::Bottom => "bottom",
+            UiDock::Left => "left",
+            UiDock::Right => "right",
+            UiDock::Fill => "fill",
+        }
+    }
+
+    /// Parsea el nombre canónico.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => UiDock::None,
+            "top" => UiDock::Top,
+            "bottom" => UiDock::Bottom,
+            "left" => UiDock::Left,
+            "right" => UiDock::Right,
+            "fill" => UiDock::Fill,
+            _ => return None,
+        })
+    }
+}
+
 /// Componente UI: presencia y capa de dibujo macro. Es exclusivo con los
 /// componentes espaciales 3D (Transform, Mesh, Collider, Physics, Light,
 /// Camera): una entidad es 2D o 3D, nunca las dos.
@@ -110,6 +226,14 @@ pub struct Ui {
     /// ¿Se previsualiza en el Viewport del editor (D131)? No afecta al Modo
     /// Play ni al runtime: solo a la vista de edición y a la selección 2D.
     pub show_in_viewport: bool,
+    /// Ancla normalizada dentro del contenedor (D133).
+    pub anchor: UiAnchor,
+    /// Acoplamiento al contenedor (D133).
+    pub dock: UiDock,
+    /// ¿Participa en la navegación por Tab/Shift+Tab? (D133)
+    pub tab_stop: bool,
+    /// Orden explícito de navegación por teclado (D133).
+    pub tab_index: i32,
 }
 
 impl Ui {
@@ -123,6 +247,10 @@ impl Ui {
             presence,
             layer: layer.max(Self::MIN_LAYER),
             show_in_viewport: true,
+            anchor: UiAnchor::default(),
+            dock: UiDock::default(),
+            tab_stop: false,
+            tab_index: 0,
         }
     }
 }
@@ -133,6 +261,10 @@ impl Default for Ui {
             presence: UiPresence::Incidental,
             layer: Self::MIN_LAYER,
             show_in_viewport: true,
+            anchor: UiAnchor::default(),
+            dock: UiDock::default(),
+            tab_stop: false,
+            tab_index: 0,
         }
     }
 }
@@ -163,23 +295,36 @@ impl Default for Transform2D {
 /// Transformación 2D global calculada: posición y rotación acumuladas y el
 /// punto de anclaje 3D cuando una UI diegética cuelga de una entidad 3D.
 ///
-/// `position` es la **esquina superior izquierda** del rectángulo (origen de
-/// la entidad 2D); el rect se dibuja desde ahí hacia la derecha y abajo y se
-/// gira alrededor de su centro (D130).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// `position` es la **esquina superior izquierda** del rectángulo resuelto
+/// (origen de la entidad 2D); el rect se dibuja desde ahí hacia la derecha y
+/// abajo y se gira alrededor de su centro (D130/D133).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalTransform2D {
     pub position: Vec2,
     pub rotation: f32,
     /// Posición mundial del padre 3D como punto de anclaje (cero si no hay).
     pub anchor: Vec3,
+    /// Tamaño resuelto tras aplicar `dock`/layout (D133).
+    pub size: Vec2,
+}
+
+impl Default for GlobalTransform2D {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            rotation: 0.0,
+            anchor: Vec3::ZERO,
+            size: Vec2::new(100.0, 40.0),
+        }
+    }
 }
 
 impl GlobalTransform2D {
-    /// Centro del rectángulo de tamaño `size`: esquina superior izquierda más
-    /// la mitad girada por la rotación. Es el punto de dibujo, hit-test y
+    /// Centro del rectángulo resuelto: esquina superior izquierda más la
+    /// mitad girada por la rotación. Es el punto de dibujo, hit-test y
     /// pivote de rotación.
-    pub fn rect_center(&self, size: Vec2) -> Vec2 {
-        self.position + rotate_2d(size * 0.5, self.rotation)
+    pub fn rect_center(&self) -> Vec2 {
+        self.position + rotate_2d(self.size * 0.5, self.rotation)
     }
 }
 
@@ -187,6 +332,37 @@ impl GlobalTransform2D {
 pub fn rotate_2d(point: Vec2, degrees: f32) -> Vec2 {
     let (sin, cos) = degrees.to_radians().sin_cos();
     Vec2::new(cos * point.x - sin * point.y, sin * point.x + cos * point.y)
+}
+
+/// Resuelve posición y tamaño de un rectángulo UI dentro de un contenedor
+/// según ancla y dock (D133). `container` es el tamaño del contenedor; si
+/// alguno de sus ejes no es positivo, no se aplica layout responsivo y se
+/// devuelve la posición/tamaño locales sin cambios.
+pub fn resolve_ui_layout(
+    local_position: Vec2,
+    local_size: Vec2,
+    anchor: UiAnchor,
+    dock: UiDock,
+    container: Vec2,
+) -> (Vec2, Vec2) {
+    if container.x <= 0.0 || container.y <= 0.0 {
+        return (local_position, local_size);
+    }
+    let size = match dock {
+        UiDock::None => local_size,
+        UiDock::Top | UiDock::Bottom => Vec2::new(container.x, local_size.y),
+        UiDock::Left | UiDock::Right => Vec2::new(local_size.x, container.y),
+        UiDock::Fill => container,
+    };
+    let position = match dock {
+        UiDock::None => container * anchor.0 - size * anchor.0 + local_position,
+        UiDock::Top => Vec2::new(0.0, local_position.y),
+        UiDock::Bottom => Vec2::new(0.0, container.y - size.y + local_position.y),
+        UiDock::Left => Vec2::new(local_position.x, 0.0),
+        UiDock::Right => Vec2::new(container.x - size.x + local_position.x, 0.0),
+        UiDock::Fill => Vec2::ZERO,
+    };
+    (position, size)
 }
 
 /// Referencia al padre.
@@ -811,6 +987,8 @@ pub struct World {
     /// Índices libres para reutilizar.
     free: Vec<u32>,
     next: u32,
+    /// Tamaño del viewport/ventana usado para resolver anchor/dock (D133).
+    ui_viewport: Vec2,
 }
 
 impl Default for World {
@@ -828,7 +1006,23 @@ impl World {
             generations: Vec::new(),
             free: Vec::new(),
             next: 0,
+            ui_viewport: Vec2::ZERO,
         }
+    }
+
+    /// Fija el tamaño del viewport/ventana para resolver layout UI (D133).
+    /// Un tamaño no positivo desactiva la resolución de anchor/dock.
+    pub fn set_ui_viewport(&mut self, width: f32, height: f32) {
+        let next = Vec2::new(width, height);
+        if self.ui_viewport != next {
+            self.ui_viewport = next;
+            self.propagate_2d();
+        }
+    }
+
+    /// Tamaño del viewport/ventana usado por el layout UI.
+    pub fn ui_viewport(&self) -> Vec2 {
+        self.ui_viewport
     }
 
     /// Traduce un `Entity` a `hecs::Entity`, validando la generación.
@@ -1298,24 +1492,68 @@ impl World {
                 )>()
                 .iter()
             {
+                let layout_anchor = ui.map(|ui| ui.anchor).unwrap_or_default();
+                let dock = ui.map(|ui| ui.dock).unwrap_or_default();
                 let mut next = GlobalTransform2D {
                     position: local.position,
                     rotation: local.rotation,
                     anchor: Vec3::ZERO,
+                    size: local.size,
                 };
                 if let Some(parent) = parent {
                     if let Some(parent_global) = self.global_2d_of(parent.0) {
+                        let (resolved_pos, resolved_size) = resolve_ui_layout(
+                            local.position,
+                            local.size,
+                            layout_anchor,
+                            dock,
+                            parent_global.size,
+                        );
                         next.position = parent_global.position
-                            + rotate_2d(local.position, parent_global.rotation);
+                            + rotate_2d(resolved_pos, parent_global.rotation);
                         next.rotation = parent_global.rotation + local.rotation;
                         next.anchor = parent_global.anchor;
+                        next.size = resolved_size;
                     } else if ui.is_some_and(|ui| ui.presence == UiPresence::Diegetic)
                         && let Some(parent_global) = self.global_of(parent.0)
                     {
-                        // Anclaje diegético: solo la posición mundial del
-                        // padre; el plano y la rotación 2D son propios.
+                        // Anclaje diegético a una entidad 3D: la posición 2D se
+                        // resuelve contra el viewport (si está configurado) y el
+                        // ancla 3D es la posición mundial del padre.
+                        let (resolved_pos, resolved_size) = resolve_ui_layout(
+                            local.position,
+                            local.size,
+                            layout_anchor,
+                            dock,
+                            self.ui_viewport,
+                        );
+                        next.position = resolved_pos;
+                        next.rotation = local.rotation;
                         next.anchor = parent_global.to_scale_rotation_translation().2;
+                        next.size = resolved_size;
+                    } else {
+                        let (resolved_pos, resolved_size) = resolve_ui_layout(
+                            local.position,
+                            local.size,
+                            layout_anchor,
+                            dock,
+                            self.ui_viewport,
+                        );
+                        next.position = resolved_pos;
+                        next.rotation = local.rotation;
+                        next.size = resolved_size;
                     }
+                } else {
+                    let (resolved_pos, resolved_size) = resolve_ui_layout(
+                        local.position,
+                        local.size,
+                        layout_anchor,
+                        dock,
+                        self.ui_viewport,
+                    );
+                    next.position = resolved_pos;
+                    next.rotation = local.rotation;
+                    next.size = resolved_size;
                 }
                 if next != *global {
                     changed = true;
@@ -2651,6 +2889,7 @@ mod editor_api_tests {
                     presence: UiPresence::Diegetic,
                     layer: 0,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2677,6 +2916,7 @@ mod editor_api_tests {
                     presence: UiPresence::Incidental,
                     layer: 2,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2830,20 +3070,152 @@ mod editor_api_tests {
             position: Vec2::new(10.0, 20.0),
             rotation: 0.0,
             anchor: Vec3::ZERO,
+            size: Vec2::new(100.0, 40.0),
         };
-        assert_eq!(
-            global.rect_center(Vec2::new(100.0, 40.0)),
-            Vec2::new(60.0, 40.0)
-        );
+        assert_eq!(global.rect_center(), Vec2::new(60.0, 40.0));
         let rotated = GlobalTransform2D {
             rotation: 90.0,
             ..global
         };
-        let center = rotated.rect_center(Vec2::new(100.0, 40.0));
+        let center = rotated.rect_center();
         // (50, 20) girado 90° con Y hacia abajo = (-20, 50).
         assert!(
             (center - Vec2::new(-10.0, 70.0)).length() < 1e-4,
             "{center:?}"
         );
+    }
+
+    /// D133: anchor/dock se resuelven respecto al viewport y se recalculan al
+    /// cambiar el tamaño de ventana.
+    #[test]
+    fn anchor_and_dock_resolve_against_viewport_size() {
+        let mut world = World::new();
+        world.set_ui_viewport(1280.0, 720.0);
+
+        // Anchor bottom_right: desplazamiento (-10,-20) desde la esquina
+        // inferior derecha, sin deformar el elemento.
+        let anchored = world.spawn_empty();
+        world
+            .insert(
+                anchored,
+                Ui {
+                    anchor: UiAnchor::BOTTOM_RIGHT,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                anchored,
+                Transform2D {
+                    position: Vec2::new(-10.0, -20.0),
+                    size: Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Anchor center: centrado sin desplazamiento.
+        let centered = world.spawn_empty();
+        world
+            .insert(
+                centered,
+                Ui {
+                    anchor: UiAnchor::CENTER,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                centered,
+                Transform2D {
+                    position: Vec2::ZERO,
+                    size: Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Dock top: pegado arriba, ancho completo del viewport.
+        let top = world.spawn_empty();
+        world
+            .insert(
+                top,
+                Ui {
+                    dock: UiDock::Top,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                top,
+                Transform2D {
+                    position: Vec2::new(0.0, 5.0),
+                    size: Vec2::new(80.0, 30.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Dock fill: rellena el viewport completo.
+        let fill = world.spawn_empty();
+        world
+            .insert(
+                fill,
+                Ui {
+                    dock: UiDock::Fill,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                fill,
+                Transform2D {
+                    position: Vec2::ZERO,
+                    size: Vec2::new(1.0, 1.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        world.propagate();
+
+        let g_anchored = world.global_transform2d_of(anchored).unwrap();
+        assert_eq!(g_anchored.position, Vec2::new(1170.0, 660.0));
+        assert_eq!(g_anchored.size, Vec2::new(100.0, 40.0));
+
+        let g_center = world.global_transform2d_of(centered).unwrap();
+        assert_eq!(g_center.position, Vec2::new(590.0, 340.0));
+
+        let g_top = world.global_transform2d_of(top).unwrap();
+        assert_eq!(g_top.position, Vec2::new(0.0, 5.0));
+        assert_eq!(g_top.size, Vec2::new(1280.0, 30.0));
+
+        let g_fill = world.global_transform2d_of(fill).unwrap();
+        assert_eq!(g_fill.position, Vec2::ZERO);
+        assert_eq!(g_fill.size, Vec2::new(1280.0, 720.0));
+
+        // Cambia el viewport: la posición/tamaño se resuelven de nuevo.
+        world.set_ui_viewport(1920.0, 1080.0);
+
+        let g_anchored = world.global_transform2d_of(anchored).unwrap();
+        assert_eq!(
+            g_anchored.position,
+            Vec2::new(1810.0, 1020.0),
+            "bottom_right conserva desplazamiento relativo"
+        );
+        assert_eq!(g_anchored.size, Vec2::new(100.0, 40.0), "sin deformar");
+
+        let g_center = world.global_transform2d_of(centered).unwrap();
+        assert_eq!(g_center.position, Vec2::new(910.0, 520.0));
+
+        let g_top = world.global_transform2d_of(top).unwrap();
+        assert_eq!(g_top.size, Vec2::new(1920.0, 30.0), "dock top estira ancho");
+
+        let g_fill = world.global_transform2d_of(fill).unwrap();
+        assert_eq!(g_fill.size, Vec2::new(1920.0, 1080.0));
     }
 }

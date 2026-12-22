@@ -459,6 +459,8 @@ pub struct GameSession {
     audio_handles: HashMap<u64, u64>,
     /// Mallas de colisión de los Collider de forma Malla.
     collision_meshes: HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
+    /// Entidad UI con foco de teclado (D133).
+    focused_ui: Option<gn_scene::Entity>,
 }
 
 impl GameSession {
@@ -510,7 +512,7 @@ impl GameSession {
                         (name.clone(), value)
                     })
                     .collect();
-                // La UI arranca con su capa y presencia reales (D128).
+                // La UI arranca con su capa y presencia reales (D128/D133).
                 if let Some(ui) = world.ui_of(entity) {
                     vars.entry("layer".into())
                         .or_insert(gn_script::ScriptValue::Number(f64::from(ui.layer)));
@@ -522,6 +524,16 @@ impl GameSession {
                             }
                             .into(),
                         ));
+                    if let Some(name) = ui.anchor.name() {
+                        vars.entry("anchor".into())
+                            .or_insert(gn_script::ScriptValue::String(name.into()));
+                    }
+                    vars.entry("dock".into())
+                        .or_insert(gn_script::ScriptValue::String(ui.dock.as_str().into()));
+                    vars.entry("tab_stop".into())
+                        .or_insert(gn_script::ScriptValue::Boolean(ui.tab_stop));
+                    vars.entry("tab_index".into())
+                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.tab_index)));
                 }
                 scripts.add(gn_script::ScriptSpec {
                     entity: u64::from(entity.index()),
@@ -547,6 +559,7 @@ impl GameSession {
             fixed_steps: 0,
             audio_handles: HashMap::new(),
             collision_meshes,
+            focused_ui: None,
         }
     }
 
@@ -632,9 +645,6 @@ impl GameSession {
             if ui.presence != gn_scene::UiPresence::Incidental {
                 continue;
             }
-            let Some(transform) = self.world.transform2d_of(entity) else {
-                continue;
-            };
             let Some(global) = self.world.global_transform2d_of(entity) else {
                 continue;
             };
@@ -642,9 +652,9 @@ impl GameSession {
             rects.push(gn_scene::UiHitRect {
                 entity,
                 // La posición del Transform2D es la esquina superior
-                // izquierda; el hit-test usa el centro del rectángulo.
-                position: global.rect_center(transform.size),
-                size: transform.size,
+                // izquierda; el hit-test usa el centro del rectángulo resuelto.
+                position: global.rect_center(),
+                size: global.size,
                 rotation: global.rotation,
                 layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
                 order: order.get(&entity).copied().unwrap_or(0),
@@ -667,7 +677,7 @@ impl GameSession {
             self.input.left_released,
         );
         for event in events {
-            let (entity, event) = match event {
+            let (entity, ui_event) = match event {
                 gn_scene::UiInputEvent::HoverEnter(entity) => {
                     (entity, gn_script::UiEvent::HoverEnter)
                 }
@@ -678,14 +688,19 @@ impl GameSession {
                 gn_scene::UiInputEvent::Released(entity) => (entity, gn_script::UiEvent::Released),
                 gn_scene::UiInputEvent::Click(entity) => (entity, gn_script::UiEvent::Click),
             };
+            // D133: clic izquierdo otorga foco.
+            if matches!(ui_event, gn_script::UiEvent::Pressed) {
+                self.set_focus(Some(entity));
+            }
             let context = self.context(0.0);
             let reports = self.scripts.event(
                 u64::from(entity.index()),
-                &gn_script::ScriptEvent::Ui(event),
+                &gn_script::ScriptEvent::Ui(ui_event),
                 &context,
             );
             self.handle_reports(reports);
         }
+        self.update_ui_keyboard();
     }
 
     /// Rutas únicas de textura pedidas por las UI (para subirlas al atlas una
@@ -701,6 +716,163 @@ impl GameSession {
             }
         }
         keys
+    }
+
+    /// Aplica un cambio de foco pedido por script (D133): actualiza el foco
+    /// y dispara `on_blur`/`on_focus` sin permitir recursión de foco.
+    fn apply_focus_command(&mut self, target: gn_scene::Entity, focused: bool) {
+        let next = if focused {
+            Some(target)
+        } else if self.focused_ui == Some(target) {
+            None
+        } else {
+            self.focused_ui
+        };
+        self.set_focus(next);
+    }
+
+    fn ui_focus_candidates(&self) -> Vec<(gn_scene::Entity, i32, u32)> {
+        let mut visuals: HashMap<gn_scene::Entity, gn_script::UiVisual> = HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let mut candidates = Vec::new();
+        for (order, entity) in self.world.draw_order().into_iter().enumerate() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Incidental {
+                continue;
+            }
+            let visual = visuals.get(&entity);
+            let visible = visual.map(|value| value.visible).unwrap_or(true);
+            let enabled = visual.map(|value| value.enabled).unwrap_or(true);
+            let tab_stop = visual
+                .and_then(|value| value.tab_stop)
+                .unwrap_or(ui.tab_stop);
+            let tab_index = visual.map(|value| value.tab_index).unwrap_or(ui.tab_index);
+            if tab_stop && visible && enabled {
+                candidates.push((entity, tab_index, order as u32));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        candidates
+    }
+
+    fn ui_entity_is_focusable_active(&self, entity: gn_scene::Entity) -> bool {
+        let Some(ui) = self.world.ui_of(entity) else {
+            return false;
+        };
+        if ui.presence != gn_scene::UiPresence::Incidental {
+            return false;
+        }
+        let mut visuals: HashMap<gn_scene::Entity, gn_script::UiVisual> = HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entry) = self.entity_by_id(id) {
+                visuals.insert(entry, visual);
+            }
+        }
+        let visual = visuals.get(&entity);
+        let visible = visual.map(|value| value.visible).unwrap_or(true);
+        let enabled = visual.map(|value| value.enabled).unwrap_or(true);
+        visible && enabled
+    }
+
+    fn set_focus(&mut self, next: Option<gn_scene::Entity>) {
+        let previous = self.focused_ui;
+        if previous == next {
+            return;
+        }
+        self.focused_ui = next;
+        self.scripts
+            .sync_ui_focus(next.map(|entity| u64::from(entity.index())));
+        let mut reports = Vec::new();
+        if let Some(old) = previous {
+            let context = self.context(0.0);
+            reports.extend(self.scripts.event(
+                u64::from(old.index()),
+                &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Blur),
+                &context,
+            ));
+        }
+        if let Some(new) = next {
+            let context = self.context(0.0);
+            reports.extend(self.scripts.event(
+                u64::from(new.index()),
+                &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Focus),
+                &context,
+            ));
+        }
+        // Evita recursión de foco desde callbacks de foco (D133).
+        let mut commands = Vec::new();
+        for report in reports {
+            for log in report.logs {
+                match log.level {
+                    gn_script::LogLevel::Info => info!("[script] {}", log.message),
+                    gn_script::LogLevel::Warn => warn!("[script] {}", log.message),
+                    gn_script::LogLevel::Error => gn_log::error!("[script] {}", log.message),
+                }
+            }
+            if let Some(error) = report.error {
+                gn_log::error!("script: {error}");
+                self.last_script_error = Some(error);
+            }
+            commands.extend(report.commands);
+        }
+        if !commands.is_empty() {
+            let (_focus_cmds, other): (Vec<_>, Vec<_>) = commands
+                .into_iter()
+                .partition(|command| matches!(command, gn_script::HostCommand::SetUiFocus { .. }));
+            if !other.is_empty() {
+                self.apply_commands(other);
+            }
+        }
+    }
+
+    fn update_ui_keyboard(&mut self) {
+        let tab_pressed = self.input.keys_just_pressed.contains("Tab");
+        let enter_pressed = self.input.keys_just_pressed.contains("Enter");
+        let space_pressed = self.input.keys_just_pressed.contains("Space");
+        let shift = self.input.keys_down.contains("Shift");
+
+        if tab_pressed {
+            let candidates = self.ui_focus_candidates();
+            if !candidates.is_empty() {
+                let current = self.focused_ui;
+                let current_index = current
+                    .and_then(|entity| candidates.iter().position(|(item, _, _)| *item == entity));
+                let next = if shift {
+                    match current_index {
+                        Some(0) | None => candidates.last().map(|(entity, _, _)| *entity),
+                        Some(index) => Some(candidates[index - 1].0),
+                    }
+                } else {
+                    match current_index {
+                        Some(index) if index + 1 < candidates.len() => {
+                            Some(candidates[index + 1].0)
+                        }
+                        _ => Some(candidates[0].0),
+                    }
+                };
+                self.set_focus(next);
+            }
+        }
+
+        if enter_pressed || space_pressed {
+            if let Some(entity) = self.focused_ui {
+                if self.ui_entity_is_focusable_active(entity) {
+                    let context = self.context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(entity.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click),
+                        &context,
+                    );
+                    self.handle_reports(reports);
+                }
+            }
+        }
     }
 
     /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
@@ -722,14 +894,13 @@ impl GameSession {
                 if ui.presence != gn_scene::UiPresence::Incidental {
                     return None;
                 }
-                let transform = self.world.transform2d_of(entity)?;
                 let global = self.world.global_transform2d_of(entity)?;
                 let visual = visuals.get(&entity).cloned().unwrap_or_default();
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
                 Some(gn_rhi::UiItem {
-                    position: global.rect_center(transform.size).to_array(),
-                    size: transform.size.to_array(),
+                    position: global.rect_center().to_array(),
+                    size: global.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),
                     order: order as u32,
@@ -817,6 +988,21 @@ impl GameSession {
                             layer: ui.layer,
                             visible: true,
                             enabled: true,
+                            focused: self.focused_ui == Some(entity),
+                            tab_stop: ui.tab_stop,
+                            tab_index: ui.tab_index,
+                            anchor: gn_script::UiAnchor {
+                                x: ui.anchor.0.x,
+                                y: ui.anchor.0.y,
+                            },
+                            dock: match ui.dock {
+                                gn_scene::UiDock::None => gn_script::UiDock::None,
+                                gn_scene::UiDock::Top => gn_script::UiDock::Top,
+                                gn_scene::UiDock::Bottom => gn_script::UiDock::Bottom,
+                                gn_scene::UiDock::Left => gn_script::UiDock::Left,
+                                gn_scene::UiDock::Right => gn_script::UiDock::Right,
+                                gn_scene::UiDock::Fill => gn_script::UiDock::Fill,
+                            },
                         }),
                         transform2d: self.world.transform2d_of(entity).map(|transform| {
                             gn_script::Transform2DState {
@@ -1135,6 +1321,61 @@ impl GameSession {
                                 plane,
                             },
                         );
+                    }
+                }
+                gn_script::HostCommand::SetUiAnchor { entity, anchor } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(target).unwrap_or_default();
+                        let _ = self.world.insert(
+                            target,
+                            gn_scene::Ui {
+                                anchor: gn_scene::UiAnchor(gn_math::Vec2::new(anchor.x, anchor.y)),
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiDock { entity, dock } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(target).unwrap_or_default();
+                        let dock = match dock {
+                            gn_script::UiDock::None => gn_scene::UiDock::None,
+                            gn_script::UiDock::Top => gn_scene::UiDock::Top,
+                            gn_script::UiDock::Bottom => gn_scene::UiDock::Bottom,
+                            gn_script::UiDock::Left => gn_scene::UiDock::Left,
+                            gn_script::UiDock::Right => gn_scene::UiDock::Right,
+                            gn_script::UiDock::Fill => gn_scene::UiDock::Fill,
+                        };
+                        let _ = self.world.insert(target, gn_scene::Ui { dock, ..current });
+                    }
+                }
+                gn_script::HostCommand::SetUiTabStop { entity, tab_stop } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(target).unwrap_or_default();
+                        let _ = self.world.insert(
+                            target,
+                            gn_scene::Ui {
+                                tab_stop,
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiTabIndex { entity, tab_index } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(target).unwrap_or_default();
+                        let _ = self.world.insert(
+                            target,
+                            gn_scene::Ui {
+                                tab_index,
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiFocus { entity, focused } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        self.apply_focus_command(target, focused);
                     }
                 }
             }

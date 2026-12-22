@@ -224,6 +224,10 @@ impl RuntimeApp {
         sync_camera(&mut self.camera, &world);
         let mut session =
             game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
+        // D133: layout 2D resuelto contra el viewport actual.
+        session
+            .world
+            .set_ui_viewport(self.size.0 as f32, self.size.1 as f32);
         session.start();
         info!("runtime: juego «{}» iniciado", project.manifest.name);
         self.session = Some(session);
@@ -461,6 +465,10 @@ impl App for RuntimeApp {
             return;
         }
         self.size = (width, height);
+        if let Some(session) = &mut self.session {
+            // D133: layout 2D resuelto contra el viewport actual.
+            session.world.set_ui_viewport(width as f32, height as f32);
+        }
         if let Some(renderer) = self.renderer.as_mut()
             && let Err(err) = renderer.recreate(width, height, false)
         {
