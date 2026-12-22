@@ -84,9 +84,13 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       rotación y plano XY/XZ/ZY), exclusión mutua 2D/3D, `GlobalTransform2D`
       con jerarquía 2D y anclaje diegético, serialización `.zen`, Inspector
       con añadir/quitar y undo/redo, y «Entidad UI» en la Jerarquía.
-- [ ] **Fase 2: dibujo.** Rectángulos e imágenes como primitivas 2D del
-      renderer, orden por capa y jerarquía, recorte por padre (`clip`) y texto
-      con la fuente del editor; el Viewport y el runtime dibujan lo mismo.
+- [ ] **Fase 2 (en curso): dibujo y eventos.** Hecho en 2a: propiedades
+      declarativas y callbacks de ratón en Lua (`entity.ui`,
+      `entity.transform2d`, `on_hover_enter/exit`, `on_pressed`,
+      `on_released`, `on_click`), hit-test inverso con capas y orden
+      jerárquico en editor (también con el Play en pausa) y runtime.
+      Pendiente: pase 2D en Vulkan (rectángulos, bordes, esquinas redondeadas,
+      textura y texto con atlas de glifos) que dibuje esas propiedades.
 - [ ] **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
       teclado, captura durante arrastre, cursor por hit-test y `visible`.
 - [ ] **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`,

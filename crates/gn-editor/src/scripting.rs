@@ -105,6 +105,12 @@ pub fn input_snapshot(ctx: &egui::Context) -> InputSnapshot {
             vertical,
             mouse_delta: [delta.x, delta.y],
             mouse_buttons_down,
+            // El cursor lo completa el editor con el rectángulo del Viewport;
+            // los flancos salen del puntero de egui.
+            cursor: None,
+            left_down: input.pointer.button_down(egui::PointerButton::Primary),
+            left_pressed: input.pointer.button_pressed(egui::PointerButton::Primary),
+            left_released: input.pointer.button_released(egui::PointerButton::Primary),
         }
     })
 }
