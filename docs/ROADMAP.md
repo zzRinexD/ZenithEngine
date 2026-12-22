@@ -92,9 +92,6 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       SDF (relleno, borde, esquinas redondeadas), atlas RGBA de glifos e
       imágenes, texto alineado con la fuente del sistema y orden de dibujo
       estricto (D128/D129).
-- [x] **Unión UI-Viewport (D131).** Previsualización completa en edición desde
-      los scripts, interruptor global «Mostrar UI» y casilla por entidad
-      (`Ui.show_in_viewport`), con tests de filtrado y extracción.
 - [x] **Fase 3: herramientas del editor y validación.** Previsualización de la
       UI incidental en el Viewport en modo edición (con marco por defecto y
       marco de selección), gizmo 2D interactivo en pantalla (Mover X/Y/centro,
@@ -102,6 +99,16 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       arrastre, selección por click 2D respetando capas y jerarquía, y avisos
       de erratas en propiedades/callbacks reservados de UI (D130). El foco de
       teclado fino y la captura avanzada quedan para la Fase 5.
+- [x] **Unión UI-Viewport (D131).** Previsualización completa en edición desde
+      los scripts, interruptor global «Mostrar UI» y casilla por entidad
+      (`Ui.show_in_viewport`), con tests de filtrado y extracción.
+- [x] **Transform2D ↔ Lua en vivo (D132).** Globales declarativos
+      `position`/`size`/`rotation` aplicados al arrancar el Play y
+      sincronizados en `update`; en edición el código actualiza el
+      `Transform2D` al guardar/previsualizar y el Inspector/gizmo 2D
+      reescriben solo los literales declarados del `.lua`, recargando la
+      pestaña limpia sin perder el cursor ni tocar archivos sin
+      declaraciones.
 - [ ] **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`,
       eventos `on_ui_*` y composición de widgets en Lua (sin widgets del
       motor).

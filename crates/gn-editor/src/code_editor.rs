@@ -21,6 +21,10 @@ pub struct LuaDocument {
     /// Línea y columna (1-based) del cursor en el último frame: la barra de
     /// herramientas las muestra sin esperar al layout de este frame.
     pub cursor: (usize, usize),
+    /// Índice de carácter pendiente de aplicar al `TextEditState` de egui
+    /// cuando el texto se recargó por fuera (D132): conserva el cursor sin
+    /// marcar el documento como modificado.
+    pub pending_cursor: Option<usize>,
 }
 
 impl Default for LuaDocument {
@@ -30,6 +34,7 @@ impl Default for LuaDocument {
             text: String::new(),
             saved_text: String::new(),
             cursor: (1, 1),
+            pending_cursor: None,
         }
     }
 }
@@ -65,6 +70,20 @@ pub fn lua_editor(ui: &mut egui::Ui, document: &mut LuaDocument, i18n: I18n) -> 
     }
     let id = ui.make_persistent_id(("lua_code_editor", document.path.as_str()));
     let mut cursor = document.cursor;
+    // Si el documento se recargó por fuera (p. ej. al actualizar los
+    // literales de Transform2D desde el gizmo o el Inspector, D132), se
+    // recoloca el cursor de egui en el índice mapeado antes de pintar.
+    if let Some(char_index) = document.pending_cursor.take() {
+        let char_index = char_index.min(document.text.chars().count());
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(char_index),
+            )));
+        state.store(ui.ctx(), id);
+        cursor = line_column(&document.text, char_index);
+    }
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(&document.path)
@@ -206,6 +225,30 @@ fn paint_line_numbers(
             line += 1;
         }
     }
+}
+
+/// Índice de carácter (0-based) de la línea y columna (1-based) dadas,
+/// acotado al final del texto. Inverso de [`line_column`].
+pub fn char_index_for_line_column(text: &str, line: usize, column: usize) -> usize {
+    let line = line.max(1);
+    let column = column.max(1);
+    let mut current_line = 1usize;
+    let mut current_column = 1usize;
+    for (index, character) in text.chars().enumerate() {
+        if current_line == line && current_column >= column {
+            return index;
+        }
+        if character == '\n' {
+            if current_line == line {
+                return index;
+            }
+            current_line += 1;
+            current_column = 1;
+        } else {
+            current_column += 1;
+        }
+    }
+    text.chars().count()
 }
 
 /// Línea y columna (1-based) del índice de carácter `char_index`.

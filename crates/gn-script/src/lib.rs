@@ -42,8 +42,8 @@ pub const MAX_ISOLATION: u8 = 4;
 /// isolation del destino) o 2 (soberano, lo ignora).
 pub const MAX_REACH: u8 = 2;
 
-/// Propiedades reservadas de una UI (globales declarativas, D128/D130).
-pub const UI_PROPERTIES: [&str; 15] = [
+/// Propiedades reservadas de una UI (globales declarativas, D128/D130/D132).
+pub const UI_PROPERTIES: [&str; 18] = [
     "visible",
     "enabled",
     "layer",
@@ -59,6 +59,9 @@ pub const UI_PROPERTIES: [&str; 15] = [
     "font_size",
     "color",
     "alignment",
+    "position",
+    "size",
+    "rotation",
 ];
 
 /// Callbacks reservados de ratón de una UI (D128/D130).
@@ -236,6 +239,60 @@ impl Default for Transform2DState {
     }
 }
 
+/// Transform2D declarativo desde el nivel superior del script (D132):
+/// la posición, el tamaño y la rotación que el script define en globals
+/// `position`/`size`/`rotation`. Cada campo es `None` si el script no lo
+/// declara (o lo anuló).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct UiTransform {
+    /// Esquina superior izquierda `[x, y]` de la posición.
+    pub position: Option<[f32; 2]>,
+    /// Tamaño del rectángulo `[w, h]`.
+    pub size: Option<[f32; 2]>,
+    /// Rotación en grados.
+    pub rotation: Option<f32>,
+}
+
+impl UiTransform {
+    /// ¿Declara algún campo (position, size o rotation)?
+    pub fn is_empty(&self) -> bool {
+        self.position.is_none() && self.size.is_none() && self.rotation.is_none()
+    }
+
+    /// Devuelve solo los campos que cambiaron respecto a `previous`: los
+    /// campos cuyo nuevo valor es `Some` y distinto del anterior. Un campo
+    /// que pasa a `None` (el script lo anula) no genera orden.
+    pub fn changes_from(&self, previous: &UiTransform) -> UiTransform {
+        let mut changed = UiTransform::default();
+        if self.position.is_some() && self.position != previous.position {
+            changed.position = self.position;
+        }
+        if self.size.is_some() && self.size != previous.size {
+            changed.size = self.size;
+        }
+        if self.rotation.is_some() && self.rotation != previous.rotation {
+            changed.rotation = self.rotation;
+        }
+        changed
+    }
+
+    /// Mezcla los campos declarados sobre el estado actual sin
+    /// sobrescribir los que el script no declara.
+    pub fn merged(&self, current: Transform2DState) -> Transform2DState {
+        let mut state = current;
+        if let Some(position) = self.position {
+            state.position = position;
+        }
+        if let Some(size) = self.size {
+            state.size = size;
+        }
+        if let Some(rotation) = self.rotation {
+            state.rotation = rotation;
+        }
+        state
+    }
+}
+
 /// Color RGBA 0..1.
 pub type UiColor = [f32; 4];
 
@@ -287,6 +344,8 @@ pub struct UiVisual {
     pub font_size: f32,
     pub color: UiColor,
     pub alignment: UiAlignment,
+    /// Transform2D declarativo del script (position/size/rotation), D132.
+    pub transform: UiTransform,
 }
 
 impl Default for UiVisual {
@@ -307,6 +366,7 @@ impl Default for UiVisual {
             font_size: 18.0,
             color: [1.0; 4],
             alignment: UiAlignment::Left,
+            transform: UiTransform::default(),
         }
     }
 }
@@ -808,6 +868,11 @@ struct ScriptInstance {
     state: Rc<RefCell<CallState>>,
     /// Estado visible desde los proxies y el reparto de mensajes.
     shared: Rc<ScriptShared>,
+    /// ¿El script pertenece a una entidad UI (D128)? Solo entonces
+    /// `position`/`size`/`rotation` se sincronizan al Transform2D.
+    ui: bool,
+    /// Último `UiTransform` leído del entorno (para detectar cambios).
+    last_ui_transform: UiTransform,
     /// Error que desactivó la instancia (hasta parar el Modo Play).
     failed: Option<String>,
     /// El error ya se entregó al anfitrión una vez.
@@ -845,6 +910,8 @@ impl ScriptInstance {
             env,
             state: state.clone(),
             shared,
+            ui: spec.ui,
+            last_ui_transform: UiTransform::default(),
             failed: None,
             failure_reported: false,
         };
@@ -956,6 +1023,36 @@ impl ScriptInstance {
         }
     }
 
+    /// Sincroniza el transform declarativo (`position`/`size`/`rotation`)
+    /// del nivel superior del script con el `Transform2D` de la foto:
+    /// si un campo cambió a un valor `Some` distinto del último, se
+    /// mezcla sobre el transform actual y se pide al anfitrión que lo
+    /// escriba en el mundo (`HostCommand::SetTransform2D`). Si el campo
+    /// pasa a `None`, solo se actualiza el último valor, sin orden.
+    fn sync_ui_transform(&mut self) {
+        if !self.ui {
+            return;
+        }
+        let current = api::read_ui_transform(&self.env);
+        let changes = current.changes_from(&self.last_ui_transform);
+        if !changes.is_empty() {
+            let mut state = self.state.borrow_mut();
+            let base = state
+                .entity(self.entity)
+                .and_then(|entry| entry.transform2d)
+                .unwrap_or_default();
+            let transform = changes.merged(base);
+            if let Some(entry) = state.entity_mut(self.entity) {
+                entry.transform2d = Some(transform);
+            }
+            state.commands.push(HostCommand::SetTransform2D {
+                entity: self.entity,
+                transform,
+            });
+        }
+        self.last_ui_transform = current;
+    }
+
     /// Llama `function` (si el script la define) con `args` y recoge lo que
     /// pidió. Un error la desactiva y solo afecta a esta instancia.
     fn call(&mut self, function: &str, context: &FrameContext, args: LuaArgs<'_>) -> CallReport {
@@ -977,7 +1074,12 @@ impl ScriptInstance {
             self.invoke(function, args)
         };
         match result {
-            Ok(()) => self.end_call(),
+            Ok(()) => {
+                // Sincroniza los globales position/size/rotation con el
+                // Transform2D de la foto (D132) antes de recoger las órdenes.
+                self.sync_ui_transform();
+                self.end_call()
+            }
             Err(err) => {
                 let message = format!("{}: {err}", self.path);
                 self.fail(message.clone());
@@ -2226,5 +2328,159 @@ mod tests {
         let defaults = preview_ui_visual("text = 'x'", 7, UiPresence::Diegetic).unwrap();
         assert_eq!(defaults.layer, 7);
         assert_eq!(defaults.presence, UiPresence::Diegetic);
+    }
+
+    /// D132: la previsualización de edición extrae el transform declarativo
+    /// (`position`, `size`, `rotation`) del script.
+    #[test]
+    fn preview_extracts_declared_transform() {
+        let visual = preview_ui_visual(
+            r#"
+            position = { x = 150, y = 90 }
+            size = { w = 300, h = 80 }
+            rotation = 45
+            "#,
+            1,
+            UiPresence::Incidental,
+        )
+        .expect("previsualiza");
+        assert_eq!(
+            visual.transform,
+            UiTransform {
+                position: Some([150.0, 90.0]),
+                size: Some([300.0, 80.0]),
+                rotation: Some(45.0),
+            }
+        );
+
+        // Las tablas posicionales (`{ 150, 90 }`, `{ 300, 80 }`) también
+        // se reconocen, igual que las claves largas de tamaño.
+        let positional = preview_ui_visual(
+            "position = { 150, 90 }\nsize = { width = 300, height = 80 }",
+            1,
+            UiPresence::Incidental,
+        )
+        .expect("previsualiza posicional");
+        assert_eq!(
+            positional.transform,
+            UiTransform {
+                position: Some([150.0, 90.0]),
+                size: Some([300.0, 80.0]),
+                rotation: None,
+            }
+        );
+    }
+
+    /// D132: un script de UI que declara position/size/rotation en el
+    /// nivel superior pide al anfitrión aplicarlas al Transform2D en el
+    /// `start` (aunque el script no tenga función `start`).
+    #[test]
+    fn ui_script_declared_transform_is_applied_on_start() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                1,
+                "position = { x = 150, y = 90 }\nsize = { w = 300, h = 80 }\nrotation = 45",
+            )
+        });
+        let context = context();
+        let reports = manager.start(&context);
+        let commands: Vec<HostCommand> = reports
+            .iter()
+            .flat_map(|report| report.commands.clone())
+            .collect();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, HostCommand::SetTransform2D { entity: 1, .. })),
+            "hay una orden SetTransform2D, no se encontró: {commands:?}"
+        );
+        if let Some(HostCommand::SetTransform2D { transform, .. }) = commands
+            .iter()
+            .find(|command| matches!(command, HostCommand::SetTransform2D { .. }))
+        {
+            assert_eq!(transform.position, [150.0, 90.0]);
+            assert_eq!(transform.size, [300.0, 80.0]);
+            assert_eq!(transform.rotation, 45.0);
+        } else {
+            panic!("falta SetTransform2D");
+        }
+
+        // La visual también expone el transform declarado.
+        let visuals = manager.ui_visuals();
+        assert_eq!(visuals[0].1.transform.position, Some([150.0, 90.0]));
+        assert_eq!(visuals[0].1.transform.size, Some([300.0, 80.0]));
+        assert_eq!(visuals[0].1.transform.rotation, Some(45.0));
+    }
+
+    /// D132: si durante el Play el script modifica position/size/rotation
+    /// en el ámbito global (además de entity.transform2d.*), la
+    /// siguiente llamada emite órdenes SetTransform2D con el nuevo valor.
+    #[test]
+    fn ui_script_global_transform_changes_in_update_are_synced() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(1, "function update(dt)\n    position = { x = 5, y = 6 }\n    size = { w = 70, h = 90 }\n    rotation = 12.5\nend")
+        });
+        let context = context();
+        let reports = manager.start(&context);
+        assert!(
+            reports
+                .iter()
+                .flat_map(|report| report.commands.clone())
+                .all(|command| !matches!(command, HostCommand::SetTransform2D { .. })),
+            "en start no hay transform declarado"
+        );
+        let reports = manager.update(&context);
+        let commands: Vec<HostCommand> = reports
+            .iter()
+            .flat_map(|report| report.commands.clone())
+            .collect();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, HostCommand::SetTransform2D { entity: 1, .. })),
+            "hay una orden SetTransform2D, no se encontró: {commands:?}"
+        );
+        if let Some(HostCommand::SetTransform2D { transform, .. }) = commands
+            .iter()
+            .find(|command| matches!(command, HostCommand::SetTransform2D { .. }))
+        {
+            assert_eq!(transform.position, [5.0, 6.0]);
+            assert_eq!(transform.size, [70.0, 90.0]);
+            assert_eq!(transform.rotation, 12.5);
+        } else {
+            panic!("falta SetTransform2D");
+        }
+    }
+
+    /// D132: UiTransform solo emite cambio si el campo nuevo es `Some`
+    /// distinto del último.
+    #[test]
+    fn ui_transform_changes_from_only_reports_new_some_values() {
+        let previous = UiTransform {
+            position: Some([1.0, 2.0]),
+            size: None,
+            rotation: Some(10.0),
+        };
+        let current = UiTransform {
+            position: None,
+            size: None,
+            rotation: Some(20.0),
+        };
+        let changes = current.changes_from(&previous);
+        assert!(changes.position.is_none(), "position anulado no emite");
+        assert!(changes.size.is_none());
+        assert_eq!(changes.rotation, Some(20.0));
+        let merged = changes.merged(Transform2DState::default());
+        assert_eq!(
+            merged.position,
+            [0.0, 0.0],
+            "position sin cambio se conserva"
+        );
+        assert_eq!(merged.size, [100.0, 40.0]);
+        assert_eq!(merged.rotation, 20.0);
     }
 }

@@ -15,6 +15,7 @@ pub mod hierarchy;
 pub mod history;
 pub mod inspector;
 pub mod layout;
+pub mod lua_transform;
 pub mod nav;
 pub mod outline;
 pub mod project;
