@@ -6261,7 +6261,8 @@ impl EditorApp {
     }
 
     /// Lanza la exportación en un hilo: guarda antes escena y manifiesto y
-    /// después compila el runtime en release y empaqueta el juego.
+    /// después empaqueta el juego, con el runtime precompilado que venga al
+    /// lado del editor o, si no lo hay, compilándolo en release.
     fn start_export(&mut self) {
         if self.export.running {
             return;
@@ -6293,75 +6294,88 @@ impl EditorApp {
                 .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         });
         let workspace = crate::export::workspace_root();
-        let runtime_exe = crate::export::runtime_executable(&workspace);
+        let precompiled_runtime = crate::export::precompiled_runtime_next_to_editor();
         let (sender, receiver) = std::sync::mpsc::channel();
         self.export.receiver = Some(receiver);
         self.export.running = true;
-        self.export.status = self.i18n.t(TextKey::ExportCompiling).to_string();
+        self.export.status = if precompiled_runtime.is_some() {
+            // GameDitor portable: el runtime ya viaja junto al editor.
+            self.i18n.t(TextKey::ExportPackaging).to_string()
+        } else {
+            self.i18n.t(TextKey::ExportCompiling).to_string()
+        };
         std::thread::spawn(move || {
-            let _ = sender.send(ExportMessage::Compiling);
-            let mut child = match std::process::Command::new("cargo")
-                .args(["build", "--release", "-p", "gn-runtime"])
-                .current_dir(&workspace)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-            {
-                Ok(child) => child,
-                Err(error) => {
-                    let _ = sender.send(ExportMessage::Failed(format!(
-                        "no se pudo ejecutar cargo: {error}"
-                    )));
-                    return;
+            let runtime_exe = if let Some(precompiled) = precompiled_runtime {
+                // GameDitor portable: el runtime ya viaja junto al editor, así
+                // que exportar es solo copiarlo (sin Rust/Cargo en la máquina).
+                precompiled
+            } else {
+                // Respaldo de desarrollo: compilar el runtime del workspace.
+                let _ = sender.send(ExportMessage::Compiling);
+                let mut child = match std::process::Command::new("cargo")
+                    .args(["build", "--release", "-p", "gn-runtime"])
+                    .current_dir(&workspace)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(error) => {
+                        let _ = sender.send(ExportMessage::Failed(format!(
+                            "no se pudo ejecutar cargo: {error}"
+                        )));
+                        return;
+                    }
+                };
+                // Progreso real: cada «Compiling <crate>...» de cargo se manda
+                // al modal; las últimas líneas quedan para el error.
+                let mut tail: Vec<String> = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    use std::io::BufRead;
+                    for line in std::io::BufReader::new(stderr)
+                        .lines()
+                        .map_while(Result::ok)
+                    {
+                        if let Some(rest) = line.strip_prefix("   Compiling ")
+                            && let Some(krate) = rest.split_whitespace().next()
+                        {
+                            let _ = sender.send(ExportMessage::CompilingCrate(krate.to_string()));
+                        }
+                        tail.push(line);
+                        if tail.len() > 12 {
+                            tail.remove(0);
+                        }
+                    }
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => crate::export::runtime_executable(&workspace),
+                    Ok(_) => {
+                        let _ = sender.send(ExportMessage::Failed(format!(
+                            "cargo build --release: {}",
+                            tail.join("\n")
+                        )));
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = sender.send(ExportMessage::Failed(format!("cargo: {error}")));
+                        return;
+                    }
                 }
             };
-            // Progreso real: cada «Compiling <crate>...» de cargo se manda al
-            // modal; las últimas líneas quedan para el error.
-            let mut tail: Vec<String> = Vec::new();
-            if let Some(stderr) = child.stderr.take() {
-                use std::io::BufRead;
-                for line in std::io::BufReader::new(stderr)
-                    .lines()
-                    .map_while(Result::ok)
-                {
-                    if let Some(rest) = line.strip_prefix("   Compiling ")
-                        && let Some(krate) = rest.split_whitespace().next()
-                    {
-                        let _ = sender.send(ExportMessage::CompilingCrate(krate.to_string()));
-                    }
-                    tail.push(line);
-                    if tail.len() > 12 {
-                        tail.remove(0);
-                    }
-                }
-            }
-            match child.wait() {
-                Ok(status) if status.success() => {
-                    let _ = sender.send(ExportMessage::Packaging);
-                    match crate::export::package_game(
-                        &project_root,
-                        &game_name,
-                        &output_dir,
-                        window,
-                        scene,
-                        &runtime_exe,
-                    ) {
-                        Ok(report) => {
-                            let _ = sender.send(ExportMessage::Done(report.output_dir));
-                        }
-                        Err(error) => {
-                            let _ = sender.send(ExportMessage::Failed(error));
-                        }
-                    }
-                }
-                Ok(_) => {
-                    let _ = sender.send(ExportMessage::Failed(format!(
-                        "cargo build --release: {}",
-                        tail.join("\n")
-                    )));
+            let _ = sender.send(ExportMessage::Packaging);
+            match crate::export::package_game(
+                &project_root,
+                &game_name,
+                &output_dir,
+                window,
+                scene,
+                &runtime_exe,
+            ) {
+                Ok(report) => {
+                    let _ = sender.send(ExportMessage::Done(report.output_dir));
                 }
                 Err(error) => {
-                    let _ = sender.send(ExportMessage::Failed(format!("cargo: {error}")));
+                    let _ = sender.send(ExportMessage::Failed(error));
                 }
             }
         });

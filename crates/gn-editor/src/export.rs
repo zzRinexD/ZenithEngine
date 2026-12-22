@@ -10,14 +10,39 @@ use std::path::{Path, PathBuf};
 
 use gn_project::{GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest};
 
-/// Ejecutable del runtime dentro del workspace (`target/release`).
-pub fn runtime_executable(workspace: &Path) -> PathBuf {
-    let name = if cfg!(windows) {
+/// Nombre del ejecutable del runtime en esta plataforma.
+pub fn runtime_binary_name() -> &'static str {
+    if cfg!(windows) {
         "gn-runtime.exe"
     } else {
         "gn-runtime"
-    };
-    workspace.join("target").join("release").join(name)
+    }
+}
+
+/// Ejecutable del runtime dentro del workspace (`target/release`).
+pub fn runtime_executable(workspace: &Path) -> PathBuf {
+    workspace
+        .join("target")
+        .join("release")
+        .join(runtime_binary_name())
+}
+
+/// Runtime precompilado junto al ejecutable del editor, si existe.
+///
+/// Un GameDitor distribuido como binario portable (zip de Release) lleva
+/// `gn-runtime` al lado, así que exportar es solo copiar: no hace falta
+/// Rust ni Cargo en la máquina. `editor_exe` es la ruta del ejecutable del
+/// editor (en producción, `std::env::current_exe()`); se recibe por
+/// parámetro para poder probarlo sin tocar el proceso real.
+pub fn precompiled_runtime(editor_exe: &Path) -> Option<PathBuf> {
+    let dir = editor_exe.parent()?;
+    let candidate = dir.join(runtime_binary_name());
+    candidate.is_file().then_some(candidate)
+}
+
+/// [`precompiled_runtime`] para el ejecutable del editor en marcha.
+pub fn precompiled_runtime_next_to_editor() -> Option<PathBuf> {
+    precompiled_runtime(&std::env::current_exe().ok()?)
 }
 
 /// Raíz del workspace: `crates/gn-editor` está dos niveles por debajo.
@@ -187,6 +212,30 @@ mod tests {
         });
         std::fs::write(&runtime, b"Falso runtime").unwrap();
         runtime
+    }
+
+    #[test]
+    fn precompiled_runtime_resolves_next_to_the_editor() {
+        let dir = temp_dir("precompilado");
+        let editor = dir.join(if cfg!(windows) {
+            "GameDitor.exe"
+        } else {
+            "GameDitor"
+        });
+        std::fs::write(&editor, b"editor").unwrap();
+        // Sin runtime al lado no hay atajo: se compilará como hasta ahora.
+        assert_eq!(precompiled_runtime(&editor), None);
+
+        // Con gn-runtime junto al editor, se resuelve ese binario.
+        let runtime = dir.join(runtime_binary_name());
+        std::fs::write(&runtime, b"runtime").unwrap();
+        assert_eq!(precompiled_runtime(&editor), Some(runtime.clone()));
+
+        // Una carpeta llamada igual no cuenta como binario.
+        std::fs::remove_file(&runtime).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        assert_eq!(precompiled_runtime(&editor), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
