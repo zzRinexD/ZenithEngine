@@ -42,7 +42,7 @@ use gn_log::error;
 use gn_math::Mat4;
 use gn_scene::{
     CameraComponent, Children, Collider, DirectionalLight, Entity, Folder, MeshRenderer,
-    MeshSource, Name, Physics, ScriptEntry, TextureSource, Transform, World,
+    MeshSource, Name, Physics, ScriptEntry, TextureSource, Transform, Transform2D, Ui, World,
 };
 
 use crate::inspector::{
@@ -180,6 +180,10 @@ pub struct EntitySnapshot {
     pub name: String,
     /// Transform local, si lo tiene.
     pub transform: Option<Transform>,
+    /// Componente UI (2D), si lo tiene.
+    pub ui: Option<Ui>,
+    /// Transform2D (2D), si lo tiene.
+    pub transform2d: Option<Transform2D>,
     /// Malla y material, si los tiene.
     pub mesh: Option<MeshRenderer>,
     /// Descriptor semántico de la malla (para guardar la escena), si lo tiene.
@@ -216,6 +220,8 @@ pub struct EntitySnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityComponents {
     pub transform: Option<Transform>,
+    pub ui: Option<Ui>,
+    pub transform2d: Option<Transform2D>,
     pub mesh: Option<MeshRenderer>,
     pub mesh_source: Option<MeshSource>,
     pub texture: Option<TextureSource>,
@@ -232,6 +238,8 @@ impl EntityComponents {
     pub fn of(world: &World, entity: Entity) -> Self {
         Self {
             transform: world.transform_of(entity),
+            ui: world.ui_of(entity),
+            transform2d: world.transform2d_of(entity),
             mesh: world.mesh_renderer_of(entity),
             mesh_source: world.mesh_source_of(entity),
             texture: world.texture_source_of(entity),
@@ -247,6 +255,14 @@ impl EntityComponents {
     /// no. El Transform va con su GlobalTransform (invariante de
     /// `gn-scene`).
     pub fn apply(&self, world: &mut World, entity: Entity) {
+        // Primero se retira lo 2D que la foto no tenga: una entidad no puede
+        // tener Transform 3D y UI/Transform2D a la vez (D127).
+        if self.ui.is_none() {
+            world.remove::<Ui>(entity);
+        }
+        if self.transform2d.is_none() {
+            world.remove::<Transform2D>(entity);
+        }
         match self.transform {
             Some(transform) => {
                 let _ = world.insert_transform(entity, transform);
@@ -295,10 +311,30 @@ impl EntityComponents {
             }
             None => world.remove::<Physics>(entity),
         }
+        if let Some(ui) = self.ui {
+            let _ = world.insert(entity, ui);
+        }
+        if let Some(transform) = self.transform2d {
+            let _ = world.insert(entity, transform);
+        }
         if let Err(err) = world.set_scripts(entity, self.scripts.clone()) {
             error!("historial: no se pudieron aplicar los scripts: {err}");
         }
         world.propagate();
+    }
+
+    /// Ajusta la foto a las reglas de D127 antes de guardarla como «después»:
+    /// capa mínima 1 y plano XY cuando la UI es incidental. La foto «antes» no
+    /// se toca: es el estado exacto que restaura el deshacer.
+    pub fn normalize_2d(&mut self) {
+        if let Some(ui) = &mut self.ui {
+            ui.layer = ui.layer.max(Ui::MIN_LAYER);
+            if ui.presence == gn_scene::UiPresence::Incidental
+                && let Some(transform) = &mut self.transform2d
+            {
+                transform.plane = gn_scene::UiPlane::Xy;
+            }
+        }
     }
 }
 
@@ -904,6 +940,12 @@ fn restore_snapshots(
             );
         }
         if let Some(transform) = snapshot.transform {
+            let _ = world.insert(entity, transform);
+        }
+        if let Some(ui) = snapshot.ui {
+            let _ = world.insert(entity, ui);
+        }
+        if let Some(transform) = snapshot.transform2d {
             let _ = world.insert(entity, transform);
         }
         if let Some(mesh) = &snapshot.mesh {
@@ -1765,6 +1807,8 @@ mod tests {
             id: StableEntityId(id),
             name: name.to_string(),
             transform: Some(transform),
+            ui: None,
+            transform2d: None,
             mesh,
             mesh_source: None,
             texture: None,

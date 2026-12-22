@@ -77,6 +77,25 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
 - [ ] Elegir licencia (MIT o Apache-2.0), correo de los commits y comprobar que
       el nombre «Zenith Engine» esté libre antes de publicar el repo.
 
+## Sistema de UI (D127, diseño en `docs/UI_DESIGN.md`)
+
+- [x] **Fase 1: cimientos espaciales.** Componentes `Ui` (presencia
+      incidental/diegética + capa) y `Transform2D` (posición, tamaño,
+      rotación y plano XY/XZ/ZY), exclusión mutua 2D/3D, `GlobalTransform2D`
+      con jerarquía 2D y anclaje diegético, serialización `.zen`, Inspector
+      con añadir/quitar y undo/redo, y «Entidad UI» en la Jerarquía.
+- [ ] **Fase 2: dibujo.** Rectángulos e imágenes como primitivas 2D del
+      renderer, orden por capa y jerarquía, recorte por padre (`clip`) y texto
+      con la fuente del editor; el Viewport y el runtime dibujan lo mismo.
+- [ ] **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
+      teclado, captura durante arrastre, cursor por hit-test y `visible`.
+- [ ] **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`,
+      eventos `on_ui_*` y composición de widgets en Lua (sin widgets del
+      motor).
+- [ ] **Fase 5: diegético y pulido.** Proyección de planos XZ/ZY, anclaje a
+      objetos 3D con su orientación, input en espacio mundo, culling, edición
+      de UI en el Viewport de GameDitor y pruebas con el runtime exportado.
+
 ## Nuevas mejoras y micro-features (hacia la 1.0)
 
 Tablero en blanco. Cada idea entra como una casilla con su verificación prevista:

@@ -19,6 +19,9 @@ pub enum EditError {
     InvalidAxis(usize),
     /// La entidad ya no existe en el mundo.
     StaleEntity,
+    /// El componente no es compatible con la familia espacial de la entidad
+    /// (2D/3D, D127).
+    Incompatible,
 }
 
 impl fmt::Display for EditError {
@@ -36,6 +39,10 @@ impl fmt::Display for EditError {
                     "la entidad ya no existe en el mundo: vuelve a seleccionarla"
                 )
             }
+            EditError::Incompatible => write!(
+                f,
+                "no se pueden mezclar componentes 2D (UI) con 3D en la misma entidad"
+            ),
         }
     }
 }
@@ -687,6 +694,7 @@ fn commit_transform(
         // `insert` nunca produce un error de archivo; se trata como entidad
         // inválida para que el match quede exhaustivo sin ocultar el caso.
         SceneError::Malformed(_) => EditError::StaleEntity,
+        SceneError::IncompatibleSpatial => EditError::Incompatible,
     })?;
     world.propagate();
     Ok(true)
@@ -697,6 +705,10 @@ fn commit_transform(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComponentKind {
     Transform,
+    /// Componente UI 2D (presencia y capa).
+    Ui,
+    /// Transform2D: geometría 2D de una entidad UI.
+    Transform2D,
     Mesh,
     Texture,
     Camera,
@@ -717,6 +729,8 @@ pub enum ComponentKind {
 #[allow(clippy::too_many_arguments)] // composición de la entidad, campo a campo
 pub fn addable_components(
     has_transform: bool,
+    has_ui: bool,
+    has_transform2d: bool,
     has_mesh: bool,
     has_light: bool,
     has_texture: bool,
@@ -724,27 +738,47 @@ pub fn addable_components(
     has_collider: bool,
     has_physics: bool,
 ) -> Vec<ComponentKind> {
+    // Una entidad es 2D o 3D, nunca las dos (D127): la familia contraria no
+    // aparece en el menú.
+    let spatial_2d = has_ui || has_transform2d;
+    let spatial_3d = has_transform
+        || has_mesh
+        || has_light
+        || has_texture
+        || has_camera
+        || has_collider
+        || has_physics;
     let mut addable = Vec::new();
-    if !has_transform {
+    if !has_transform && !spatial_2d {
         addable.push(ComponentKind::Transform);
     }
-    if !has_mesh && !has_light && !has_camera {
-        addable.push(ComponentKind::Mesh);
+    if !spatial_3d {
+        if !has_ui {
+            addable.push(ComponentKind::Ui);
+        }
+        if !has_transform2d {
+            addable.push(ComponentKind::Transform2D);
+        }
     }
-    if has_mesh && !has_light && !has_texture && !has_camera {
-        addable.push(ComponentKind::Texture);
-    }
-    if !has_camera && !has_mesh && !has_light && !has_texture {
-        addable.push(ComponentKind::Camera);
-    }
-    if !has_light && !has_mesh && !has_camera {
-        addable.push(ComponentKind::Light);
-    }
-    if has_transform && !has_light && !has_camera && !has_collider {
-        addable.push(ComponentKind::Collider);
-    }
-    if has_transform && !has_physics {
-        addable.push(ComponentKind::Physics);
+    if !spatial_2d {
+        if !has_mesh && !has_light && !has_camera {
+            addable.push(ComponentKind::Mesh);
+        }
+        if has_mesh && !has_light && !has_texture && !has_camera {
+            addable.push(ComponentKind::Texture);
+        }
+        if !has_camera && !has_mesh && !has_light && !has_texture {
+            addable.push(ComponentKind::Camera);
+        }
+        if !has_light && !has_mesh && !has_camera {
+            addable.push(ComponentKind::Light);
+        }
+        if has_transform && !has_light && !has_camera && !has_collider {
+            addable.push(ComponentKind::Collider);
+        }
+        if has_transform && !has_physics {
+            addable.push(ComponentKind::Physics);
+        }
     }
     // Script no es único ni exige nada: cualquier entidad no-carpeta puede
     // llevar los que quiera (también una vacía, para scripts globales).
@@ -758,46 +792,68 @@ mod tests {
 
     #[test]
     fn addable_components_respects_uniqueness_and_compatibility() {
-        use ComponentKind::{Camera, Collider, Light, Mesh, Physics, Script, Texture, Transform};
-        // Firma: (transform, mesh, light, texture, camera, collider, physics).
+        use ComponentKind::{
+            Camera, Collider, Light, Mesh, Physics, Script, Texture, Transform, Transform2D, Ui,
+        };
+        // Firma: (transform, ui, transform2d, mesh, light, texture, camera,
+        // collider, physics).
         assert_eq!(
-            addable_components(false, false, false, false, false, false, false),
-            vec![Transform, Mesh, Camera, Light, Script],
-            "vacía: todo lo que no exige Transform (Collider y Physics lo exigen)"
+            addable_components(
+                false, false, false, false, false, false, false, false, false
+            ),
+            vec![Transform, Ui, Transform2D, Mesh, Camera, Light, Script],
+            "vacía: lo 3D que no exige Transform y lo 2D; Collider y Physics exigen Transform"
         );
         assert_eq!(
-            addable_components(true, false, false, false, false, false, false),
-            vec![Mesh, Camera, Light, Collider, Physics, Script]
+            addable_components(true, false, false, false, false, false, false, false, false),
+            vec![Mesh, Camera, Light, Collider, Physics, Script],
+            "con Transform ya no se ofrece nada 2D"
         );
         assert_eq!(
-            addable_components(true, false, false, true, false, false, false),
+            addable_components(true, false, false, false, false, true, false, false, false),
             vec![Mesh, Light, Collider, Physics, Script],
             "sin malla no hay textura (ni cámara con textura presente)"
         );
         assert_eq!(
-            addable_components(true, true, false, false, false, false, false),
+            addable_components(true, false, false, true, false, false, false, false, false),
             vec![Texture, Collider, Physics, Script],
             "con malla: textura (no cámara ni luz)"
         );
         assert_eq!(
-            addable_components(true, true, false, true, false, false, false),
+            addable_components(true, false, false, true, false, true, false, false, false),
             vec![Collider, Physics, Script],
             "textura única; con malla no hay cámara"
         );
         assert_eq!(
-            addable_components(true, true, false, true, false, true, true),
+            addable_components(true, false, false, true, false, true, false, true, true),
             vec![Script],
             "collider, physics y el resto son únicos; Script nunca se agota"
         );
         assert_eq!(
-            addable_components(true, false, true, false, false, false, false),
+            addable_components(true, false, false, false, true, false, false, false, false),
             vec![Physics, Script],
             "con luz no se añade malla, textura, cámara ni collider; Physics solo exige Transform"
         );
         assert_eq!(
-            addable_components(true, false, false, false, true, false, false),
+            addable_components(true, false, false, false, false, false, true, false, false),
             vec![Physics, Script],
             "con cámara no se añade malla, textura, luz ni collider"
+        );
+        // D127: la familia 2D ocupa la entidad y bloquea todo lo 3D.
+        assert_eq!(
+            addable_components(false, true, true, false, false, false, false, false, false),
+            vec![Script],
+            "UI + Transform2D: no se ofrece nada más espacial"
+        );
+        assert_eq!(
+            addable_components(false, false, true, false, false, false, false, false, false),
+            vec![Ui, Script],
+            "solo Transform2D: se ofrece UI"
+        );
+        assert_eq!(
+            addable_components(false, true, false, false, false, false, false, false, false),
+            vec![Transform2D, Script],
+            "solo UI: se ofrece Transform2D"
         );
     }
     use gn_math::{Quat, Vec3};

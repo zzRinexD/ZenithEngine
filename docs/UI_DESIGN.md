@@ -1,0 +1,231 @@
+# Sistema de UI (diseño)
+
+Interfaces de usuario de Zenith Engine: espacio 2D, jerarquía y eventos, sin
+widgets prefabricados. Este documento es el diseño completo; la Fase 1 (D127)
+implementa los cimientos espaciales y el resto está en `docs/ROADMAP.md`.
+
+## Filosofía: sin widgets prefabricados
+
+El motor **no** tiene tipos rígidos `Button`, `Slider`, `Label` o `Panel`. Una
+UI se construye como cualquier otra parte de la escena:
+
+- **Entidad única**: todo elemento es una `Entity` del `World`, con sus
+  componentes (`Ui`, `Transform2D`, malla, texto, script...). No hay un árbol
+  de UI paralelo al árbol de escena.
+- **Composición jerárquica**: un botón es una entidad con un rectángulo, un
+  texto hijo, un `Transform2D` y un script; un panel es un padre con hijos.
+  Agrupar, mover o desactivar un panel mueve o desactiva su descendencia con
+  las reglas normales de la jerarquía.
+- **Cero widgets del motor**: el motor solo provee el espacio 2D (dónde se
+  dibuja cada entidad), las primitivas visuales (rectángulos, texto, imágenes)
+  y los eventos de entrada. Qué es un botón, qué hace un hover o cómo se pinta
+  un slider lo decide el **script Lua** de la entidad.
+- **El editor manda**: GameDitor muestra y edita la misma entidad que corre el
+  juego; no hay un formato de UI aparte que exportar.
+
+## UI Incidental vs Diegetic
+
+El componente `Ui` decide cómo se sitúa la interfaz:
+
+| Presencia | Qué es | Plano | Anclaje |
+|---|---|---|---|
+| `UiPresence::Incidental` (por defecto) | HUD, menús y herramientas de pantalla | Siempre `UiPlane::Xy`: el plano se fija automáticamente | Ninguno: vive en coordenadas de pantalla |
+| `UiPresence::Diegetic` | Interfaz dentro del mundo 3D (paneles, carteles, etiquetas sobre objetos) | Libre: `Xy`, `Xz` o `Zy` | Si cuelga de una entidad 3D, hereda su posición mundial como punto de anclaje |
+
+La presencia es una propiedad del componente UI, no un tipo de entidad
+distinto: cambiar `presence` cambia el comportamiento de la misma entidad.
+
+## Transform2D
+
+Geometría local de una entidad 2D:
+
+| Campo | Tipo | Por defecto | Regla |
+|---|---|---|---|
+| `position` | `Vec2` | `(0, 0)` | Posición local en el plano |
+| `size` | `Vec2` | `(100, 40)` | Rectángulo del elemento en unidades 2D |
+| `rotation` | `f32` | `0` | Grados sobre el eje normal al plano (un solo eje) |
+| `plane` | `UiPlane` | `Xy` | `Xy`, `Xz` o `Zy`; con UI incidental se fuerza `Xy` |
+
+Los planos eligen qué dos ejes del mundo forman el plano de dibujo:
+
+- `Xy`: pantalla (X derecha, Y arriba). Es el plano del HUD.
+- `Xz`: suelo (X derecha, Z hacia el fondo).
+- `Zy`: pared lateral (Z derecha, Y arriba).
+
+La rotación es siempre una sola: el eje que no pertenece al plano es la normal
+y no se expone como ángulo separado.
+
+## GlobalTransform2D y propagación
+
+`GlobalTransform2D` es el estado derivado que se recalcula en
+`World::propagate()` (igual que `GlobalTransform` para el 3D):
+
+```
+GlobalTransform2D { position: Vec2, rotation: f32, anchor: Vec3 }
+```
+
+Reglas de composición, en orden:
+
+1. **Padre 2D** (el padre tiene `Transform2D`): el hijo hereda
+   `position = padre.position + rotar(padre.rotation, local.position)` y
+   `rotation = padre.rotation + local.rotation`. El anclaje del padre se
+   hereda tal cual.
+2. **Padre 3D con hijo diegético** (el hijo tiene `Ui` con presencia
+   `Diegetic` y el padre tiene `GlobalTransform`): el hijo conserva su plano,
+   su posición y su rotación 2D locales, y usa la **posición mundial** del
+   padre como `anchor` (`GlobalTransform2D.anchor`). Así un panel puede
+   seguir a un objeto 3D sin convertirse en 3D.
+3. **Sin padre, o padre de otra familia con presencia incidental**: no se
+   hereda nada; `anchor` queda en cero.
+
+Una entidad UI puede ser hija de una entidad 3D, pero **una entidad no puede
+tener a la vez componentes espaciales 2D y 3D** (siguiente sección): la
+jerarquía mezcla familias, los componentes de una entidad no.
+
+## Exclusión mutua 2D/3D (D127)
+
+Una entidad pertenece a una sola familia espacial:
+
+- **2D**: `Ui` y/o `Transform2D`.
+- **3D**: `Transform`, `Mesh` (renderer/fuente/textura), `Collider`,
+  `Physics`, `DirectionalLight` o `Camera`.
+
+`World::insert` (y `insert_transform`) rechazan con
+`SceneError::IncompatibleSpatial` cualquier mezcla, y la carga de `.zen`
+rechaza el archivo entero si una entidad mezcla familias. El Inspector filtra
+el menú `+ Añadir componente` para que la mezcla ni siquiera se pueda pedir.
+Regla de oro: si una entidad deja de ser 2D (se le quita `Ui` y
+`Transform2D`), puede recibir 3D; mientras conserve cualquiera de los dos,
+no.
+
+## Capas y orden de dibujo
+
+`Ui.layer` es un `u32` con mínimo 1 (1 = base; mayor = más encima). Es el orden
+**macro** entre entidades 2D:
+
+1. Primero manda `layer` (mayor se dibuja después, encima).
+2. **Desempate por orden jerárquico**: con la misma capa, se dibuja en el
+   orden de aparición de la jerarquía (recorrido en profundidad desde las
+   raíces, padres antes que hijos y hermanos en su orden real). La misma lista
+   ordenada gobierna el dibujo y el input.
+
+Esto permite que un HUD (capa alta) tape a un panel del mundo, y que dentro de
+una capa los hijos de un panel se pinten sobre él sin capas manuales.
+
+## Tubería inversa de input
+
+El input recorre la UI **al revés** que el dibujo:
+
+1. Se construye la lista de entidades 2D ordenada para dibujar
+   (`layer` ascendente, jerarquía en profundidad).
+2. El puntero se prueba contra esa lista de atrás hacia delante: primero la
+   entidad dibujada encima del todo, luego la anterior.
+3. La primera entidad cuyo rectángulo transformado contiene el puntero recibe
+   el evento; si lo consume, el evento no sigue bajando. Si no lo consume,
+   sigue la siguiente.
+4. Los eventos de teclado van a la entidad con foco (la última que lo tomó);
+   perder el foco o cambiar de escena lo libera.
+
+El hit-test usa `size` y `GlobalTransform2D` (posición y rotación), no la
+geometría de la malla. Todavía no hay input de UI implementado (Fases 2-3).
+
+## Propiedades y eventos declarativos en Lua
+
+La API de UI sigue el estilo de `entity.*`: se leen y escriben propiedades de
+la entidad, y el script define callbacks con nombre fijo.
+
+Propiedades previstas (lectura/escritura):
+
+| Propiedad | Tipo |
+|---|---|
+| `entity.ui.presence` | `"incidental"` / `"diegetic"` |
+| `entity.ui.layer` | número entero >= 1 |
+| `entity.ui.visible` | booleano |
+| `entity.transform2d.position` | `{ x, y }` |
+| `entity.transform2d.size` | `{ x, y }` |
+| `entity.transform2d.rotation` | grados |
+| `entity.transform2d.plane` | `"xy"` / `"xz"` / `"zy"` (solo diegética) |
+
+Eventos previstos (se llaman solo si el script los define):
+
+```lua
+function on_ui_pointer_enter(event) end
+function on_ui_pointer_exit(event) end
+function on_ui_pointer_down(event) end
+function on_ui_pointer_up(event) end
+function on_ui_click(event) end
+```
+
+`event` lleva posición local, botón y modificadores. Un botón se escribe en
+Lua, no en el motor:
+
+```lua
+function on_ui_click(event)
+    if event.button == "left" then
+        audio.play("assets/sfx/click.ogg")
+    end
+end
+```
+
+## Integración con isolation(0..4) y reach(0..2)
+
+La UI no abre un canal de comunicación nuevo: los eventos del motor llegan al
+script dueño de la entidad (como `on_collision`), y cualquier comunicación
+entre scripts usa el modelo ya existente (D121/D122):
+
+- `isolation(0..4)` gobierna la **entrada**: qué puede otro script leer,
+  invocar, escribir o mensajear de este.
+- `reach(0..2)` gobierna la **salida**: a qué scripts puede llamar el que
+  envía.
+- Los eventos de UI de una entidad se entregan a sus propios scripts, sin
+  pasar por isolation (es el anfitrión quien llama).
+- Si un script quiere avisar a otro de un click (`boton:send("click", 1)`),
+  se aplican isolation y reach como con cualquier mensaje.
+- Un script no puede manipular la UI de otra entidad si su reach/isolation no
+  se lo permiten (`get_script` con el proxy de siempre).
+
+El entorno de eventos es el mismo enjaulado de D108: sin `io`/`os`/`debug` y
+con tope de instrucciones.
+
+## Datos y formato `.zen`
+
+La serialización es aditiva y compatible con escenas anteriores (los campos
+nuevos son opcionales):
+
+```json
+{
+  "id": 3,
+  "name": "Panel",
+  "ui": { "presence": "diegetic", "layer": 2 },
+  "transform2d": {
+    "position": [10.0, 20.0],
+    "size": [100.0, 40.0],
+    "rotation": 0.0,
+    "plane": "xz"
+  }
+}
+```
+
+Una entidad con `ui`/`transform2d` no escribe `Transform` 3D al cargar (aunque
+el formato guarde los campos `translation`/`rotation`/`scale` por
+compatibilidad). Una entidad sin esos campos carga exactamente como antes.
+
+## Fases
+
+1. **Fase 1 (D127, hecha): cimientos espaciales.** Componentes `Ui` y
+   `Transform2D`, exclusión 2D/3D, `GlobalTransform2D` con jerarquía 2D y
+   anclaje diegético, serialización `.zen`, Inspector con añadir/quitar y
+   undo/redo, y «Entidad UI» en la Jerarquía.
+2. **Fase 2: dibujo.** Rectángulos e imágenes como primitivas 2D del renderer,
+   orden de capas y jerarquía, recorte por padre (`clip`) y texto con la fuente
+   del editor. El Viewport y el runtime dibujan lo mismo.
+3. **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
+   teclado, captura durante arrastre, cursor por hit-test y desactivación
+   (`visible`).
+4. **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`, eventos
+   `on_ui_*`, utilidades declarativas y composición de widgets en Lua (sin
+   widgets del motor).
+5. **Fase 5: diegético y pulido.** Proyección de planos XZ/ZY, anclaje a
+   objetos 3D con su orientación, input en espacio mundo, culling, editor de UI
+   en GameDitor (mover/redimensionar en el Viewport) y pruebas de integración
+   con el runtime exportado.

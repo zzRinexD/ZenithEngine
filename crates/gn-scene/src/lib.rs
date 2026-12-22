@@ -9,10 +9,10 @@
 //! `GlobalTransform = padre * local` en orden topológico (iterativo hasta
 //! estabilizar; recalcular todo cada frame es aceptable, deuda conocida).
 
-use std::{collections::HashMap, fmt};
+use std::{any::TypeId, collections::HashMap, fmt};
 
 use gn_core::store::{Handle, MaterialTag, MeshTag};
-use gn_math::{Mat4, Quat, Vec3, Vec4};
+use gn_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use hecs::Entity as HecsEntity;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,104 @@ impl Transform {
 /// Matriz global calculada (mundo).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalTransform(pub Mat4);
+
+/// Presencia de una UI (Fase 1 del sistema de UI, D127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiPresence {
+    /// HUD o interfaz de pantalla: vive en el plano XY de la pantalla.
+    #[default]
+    Incidental,
+    /// Interfaz en el mundo 3D: puede elegir plano y anclarse a un padre 3D.
+    Diegetic,
+}
+
+/// Plano 2D sobre el que se dibuja una UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiPlane {
+    /// Ejes X e Y (pantalla). Único válido con [`UiPresence::Incidental`].
+    #[default]
+    Xy,
+    /// Ejes X y Z (suelo).
+    Xz,
+    /// Ejes Z e Y (pared lateral).
+    Zy,
+}
+
+impl UiPlane {
+    /// Plano efectivo según la presencia: una UI incidental siempre es XY.
+    pub fn effective(self, presence: UiPresence) -> Self {
+        match presence {
+            UiPresence::Incidental => UiPlane::Xy,
+            UiPresence::Diegetic => self,
+        }
+    }
+}
+
+/// Componente UI: presencia y capa de dibujo macro. Es exclusivo con los
+/// componentes espaciales 3D (Transform, Mesh, Collider, Physics, Light,
+/// Camera): una entidad es 2D o 3D, nunca las dos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ui {
+    pub presence: UiPresence,
+    /// Capa de dibujo: 1 es la base y los números mayores se dibujan encima.
+    pub layer: u32,
+}
+
+impl Ui {
+    /// Capa mínima válida.
+    pub const MIN_LAYER: u32 = 1;
+
+    /// UI con presencia y capa dadas, normalizadas (capa >= 1 y plano XY
+    /// forzado si es incidental).
+    pub fn new(presence: UiPresence, layer: u32) -> Self {
+        Self {
+            presence,
+            layer: layer.max(Self::MIN_LAYER),
+        }
+    }
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            presence: UiPresence::Incidental,
+            layer: Self::MIN_LAYER,
+        }
+    }
+}
+
+/// Transformación 2D local de una entidad UI: posición, tamaño, rotación
+/// (un solo eje, en grados) y plano de dibujo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2D {
+    pub position: Vec2,
+    /// Tamaño del rectángulo en unidades 2D.
+    pub size: Vec2,
+    /// Rotación en grados sobre el eje normal al plano.
+    pub rotation: f32,
+    pub plane: UiPlane,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            position: Vec2::ZERO,
+            size: Vec2::new(100.0, 40.0),
+            rotation: 0.0,
+            plane: UiPlane::Xy,
+        }
+    }
+}
+
+/// Transformación 2D global calculada: posición y rotación acumuladas y el
+/// punto de anclaje 3D cuando una UI diegética cuelga de una entidad 3D.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlobalTransform2D {
+    pub position: Vec2,
+    pub rotation: f32,
+    /// Posición mundial del padre 3D como punto de anclaje (cero si no hay).
+    pub anchor: Vec3,
+}
 
 /// Referencia al padre.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -503,6 +601,9 @@ pub enum SceneError {
     /// El archivo de escena no es válido (JSON roto, versión desconocida,
     /// ids duplicados, padre inexistente...). El texto dice qué se esperaba.
     Malformed(String),
+    /// Se intentó mezclar componentes espaciales 2D (UI, Transform2D) con
+    /// exclusivos 3D (Transform, Mesh, Collider, Physics, luz o cámara).
+    IncompatibleSpatial,
 }
 
 impl fmt::Display for SceneError {
@@ -522,11 +623,35 @@ impl fmt::Display for SceneError {
             SceneError::Malformed(reason) => {
                 write!(f, "archivo de escena no válido: {reason}")
             }
+            SceneError::IncompatibleSpatial => write!(
+                f,
+                "una entidad no puede mezclar componentes espaciales 2D (UI, Transform2D) con 3D (Transform, Mesh, Collider, Physics, luz o cámara)"
+            ),
         }
     }
 }
 
 impl std::error::Error for SceneError {}
+
+/// ¿El tipo es un componente espacial 2D (UI o Transform2D)?
+fn is_spatial_2d<T: 'static>() -> bool {
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<Ui>() || id == TypeId::of::<Transform2D>()
+}
+
+/// ¿El tipo es un componente exclusivo del espacio 3D? Transform, malla
+/// (renderer, fuente y textura), Collider, Physics, luz y cámara (D127).
+fn is_spatial_3d<T: 'static>() -> bool {
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<Transform>()
+        || id == TypeId::of::<MeshRenderer>()
+        || id == TypeId::of::<MeshSource>()
+        || id == TypeId::of::<TextureSource>()
+        || id == TypeId::of::<Collider>()
+        || id == TypeId::of::<Physics>()
+        || id == TypeId::of::<DirectionalLight>()
+        || id == TypeId::of::<CameraComponent>()
+}
 
 /// Mundo de escena que envuelve `hecs`.
 pub struct World {
@@ -652,21 +777,114 @@ impl World {
     }
 
     /// Inserta o reemplaza un componente.
+    ///
+    /// Rechaza con [`SceneError::IncompatibleSpatial`] mezclar componentes
+    /// espaciales 2D (UI, Transform2D) con 3D (Transform, malla, Collider,
+    /// Physics, luz o cámara). Tras insertar UI/Transform2D normaliza sus
+    /// valores (capa >= 1, plano XY si la UI es incidental), crea su
+    /// `GlobalTransform2D` y recalcula las globales 2D.
     pub fn insert<T: hecs::Component>(
         &mut self,
         e: Entity,
         component: T,
     ) -> Result<(), SceneError> {
         let handle = self.he(e)?;
+        self.check_spatial_mix::<T>(handle)?;
         self.inner
             .insert_one(handle, component)
-            .map_err(|_| SceneError::MissingEntity)
+            .map_err(|_| SceneError::MissingEntity)?;
+        if is_spatial_2d::<T>() {
+            self.normalize_2d(handle);
+            self.propagate_2d();
+        }
+        Ok(())
+    }
+
+    /// ¿La entidad tiene algún componente espacial 2D (UI o Transform2D)?
+    pub fn has_spatial_2d(&self, e: Entity) -> bool {
+        self.he(e).is_ok_and(|handle| self.spatial_2d(handle))
+    }
+
+    /// ¿La entidad tiene algún componente espacial 3D (Transform, malla,
+    /// Collider, Physics, luz o cámara)?
+    pub fn has_spatial_3d(&self, e: Entity) -> bool {
+        self.he(e).is_ok_and(|handle| self.spatial_3d(handle))
+    }
+
+    fn spatial_2d(&self, handle: HecsEntity) -> bool {
+        self.inner.satisfies::<&Ui>(handle).unwrap_or(false)
+            || self
+                .inner
+                .satisfies::<&Transform2D>(handle)
+                .unwrap_or(false)
+    }
+
+    fn spatial_3d(&self, handle: HecsEntity) -> bool {
+        self.inner.satisfies::<&Transform>(handle).unwrap_or(false)
+            || self
+                .inner
+                .satisfies::<&MeshRenderer>(handle)
+                .unwrap_or(false)
+            || self.inner.satisfies::<&MeshSource>(handle).unwrap_or(false)
+            || self
+                .inner
+                .satisfies::<&DirectionalLight>(handle)
+                .unwrap_or(false)
+            || self.inner.satisfies::<&Collider>(handle).unwrap_or(false)
+            || self.inner.satisfies::<&Physics>(handle).unwrap_or(false)
+            || self
+                .inner
+                .satisfies::<&CameraComponent>(handle)
+                .unwrap_or(false)
+    }
+
+    /// Rechaza insertar un componente espacial de una familia en una entidad
+    /// que ya tiene la otra (D127).
+    fn check_spatial_mix<T: 'static>(&self, handle: HecsEntity) -> Result<(), SceneError> {
+        if is_spatial_2d::<T>() && self.spatial_3d(handle) {
+            return Err(SceneError::IncompatibleSpatial);
+        }
+        if is_spatial_3d::<T>() && self.spatial_2d(handle) {
+            return Err(SceneError::IncompatibleSpatial);
+        }
+        Ok(())
+    }
+
+    /// Normaliza UI/Transform2D recién insertados: capa mínima, plano
+    /// efectivo (XY si la presencia es incidental) y `GlobalTransform2D`.
+    fn normalize_2d(&mut self, handle: HecsEntity) {
+        if let Ok(mut ui) = self.inner.get::<&mut Ui>(handle) {
+            ui.layer = ui.layer.max(Ui::MIN_LAYER);
+        }
+        let presence = self.inner.get::<&Ui>(handle).map(|ui| ui.presence).ok();
+        if let Ok(mut transform) = self.inner.get::<&mut Transform2D>(handle) {
+            // Sin componente UI no se restringe el plano.
+            if let Some(presence) = presence {
+                transform.plane = transform.plane.effective(presence);
+            }
+        }
+        if self
+            .inner
+            .satisfies::<&Transform2D>(handle)
+            .unwrap_or(false)
+            && !self
+                .inner
+                .satisfies::<&GlobalTransform2D>(handle)
+                .unwrap_or(false)
+        {
+            let _ = self.inner.insert_one(handle, GlobalTransform2D::default());
+        }
     }
 
     /// Quita un componente de la entidad (si lo tiene). No propaga: quien
-    /// lo necesite llama a [`World::propagate`] después.
+    /// lo necesite llama a [`World::propagate`] después. Quitar `Transform2D`
+    /// quita también su `GlobalTransform2D` derivado.
     pub fn remove<T: hecs::Component>(&mut self, e: Entity) {
         self.remove_component::<T>(e);
+        if TypeId::of::<T>() == TypeId::of::<Transform2D>() {
+            self.remove_component::<GlobalTransform2D>(e);
+            self.propagate_2d();
+        }
     }
 
     /// Pone el `Transform` de la entidad. El `GlobalTransform` derivado
@@ -674,6 +892,9 @@ impl World {
     /// la matriz global sea correcta en el acto.
     pub fn insert_transform(&mut self, e: Entity, transform: Transform) -> Result<(), SceneError> {
         let handle = self.he(e)?;
+        if self.spatial_2d(handle) {
+            return Err(SceneError::IncompatibleSpatial);
+        }
         self.inner
             .insert_one(handle, transform)
             .map_err(|_| SceneError::MissingEntity)?;
@@ -893,9 +1114,87 @@ impl World {
         }
     }
 
+    /// Recalcula las globales del mundo: `GlobalTransform` (3D) y
+    /// `GlobalTransform2D` (UI, D127).
+    pub fn propagate(&mut self) {
+        self.propagate_3d();
+        self.propagate_2d();
+    }
+
+    /// Matriz global 2D de la entidad, si existe.
+    fn global_2d_of(&self, e: Entity) -> Option<GlobalTransform2D> {
+        let handle = self.to_hecs.get(&e.index).copied()?;
+        self.inner
+            .get::<&GlobalTransform2D>(handle)
+            .ok()
+            .map(|global| *global)
+    }
+
+    /// Recalcula `GlobalTransform2D` en orden topológico.
+    ///
+    /// - Hijo de otra UI: hereda posición (rotada por el padre) y rotación.
+    /// - Hijo diegético de una entidad 3D: hereda la posición mundial del
+    ///   padre como anclaje y conserva su plano 2D.
+    fn propagate_2d(&mut self) {
+        let passes = self.to_hecs.len() + 1;
+        for _ in 0..passes {
+            let mut updates: Vec<(HecsEntity, GlobalTransform2D)> = Vec::new();
+            let mut changed = false;
+            for (handle, (local, parent, ui, global)) in self
+                .inner
+                .query::<(
+                    &Transform2D,
+                    Option<&Parent>,
+                    Option<&Ui>,
+                    &GlobalTransform2D,
+                )>()
+                .iter()
+            {
+                let mut next = GlobalTransform2D {
+                    position: local.position,
+                    rotation: local.rotation,
+                    anchor: Vec3::ZERO,
+                };
+                if let Some(parent) = parent {
+                    if let Some(parent_global) = self.global_2d_of(parent.0) {
+                        let (sin, cos) = parent_global.rotation.to_radians().sin_cos();
+                        next.position = parent_global.position
+                            + Vec2::new(
+                                cos * local.position.x - sin * local.position.y,
+                                sin * local.position.x + cos * local.position.y,
+                            );
+                        next.rotation = parent_global.rotation + local.rotation;
+                        next.anchor = parent_global.anchor;
+                    } else if ui.is_some_and(|ui| ui.presence == UiPresence::Diegetic)
+                        && let Some(parent_global) = self.global_of(parent.0)
+                    {
+                        // Anclaje diegético: solo la posición mundial del
+                        // padre; el plano y la rotación 2D son propios.
+                        next.anchor = parent_global.to_scale_rotation_translation().2;
+                    }
+                }
+                if next != *global {
+                    changed = true;
+                }
+                updates.push((handle, next));
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (handle, value) in updates {
+                if let Ok(mut global) = self.inner.get::<&mut GlobalTransform2D>(handle) {
+                    *global = value;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// Recalcula `GlobalTransform` de todas las entidades en orden topológico.
     /// Se itera hasta estabilizar (acepta recurse; deuda conocida).
-    pub fn propagate(&mut self) {
+    fn propagate_3d(&mut self) {
         let passes = self.to_hecs.len() + 1;
         for _ in 0..passes {
             let mut updates: Vec<(HecsEntity, Mat4)> = Vec::new();
@@ -1039,6 +1338,26 @@ impl World {
         let handle = self.he(entity).ok()?;
         let transform = self.inner.get::<&Transform>(handle).ok()?;
         Some(*transform)
+    }
+
+    /// Componente UI de la entidad, si existe.
+    pub fn ui_of(&self, entity: Entity) -> Option<Ui> {
+        let handle = self.he(entity).ok()?;
+        self.inner.get::<&Ui>(handle).ok().map(|ui| *ui)
+    }
+
+    /// Transform2D local de la entidad, si existe.
+    pub fn transform2d_of(&self, entity: Entity) -> Option<Transform2D> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&Transform2D>(handle)
+            .ok()
+            .map(|transform| *transform)
+    }
+
+    /// Global 2D calculada de la entidad (posición, rotación y anclaje), si existe.
+    pub fn global_transform2d_of(&self, entity: Entity) -> Option<GlobalTransform2D> {
+        self.global_2d_of(entity)
     }
 
     /// Todas las luces direccionales del mundo (4e, D105), en el
@@ -2101,5 +2420,108 @@ mod editor_api_tests {
         world.remove_transform(first);
         world.remove_transform(main);
         assert_eq!(world.active_camera(), None);
+    }
+
+    /// D127: una entidad es 2D o 3D, nunca las dos. El rechazo es limpio
+    /// (`IncompatibleSpatial`) y no deja el componente a medias.
+    #[test]
+    fn spatial_2d_and_3d_components_are_mutually_exclusive() {
+        let mut world = World::new();
+        let ui = world.spawn_empty();
+        world.insert(ui, Ui::default()).unwrap();
+        world.insert(ui, Transform2D::default()).unwrap();
+        assert_eq!(
+            world.insert(ui, Transform::default()),
+            Err(SceneError::IncompatibleSpatial)
+        );
+        assert_eq!(
+            world.insert_transform(ui, Transform::default()),
+            Err(SceneError::IncompatibleSpatial)
+        );
+        assert!(!world.has_spatial_3d(ui));
+        for component in [
+            world.insert(ui, Collider::default()),
+            world.insert(ui, Physics::default()),
+            world.insert(ui, DirectionalLight::default()),
+            world.insert(ui, CameraComponent::default()),
+        ] {
+            assert_eq!(component, Err(SceneError::IncompatibleSpatial));
+        }
+
+        // Entidad 3D normal: UI y Transform2D rechazados.
+        let cube = world.spawn();
+        assert_eq!(
+            world.insert(cube, Ui::default()),
+            Err(SceneError::IncompatibleSpatial)
+        );
+        assert_eq!(
+            world.insert(cube, Transform2D::default()),
+            Err(SceneError::IncompatibleSpatial)
+        );
+        assert!(world.has_spatial_3d(cube));
+        assert!(!world.has_spatial_2d(cube));
+    }
+
+    /// D127: incidental fija el plano XY; diegética elige XY/XZ/ZY y la capa
+    /// nunca baja de 1.
+    #[test]
+    fn incidental_ui_forces_xy_and_diegetic_keeps_its_plane() {
+        let mut world = World::new();
+        let ui = world.spawn_empty();
+        world.insert(ui, Ui::default()).unwrap();
+        world
+            .insert(
+                ui,
+                Transform2D {
+                    plane: UiPlane::Xz,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            world.transform2d_of(ui).unwrap().plane,
+            UiPlane::Xy,
+            "incidental siempre XY"
+        );
+
+        world
+            .insert(
+                ui,
+                Ui {
+                    presence: UiPresence::Diegetic,
+                    layer: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(world.ui_of(ui).unwrap().layer, 1, "capa mínima 1");
+        world
+            .insert(
+                ui,
+                Transform2D {
+                    plane: UiPlane::Zy,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            world.transform2d_of(ui).unwrap().plane,
+            UiPlane::Zy,
+            "diegética elige plano"
+        );
+
+        world
+            .insert(
+                ui,
+                Ui {
+                    presence: UiPresence::Incidental,
+                    layer: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            world.transform2d_of(ui).unwrap().plane,
+            UiPlane::Xy,
+            "volver a incidental vuelve a fijar XY"
+        );
     }
 }
