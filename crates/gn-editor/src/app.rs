@@ -1260,6 +1260,20 @@ fn window_mode_text(i18n: I18n, mode: crate::project::GameWindowMode) -> &'stati
     i18n.t(key)
 }
 
+/// Arrastre en curso del gizmo 2D de UI (D130): un comando de historial por
+/// arrastre completo, como el gizmo 3D.
+#[derive(Debug, Clone)]
+struct Gizmo2DDrag {
+    entity: gn_scene::Entity,
+    handle: crate::gizmo::Gizmo2DHandle,
+    /// Puntero al agarrar (píxeles de UI).
+    start_pointer: gn_math::Vec2,
+    /// Transform2D al agarrar.
+    start_transform: gn_scene::Transform2D,
+    /// Foto de componentes al agarrar (para el comando).
+    before: crate::history::EntityComponents,
+}
+
 /// Renombrado en curso de una fila de la Jerarquía (doble click o F2).
 #[derive(Debug, Clone)]
 struct Renaming {
@@ -3334,6 +3348,125 @@ fn draw_scale_handles(
     }
 }
 
+/// Dibuja el gizmo 2D de una entidad UI en el Viewport (D130): flechas X/Y y
+/// tirador central para Mover, marco con manijas de ancho/alto para Escalar y
+/// anillo para Rotar. Las posiciones llegan en píxeles de UI y se pasan a
+/// puntos de egui con `pixels_per_point`.
+fn draw_gizmo2d(
+    painter: &egui::Painter,
+    viewport: egui::Rect,
+    rect: &crate::gizmo::Gizmo2DRect,
+    tool: crate::gizmo::GizmoTool,
+    hover: Option<crate::gizmo::Gizmo2DHandle>,
+    pixels_per_point: f32,
+) {
+    use crate::gizmo::{Gizmo2DHandle, GizmoTool};
+    let screen = |point: gn_math::Vec2| {
+        egui::pos2(
+            viewport.left() + point.x / pixels_per_point,
+            viewport.top() + point.y / pixels_per_point,
+        )
+    };
+    let center = screen(rect.center);
+    let highlighted = |handle: Gizmo2DHandle, color: egui::Color32| {
+        if hover == Some(handle) {
+            crate::theme::TEXT_NORMAL
+        } else {
+            color
+        }
+    };
+    match tool {
+        GizmoTool::Move => {
+            for (handle, position) in crate::gizmo::gizmo2d_handles(rect, tool) {
+                let end = screen(position);
+                match handle {
+                    Gizmo2DHandle::MoveX => {
+                        let color = highlighted(handle, crate::theme::AXIS_X);
+                        painter.line_segment([center, end], egui::Stroke::new(2.0, color));
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                end,
+                                end + egui::vec2(-8.0, -4.0),
+                                end + egui::vec2(-8.0, 4.0),
+                            ],
+                            color,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    Gizmo2DHandle::MoveY => {
+                        let color = highlighted(handle, crate::theme::AXIS_Y);
+                        painter.line_segment([center, end], egui::Stroke::new(2.0, color));
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                end,
+                                end + egui::vec2(-4.0, -8.0),
+                                end + egui::vec2(4.0, -8.0),
+                            ],
+                            color,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    Gizmo2DHandle::MoveFree => {
+                        painter.circle_filled(
+                            center,
+                            if hover == Some(handle) { 6.0 } else { 4.5 },
+                            highlighted(handle, crate::theme::TEXT_NORMAL),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        GizmoTool::Scale => {
+            let corners = [
+                rect.point(gn_math::Vec2::new(-rect.half.x, -rect.half.y)),
+                rect.point(gn_math::Vec2::new(rect.half.x, -rect.half.y)),
+                rect.point(gn_math::Vec2::new(rect.half.x, rect.half.y)),
+                rect.point(gn_math::Vec2::new(-rect.half.x, rect.half.y)),
+            ];
+            let points: Vec<egui::Pos2> = corners.iter().map(|corner| screen(*corner)).collect();
+            painter.add(egui::Shape::closed_line(
+                points,
+                egui::Stroke::new(1.0, crate::theme::ACCENT_TEXT),
+            ));
+            for (handle, position) in crate::gizmo::gizmo2d_handles(rect, tool) {
+                let color = match handle {
+                    Gizmo2DHandle::ScaleX => crate::theme::AXIS_X,
+                    Gizmo2DHandle::ScaleY => crate::theme::AXIS_Y,
+                    _ => crate::theme::TEXT_NORMAL,
+                };
+                let size = if hover == Some(handle) { 11.0 } else { 8.0 };
+                painter.rect_filled(
+                    egui::Rect::from_center_size(screen(position), egui::vec2(size, size)),
+                    egui::CornerRadius::same(1),
+                    highlighted(handle, color),
+                );
+            }
+        }
+        GizmoTool::Rotate => {
+            let radius = crate::gizmo::gizmo2d_ring_radius(rect) / pixels_per_point;
+            let points: Vec<egui::Pos2> = (0..=64)
+                .map(|index| {
+                    let angle = index as f32 / 64.0 * std::f32::consts::TAU;
+                    center + egui::vec2(radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            let hovered = hover == Some(Gizmo2DHandle::Rotate);
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(
+                    if hovered { 2.5 } else { 1.5 },
+                    if hovered {
+                        crate::theme::TEXT_NORMAL
+                    } else {
+                        crate::theme::ACCENT_TEXT
+                    },
+                ),
+            ));
+        }
+    }
+}
+
 /// Icono dibujado de una herramienta del Viewport (5f etapa 2), sin
 /// glifos de fuente: Mover son cuatro flechas desde el centro, Rotar
 /// un arco con punta y Escalar un cuadrado con esquinas marcadas. El
@@ -4213,6 +4346,8 @@ pub struct EditorApp {
     tool: crate::gizmo::GizmoTool,
     /// Elemento del gizmo bajo el cursor en este frame (resaltado), si lo hay.
     gizmo_hover: Option<crate::gizmo::GizmoHover>,
+    /// Arrastre en curso del gizmo 2D de una entidad UI (D130).
+    gizmo2d_drag: Option<Gizmo2DDrag>,
     /// Arrastre del gizmo en curso: existe entre agarrar y soltar, y ese
     /// intervalo es una sola operación lógica (futura unidad de undo, D97).
     gizmo_drag: Option<crate::gizmo::GizmoDrag>,
@@ -6560,6 +6695,7 @@ impl EditorApp {
             click_press: None,
             tool: crate::gizmo::GizmoTool::Move,
             gizmo_hover: None,
+            gizmo2d_drag: None,
             gizmo_drag: None,
             gizmo_drag_before: None,
             gizmo_children_global: Vec::new(),
@@ -9963,6 +10099,46 @@ impl EditorApp {
         }
     }
 
+    /// Aplica un frame del arrastre del gizmo 2D al Transform2D de la entidad
+    /// (D130). El estado intermedio no toca el historial.
+    fn apply_gizmo2d_drag(
+        &mut self,
+        drag: &Gizmo2DDrag,
+        pointer: gn_math::Vec2,
+        center: gn_math::Vec2,
+    ) {
+        let next = crate::gizmo::drag_transform2d(
+            &drag.start_transform,
+            drag.handle,
+            drag.start_pointer,
+            pointer,
+            center,
+        );
+        if self.world.transform2d_of(drag.entity) != Some(next) {
+            let _ = self.world.insert(drag.entity, next);
+            self.viewport_dirty = true;
+        }
+    }
+
+    /// Cierra el arrastre 2D en UN comando de historial (o ninguno si no
+    /// cambió nada).
+    fn finish_gizmo2d_drag(&mut self) {
+        let Some(drag) = self.gizmo2d_drag.take() else {
+            return;
+        };
+        let after = crate::history::EntityComponents::of(&self.world, drag.entity);
+        let id = self.stable_id_for(drag.entity);
+        if let Some(command) = crate::history::Command::set_components(id, drag.before, after)
+            && self.history.push(command)
+        {
+            info!(
+                "gizmo 2D: {} actualizado ({} para deshacer)",
+                self.world.name_of(drag.entity).unwrap_or_default(),
+                self.history.undo_len()
+            );
+        }
+    }
+
     /// Aplica un cambio de propiedades de la cámara como un comando del
     /// historial (un paso por interacción confirmada).
     fn apply_camera_change(
@@ -11334,6 +11510,19 @@ impl EditorApp {
         if self.play.is_some() {
             return;
         }
+        // La UI se dibuja encima del 3D: si el click cae en un elemento UI se
+        // selecciona esa entidad y no se hace picking 3D (D130).
+        if let Some(entity) = self.ui_at(rect, pos, ctx.pixels_per_point()) {
+            self.selection.select(Some(entity));
+            self.viewport_dirty = true;
+            info!(
+                "selección: {} (UI) en ({:.0}, {:.0})",
+                self.world.name_of(entity).unwrap_or_default(),
+                pos.x,
+                pos.y
+            );
+            return;
+        }
         let (width, height) = self.viewport_size;
         if width == 0 || height == 0 {
             return;
@@ -11418,6 +11607,168 @@ impl EditorApp {
     /// Vista previa de la cámara activa: escena limpia (sin rejilla, ejes
     /// ni contorno), con su Transform y su proyección. Sin cámara activa
     /// no se toca Vulkan.
+    /// Datos 2D de cada entidad UI incidental en edición (sin Play): rect de
+    /// hit-test y propiedades declaradas simples leídas de sus scripts (la
+    /// detección de D108 cachea por ruta). Los colores son tablas y no se
+    /// detectan: su tarjeta se previsualiza como marco.
+    fn ui_preview(&mut self) -> Vec<(gn_scene::UiHitRect, gn_script::UiVisual)> {
+        let mut preview = Vec::new();
+        for (index, entity) in self.world.draw_order().into_iter().enumerate() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Incidental {
+                continue;
+            }
+            let Some(transform) = self.world.transform2d_of(entity) else {
+                continue;
+            };
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            let mut vars = Vec::new();
+            for entry in self.world.scripts_of(entity) {
+                if let Ok(list) = self.script_vars_for(&entry.path) {
+                    vars.extend(list);
+                }
+            }
+            let number = |name: &str| {
+                vars.iter().rev().find_map(|var| {
+                    if var.name != name {
+                        return None;
+                    }
+                    match &var.default {
+                        gn_script::ScriptValue::Number(value) => Some(*value as f32),
+                        _ => None,
+                    }
+                })
+            };
+            let boolean = |name: &str| {
+                vars.iter().rev().find_map(|var| {
+                    if var.name != name {
+                        return None;
+                    }
+                    match &var.default {
+                        gn_script::ScriptValue::Boolean(value) => Some(*value),
+                        _ => None,
+                    }
+                })
+            };
+            let text = |name: &str| {
+                vars.iter().rev().find_map(|var| {
+                    if var.name != name {
+                        return None;
+                    }
+                    match &var.default {
+                        gn_script::ScriptValue::String(value) => Some(value.clone()),
+                        _ => None,
+                    }
+                })
+            };
+            let visual = gn_script::UiVisual {
+                visible: boolean("visible").unwrap_or(true),
+                enabled: boolean("enabled").unwrap_or(true),
+                text: text("text").unwrap_or_default(),
+                text_key: text("text_key"),
+                font_size: number("font_size").unwrap_or(18.0).max(1.0),
+                alignment: match text("alignment").as_deref() {
+                    Some("center") => gn_script::UiAlignment::Center,
+                    Some("right") => gn_script::UiAlignment::Right,
+                    _ => gn_script::UiAlignment::Left,
+                },
+                ..Default::default()
+            };
+            let layer = number("layer")
+                .map(|layer| layer.max(1.0) as u32)
+                .unwrap_or(ui.layer);
+            preview.push((
+                gn_scene::UiHitRect {
+                    entity,
+                    position: global.position,
+                    size: transform.size,
+                    rotation: global.rotation,
+                    layer,
+                    order: index as u32,
+                    visible: visual.visible,
+                    enabled: visual.enabled,
+                },
+                visual,
+            ));
+        }
+        preview
+    }
+
+    /// Elementos 2D de la escena en edición. La entidad seleccionada lleva
+    /// marco azul; las que no declaran texto se dibujan como marco para que
+    /// nunca sean invisibles al editarlas.
+    fn ui_preview_items(&mut self) -> Vec<gn_rhi::UiItem> {
+        let selected = self.selection.selected();
+        let i18n = self.i18n;
+        self.ui_preview()
+            .into_iter()
+            .map(|(rect, visual)| {
+                let selected_here = selected == Some(rect.entity);
+                let text =
+                    i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+                let frame_only = text.is_empty();
+                gn_rhi::UiItem {
+                    position: rect.position.to_array(),
+                    size: rect.size.to_array(),
+                    rotation: rect.rotation,
+                    layer: rect.layer,
+                    order: rect.order,
+                    background_color: visual.background_color,
+                    border_color: if selected_here {
+                        [0.35, 0.6, 0.95, 1.0]
+                    } else if frame_only {
+                        [0.55, 0.55, 0.55, 0.8]
+                    } else {
+                        visual.border_color
+                    },
+                    border_width: if selected_here {
+                        1.5
+                    } else if frame_only {
+                        1.0
+                    } else {
+                        visual.border_width
+                    },
+                    corner_radius: visual.corner_radius,
+                    texture: None,
+                    tint_color: visual.tint_color,
+                    text,
+                    font_size: visual.font_size,
+                    color: visual.color,
+                    alignment: match visual.alignment {
+                        gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                        gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                        gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                    },
+                    visible: rect.visible,
+                }
+            })
+            .collect()
+    }
+
+    /// Entidad UI bajo el puntero en el Viewport (modo edición), con la
+    /// tubería inversa de capas y jerarquía (D130).
+    fn ui_at(
+        &mut self,
+        rect: egui::Rect,
+        pos: egui::Pos2,
+        pixels_per_point: f32,
+    ) -> Option<gn_scene::Entity> {
+        let point = gn_math::Vec2::new(
+            (pos.x - rect.left()) * pixels_per_point,
+            (pos.y - rect.top()) * pixels_per_point,
+        );
+        let rects: Vec<gn_scene::UiHitRect> = self
+            .ui_preview()
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .collect();
+        gn_scene::hit_test_ui(&rects, point)
+    }
+
     /// Elementos de UI del frame y claves de sus texturas: decodifica las que
     /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
     /// listas vacías, para que no quede UI pegada de un frame anterior.
@@ -11571,7 +11922,13 @@ impl EditorApp {
         let lights = directional_lights_for_renderer(self.inspected_world());
         // La UI se recalcula también en esta pestaña: si no, el pase 2D seguiría
         // dibujando la última lista fijada (p. ej. al editar Transform2D).
-        let (ui_items, texture_keys) = self.play_ui_frame();
+        // En edición se previsualiza la UI de la escena con sus valores
+        // iniciales; con Play, la del mundo efímero.
+        let (ui_items, texture_keys) = if playing {
+            self.play_ui_frame()
+        } else {
+            (self.ui_preview_items(), Vec::new())
+        };
         let snapshot_items: Vec<DrawItem>;
         let draw_items: &[DrawItem] = if let Some(play) = &self.play {
             snapshot_items = play
@@ -11904,6 +12261,7 @@ impl EditorApp {
         // atajo no hace nada. La decisión de qué tecla es qué atajo
         // es la función pura `history::shortcut_for`.
         if self.gizmo_drag.is_none()
+            && self.gizmo2d_drag.is_none()
             && self.inspector_before.is_none()
             && self.inspector_light_before.is_none()
             && !self.nav.is_captured()
@@ -12315,6 +12673,75 @@ impl EditorApp {
             }
         }
 
+        // ── Gizmo 2D de UI (D130) ─────────────────────────────────────
+        // Solo en edición y con una entidad UI + Transform2D seleccionada:
+        // manijas en espacio de pantalla que editan el Transform2D.
+        if self
+            .gizmo2d_drag
+            .as_ref()
+            .is_some_and(|drag| self.selection.selected() != Some(drag.entity))
+        {
+            self.gizmo2d_drag = None;
+        }
+        let ppp = ctx.pixels_per_point();
+        let gizmo2d_rect = if self.play.is_none()
+            && let Some(entity) = self.selection.selected()
+            && self.world.ui_of(entity).is_some()
+            && self.world.transform2d_of(entity).is_some()
+        {
+            let global = self.world.global_transform2d_of(entity).unwrap_or_default();
+            let size = self.world.transform2d_of(entity).unwrap_or_default().size;
+            Some(crate::gizmo::Gizmo2DRect {
+                center: gn_math::Vec2::new(global.position.x, global.position.y),
+                half: size * 0.5,
+                rotation: global.rotation,
+            })
+        } else {
+            None
+        };
+        let pointer_ui = pointer_pos
+            .map(|pos| gn_math::Vec2::new((pos.x - rect.left()) * ppp, (pos.y - rect.top()) * ppp));
+        let gizmo2d_hover = match (gizmo2d_rect, pointer_ui) {
+            (Some(gizmo_rect), Some(point)) if pointer_over_viewport && !pointer_over_tools => {
+                crate::gizmo::hit_gizmo2d(
+                    &gizmo_rect,
+                    self.tool,
+                    point,
+                    crate::gizmo::UI_HIT_TOLERANCE_PX * ppp,
+                )
+            }
+            _ => None,
+        };
+        if primary_pressed
+            && self.gizmo2d_drag.is_none()
+            && !self.nav.is_captured()
+            && pointer_over_viewport
+            && !pointer_over_tools
+            && !pointer_on_other_layer
+            && let (Some(handle), Some(point), Some(entity)) =
+                (gizmo2d_hover, pointer_ui, self.selection.selected())
+            && let Some(start_transform) = self.world.transform2d_of(entity)
+        {
+            self.gizmo2d_drag = Some(Gizmo2DDrag {
+                entity,
+                handle,
+                start_pointer: point,
+                start_transform,
+                before: crate::history::EntityComponents::of(&self.world, entity),
+            });
+            // El click queda consumido por el gizmo: no cambia la selección.
+            started_drag = true;
+            ctx.request_repaint();
+        }
+        if let Some(drag) = self.gizmo2d_drag.clone() {
+            if let (Some(point), Some(gizmo_rect)) = (pointer_ui, gizmo2d_rect) {
+                self.apply_gizmo2d_drag(&drag, point, gizmo_rect.center);
+            }
+            if primary_released {
+                self.finish_gizmo2d_drag();
+            }
+        }
+
         // Etapa 2 (D84): click izquierdo sin arrastrar sobre el
         // Viewport = seleccionar lo que hay bajo el cursor (o nada si
         // es el fondo). Si el gizmo agarró la pulsación, el click queda
@@ -12571,6 +12998,12 @@ impl EditorApp {
                 self.gizmo_hover,
                 active_axis,
             );
+        }
+        // Gizmo 2D de la UI seleccionada, encima del 3D (D130).
+        if let Some(gizmo_rect) = gizmo2d_rect {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            draw_gizmo2d(&painter, rect, &gizmo_rect, self.tool, gizmo2d_hover, ppp);
         }
 
         // Gizmo de orientación XYZ (esquina superior derecha): los ejes del
@@ -15593,6 +16026,104 @@ mod tests {
             "deshacer vuelve al valor inicial"
         );
         gn_log::assert_clean("test dragging_the_transform2d_position_field_changes_the_world");
+    }
+
+    /// D130: el click 2D selecciona el elemento de capa mayor y, a igual
+    /// capa, el dibujado después por la jerarquía.
+    #[test]
+    fn ui_click_selection_respects_layers_and_hierarchy() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let back = app.world.spawn_empty();
+        app.world.insert(back, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(
+                back,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(100.0, 100.0),
+                    size: gn_math::Vec2::new(80.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let front = app.world.spawn_empty();
+        app.world
+            .insert(
+                front,
+                gn_scene::Ui {
+                    presence: gn_scene::UiPresence::Incidental,
+                    layer: 5,
+                },
+            )
+            .unwrap();
+        app.world
+            .insert(
+                front,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(100.0, 100.0),
+                    size: gn_math::Vec2::new(80.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let pos = egui::pos2(100.0, 100.0);
+        assert_eq!(app.ui_at(rect, pos, 1.0), Some(front), "la capa mayor gana");
+
+        // Misma capa: el orden jerárquico desempata (el hijo va después).
+        // El hijo hereda la posición del padre, así que su local pasa a 0
+        // para que ambos rectángulos sigan bajo el puntero.
+        app.world.insert(front, gn_scene::Ui::default()).unwrap();
+        app.world.set_parent(front, back).unwrap();
+        app.world
+            .insert(
+                front,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::ZERO,
+                    size: gn_math::Vec2::new(80.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+        assert_eq!(
+            app.ui_at(rect, pos, 1.0),
+            Some(front),
+            "a igual capa gana el dibujado después"
+        );
+    }
+
+    /// D130: un arrastre del gizmo 2D actualiza el Transform2D y deja UN
+    /// comando que el deshacer revierte.
+    #[test]
+    fn gizmo2d_drag_updates_transform2d_and_undo_restores_it() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let entity = app.world.spawn_empty();
+        app.world.insert(entity, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(entity, gn_scene::Transform2D::default())
+            .unwrap();
+        app.world.propagate();
+        let drag = Gizmo2DDrag {
+            entity,
+            handle: crate::gizmo::Gizmo2DHandle::MoveFree,
+            start_pointer: gn_math::Vec2::ZERO,
+            start_transform: gn_scene::Transform2D::default(),
+            before: crate::history::EntityComponents::of(&app.world, entity),
+        };
+        app.apply_gizmo2d_drag(&drag, gn_math::Vec2::new(15.0, -5.0), gn_math::Vec2::ZERO);
+        app.gizmo2d_drag = Some(drag);
+        app.finish_gizmo2d_drag();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().position,
+            gn_math::Vec2::new(15.0, -5.0)
+        );
+        assert_eq!(app.history.undo_len(), 1, "un solo comando por arrastre");
+        app.history.undo(&mut app.world, &mut app.registry).unwrap();
+        assert_eq!(
+            app.world.transform2d_of(entity).unwrap().position,
+            gn_math::Vec2::ZERO
+        );
     }
 
     /// Como `ui()` ante una edición: un error de las operaciones puras

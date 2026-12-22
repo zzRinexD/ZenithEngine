@@ -840,6 +840,139 @@ impl GizmoDrag {
     }
 }
 
+// ── Gizmo 2D de UI (D130) ─────────────────────────────────────────────
+
+/// Manija del gizmo 2D de una entidad UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gizmo2DHandle {
+    /// Tirador central: mueve en los dos ejes.
+    MoveFree,
+    /// Flecha X (roja): mueve solo X.
+    MoveX,
+    /// Flecha Y (verde): mueve solo Y.
+    MoveY,
+    /// Borde derecho: ancho.
+    ScaleX,
+    /// Borde inferior: alto.
+    ScaleY,
+    /// Anillo: rotación.
+    Rotate,
+}
+
+/// Rectángulo 2D en pantalla: píxeles de UI con origen arriba-izquierda,
+/// el mismo espacio que `Transform2D` (Y hacia abajo).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gizmo2DRect {
+    /// Centro.
+    pub center: Vec2,
+    /// Mitad del tamaño.
+    pub half: Vec2,
+    /// Rotación en grados.
+    pub rotation: f32,
+}
+
+impl Gizmo2DRect {
+    /// Punto local (en múltiplos de la mitad) al espacio 2D.
+    pub fn point(&self, local: Vec2) -> Vec2 {
+        self.center + rotate_2d(local, self.rotation)
+    }
+}
+
+/// Gira un vector 2D `degrees` (Y hacia abajo, como `gn-scene`).
+pub fn rotate_2d(point: Vec2, degrees: f32) -> Vec2 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    Vec2::new(cos * point.x - sin * point.y, sin * point.x + cos * point.y)
+}
+
+/// Longitud en pantalla de los ejes del gizmo 2D (píxeles de UI).
+pub const UI_AXIS_LEN_PX: f32 = 56.0;
+/// Margen del anillo de rotación 2D por encima del rectángulo.
+pub const UI_RING_MARGIN_PX: f32 = 22.0;
+/// Tolerancia de agarre de las manijas 2D.
+pub const UI_HIT_TOLERANCE_PX: f32 = 8.0;
+
+/// Radio del anillo 2D de rotación.
+pub fn gizmo2d_ring_radius(rect: &Gizmo2DRect) -> f32 {
+    rect.half.x.max(rect.half.y) + UI_RING_MARGIN_PX
+}
+
+/// Manijas de una herramienta con su posición: en orden de prioridad del
+/// hit-test (la central manda sobre los ejes).
+pub fn gizmo2d_handles(rect: &Gizmo2DRect, tool: GizmoTool) -> Vec<(Gizmo2DHandle, Vec2)> {
+    match tool {
+        GizmoTool::Move => vec![
+            (Gizmo2DHandle::MoveFree, rect.center),
+            (
+                Gizmo2DHandle::MoveX,
+                rect.center + Vec2::new(UI_AXIS_LEN_PX, 0.0),
+            ),
+            (
+                Gizmo2DHandle::MoveY,
+                rect.center + Vec2::new(0.0, UI_AXIS_LEN_PX),
+            ),
+        ],
+        GizmoTool::Scale => vec![
+            (
+                Gizmo2DHandle::ScaleX,
+                rect.point(Vec2::new(rect.half.x, 0.0)),
+            ),
+            (
+                Gizmo2DHandle::ScaleY,
+                rect.point(Vec2::new(0.0, rect.half.y)),
+            ),
+        ],
+        GizmoTool::Rotate => vec![(
+            Gizmo2DHandle::Rotate,
+            rect.center + Vec2::new(gizmo2d_ring_radius(rect), 0.0),
+        )],
+    }
+}
+
+/// Manija bajo el cursor (píxeles de UI) o `None`.
+pub fn hit_gizmo2d(
+    rect: &Gizmo2DRect,
+    tool: GizmoTool,
+    point: Vec2,
+    tolerance: f32,
+) -> Option<Gizmo2DHandle> {
+    if tool == GizmoTool::Rotate {
+        let radius = gizmo2d_ring_radius(rect);
+        let distance = (point - rect.center).length();
+        return ((distance - radius).abs() <= tolerance).then_some(Gizmo2DHandle::Rotate);
+    }
+    gizmo2d_handles(rect, tool)
+        .into_iter()
+        .find(|(_, position)| (point - *position).length() <= tolerance)
+        .map(|(handle, _)| handle)
+}
+
+/// Aplica un arrastre a un `Transform2D`. `start_pointer` y `pointer` en
+/// píxeles de UI; la rotación se mide alrededor de `center`.
+pub fn drag_transform2d(
+    start: &gn_scene::Transform2D,
+    handle: Gizmo2DHandle,
+    start_pointer: Vec2,
+    pointer: Vec2,
+    center: Vec2,
+) -> gn_scene::Transform2D {
+    let delta = pointer - start_pointer;
+    let mut transform = *start;
+    match handle {
+        Gizmo2DHandle::MoveFree => transform.position += delta,
+        Gizmo2DHandle::MoveX => transform.position.x += delta.x,
+        Gizmo2DHandle::MoveY => transform.position.y += delta.y,
+        Gizmo2DHandle::ScaleX => transform.size.x = (start.size.x + 2.0 * delta.x).max(1.0),
+        Gizmo2DHandle::ScaleY => transform.size.y = (start.size.y + 2.0 * delta.y).max(1.0),
+        Gizmo2DHandle::Rotate => {
+            let from = start_pointer - center;
+            let to = pointer - center;
+            let angle = to.y.atan2(to.x) - from.y.atan2(from.x);
+            transform.rotation = start.rotation + angle.to_degrees();
+        }
+    }
+    transform
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1638,5 +1771,77 @@ mod tests {
             "la flecha sigue a la dirección global (-X): {:?}",
             markers[0].1
         );
+    }
+
+    /// D130: prioridad de manijas, hit del anillo y arrastre 2D (mover,
+    /// escalar, rotar).
+    #[test]
+    fn gizmo2d_hit_priority_and_drag_math() {
+        let rect = Gizmo2DRect {
+            center: Vec2::new(100.0, 100.0),
+            half: Vec2::new(50.0, 20.0),
+            rotation: 0.0,
+        };
+        assert_eq!(
+            hit_gizmo2d(&rect, GizmoTool::Move, rect.center, UI_HIT_TOLERANCE_PX),
+            Some(Gizmo2DHandle::MoveFree),
+            "la manija central manda"
+        );
+        assert_eq!(
+            hit_gizmo2d(
+                &rect,
+                GizmoTool::Move,
+                Vec2::new(100.0 + UI_AXIS_LEN_PX, 100.0),
+                UI_HIT_TOLERANCE_PX
+            ),
+            Some(Gizmo2DHandle::MoveX)
+        );
+        assert_eq!(
+            hit_gizmo2d(
+                &rect,
+                GizmoTool::Scale,
+                rect.point(Vec2::new(50.0, 0.0)),
+                UI_HIT_TOLERANCE_PX
+            ),
+            Some(Gizmo2DHandle::ScaleX)
+        );
+        let ring = rect.center + Vec2::new(gizmo2d_ring_radius(&rect), 0.0);
+        assert_eq!(
+            hit_gizmo2d(&rect, GizmoTool::Rotate, ring, UI_HIT_TOLERANCE_PX),
+            Some(Gizmo2DHandle::Rotate)
+        );
+
+        let start = gn_scene::Transform2D::default();
+        assert_eq!(
+            drag_transform2d(
+                &start,
+                Gizmo2DHandle::MoveFree,
+                Vec2::ZERO,
+                Vec2::new(5.0, -3.0),
+                Vec2::ZERO
+            )
+            .position,
+            Vec2::new(5.0, -3.0)
+        );
+        assert_eq!(
+            drag_transform2d(
+                &start,
+                Gizmo2DHandle::ScaleX,
+                Vec2::ZERO,
+                Vec2::new(10.0, 0.0),
+                Vec2::ZERO
+            )
+            .size,
+            Vec2::new(120.0, 40.0)
+        );
+        // De (r,0) a (0,r): +90 grados (Y hacia abajo).
+        let rotated = drag_transform2d(
+            &start,
+            Gizmo2DHandle::Rotate,
+            Vec2::new(10.0, 0.0),
+            Vec2::new(0.0, 10.0),
+            Vec2::ZERO,
+        );
+        assert!((rotated.rotation - 90.0).abs() < 1e-4, "{rotated:?}");
     }
 }
