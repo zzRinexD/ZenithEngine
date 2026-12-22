@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 gn-log.workspace = true
+gn-i18n.workspace = true
 gn-math.workspace = true
 gn-platform.workspace = true
 gn-core.workspace = true

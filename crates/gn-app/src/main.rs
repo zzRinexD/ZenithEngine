@@ -425,6 +425,11 @@ impl App for DemoApp {
             dump_now = false;
         }
         let draw_items = self.draw_items();
+        let ui_items = self
+            .game
+            .as_ref()
+            .map(|session| session.ui_render_items())
+            .unwrap_or_default();
         let mut captured_image = None;
         let mut shadow_dump = None;
         let cpu_start = std::time::Instant::now();
@@ -445,6 +450,7 @@ impl App for DemoApp {
                 })
                 .collect();
             renderer.set_lights(&lights, self.ambient);
+            renderer.set_ui_items(&ui_items);
             renderer.set_shadows_enabled(self.shadows_enabled);
             renderer.set_shadow_pcf(self.shadow_pcf);
             renderer.set_shadow_spread(self.shadow_spread);

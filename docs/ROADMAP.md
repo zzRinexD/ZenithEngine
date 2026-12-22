@@ -84,13 +84,14 @@ vive en `docs/DECISIONES.md` y en el historial de Git, y no se repite aquí.
       rotación y plano XY/XZ/ZY), exclusión mutua 2D/3D, `GlobalTransform2D`
       con jerarquía 2D y anclaje diegético, serialización `.zen`, Inspector
       con añadir/quitar y undo/redo, y «Entidad UI» en la Jerarquía.
-- [ ] **Fase 2 (en curso): dibujo y eventos.** Hecho en 2a: propiedades
-      declarativas y callbacks de ratón en Lua (`entity.ui`,
-      `entity.transform2d`, `on_hover_enter/exit`, `on_pressed`,
-      `on_released`, `on_click`), hit-test inverso con capas y orden
-      jerárquico en editor (también con el Play en pausa) y runtime.
-      Pendiente: pase 2D en Vulkan (rectángulos, bordes, esquinas redondeadas,
-      textura y texto con atlas de glifos) que dibuje esas propiedades.
+- [x] **Fase 2: dibujo y eventos.** Propiedades declarativas y callbacks de
+      ratón en Lua (`entity.ui`, `entity.transform2d`,
+      `on_hover_enter/exit`, `on_pressed`, `on_released`, `on_click`),
+      hit-test inverso con capas y orden jerárquico en editor (también con el
+      Play en pausa) y runtime, y pase 2D en Vulkan (`ui2d.wgsl`): quads con
+      SDF (relleno, borde, esquinas redondeadas), atlas RGBA de glifos e
+      imágenes, texto alineado con la fuente del sistema y orden de dibujo
+      estricto (D128/D129).
 - [ ] **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
       teclado, captura durante arrastre, cursor por hit-test y `visible`.
 - [ ] **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`,

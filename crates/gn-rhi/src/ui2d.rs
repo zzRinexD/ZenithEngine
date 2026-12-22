@@ -1,0 +1,687 @@
+//! UI 2D: atlas de glifos e imágenes, layout de texto y vértices de quads.
+//!
+//! Todo lo que puede probarse sin GPU vive aquí: el atlas es una imagen RGBA
+//! en RAM (los glifos guardan su cobertura en alfa y las imágenes su color),
+//! el layout de texto es puro y los vértices salen en NDC listos para el
+//! pipeline `ui2d.wgsl`. El renderer sube el atlas y los vértices a VRAM.
+
+use std::collections::HashMap;
+
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use gn_math::Vec2;
+
+/// Lado del atlas de UI en texels (RGBA8: 4096² = 64 MiB; 1024² = 4 MiB).
+pub const UI_ATLAS_SIZE: u32 = 1024;
+
+/// Alineación del texto dentro del rectángulo de la UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTextAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Un elemento 2D de UI listo para dibujar: geometría de `Transform2D` +
+/// `GlobalTransform2D` y propiedades visuales declaradas en el script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiItem {
+    /// Centro del rectángulo en píxeles (origen arriba-izquierda).
+    pub position: [f32; 2],
+    /// Tamaño completo del rectángulo.
+    pub size: [f32; 2],
+    /// Rotación en grados sobre la normal del plano.
+    pub rotation: f32,
+    /// Capa macro: mayor se dibuja encima.
+    pub layer: u32,
+    /// Orden dentro de la capa (índice jerárquico de dibujo).
+    pub order: u32,
+    pub background_color: [f32; 4],
+    pub border_color: [f32; 4],
+    pub border_width: f32,
+    pub corner_radius: f32,
+    /// Clave de una textura subida con `Renderer::upload_ui_texture`.
+    pub texture: Option<String>,
+    pub tint_color: [f32; 4],
+    pub text: String,
+    pub font_size: f32,
+    pub color: [f32; 4],
+    pub alignment: UiTextAlignment,
+    /// ¿Se dibuja? (los invisibles ni siquiera generan vértices)
+    pub visible: bool,
+}
+
+impl Default for UiItem {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 2],
+            size: [100.0, 40.0],
+            rotation: 0.0,
+            layer: 1,
+            order: 0,
+            background_color: [0.0; 4],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            corner_radius: 0.0,
+            texture: None,
+            tint_color: [1.0; 4],
+            text: String::new(),
+            font_size: 18.0,
+            color: [1.0; 4],
+            alignment: UiTextAlignment::Left,
+            visible: true,
+        }
+    }
+}
+
+impl UiItem {
+    /// Clave de orden de dibujo: capa ascendente y, a igual capa, orden
+    /// jerárquico (el último se dibuja encima).
+    pub fn sort_key(&self) -> (u32, u32) {
+        (self.layer, self.order)
+    }
+}
+
+/// Ordena los elementos por capa y orden jerárquico, descartando los
+/// invisibles. Función pura (el renderer la aplica antes de generar
+/// vértices).
+pub fn sorted_visible(items: &[UiItem]) -> Vec<&UiItem> {
+    let mut items: Vec<&UiItem> = items.iter().filter(|item| item.visible).collect();
+    items.sort_by_key(|item| item.sort_key());
+    items
+}
+
+/// Gira `point` alrededor del origen `degrees` (misma convención que el
+/// hit-test 2D de `gn-scene`: Y hacia abajo).
+pub fn rotate_point(point: Vec2, degrees: f32) -> Vec2 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    Vec2::new(cos * point.x - sin * point.y, sin * point.x + cos * point.y)
+}
+
+/// X local donde empieza el texto según la alineación.
+pub fn text_start_x(alignment: UiTextAlignment, half_width: f32, total_width: f32) -> f32 {
+    match alignment {
+        UiTextAlignment::Left => -half_width,
+        UiTextAlignment::Center => -total_width * 0.5,
+        UiTextAlignment::Right => half_width - total_width,
+    }
+}
+
+/// Vértice de UI (formato del `ui2d.wgsl`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UiVertex {
+    /// Posición en NDC.
+    pub position: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub border_color: [f32; 4],
+    /// Posición local centrada (para el SDF).
+    pub local: [f32; 2],
+    pub half_size: [f32; 2],
+    pub corner_radius: f32,
+    pub border_width: f32,
+    /// 0 = color sólido; 1 = muestrear el atlas (glifo o imagen).
+    pub mode: f32,
+}
+
+/// Vértices por quad (dos triángulos).
+pub const UI_VERTICES_PER_QUAD: usize = 6;
+
+/// Rectángulo dentro del atlas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AtlasRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl AtlasRect {
+    fn uv(self, size: u32) -> [f32; 4] {
+        let scale = 1.0 / size as f32;
+        [
+            self.x as f32 * scale,
+            self.y as f32 * scale,
+            (self.x + self.width) as f32 * scale,
+            (self.y + self.height) as f32 * scale,
+        ]
+    }
+}
+
+/// Glifo rasterizado: rect en el atlas y métricas para colocarlo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GlyphEntry {
+    rect: AtlasRect,
+    /// Avance horizontal del glifo.
+    advance: f32,
+    /// Desplazamiento del bitmap respecto al origen del texto (Y hacia abajo).
+    bearing: [f32; 2],
+}
+
+/// Atlas de UI en RAM más la caché de glifos e imágenes.
+pub struct UiAtlas {
+    size: u32,
+    pixels: Vec<u8>,
+    /// ¿Hay cambios sin subir a VRAM?
+    dirty: bool,
+    /// Empaquetado por estantes: x actual, y del estante y alto del estante.
+    shelf: (u32, u32, u32),
+    glyphs: HashMap<(char, u32), Option<GlyphEntry>>,
+    images: HashMap<String, Option<AtlasRect>>,
+    font: Option<FontVec>,
+    font_warned: bool,
+    full_warned: bool,
+}
+
+impl Default for UiAtlas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiAtlas {
+    /// Atlas vacío con la fuente del sistema cargada si existe.
+    pub fn new() -> Self {
+        let font = system_font_bytes().and_then(|bytes| FontVec::try_from_vec(bytes).ok());
+        Self {
+            size: UI_ATLAS_SIZE,
+            pixels: vec![0; (UI_ATLAS_SIZE * UI_ATLAS_SIZE * 4) as usize],
+            dirty: true,
+            shelf: (0, 0, 0),
+            glyphs: HashMap::new(),
+            images: HashMap::new(),
+            font,
+            font_warned: false,
+            full_warned: false,
+        }
+    }
+
+    /// Atlas de prueba sin fuente del sistema (solo quads sólidos).
+    pub fn without_font() -> Self {
+        Self {
+            font: None,
+            ..Self::new()
+        }
+    }
+
+    /// Píxeles RGBA del atlas y si cambiaron desde la última subida.
+    pub fn take_pixels(&mut self) -> (&[u8], bool) {
+        let dirty = std::mem::take(&mut self.dirty);
+        (&self.pixels, dirty)
+    }
+
+    /// Copia los píxeles solo si hay cambios pendientes (subida a VRAM).
+    pub fn dirty_pixels(&mut self) -> Option<Vec<u8>> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.pixels.clone())
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Copia una imagen RGBA al atlas (una vez por clave) y devuelve su rect.
+    pub fn add_image(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) -> bool {
+        if let Some(existing) = self.images.get(key) {
+            return existing.is_some();
+        }
+        let Some(rect) = self.allocate(width, height) else {
+            self.images.insert(key.to_string(), None);
+            return false;
+        };
+        for row in 0..height {
+            let src = ((row * width) * 4) as usize;
+            let dst = (((rect.y + row) * self.size + rect.x) * 4) as usize;
+            let len = (width * 4) as usize;
+            if src + len <= rgba.len() {
+                self.pixels[dst..dst + len].copy_from_slice(&rgba[src..src + len]);
+            }
+        }
+        self.images.insert(key.to_string(), Some(rect));
+        self.dirty = true;
+        true
+    }
+
+    /// ¿La imagen ya está en el atlas (subida o fallida)?
+    pub fn has_image(&self, key: &str) -> bool {
+        self.images.contains_key(key)
+    }
+
+    /// Reserva `width` x `height` en el atlas por estantes.
+    fn allocate(&mut self, width: u32, height: u32) -> Option<AtlasRect> {
+        if width == 0 || height == 0 || width > self.size || height > self.size {
+            return None;
+        }
+        if self.shelf.0 + width > self.size {
+            self.shelf.1 += self.shelf.2;
+            self.shelf.0 = 0;
+            self.shelf.2 = 0;
+        }
+        if self.shelf.1 + height > self.size {
+            if !self.full_warned {
+                self.full_warned = true;
+                gn_log::warn!("ui2d: atlas lleno; se omiten glifos e imágenes nuevos");
+            }
+            return None;
+        }
+        let rect = AtlasRect {
+            x: self.shelf.0,
+            y: self.shelf.1,
+            width,
+            height,
+        };
+        self.shelf.0 += width;
+        self.shelf.2 = self.shelf.2.max(height);
+        Some(rect)
+    }
+
+    /// Glifo rasterizado a `px` de alto (con caché). `None` si no hay fuente
+    /// o el atlas está lleno.
+    fn glyph(&mut self, character: char, px: u32) -> Option<GlyphEntry> {
+        let key = (character, px);
+        if let Some(entry) = self.glyphs.get(&key) {
+            return *entry;
+        }
+        let entry = self.rasterize_glyph(character, px);
+        self.glyphs.insert(key, entry);
+        entry
+    }
+
+    fn rasterize_glyph(&mut self, character: char, px: u32) -> Option<GlyphEntry> {
+        let Some(font) = &self.font else {
+            if !self.font_warned {
+                self.font_warned = true;
+                gn_log::warn!("ui2d: sin fuente TTF del sistema; no se dibuja texto");
+            }
+            return None;
+        };
+        let scale = PxScale::from(px as f32);
+        let scaled = font.as_scaled(scale);
+        let glyph_id = font.glyph_id(character);
+        let advance = scaled.h_advance(glyph_id);
+        let glyph = glyph_id.with_scale_and_position(scale, point(0.0, scaled.ascent()));
+        let outlined = font.outline_glyph(glyph)?;
+        let bounds = outlined.px_bounds();
+        let width = bounds.width().ceil() as u32;
+        let height = bounds.height().ceil() as u32;
+        let bearing = [bounds.min.x, bounds.min.y];
+        if width == 0 || height == 0 {
+            return Some(GlyphEntry {
+                rect: AtlasRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                advance,
+                bearing,
+            });
+        }
+        let rect = self.allocate(width, height)?;
+        outlined.draw(|x, y, coverage| {
+            let px_x = rect.x + x;
+            let px_y = rect.y + y;
+            if px_x < self.size && px_y < self.size {
+                let index = ((px_y * self.size + px_x) * 4) as usize;
+                self.pixels[index] = 255;
+                self.pixels[index + 1] = 255;
+                self.pixels[index + 2] = 255;
+                self.pixels[index + 3] = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        });
+        self.dirty = true;
+        Some(GlyphEntry {
+            rect,
+            advance,
+            bearing,
+        })
+    }
+
+    /// Genera todos los vértices del frame: fondo de cada elemento y texto.
+    /// `width`/`height` son el tamaño de la vista en píxeles (NDC).
+    pub fn build_vertices(&mut self, items: &[UiItem], width: u32, height: u32) -> Vec<UiVertex> {
+        let mut vertices = Vec::new();
+        if width == 0 || height == 0 {
+            return vertices;
+        }
+        for item in sorted_visible(items) {
+            self.push_item(&mut vertices, item, width, height);
+        }
+        vertices
+    }
+
+    fn push_item(&mut self, out: &mut Vec<UiVertex>, item: &UiItem, width: u32, height: u32) {
+        let half = Vec2::new(item.size[0].max(0.0) * 0.5, item.size[1].max(0.0) * 0.5);
+        let center = Vec2::from(item.position);
+        // Fondo (o imagen del atlas).
+        let image = item
+            .texture
+            .as_deref()
+            .and_then(|key| self.images.get(key))
+            .and_then(|rect| *rect);
+        match image {
+            Some(rect) => {
+                let uv = rect.uv(self.size);
+                push_quad(
+                    out,
+                    center,
+                    half,
+                    item.rotation,
+                    item.tint_color,
+                    item.border_color,
+                    item.corner_radius,
+                    item.border_width,
+                    Some(uv),
+                    1.0,
+                    width,
+                    height,
+                );
+            }
+            None => push_quad(
+                out,
+                center,
+                half,
+                item.rotation,
+                item.background_color,
+                item.border_color,
+                item.corner_radius,
+                item.border_width,
+                None,
+                0.0,
+                width,
+                height,
+            ),
+        }
+        if item.text.is_empty() {
+            return;
+        }
+        self.push_text(out, item, center, half, width, height);
+    }
+
+    fn push_text(
+        &mut self,
+        out: &mut Vec<UiVertex>,
+        item: &UiItem,
+        center: Vec2,
+        half: Vec2,
+        width: u32,
+        height: u32,
+    ) {
+        let px = item.font_size.round().max(1.0) as u32;
+        // Métricas con la fuente real, en un préstamo corto: después el atlas
+        // se presta mutable para rasterizar cada glifo.
+        let Some((total, advances, ascent, descent)) = self.text_metrics(&item.text, px) else {
+            return;
+        };
+        // Línea centrada verticalmente: la base queda a media altura de la
+        // caja de la fuente respecto al centro del rectángulo (Y hacia abajo).
+        let baseline = (ascent + descent) * 0.5;
+        let mut pen = text_start_x(item.alignment, half.x, total);
+        for (character, advance) in item.text.chars().zip(advances) {
+            let Some(glyph) = self.glyph(character, px) else {
+                continue;
+            };
+            if glyph.rect.width > 0 && glyph.rect.height > 0 {
+                let min = Vec2::new(pen + glyph.bearing[0], baseline + glyph.bearing[1]);
+                let glyph_half = Vec2::new(
+                    glyph.rect.width as f32 * 0.5,
+                    glyph.rect.height as f32 * 0.5,
+                );
+                let glyph_center = min + glyph_half;
+                let uv = glyph.rect.uv(self.size);
+                push_quad(
+                    out,
+                    center + rotate_point(glyph_center, item.rotation),
+                    glyph_half + Vec2::new(0.5, 0.5),
+                    item.rotation,
+                    item.color,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                    Some(uv),
+                    1.0,
+                    width,
+                    height,
+                );
+            }
+            pen += advance;
+        }
+    }
+
+    /// Avance total, avances por carácter y métricas verticales de una línea.
+    fn text_metrics(&self, text: &str, px: u32) -> Option<(f32, Vec<f32>, f32, f32)> {
+        let font = self.font.as_ref()?;
+        let scaled = font.as_scaled(PxScale::from(px as f32));
+        let advances: Vec<f32> = text
+            .chars()
+            .map(|character| scaled.h_advance(font.glyph_id(character)))
+            .collect();
+        Some((
+            advances.iter().sum(),
+            advances,
+            scaled.ascent(),
+            scaled.descent(),
+        ))
+    }
+}
+
+/// Añade un quad (4 vértices, 2 triángulos) en NDC.
+#[allow(clippy::too_many_arguments)]
+fn push_quad(
+    out: &mut Vec<UiVertex>,
+    center: Vec2,
+    half: Vec2,
+    rotation: f32,
+    color: [f32; 4],
+    border_color: [f32; 4],
+    corner_radius: f32,
+    border_width: f32,
+    uv: Option<[f32; 4]>,
+    mode: f32,
+    width: u32,
+    height: u32,
+) {
+    let corners = [
+        (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+        (1.0, -1.0, 1.0, 0.0),
+        (1.0, 1.0, 1.0, 1.0),
+        (-1.0, 1.0, 0.0, 1.0),
+    ];
+    let order = [0usize, 1, 2, 0, 2, 3];
+    let uv = uv.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    for &index in &order {
+        let (x, y, u, v) = corners[index];
+        let local = Vec2::new(x * half.x, y * half.y);
+        let world = center + rotate_point(local, rotation);
+        out.push(UiVertex {
+            position: to_ndc(world, width, height),
+            uv: [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v],
+            color,
+            border_color,
+            local: local.to_array(),
+            half_size: half.to_array(),
+            corner_radius,
+            border_width,
+            mode,
+        });
+    }
+}
+
+/// Píxeles (origen arriba-izquierda) a NDC de Vulkan.
+pub fn to_ndc(point: Vec2, width: u32, height: u32) -> [f32; 2] {
+    [
+        2.0 * point.x / width as f32 - 1.0,
+        2.0 * point.y / height as f32 - 1.0,
+    ]
+}
+
+/// Bytes de los vértices (un `UiVertex` es POD).
+pub fn ui_vertices_bytes(vertices: &[UiVertex]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
+    for vertex in vertices {
+        for value in vertex.position {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.uv {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.color {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.border_color {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.local {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.half_size {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [vertex.corner_radius, vertex.border_width, vertex.mode] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Fuente TTF del sistema: se prueba una lista corta de rutas habituales.
+/// Si no hay ninguna, el texto se omite (aviso único) sin romper el render.
+fn system_font_bytes() -> Option<Vec<u8>> {
+    for path in [
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(layer: u32, order: u32) -> UiItem {
+        UiItem {
+            layer,
+            order,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn items_sort_by_layer_and_then_hierarchy_order() {
+        let items = [item(2, 0), item(1, 5), item(1, 2), item(3, 0)];
+        let sorted: Vec<(u32, u32)> = sorted_visible(&items)
+            .into_iter()
+            .map(|item| item.sort_key())
+            .collect();
+        assert_eq!(sorted, vec![(1, 2), (1, 5), (2, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn invisible_items_are_not_drawn() {
+        let items = [UiItem {
+            visible: false,
+            ..item(9, 9)
+        }];
+        assert!(sorted_visible(&items).is_empty());
+    }
+
+    #[test]
+    fn rotation_matches_the_hit_test_convention() {
+        // 90 grados con Y hacia abajo: (1,0) -> (0,1).
+        let rotated = rotate_point(Vec2::new(1.0, 0.0), 90.0);
+        assert!((rotated.x - 0.0).abs() < 1e-5 && (rotated.y - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn text_start_x_respects_alignment() {
+        assert_eq!(text_start_x(UiTextAlignment::Left, 50.0, 20.0), -50.0);
+        assert_eq!(text_start_x(UiTextAlignment::Center, 50.0, 20.0), -10.0);
+        assert_eq!(text_start_x(UiTextAlignment::Right, 50.0, 20.0), 30.0);
+    }
+
+    /// Un quad sólido son 6 vértices (2 triángulos) con sus posiciones en NDC
+    /// y su espacio local para el SDF; sin fuente no hay glifos.
+    #[test]
+    fn solid_item_generates_one_quad_in_ndc() {
+        let mut atlas = UiAtlas::without_font();
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 25.0],
+                size: [20.0, 10.0],
+                background_color: [1.0, 0.0, 0.0, 1.0],
+                border_width: 2.0,
+                corner_radius: 3.0,
+                ..Default::default()
+            }],
+            100,
+            50,
+        );
+        assert_eq!(vertices.len(), UI_VERTICES_PER_QUAD);
+        // (50,25) es el centro de la vista de 100x50: NDC (0,0).
+        assert!(
+            vertices
+                .iter()
+                .all(|vertex| vertex.position[0].abs().max(vertex.position[1].abs()) < 1.0)
+        );
+        let center_x: f32 = vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .sum::<f32>()
+            / 6.0;
+        assert!(center_x.abs() < 1e-5);
+        assert_eq!(vertices[0].corner_radius, 3.0);
+        assert_eq!(vertices[0].border_width, 2.0);
+        assert_eq!(vertices[0].mode, 0.0);
+        assert_eq!(vertices[0].color, [1.0, 0.0, 0.0, 1.0]);
+        // El espacio local cubre -half..+half.
+        let min = vertices
+            .iter()
+            .map(|vertex| vertex.local[0])
+            .fold(f32::MAX, f32::min);
+        let max = vertices
+            .iter()
+            .map(|vertex| vertex.local[0])
+            .fold(f32::MIN, f32::max);
+        assert_eq!((min, max), (-10.0, 10.0));
+    }
+
+    #[test]
+    fn ndc_maps_the_screen_corners() {
+        assert_eq!(to_ndc(Vec2::ZERO, 100, 50), [-1.0, -1.0]);
+        assert_eq!(to_ndc(Vec2::new(100.0, 50.0), 100, 50), [1.0, 1.0]);
+        assert_eq!(to_ndc(Vec2::new(50.0, 25.0), 100, 50), [0.0, 0.0]);
+    }
+
+    /// Una imagen subida al atlas ocupa su rect y un elemento con esa textura
+    /// la muestrea (mode 1) en vez de pintar solo el color de fondo.
+    #[test]
+    fn uploaded_image_is_sampled_by_the_quad() {
+        let mut atlas = UiAtlas::without_font();
+        let rgba = [255u8, 0, 0, 255].repeat(4);
+        assert!(atlas.add_image("assets/ui/rojo.png", 2, 2, &rgba));
+        assert!(atlas.has_image("assets/ui/rojo.png"));
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                texture: Some("assets/ui/rojo.png".into()),
+                tint_color: [0.5, 0.5, 0.5, 1.0],
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert!(!vertices.is_empty());
+        assert!(vertices.iter().all(|vertex| vertex.mode == 1.0));
+        assert_eq!(vertices[0].color, [0.5, 0.5, 0.5, 1.0]);
+    }
+}

@@ -227,12 +227,13 @@ compatibilidad). Una entidad sin esos campos carga exactamente como antes.
    `Transform2D`, exclusión 2D/3D, `GlobalTransform2D` con jerarquía 2D y
    anclaje diegético, serialización `.zen`, Inspector con añadir/quitar y
    undo/redo, y «Entidad UI» en la Jerarquía.
-2. **Fase 2 (en curso): dibujo y eventos.** Entregado en 2a: propiedades
-   declarativas y eventos de ratón en Lua, hit-test inverso con capas y
-   jerarquía, y reparto en editor (también en pausa) y runtime. Pendiente: el
-   pase 2D en Vulkan (rectángulos, bordes, esquinas redondeadas, textura,
-   texto con atlas de glifos) para que el Viewport y el runtime dibujen lo
-   mismo.
+2. **Fase 2 (hecha): dibujo y eventos.** Propiedades declarativas y eventos
+   de ratón en Lua, hit-test inverso con capas y jerarquía, reparto en editor
+   (también en pausa) y runtime, y pase 2D en Vulkan: quads con SDF
+   (relleno, borde y esquinas redondeadas), atlas RGBA compartido de glifos e
+   imágenes, texto con alineación y fuente del sistema, y orden de dibujo por
+   capa + jerarquía. El Viewport del editor y el runtime usan el mismo
+   camino (`gn-rhi`).
 3. **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
    teclado, captura durante arrastre, cursor por hit-test y desactivación
    (`visible`).

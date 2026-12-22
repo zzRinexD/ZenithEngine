@@ -14,6 +14,8 @@ mod picking_pipeline;
 mod renderer;
 mod shadow;
 mod texture;
+mod ui2d;
+mod ui_pipeline;
 mod uniform;
 
 pub mod pipeline;
@@ -47,6 +49,11 @@ pub use shadow::{
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,
     procedural_pixels, sampler_lod_range, supports_linear_blit,
+};
+pub use ui_pipeline::UiPipeline;
+pub use ui2d::{
+    UI_ATLAS_SIZE, UI_VERTICES_PER_QUAD, UiAtlas, UiItem, UiTextAlignment, UiVertex, rotate_point,
+    sorted_visible, text_start_x, to_ndc, ui_vertices_bytes,
 };
 pub use uniform::{CameraUniform, MAX_DIRECTIONAL_LIGHTS, MAX_SHADOW_LIGHTS};
 

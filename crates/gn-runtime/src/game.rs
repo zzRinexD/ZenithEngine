@@ -686,6 +686,71 @@ impl GameSession {
         }
     }
 
+    /// Rutas únicas de textura pedidas por las UI (para subirlas al atlas una
+    /// sola vez por ruta).
+    pub fn ui_texture_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for (_, visual) in self.scripts.ui_visuals() {
+            if let Some(key) = visual.texture
+                && !key.is_empty()
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
+    /// para el renderer. Solo UI incidental en esta fase.
+    pub fn ui_render_items(&self) -> Vec<gn_rhi::UiItem> {
+        let i18n = gn_i18n::I18n::spanish();
+        let mut visuals: HashMap<gn_scene::Entity, gn_script::UiVisual> = HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        self.world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(order, entity)| {
+                let ui = self.world.ui_of(entity)?;
+                if ui.presence != gn_scene::UiPresence::Incidental {
+                    return None;
+                }
+                let transform = self.world.transform2d_of(entity)?;
+                let global = self.world.global_transform2d_of(entity)?;
+                let visual = visuals.get(&entity).cloned().unwrap_or_default();
+                let text =
+                    i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+                Some(gn_rhi::UiItem {
+                    position: global.position.to_array(),
+                    size: transform.size.to_array(),
+                    rotation: global.rotation,
+                    layer: visual.layer.max(1),
+                    order: order as u32,
+                    background_color: visual.background_color,
+                    border_color: visual.border_color,
+                    border_width: visual.border_width,
+                    corner_radius: visual.corner_radius,
+                    texture: visual.texture.clone(),
+                    tint_color: visual.tint_color,
+                    text,
+                    font_size: visual.font_size,
+                    color: visual.color,
+                    alignment: match visual.alignment {
+                        gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                        gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                        gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                    },
+                    visible: visual.visible,
+                })
+            })
+            .collect()
+    }
+
     /// Foto del mundo que ven los scripts en esta llamada.
     fn context(&self, delta: f32) -> gn_script::FrameContext {
         gn_script::FrameContext {

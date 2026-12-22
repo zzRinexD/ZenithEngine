@@ -362,6 +362,71 @@ impl PlayMode {
         }
     }
 
+    /// Rutas únicas de textura pedidas por las UI (para subirlas al atlas una
+    /// sola vez por ruta).
+    fn ui_texture_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for (_, visual) in self.scripts.ui_visuals() {
+            if let Some(key) = visual.texture
+                && !key.is_empty()
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
+    /// para el renderer. Solo UI incidental en esta fase.
+    fn ui_render_items(&self, i18n: I18n) -> Vec<gn_rhi::UiItem> {
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        self.world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(order, entity)| {
+                let ui = self.world.ui_of(entity)?;
+                if ui.presence != gn_scene::UiPresence::Incidental {
+                    return None;
+                }
+                let transform = self.world.transform2d_of(entity)?;
+                let global = self.world.global_transform2d_of(entity)?;
+                let visual = visuals.get(&entity).cloned().unwrap_or_default();
+                let text =
+                    i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+                Some(gn_rhi::UiItem {
+                    position: global.position.to_array(),
+                    size: transform.size.to_array(),
+                    rotation: global.rotation,
+                    layer: visual.layer.max(1),
+                    order: order as u32,
+                    background_color: visual.background_color,
+                    border_color: visual.border_color,
+                    border_width: visual.border_width,
+                    corner_radius: visual.corner_radius,
+                    texture: visual.texture.clone(),
+                    tint_color: visual.tint_color,
+                    text,
+                    font_size: visual.font_size,
+                    color: visual.color,
+                    alignment: match visual.alignment {
+                        gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                        gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                        gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                    },
+                    visible: visual.visible,
+                })
+            })
+            .collect()
+    }
+
     /// Estado de las entidades tal como lo ven los scripts: Transform
     /// global (posición y rotación) + escala local + velocidad del cuerpo.
     fn script_context(&self, delta: f32) -> gn_script::FrameContext {
@@ -4330,6 +4395,9 @@ pub struct EditorApp {
     /// Caché de variables públicas por ruta de script: la lista detectada
     /// o el error legible de Lua. Se invalida con ↻ o al cambiar de archivo.
     script_vars_cache: std::collections::HashMap<String, Result<Vec<gn_script::PublicVar>, String>>,
+    /// Imágenes de UI ya decodificadas (ruta -> RGBA8), para no releerlas ni
+    /// decodificarlas en cada frame; el atlas del renderer las cachea.
+    ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
     /// Último aviso del componente Script (crear, asignar, error).
     script_notice: Option<String>,
     /// Popup de creación de script abierto, si lo hay.
@@ -6501,6 +6569,7 @@ impl EditorApp {
             play: None,
             play_notice: None,
             script_vars_cache: std::collections::HashMap::new(),
+            ui_texture_cache: std::collections::HashMap::new(),
             script_notice: None,
             creating_script: None,
             script_var_before: None,
@@ -11335,10 +11404,30 @@ impl EditorApp {
                 model,
             })
             .collect();
+        let ui_items = play.ui_render_items(self.i18n);
+        let texture_keys = play.ui_texture_keys();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        // Texturas de UI: se decodifica una vez por ruta y el atlas del
+        // renderer las cachea (no se recargan por frame).
+        for key in texture_keys {
+            if !self.ui_texture_cache.contains_key(&key) {
+                let path = play.asset_path(&key);
+                let decoded = gn_assets::load_image(&path)
+                    .ok()
+                    .map(|image| (image.width, image.height, image.pixels));
+                if decoded.is_none() {
+                    warn!("ui: no se pudo cargar la textura {key}");
+                }
+                self.ui_texture_cache.insert(key.clone(), decoded);
+            }
+            if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
+                renderer.upload_ui_texture(&key, *width, *height, pixels);
+            }
+        }
         renderer.set_lights(&lights, 0.15);
+        renderer.set_ui_items(&ui_items);
         match renderer.render_offscreen_from_matrices(
             width,
             height,
@@ -25034,5 +25123,68 @@ mod play_light_tests {
             visuals[0].1.text, "clic",
             "el callback corre aunque el Play esté en pausa"
         );
+    }
+
+    /// D129: los elementos de UI salen en orden de dibujo (capa + jerarquía)
+    /// con su text_key resuelto por gn-i18n.
+    #[test]
+    fn ui_render_items_follow_draw_order_and_resolve_text_key() {
+        let mut world = gn_scene::World::new();
+        let back = world.spawn_empty();
+        world.insert(back, gn_scene::Ui::default()).unwrap();
+        world
+            .insert(
+                back,
+                gn_scene::Transform2D {
+                    size: gn_math::Vec2::new(10.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let front = world.spawn_empty();
+        world
+            .insert(
+                front,
+                gn_scene::Ui {
+                    presence: gn_scene::UiPresence::Incidental,
+                    layer: 2,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                front,
+                gn_scene::Transform2D {
+                    size: gn_math::Vec2::new(10.0, 10.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(back.index()),
+            path: "back.lua".into(),
+            source: "text_key = 'Hierarchy'".into(),
+            vars: Default::default(),
+            ui: true,
+        });
+        play.scripts.add(gn_script::ScriptSpec {
+            entity: u64::from(front.index()),
+            path: "front.lua".into(),
+            source: "text_key = 'Viewport'".into(),
+            // El anfitrión inyecta la capa del componente UI al arrancar.
+            vars: std::collections::BTreeMap::from([(
+                "layer".into(),
+                gn_script::ScriptValue::Number(2.0),
+            )]),
+            ui: true,
+        });
+        let items = play.ui_render_items(I18n::spanish());
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].layer, items[0].order), (1, 0));
+        assert_eq!((items[1].layer, items[1].order), (2, 1));
+        assert_eq!(items[0].text, "Jerarquía");
+        assert_eq!(items[1].text, "Viewport");
     }
 }
