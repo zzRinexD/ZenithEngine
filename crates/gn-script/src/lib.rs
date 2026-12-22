@@ -42,6 +42,77 @@ pub const MAX_ISOLATION: u8 = 4;
 /// isolation del destino) o 2 (soberano, lo ignora).
 pub const MAX_REACH: u8 = 2;
 
+/// Propiedades reservadas de una UI (globales declarativas, D128/D130).
+pub const UI_PROPERTIES: [&str; 15] = [
+    "visible",
+    "enabled",
+    "layer",
+    "presence",
+    "background_color",
+    "border_color",
+    "border_width",
+    "corner_radius",
+    "texture",
+    "tint_color",
+    "text",
+    "text_key",
+    "font_size",
+    "color",
+    "alignment",
+];
+
+/// Callbacks reservados de ratón de una UI (D128/D130).
+pub const UI_CALLBACKS: [&str; 5] = [
+    "on_hover_enter",
+    "on_hover_exit",
+    "on_pressed",
+    "on_released",
+    "on_click",
+];
+
+/// Distancia de edición (Levenshtein) entre dos nombres.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
+/// Erratas probables en nombres declarados por un script de UI: cada nombre
+/// a distancia <= 2 de una propiedad o callback reservado se empareja con
+/// el reservado más cercano. `on_hover` (prefijo incompleto) sugiere
+/// `on_hover_enter`/`on_hover_exit`. Función pura para probar la regla.
+pub fn ui_name_warnings(names: &[String]) -> Vec<(String, &'static str)> {
+    let mut warnings = Vec::new();
+    for name in names {
+        if UI_PROPERTIES.contains(&name.as_str()) || UI_CALLBACKS.contains(&name.as_str()) {
+            continue;
+        }
+        if name == "on_hover" {
+            warnings.push((name.clone(), "on_hover_enter/on_hover_exit"));
+            continue;
+        }
+        let nearest = UI_PROPERTIES
+            .iter()
+            .chain(UI_CALLBACKS.iter())
+            .min_by_key(|reserved| edit_distance(name, reserved));
+        if let Some(reserved) = nearest
+            && edit_distance(name, reserved) <= 2
+        {
+            warnings.push((name.clone(), reserved));
+        }
+    }
+    warnings
+}
+
 /// Nombres que pertenecen a la API del motor: nunca se detectan como
 /// variables públicas del usuario aunque sean globales.
 pub const RESERVED_GLOBALS: [&str; 10] = [
@@ -753,6 +824,24 @@ impl ScriptInstance {
         {
             instance.fail(format!("{}: {err}", spec.path));
             return instance;
+        }
+        // Erratas en nombres reservados de UI (D130): se revisa lo que el
+        // script declaró, ANTES de inyectar los defaults (si no, todo
+        // coincidiría). Un aviso claro evita que un `backround_color` quede
+        // silenciosamente sin efecto.
+        if spec.ui {
+            let names: Vec<String> = instance
+                .env
+                .pairs::<String, Value>()
+                .filter_map(|pair| pair.ok().map(|(name, _)| name))
+                .filter(|name| !name.starts_with('_') && !RESERVED_GLOBALS.contains(&name.as_str()))
+                .collect();
+            for (name, reserved) in ui_name_warnings(&names) {
+                gn_log::warn!(
+                    "script {}: «{name}» se parece a «{reserved}»; ¿errata de una propiedad reservada de UI?",
+                    spec.path
+                );
+            }
         }
         // Entidad con UI: globales reservadas con sus valores por defecto si
         // el script no las definió. Son la fuente de `UiVisual` y el
@@ -2013,6 +2102,40 @@ mod tests {
         assert!(
             reports.iter().all(|report| report.error.is_none()),
             "{reports:?}"
+        );
+    }
+
+    /// D130: erratas en propiedades/callbacks reservados de UI se emparejan
+    /// con el nombre correcto; los nombres válidos o ajenos no avisan.
+    #[test]
+    fn ui_name_typos_are_matched_to_reserved_names() {
+        let names: Vec<String> = [
+            "backround_color",
+            "bordr_color",
+            "font_siz",
+            "aligment",
+            "visble",
+            "enbled",
+            "on_clik",
+            "on_hover",
+            "salud",
+            "background_color",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        assert_eq!(
+            ui_name_warnings(&names),
+            vec![
+                ("backround_color".to_string(), "background_color"),
+                ("bordr_color".to_string(), "border_color"),
+                ("font_siz".to_string(), "font_size"),
+                ("aligment".to_string(), "alignment"),
+                ("visble".to_string(), "visible"),
+                ("enbled".to_string(), "enabled"),
+                ("on_clik".to_string(), "on_click"),
+                ("on_hover".to_string(), "on_hover_enter/on_hover_exit"),
+            ]
         );
     }
 }

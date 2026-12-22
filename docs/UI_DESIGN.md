@@ -234,9 +234,11 @@ compatibilidad). Una entidad sin esos campos carga exactamente como antes.
    imágenes, texto con alineación y fuente del sistema, y orden de dibujo por
    capa + jerarquía. El Viewport del editor y el runtime usan el mismo
    camino (`gn-rhi`).
-3. **Fase 3: input y foco.** Tubería inversa de eventos de puntero, foco de
-   teclado, captura durante arrastre, cursor por hit-test y desactivación
-   (`visible`).
+3. **Fase 3 (hecha): herramientas del editor y validación.** Previsualización
+   en el Viewport en edición, gizmo 2D interactivo (mover, escalar, rotar) con
+   undo por arrastre, selección por click 2D con la tubería inversa y avisos de
+   erratas en nombres reservados de UI. El foco de teclado fino y la captura
+   avanzada quedan para la Fase 5.
 4. **Fase 4: API Lua.** Sub-tablas `entity.ui`/`entity.transform2d`, eventos
    `on_ui_*`, utilidades declarativas y composición de widgets en Lua (sin
    widgets del motor).
