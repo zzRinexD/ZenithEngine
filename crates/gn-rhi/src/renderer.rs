@@ -15,11 +15,12 @@ use crate::{
     Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
     MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
-    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Vertex,
-    choose_depth_format, clip_per_world, composite_pipeline::CompositePush, create_depth,
-    create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture, cube_indices,
-    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes,
-    mip_level_count, procedural_pixels, texel_world_size,
+    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, UiAtlas,
+    UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
+    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
+    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
+    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
+    procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -332,6 +333,21 @@ pub struct Renderer {
     sampler: vk::Sampler,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
+    /// Pipeline 2D de UI (encima del 3D, sin profundidad) y su atlas.
+    ui_pipeline: UiPipeline,
+    /// Pool y set del atlas: todo el pase comparte una sola textura.
+    ui_pool: vk::DescriptorPool,
+    ui_set: vk::DescriptorSet,
+    ui_sampler: vk::Sampler,
+    ui_atlas: UiAtlas,
+    /// Atlas en VRAM (se recrea cuando entran glifos o imágenes nuevas).
+    ui_texture: Option<Texture>,
+    /// Elementos pendientes de dibujar (los fija el anfitrión antes del render).
+    ui_items: Vec<UiItem>,
+    /// Vértices de UI por frame en vuelo (se reescriben cada frame).
+    ui_vertex_buffers: Vec<Option<GpuBuffer>>,
+    /// Nº de vértices de UI del frame que se está grabando.
+    ui_vertex_count: u32,
     depths: Vec<DepthImage>,
     /// Mapas de sombras por slot y frame en vuelo (D75, 4e revisión):
     /// índice `[slot][frame]`, con un mapa de 4096² por luz que
@@ -630,6 +646,28 @@ impl Renderer {
             false,
         )?;
         let composite_pipeline = CompositePipeline::new(&ctx, format)?;
+        let ui_pipeline = UiPipeline::new(&ctx, format, depth_format)?;
+        let ui_pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1),
+        ];
+        let ui_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&ui_pool_sizes)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+        // SAFETY: estructura válida; el pool se destruye antes que el device.
+        let ui_pool = unsafe { ctx.device.create_descriptor_pool(&ui_pool_info, None)? };
+        let ui_layouts = [ui_pipeline.set_layout];
+        let ui_allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(ui_pool)
+            .set_layouts(&ui_layouts);
+        // SAFETY: pool y layout vivos; se pide un set.
+        let ui_set = unsafe { ctx.device.allocate_descriptor_sets(&ui_allocate)?[0] };
+        let ui_sampler = create_sampler(&ctx, false, 1)?;
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
@@ -993,6 +1031,15 @@ impl Renderer {
             sampler,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
+            ui_pipeline,
+            ui_pool,
+            ui_set,
+            ui_sampler,
+            ui_atlas: UiAtlas::new(),
+            ui_texture: None,
+            ui_items: Vec::new(),
+            ui_vertex_buffers: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
+            ui_vertex_count: 0,
             depths,
             shadow_images,
             shadow_pipeline,
@@ -1772,6 +1819,7 @@ impl Renderer {
         let valid_items = self.resolve_items(draw_items);
 
         let frame = self.frame_index;
+        self.prepare_ui(frame, self.extent.width, self.extent.height)?;
 
         let aspect = self.extent.width as f32 / self.extent.height as f32;
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport
@@ -2082,6 +2130,7 @@ impl Renderer {
         self.collect_resources(frame_actual)?;
         let valid_items = self.resolve_items(draw_items);
         let frame = self.frame_index;
+        self.prepare_ui(frame, width, height)?;
 
         let (uniform, shadow_plans, shadows_on) =
             self.frame_uniform(view, proj, eye, draw_items, &valid_items, frame);
@@ -3378,6 +3427,8 @@ impl Renderer {
                 }
                 self.draw_lines(command_buffer, self.descriptor_sets[frame]);
             }
+            // La UI va la última, encima del 3D y de los helpers.
+            self.draw_ui(command_buffer, frame);
 
             device.cmd_end_rendering(command_buffer);
 
@@ -3781,6 +3832,129 @@ impl Renderer {
         }
     }
 
+    /// Fija los elementos de UI del siguiente render. El renderer los ordena
+    /// por capa y orden jerárquico y descarta los invisibles.
+    pub fn set_ui_items(&mut self, items: &[UiItem]) {
+        self.ui_items.clear();
+        self.ui_items.extend_from_slice(items);
+    }
+
+    /// Copia una imagen RGBA al atlas de UI (una vez por clave). El anfitrión
+    /// la decodifica del proyecto; el renderer la cachea sin recargarla por
+    /// frame. Devuelve si la imagen entró (o ya estaba).
+    pub fn upload_ui_texture(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) -> bool {
+        self.ui_atlas.add_image(key, width, height, rgba)
+    }
+
+    /// Genera los vértices del frame y sube a VRAM el atlas si cambió.
+    fn prepare_ui(&mut self, frame: usize, width: u32, height: u32) -> Result<()> {
+        let vertices = self.ui_atlas.build_vertices(&self.ui_items, width, height);
+        self.ui_vertex_count = vertices.len() as u32;
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let bytes = ui_vertices_bytes(&vertices);
+        let needed = bytes.len() as u64;
+        let recreate = self.ui_vertex_buffers[frame]
+            .as_ref()
+            .is_none_or(|buffer| buffer.size < needed);
+        if recreate {
+            if let Some(buffer) = self.ui_vertex_buffers[frame].take() {
+                self.allocator.destroy_buffer(buffer)?;
+            }
+            let capacity = needed.next_power_of_two().max(64 * 1024);
+            self.ui_vertex_buffers[frame] = Some(self.allocator.create_buffer(
+                capacity,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?);
+        }
+        if let Some(buffer) = &mut self.ui_vertex_buffers[frame] {
+            self.allocator.write_bytes(buffer, &bytes)?;
+        }
+        self.ensure_ui_atlas()?;
+        Ok(())
+    }
+
+    /// Recrea la textura del atlas en VRAM si hay glifos o imágenes nuevos.
+    /// La textura anterior puede estar en vuelo: se espera a la GPU antes de
+    /// destruirla (el atlas solo cambia al rasterizar contenido nuevo).
+    fn ensure_ui_atlas(&mut self) -> Result<()> {
+        let Some(pixels) = self.ui_atlas.dirty_pixels() else {
+            return Ok(());
+        };
+        // SAFETY: se vacía la GPU antes de destruir la textura vieja.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        if let Some(texture) = self.ui_texture.take() {
+            destroy_texture(&self.ctx, &mut self.allocator, texture)?;
+        }
+        let size = self.ui_atlas.size();
+        let texture = create_texture(
+            &self.ctx,
+            &mut self.allocator,
+            size,
+            size,
+            &pixels,
+            vk::Format::R8G8B8A8_UNORM,
+        )?;
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(texture.view);
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(self.ui_sampler);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ui_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ui_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
+        // SAFETY: set y textura vivos; sin trabajo en vuelo (esperado arriba).
+        unsafe {
+            self.ctx.device.update_descriptor_sets(&writes, &[]);
+        }
+        self.ui_texture = Some(texture);
+        Ok(())
+    }
+
+    /// Dibuja la UI acumulada con el pipeline 2D (sin profundidad, encima del 3D).
+    fn draw_ui(&self, command_buffer: vk::CommandBuffer, frame: usize) {
+        if self.ui_vertex_count == 0 {
+            return;
+        }
+        let Some(buffer) = &self.ui_vertex_buffers[frame] else {
+            return;
+        };
+        let device = &self.ctx.device;
+        // SAFETY: pipeline, set y buffer vivos; grabado en el pase actual.
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.ui_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.ui_pipeline.layout,
+                0,
+                slice::from_ref(&self.ui_set),
+                &[],
+            );
+            device.cmd_bind_vertex_buffers(
+                command_buffer,
+                0,
+                slice::from_ref(&buffer.buffer),
+                &[0],
+            );
+            device.cmd_draw(command_buffer, self.ui_vertex_count, 1, 0, 0);
+        }
+    }
+
     /// BGR→RGB y quita padding. Los bytes ya están en sRGB.
     /// `force_opaque_alpha`: el readback offscreen del editor fuerza alfa
     /// 255 (D82) porque la rejilla escribe alfa 0 fuera de sus líneas y
@@ -3934,6 +4108,18 @@ impl Drop for Renderer {
             self.grid_pipeline.destroy(device);
             self.background_pipeline.destroy(device);
             self.line_pipeline.destroy(device);
+            self.ui_pipeline.destroy(device);
+            if let Some(texture) = self.ui_texture.take() {
+                destroy_texture(&self.ctx, &mut self.allocator, texture)
+                    .expect("no se pudo liberar el atlas de UI");
+            }
+            for buffer in self.ui_vertex_buffers.iter_mut().filter_map(Option::take) {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el vertex buffer de UI");
+            }
+            device.destroy_sampler(self.ui_sampler, None);
+            device.destroy_descriptor_pool(self.ui_pool, None);
             self.picking_pipeline.destroy(device);
             self.picking_pipeline_flat.destroy(device);
             self.composite_pipeline.destroy(device);
@@ -4328,7 +4514,7 @@ mod offscreen_tests {
     use gn_math::{Mat4, Vec3};
 
     use super::{DrawItem, Renderer};
-    use crate::Context;
+    use crate::{Context, UiItem};
 
     fn srgb_8bit(linear: f32) -> u8 {
         // Misma codificación IEC 61966-2-1 que gn-app/src/pixel.rs.
@@ -4401,6 +4587,44 @@ mod offscreen_tests {
             "el centro debe ser el cubo y no el fondo: centro={center:?} fondo={expected_clear:?}"
         );
         gn_log::assert_clean("test offscreen_render_shows_cube_over_clear_color");
+    }
+
+    /// D129: el pase 2D dibuja el quad de UI encima de la escena (blending
+    /// alfa, sin profundidad) y un elemento invisible no deja rastro.
+    #[test]
+    fn ui_pass_draws_quads_over_the_scene() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        renderer.set_ui_items(&[UiItem {
+            position: [32.0, 32.0],
+            size: [32.0, 32.0],
+            background_color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        }]);
+        let image = renderer
+            .render_offscreen(64, 64, &camera, &[])
+            .expect("render con UI");
+        assert_eq!(pixel(&image.rgba, 64, 32, 32), [255, 0, 0, 255]);
+        assert_ne!(
+            pixel(&image.rgba, 64, 2, 2),
+            [255, 0, 0, 255],
+            "fuera del quad queda el clear"
+        );
+
+        // Invisible: no se dibuja nada.
+        renderer.set_ui_items(&[UiItem {
+            visible: false,
+            ..Default::default()
+        }]);
+        let image = renderer
+            .render_offscreen(64, 64, &camera, &[])
+            .expect("render sin UI");
+        assert_ne!(pixel(&image.rgba, 64, 32, 32), [255, 0, 0, 255]);
+        gn_log::assert_clean("test ui_pass_draws_quads_over_the_scene");
     }
 
     /// Tamaño 0 y swapchain sobre un renderer sin superficie: errores claros.

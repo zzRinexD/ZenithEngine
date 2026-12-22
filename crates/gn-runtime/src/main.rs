@@ -170,6 +170,8 @@ struct RuntimeApp {
     left_down: bool,
     left_pressed: bool,
     left_released: bool,
+    /// Imágenes de UI decodificadas (ruta -> RGBA8) para no releerlas por frame.
+    ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
 
 impl RuntimeApp {
@@ -187,6 +189,7 @@ impl RuntimeApp {
             left_down: false,
             left_pressed: false,
             left_released: false,
+            ui_texture_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -421,10 +424,29 @@ impl App for RuntimeApp {
                 casts_shadow: light.casts_shadow,
             })
             .collect();
+        let ui_items = session.ui_render_items();
+        let texture_keys = session.ui_texture_keys();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        // Texturas de UI: se decodifica una vez por ruta y el atlas del
+        // renderer las cachea (no se recargan por frame).
+        for key in texture_keys {
+            if !self.ui_texture_cache.contains_key(&key) {
+                let decoded = gn_assets::load_image(&session.asset_root.join(&key))
+                    .ok()
+                    .map(|image| (image.width, image.height, image.pixels));
+                if decoded.is_none() {
+                    warn!("runtime: no se pudo cargar la textura de UI {key}");
+                }
+                self.ui_texture_cache.insert(key.clone(), decoded);
+            }
+            if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
+                renderer.upload_ui_texture(&key, *width, *height, pixels);
+            }
+        }
         renderer.set_lights(&lights, 0.15);
+        renderer.set_ui_items(&ui_items);
         if let Err(err) = renderer.render(width, height, false, &self.camera, &items, false) {
             error!("runtime: error al renderizar: {err}");
         }

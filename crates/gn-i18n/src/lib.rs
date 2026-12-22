@@ -554,6 +554,14 @@ pub fn display_version(version: &str) -> String {
     }
 }
 
+impl TextKey {
+    /// Clave por el nombre de su variante (el que se guarda en la UI, p. ej.
+    /// `"Hierarchy"`). `None` si no existe.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|key| format!("{key:?}") == name)
+    }
+}
+
 /// Traductor mínimo: resuelve [`TextKey`] a texto según el [`Locale`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct I18n {
@@ -579,6 +587,19 @@ impl I18n {
         match self.locale {
             Locale::Spanish => spanish(key),
         }
+    }
+
+    /// Texto de una clave por su nombre (`"Hierarchy"`), si existe.
+    pub fn t_key_name(self, name: &str) -> Option<&'static str> {
+        TextKey::from_name(name).map(|key| self.t(key))
+    }
+
+    /// Texto visible de una UI: `text_key` si resuelve, si no `text`.
+    pub fn resolve_text(self, text: &str, text_key: &str) -> String {
+        if text_key.is_empty() {
+            return text.to_string();
+        }
+        self.t_key_name(text_key).unwrap_or(text).to_string()
     }
 }
 
@@ -784,6 +805,17 @@ mod tests {
                 "la clave {key:?} no tiene texto en español"
             );
         }
+    }
+
+    #[test]
+    fn text_key_names_resolve_and_fall_back_to_text() {
+        let i18n = I18n::spanish();
+        assert_eq!(TextKey::from_name("Hierarchy"), Some(TextKey::Hierarchy));
+        assert_eq!(TextKey::from_name("NoExiste"), None);
+        assert_eq!(i18n.t_key_name("Viewport"), Some("Viewport"));
+        assert_eq!(i18n.resolve_text("hola", "Hierarchy"), "Jerarquía");
+        assert_eq!(i18n.resolve_text("hola", ""), "hola");
+        assert_eq!(i18n.resolve_text("hola", "NoExiste"), "hola");
     }
 
     #[test]
