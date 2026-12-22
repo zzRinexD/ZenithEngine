@@ -929,6 +929,15 @@ Varias teclas de la misma dirección **no se suman**: Control+C+Q dan -1 igual q
 - **Tests**: `gn-scene` (serialización de `show_in_viewport`: true por defecto en escenas antiguas y false explícito roundtrip); `gn-editor` (filtrado de previsualización y selección 2D con el interruptor global y la casilla por entidad; extracción completa de colores, radio, textura y texto de un script real, con `text_key` resuelto); `gn-script` (la previsualización extrae las propiedades y arranca con capa/presencia del componente). `cargo check --workspace` limpio.
 - **Límites**: los overrides de color desde la tarjeta Script del Inspector no se aplican (los colores son tablas y `ScriptVarValue` solo guarda number/boolean/string); la previsualización solo cubre UI incidentales; el interruptor global no se persiste en el manifiesto (vive en la sesión).
 
+### D133 (layout responsivo anchor/dock y foco/navegación por teclado, 2026-12-22): ancla/dock y foco
+
+- `Ui` gana `anchor` (string o `{x,y}` normalizado 0.0..1.0; presets `top_left` por defecto, `top_center`, `top_right`, `center_left`, `center`, `center_right`, `bottom_left`, `bottom_center`, `bottom_right`), `dock` (`none` por defecto, `top`, `bottom`, `left`, `right`, `fill`), `tab_stop` (bool, default false) y `tab_index` (int, default 0). `focused` es estado de foco en runtime, no campo serializado.
+- `GlobalTransform2D` gana `size: Vec2` resuelto; `rect_center()` deja de recibir tamaño y usa `self.size`.
+- `World` guarda `ui_viewport: Vec2`; `set_ui_viewport(w,h)` actualiza y repropaga 2D si cambia; sin viewport positivo `resolve_ui_layout` devuelve posición/tamaño locales (compatibilidad).
+- `resolve_ui_layout` aplica ancla como `container*anchor - size*anchor + local_position` (dock `none`); dock top/bottom/left/right/fill ajusta tamaño/posición al contenedor. Contenedor: rect resuelto del padre UI si existe; si no, viewport.
+- Foco: `entity.ui.focused` (lectura/escritura), callbacks `on_focus()`/`on_blur()` al ganar/perder foco (Tab, clic izquierdo o asignación Lua); con foco y visible/enabled, Enter o Space disparan `on_click()`.
+- Tab/Shift+Tab ciclan `tab_stop` visibles/habilitados por `tab_index` y orden jerárquico.
+
 ### D132 (sincronización bidireccional en vivo Transform2D ↔ Lua UI, 2026-12-22): posición, tamaño y rotación declarativos
 
 - **Qué**: el `Transform2D` de una entidad UI y los globales Lua `position`, `size` y `rotation` se mantienen sincronizados en los dos sentidos: en edición al guardar/recargar el `.lua` o al mover/editar el `Transform2D`, y en Play cuando el script modifica esos globales.

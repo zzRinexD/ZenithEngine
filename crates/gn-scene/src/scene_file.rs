@@ -16,8 +16,8 @@ use gn_math::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, Transform2D, Ui, UiPlane,
-    UiPresence, World,
+    DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, Transform2D, Ui,
+    UiAnchor, UiDock, UiPlane, UiPresence, World,
 };
 
 /// Versión del formato de archivo de escena. Se rechaza cualquier otra.
@@ -413,8 +413,30 @@ pub enum UiPlaneFile {
     Zy,
 }
 
+/// Ancla de UI serializada (D133): nombre canónico o `{ x, y }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UiAnchorFile {
+    Name(String),
+    XY { x: f32, y: f32 },
+    Array([f32; 2]),
+}
+
+/// Dock de UI serializado (D133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDockFile {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Fill,
+}
+
 /// Componente UI serializado (2D, D127).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiFile {
     #[serde(default)]
     pub presence: UiPresenceFile,
@@ -423,6 +445,18 @@ pub struct UiFile {
     /// Escenas anteriores al campo cargan con true (D131).
     #[serde(default = "default_true")]
     pub show_in_viewport: bool,
+    /// Ancla dentro del contenedor (D133). Ausente = top_left.
+    #[serde(default)]
+    pub anchor: Option<UiAnchorFile>,
+    /// Acoplamiento al contenedor (D133). Ausente = none.
+    #[serde(default)]
+    pub dock: UiDockFile,
+    /// ¿Participa en navegación por Tab? (D133)
+    #[serde(default)]
+    pub tab_stop: bool,
+    /// Orden de navegación por Tab (D133).
+    #[serde(default)]
+    pub tab_index: i32,
 }
 
 fn default_ui_layer() -> u32 {
@@ -446,6 +480,55 @@ pub struct Transform2DFile {
     pub plane: UiPlaneFile,
 }
 
+impl From<UiAnchorFile> for UiAnchor {
+    fn from(value: UiAnchorFile) -> Self {
+        match value {
+            UiAnchorFile::Name(name) => UiAnchor::from_name(&name).unwrap_or_default(),
+            UiAnchorFile::XY { x, y } => UiAnchor::from_xy(x, y),
+            UiAnchorFile::Array([x, y]) => UiAnchor::from_xy(x, y),
+        }
+    }
+}
+
+impl From<UiAnchor> for UiAnchorFile {
+    fn from(value: UiAnchor) -> Self {
+        if let Some(name) = value.name() {
+            UiAnchorFile::Name(name.to_string())
+        } else {
+            UiAnchorFile::XY {
+                x: value.0.x,
+                y: value.0.y,
+            }
+        }
+    }
+}
+
+impl From<UiDockFile> for UiDock {
+    fn from(value: UiDockFile) -> Self {
+        match value {
+            UiDockFile::None => UiDock::None,
+            UiDockFile::Top => UiDock::Top,
+            UiDockFile::Bottom => UiDock::Bottom,
+            UiDockFile::Left => UiDock::Left,
+            UiDockFile::Right => UiDock::Right,
+            UiDockFile::Fill => UiDock::Fill,
+        }
+    }
+}
+
+impl From<UiDock> for UiDockFile {
+    fn from(value: UiDock) -> Self {
+        match value {
+            UiDock::None => UiDockFile::None,
+            UiDock::Top => UiDockFile::Top,
+            UiDock::Bottom => UiDockFile::Bottom,
+            UiDock::Left => UiDockFile::Left,
+            UiDock::Right => UiDockFile::Right,
+            UiDock::Fill => UiDockFile::Fill,
+        }
+    }
+}
+
 impl From<Ui> for UiFile {
     fn from(ui: Ui) -> Self {
         Self {
@@ -455,6 +538,10 @@ impl From<Ui> for UiFile {
             },
             layer: ui.layer.max(Ui::MIN_LAYER),
             show_in_viewport: ui.show_in_viewport,
+            anchor: Some(UiAnchorFile::from(ui.anchor)),
+            dock: UiDockFile::from(ui.dock),
+            tab_stop: ui.tab_stop,
+            tab_index: ui.tab_index,
         }
     }
 }
@@ -469,6 +556,10 @@ impl From<UiFile> for Ui {
             ui.layer,
         );
         loaded.show_in_viewport = ui.show_in_viewport;
+        loaded.anchor = ui.anchor.map(UiAnchor::from).unwrap_or_default();
+        loaded.dock = UiDock::from(ui.dock);
+        loaded.tab_stop = ui.tab_stop;
+        loaded.tab_index = ui.tab_index;
         loaded
     }
 }
@@ -707,7 +798,7 @@ impl World {
             let entity = by_id[&file.id];
             world.insert(entity, Name(file.name.clone()))?;
             if is_2d_file(file) {
-                if let Some(ui) = file.ui {
+                if let Some(ui) = file.ui.clone() {
                     world.insert(entity, Ui::from(ui))?;
                 }
                 if let Some(transform) = file.transform2d {
@@ -1442,6 +1533,7 @@ mod tests {
                     presence: UiPresence::Diegetic,
                     layer: 3,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1511,6 +1603,7 @@ mod tests {
                     presence: UiPresence::Diegetic,
                     layer: 2,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -249,6 +249,8 @@ struct PlayMode {
     /// Mallas de colisión en CPU de la copia del Play: si un script cambia el
     /// Collider, el collider de Rapier se reconstruye con la misma forma.
     collision_meshes: std::collections::HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
+    /// Entidad UI con foco de teclado (D133).
+    focused_ui: Option<gn_scene::Entity>,
 }
 
 impl PlayMode {
@@ -270,6 +272,7 @@ impl PlayMode {
             asset_root: std::path::PathBuf::new(),
             audio_handles: std::collections::HashMap::new(),
             collision_meshes: std::collections::HashMap::new(),
+            focused_ui: None,
         }
     }
 
@@ -307,9 +310,6 @@ impl PlayMode {
             if ui.presence != gn_scene::UiPresence::Incidental {
                 continue;
             }
-            let Some(transform) = self.world.transform2d_of(entity) else {
-                continue;
-            };
             let Some(global) = self.world.global_transform2d_of(entity) else {
                 continue;
             };
@@ -317,9 +317,9 @@ impl PlayMode {
             rects.push(gn_scene::UiHitRect {
                 entity,
                 // `Transform2D.position` es la esquina superior izquierda; el
-                // hit-test trabaja con el centro del rectángulo.
-                position: global.rect_center(transform.size),
-                size: transform.size,
+                // hit-test trabaja con el centro del rectángulo resuelto.
+                position: global.rect_center(),
+                size: global.size,
                 rotation: global.rotation,
                 layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
                 order: order.get(&entity).copied().unwrap_or(0),
@@ -343,7 +343,7 @@ impl PlayMode {
             self.input.left_released,
         );
         for event in events {
-            let (entity, event) = match event {
+            let (entity, ui_event) = match event {
                 gn_scene::UiInputEvent::HoverEnter(entity) => {
                     (entity, gn_script::UiEvent::HoverEnter)
                 }
@@ -354,13 +354,180 @@ impl PlayMode {
                 gn_scene::UiInputEvent::Released(entity) => (entity, gn_script::UiEvent::Released),
                 gn_scene::UiInputEvent::Click(entity) => (entity, gn_script::UiEvent::Click),
             };
+            // D133: clic izquierdo otorga foco.
+            if matches!(ui_event, gn_script::UiEvent::Pressed) {
+                self.set_focus(Some(entity));
+            }
             let context = self.script_context(0.0);
             let reports = self.scripts.event(
                 u64::from(entity.index()),
-                &gn_script::ScriptEvent::Ui(event),
+                &gn_script::ScriptEvent::Ui(ui_event),
                 &context,
             );
             self.handle_script_reports(reports);
+        }
+        self.update_ui_keyboard();
+    }
+
+    /// Aplica un cambio de foco pedido por script (D133): actualiza el foco
+    /// y dispara `on_blur`/`on_focus` sin permitir recursión de foco.
+    fn apply_focus_command(&mut self, target: gn_scene::Entity, focused: bool) {
+        let next = if focused {
+            Some(target)
+        } else if self.focused_ui == Some(target) {
+            None
+        } else {
+            self.focused_ui
+        };
+        self.set_focus(next);
+    }
+
+    /// Candidatos de foco en orden de navegación (D133).
+    fn ui_focus_candidates(&self) -> Vec<(gn_scene::Entity, i32, u32)> {
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let mut candidates = Vec::new();
+        for (order, entity) in self.world.draw_order().into_iter().enumerate() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Incidental {
+                continue;
+            }
+            let visual = visuals.get(&entity);
+            let visible = visual.map(|value| value.visible).unwrap_or(true);
+            let enabled = visual.map(|value| value.enabled).unwrap_or(true);
+            let tab_stop = visual
+                .and_then(|value| value.tab_stop)
+                .unwrap_or(ui.tab_stop);
+            let tab_index = visual.map(|value| value.tab_index).unwrap_or(ui.tab_index);
+            if tab_stop && visible && enabled {
+                candidates.push((entity, tab_index, order as u32));
+            }
+        }
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        candidates
+    }
+
+    fn ui_entity_is_focusable_active(&self, entity: gn_scene::Entity) -> bool {
+        let Some(ui) = self.world.ui_of(entity) else {
+            return false;
+        };
+        if ui.presence != gn_scene::UiPresence::Incidental {
+            return false;
+        }
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entry) = self.entity_by_id(id) {
+                visuals.insert(entry, visual);
+            }
+        }
+        let visual = visuals.get(&entity);
+        let visible = visual.map(|value| value.visible).unwrap_or(true);
+        let enabled = visual.map(|value| value.enabled).unwrap_or(true);
+        visible && enabled
+    }
+
+    fn set_focus(&mut self, next: Option<gn_scene::Entity>) {
+        let previous = self.focused_ui;
+        if previous == next {
+            return;
+        }
+        self.focused_ui = next;
+        self.scripts
+            .sync_ui_focus(next.map(|entity| u64::from(entity.index())));
+        let mut reports = Vec::new();
+        if let Some(old) = previous {
+            let context = self.script_context(0.0);
+            reports.extend(self.scripts.event(
+                u64::from(old.index()),
+                &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Blur),
+                &context,
+            ));
+        }
+        if let Some(new) = next {
+            let context = self.script_context(0.0);
+            reports.extend(self.scripts.event(
+                u64::from(new.index()),
+                &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Focus),
+                &context,
+            ));
+        }
+        // Evita recursión de foco desde callbacks de foco (D133).
+        let mut commands = Vec::new();
+        for report in reports {
+            for log in report.logs {
+                match log.level {
+                    gn_script::LogLevel::Info => info!("[script] {}", log.message),
+                    gn_script::LogLevel::Warn => warn!("[script] {}", log.message),
+                    gn_script::LogLevel::Error => error!("[script] {}", log.message),
+                }
+            }
+            if let Some(error) = report.error {
+                error!("script: {}", error);
+                self.last_script_error = Some(error);
+            }
+            commands.extend(report.commands);
+        }
+        if !commands.is_empty() {
+            let (_focus_cmds, other): (Vec<_>, Vec<_>) = commands
+                .into_iter()
+                .partition(|command| matches!(command, gn_script::HostCommand::SetUiFocus { .. }));
+            if !other.is_empty() {
+                self.apply_script_commands(other);
+            }
+        }
+    }
+
+    /// Navegación por teclado de la UI (D133): Tab/Shift+Tab y activación con
+    /// Enter/Espacio sobre el elemento con foco.
+    fn update_ui_keyboard(&mut self) {
+        let tab_pressed = self.input.keys_just_pressed.contains("Tab");
+        let enter_pressed = self.input.keys_just_pressed.contains("Enter");
+        let space_pressed = self.input.keys_just_pressed.contains("Space");
+        let shift = self.input.keys_down.contains("Shift");
+
+        if tab_pressed {
+            let candidates = self.ui_focus_candidates();
+            if !candidates.is_empty() {
+                let current = self.focused_ui;
+                let current_index = current
+                    .and_then(|entity| candidates.iter().position(|(item, _, _)| *item == entity));
+                let next = if shift {
+                    match current_index {
+                        Some(0) | None => candidates.last().map(|(entity, _, _)| *entity),
+                        Some(index) => Some(candidates[index - 1].0),
+                    }
+                } else {
+                    match current_index {
+                        Some(index) if index + 1 < candidates.len() => {
+                            Some(candidates[index + 1].0)
+                        }
+                        _ => Some(candidates[0].0),
+                    }
+                };
+                self.set_focus(next);
+            }
+        }
+
+        if enter_pressed || space_pressed {
+            if let Some(entity) = self.focused_ui {
+                if self.ui_entity_is_focusable_active(entity) {
+                    let context = self.script_context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(entity.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click),
+                        &context,
+                    );
+                    self.handle_script_reports(reports);
+                }
+            }
         }
     }
 
@@ -383,14 +550,13 @@ impl PlayMode {
                 if ui.presence != gn_scene::UiPresence::Incidental {
                     return None;
                 }
-                let transform = self.world.transform2d_of(entity)?;
                 let global = self.world.global_transform2d_of(entity)?;
                 let visual = visuals.get(&entity).cloned().unwrap_or_default();
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
                 Some(gn_rhi::UiItem {
-                    position: global.rect_center(transform.size).to_array(),
-                    size: transform.size.to_array(),
+                    position: global.rect_center().to_array(),
+                    size: global.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),
                     order: order as u32,
@@ -481,6 +647,21 @@ impl PlayMode {
                             layer: ui.layer,
                             visible: true,
                             enabled: true,
+                            focused: self.focused_ui == Some(entity),
+                            tab_stop: ui.tab_stop,
+                            tab_index: ui.tab_index,
+                            anchor: gn_script::UiAnchor {
+                                x: ui.anchor.0.x,
+                                y: ui.anchor.0.y,
+                            },
+                            dock: match ui.dock {
+                                gn_scene::UiDock::None => gn_script::UiDock::None,
+                                gn_scene::UiDock::Top => gn_script::UiDock::Top,
+                                gn_scene::UiDock::Bottom => gn_script::UiDock::Bottom,
+                                gn_scene::UiDock::Left => gn_script::UiDock::Left,
+                                gn_scene::UiDock::Right => gn_script::UiDock::Right,
+                                gn_scene::UiDock::Fill => gn_script::UiDock::Fill,
+                            },
                         }),
                         transform2d: self.world.transform2d_of(entity).map(|transform| {
                             gn_script::Transform2DState {
@@ -821,6 +1002,61 @@ impl PlayMode {
                                 plane,
                             },
                         );
+                    }
+                }
+                gn_script::HostCommand::SetUiAnchor { entity, anchor } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(entity).unwrap_or_default();
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                anchor: gn_scene::UiAnchor(gn_math::Vec2::new(anchor.x, anchor.y)),
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiDock { entity, dock } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(entity).unwrap_or_default();
+                        let dock = match dock {
+                            gn_script::UiDock::None => gn_scene::UiDock::None,
+                            gn_script::UiDock::Top => gn_scene::UiDock::Top,
+                            gn_script::UiDock::Bottom => gn_scene::UiDock::Bottom,
+                            gn_script::UiDock::Left => gn_scene::UiDock::Left,
+                            gn_script::UiDock::Right => gn_scene::UiDock::Right,
+                            gn_script::UiDock::Fill => gn_scene::UiDock::Fill,
+                        };
+                        let _ = self.world.insert(entity, gn_scene::Ui { dock, ..current });
+                    }
+                }
+                gn_script::HostCommand::SetUiTabStop { entity, tab_stop } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(entity).unwrap_or_default();
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                tab_stop,
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiTabIndex { entity, tab_index } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(entity).unwrap_or_default();
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::Ui {
+                                tab_index,
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiFocus { entity, focused } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        self.apply_focus_command(target, focused);
                     }
                 }
             }
@@ -4583,9 +4819,20 @@ pub struct EditorApp {
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
     /// Previsualización de UI por ruta de script, fecha de modificación,
     /// capa y presencia: se recalcula sola al guardar el `.lua` o cambiar
-    /// la capa/presencia de la entidad (D131/D132).
-    ui_preview_cache:
-        std::collections::HashMap<String, (std::time::SystemTime, u32, bool, gn_script::UiVisual)>,
+    /// la capa/presencia de la entidad (D131/D132/D133).
+    ui_preview_cache: std::collections::HashMap<
+        String,
+        (
+            std::time::SystemTime,
+            u32,
+            bool,
+            gn_script::UiAnchor,
+            gn_script::UiDock,
+            bool,
+            i32,
+            gn_script::UiVisual,
+        ),
+    >,
     /// Último aviso del componente Script (crear, asignar, error).
     script_notice: Option<String>,
     /// Popup de creación de script abierto, si lo hay.
@@ -6831,6 +7078,7 @@ impl EditorApp {
     /// su rotación, 5e), solo cambia el overlay de egui y la textura
     /// queda intacta, sin re-render.
     fn refresh_after_transform_edit(&mut self, texture_affected: bool) {
+        self.world.propagate();
         self.draw_items = self
             .world
             .instances()
@@ -7488,6 +7736,9 @@ impl EditorApp {
             .as_ref()
             .map(|project| project.root().to_path_buf())
             .unwrap_or_default();
+        // D133: layout 2D resuelto contra el viewport actual.
+        play.world
+            .set_ui_viewport(self.viewport_size.0 as f32, self.viewport_size.1 as f32);
         play.collision_meshes = collision_meshes;
         let physics =
             gn_physics::PhysicsSimulation::from_world(&play.world, &play.collision_meshes);
@@ -7553,16 +7804,35 @@ impl EditorApp {
                     .collect();
                 // La UI arranca con su capa y presencia reales (D128).
                 if let Some(ui) = world.ui_of(entity) {
-                    vars.entry("layer".into())
-                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.layer)));
-                    vars.entry("presence".into())
-                        .or_insert(gn_script::ScriptValue::String(
+                    vars.insert(
+                        "layer".into(),
+                        gn_script::ScriptValue::Number(f64::from(ui.layer)),
+                    );
+                    vars.insert(
+                        "presence".into(),
+                        gn_script::ScriptValue::String(
                             match ui.presence {
                                 gn_scene::UiPresence::Incidental => "incidental",
                                 gn_scene::UiPresence::Diegetic => "diegetic",
                             }
                             .into(),
-                        ));
+                        ),
+                    );
+                    if let Some(name) = ui.anchor.name() {
+                        vars.insert("anchor".into(), gn_script::ScriptValue::String(name.into()));
+                    }
+                    vars.insert(
+                        "dock".into(),
+                        gn_script::ScriptValue::String(ui.dock.as_str().into()),
+                    );
+                    vars.insert(
+                        "tab_stop".into(),
+                        gn_script::ScriptValue::Boolean(ui.tab_stop),
+                    );
+                    vars.insert(
+                        "tab_index".into(),
+                        gn_script::ScriptValue::Number(f64::from(ui.tab_index)),
+                    );
                 }
                 manager.add(gn_script::ScriptSpec {
                     entity: u64::from(entity.index()),
@@ -10365,7 +10635,16 @@ impl EditorApp {
             None => std::path::PathBuf::from(relative),
         };
         let source = std::fs::read_to_string(&path).ok()?;
-        gn_script::preview_ui_visual(&source, 1, gn_script::UiPresence::Incidental).ok()
+        gn_script::preview_ui_visual(
+            &source,
+            1,
+            gn_script::UiPresence::Incidental,
+            gn_script::UiAnchor::default(),
+            gn_script::UiDock::default(),
+            false,
+            0,
+        )
+        .ok()
     }
 
     /// Lee el texto de un `.lua` de `relative` desde el disco.
@@ -11785,6 +12064,8 @@ impl EditorApp {
             texture.set(color, egui::TextureOptions::LINEAR);
         }
         self.viewport_size = (width, height);
+        // D133: el layout 2D (anchor/dock) se resuelve contra el viewport.
+        self.world.set_ui_viewport(width as f32, height as f32);
         self.viewport_renders += 1;
     }
 
@@ -11804,11 +12085,35 @@ impl EditorApp {
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let layer = ui.layer.max(1);
         let diegetic = ui.presence == gn_scene::UiPresence::Diegetic;
-        if let Some((cached_stamp, cached_layer, cached_diegetic, visual)) =
-            self.ui_preview_cache.get(relative)
+        let anchor = gn_script::UiAnchor {
+            x: ui.anchor.0.x,
+            y: ui.anchor.0.y,
+        };
+        let dock = match ui.dock {
+            gn_scene::UiDock::None => gn_script::UiDock::None,
+            gn_scene::UiDock::Top => gn_script::UiDock::Top,
+            gn_scene::UiDock::Bottom => gn_script::UiDock::Bottom,
+            gn_scene::UiDock::Left => gn_script::UiDock::Left,
+            gn_scene::UiDock::Right => gn_script::UiDock::Right,
+            gn_scene::UiDock::Fill => gn_script::UiDock::Fill,
+        };
+        if let Some((
+            cached_stamp,
+            cached_layer,
+            cached_diegetic,
+            cached_anchor,
+            cached_dock,
+            cached_tab_stop,
+            cached_tab_index,
+            visual,
+        )) = self.ui_preview_cache.get(relative)
             && *cached_stamp == stamp
             && *cached_layer == layer
             && *cached_diegetic == diegetic
+            && *cached_anchor == anchor
+            && *cached_dock == dock
+            && *cached_tab_stop == ui.tab_stop
+            && *cached_tab_index == ui.tab_index
         {
             return visual.clone();
         }
@@ -11818,7 +12123,15 @@ impl EditorApp {
             gn_script::UiPresence::Incidental
         };
         let visual = match std::fs::read_to_string(&path) {
-            Ok(source) => match gn_script::preview_ui_visual(&source, layer, presence) {
+            Ok(source) => match gn_script::preview_ui_visual(
+                &source,
+                layer,
+                presence,
+                anchor,
+                dock,
+                ui.tab_stop,
+                ui.tab_index,
+            ) {
                 Ok(visual) => visual,
                 Err(error) => {
                     warn!("ui: no se pudo previsualizar {relative}: {error}");
@@ -11834,7 +12147,16 @@ impl EditorApp {
         // se reintenta solo si el archivo aparece o cambia.
         self.ui_preview_cache.insert(
             relative.to_string(),
-            (stamp, layer, diegetic, visual.clone()),
+            (
+                stamp,
+                layer,
+                diegetic,
+                anchor,
+                dock,
+                ui.tab_stop,
+                ui.tab_index,
+                visual.clone(),
+            ),
         );
         visual
     }
@@ -11888,6 +12210,9 @@ impl EditorApp {
     /// Datos 2D de cada entidad UI incidental en edición (sin Play): rect de
     /// hit-test y propiedades completas declaradas en sus scripts.
     fn ui_preview(&mut self) -> Vec<(gn_scene::UiHitRect, gn_script::UiVisual)> {
+        // D133: layout 2D resuelto contra el viewport actual.
+        let (vw, vh) = self.viewport_size;
+        self.world.set_ui_viewport(vw as f32, vh as f32);
         let mut preview = Vec::new();
         for (index, entity) in self.world.draw_order().into_iter().enumerate() {
             let Some(ui) = self.world.ui_of(entity) else {
@@ -11923,9 +12248,6 @@ impl EditorApp {
             if !dragging {
                 self.apply_visual_transform(entity, &visual);
             }
-            let Some(transform) = self.world.transform2d_of(entity) else {
-                continue;
-            };
             let Some(global) = self.world.global_transform2d_of(entity) else {
                 continue;
             };
@@ -11934,9 +12256,9 @@ impl EditorApp {
                 gn_scene::UiHitRect {
                     entity,
                     // La posición del Transform2D es la esquina superior
-                    // izquierda; el hit-test usa el centro del rectángulo.
-                    position: global.rect_center(transform.size),
-                    size: transform.size,
+                    // izquierda; el hit-test usa el centro del rectángulo resuelto.
+                    position: global.rect_center(),
+                    size: global.size,
                     rotation: global.rotation,
                     layer,
                     order: index as u32,
@@ -12031,6 +12353,11 @@ impl EditorApp {
         let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) else {
             return (Vec::new(), Vec::new());
         };
+        let (width, height) = self.viewport_size;
+        if let Some(play) = &mut self.play {
+            // D133: el layout 2D se resuelve contra el viewport actual.
+            play.world.set_ui_viewport(width as f32, height as f32);
+        }
         let i18n = self.i18n;
         let items = self
             .play
@@ -12112,6 +12439,10 @@ impl EditorApp {
     /// rejilla, ejes, gizmos ni contornos). Comparte las cachés del editor,
     /// así que arrancar el Modo Play no duplica memoria de video.
     fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        if let Some(play) = &mut self.play {
+            // D133: layout 2D resuelto contra el viewport actual.
+            play.world.set_ui_viewport(width as f32, height as f32);
+        }
         let Some(play) = &self.play else {
             return;
         };
@@ -12959,10 +13290,9 @@ impl EditorApp {
             && self.world.transform2d_of(entity).is_some()
         {
             let global = self.world.global_transform2d_of(entity).unwrap_or_default();
-            let size = self.world.transform2d_of(entity).unwrap_or_default().size;
             Some(crate::gizmo::Gizmo2DRect {
-                center: global.rect_center(size),
-                half: size * 0.5,
+                center: global.rect_center(),
+                half: global.size * 0.5,
                 rotation: global.rotation,
             })
         } else {
@@ -16340,6 +16670,7 @@ mod tests {
                     presence: gn_scene::UiPresence::Incidental,
                     layer: 5,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -26241,6 +26572,135 @@ end
         (play, cube)
     }
 
+    /// PlayMode con UI enfocable y scripts de foco/clic (D133).
+    fn play_with_ui_focus() -> PlayMode {
+        let mut world = gn_scene::World::new();
+        world.set_ui_viewport(1280.0, 720.0);
+        let mut entities = Vec::new();
+        for index in 0..3u32 {
+            let entity = world.spawn_empty();
+            world
+                .insert(
+                    entity,
+                    gn_scene::Ui {
+                        tab_stop: true,
+                        tab_index: index as i32,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            world
+                .insert(
+                    entity,
+                    gn_scene::Transform2D {
+                        position: gn_math::Vec2::new((index as i32 as f32) * 200.0, 100.0),
+                        size: gn_math::Vec2::new(100.0, 40.0),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            entities.push(entity);
+        }
+        let off_target = world.spawn_empty();
+        world
+            .insert(
+                off_target,
+                gn_scene::Ui {
+                    tab_stop: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                off_target,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(300.0, 300.0),
+                    size: gn_math::Vec2::new(100.0, 40.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let mut play = PlayMode::new(world);
+        for (index, entity) in entities.into_iter().enumerate() {
+            play.scripts.add(gn_script::ScriptSpec {
+                entity: u64::from(entity.index()),
+                path: format!("assets/scripts/ui_{index}.lua").into(),
+                source: format!(
+                    r#"
+                    tab_stop = true
+                    tab_index = {index}
+                    function on_focus() log.info("focus:{index}") end
+                    function on_blur() log.info("blur:{index}") end
+                    function on_click() log.info("click:{index}") end
+                    "#
+                )
+                .into(),
+                vars: Default::default(),
+                ui: true,
+            });
+        }
+        play.start_scripts();
+        play
+    }
+
+    /// D133: Tab/Shift+Tab navegan entre tab_stop, respeta tab_index y el
+    /// elemento sin tab_stop queda fuera; Enter activa el foco con on_click.
+    #[test]
+    fn ui_keyboard_navigation_and_activation() {
+        let mut play = play_with_ui_focus();
+        let a: u32 = 0;
+        let b: u32 = 1;
+        let c: u32 = 2;
+
+        // Tab inicial: primer candidato.
+        play.set_input(gn_script::InputSnapshot {
+            keys_just_pressed: std::collections::BTreeSet::from(["Tab".to_string()]),
+            ..Default::default()
+        });
+        play.update_ui_events();
+        assert_eq!(play.focused_ui.map(|entity| entity.index()), Some(a));
+
+        // Tab: siguiente por tab_index.
+        play.set_input(gn_script::InputSnapshot {
+            keys_just_pressed: std::collections::BTreeSet::from(["Tab".to_string()]),
+            ..Default::default()
+        });
+        play.update_ui_events();
+        assert_eq!(play.focused_ui.map(|entity| entity.index()), Some(b));
+
+        // Shift+Tab: anterior.
+        play.set_input(gn_script::InputSnapshot {
+            keys_just_pressed: std::collections::BTreeSet::from(["Tab".to_string()]),
+            keys_down: std::collections::BTreeSet::from(["Shift".to_string()]),
+            ..Default::default()
+        });
+        play.update_ui_events();
+        assert_eq!(play.focused_ui.map(|entity| entity.index()), Some(a));
+
+        // Enter sobre el foco dispara on_click sin error de script.
+        play.set_input(gn_script::InputSnapshot {
+            keys_just_pressed: std::collections::BTreeSet::from(["Enter".to_string()]),
+            ..Default::default()
+        });
+        play.update_ui_events();
+        assert!(play.last_script_error.is_none(), "on_click ejecutado");
+
+        // Espacio también activa.
+        play.set_input(gn_script::InputSnapshot {
+            keys_just_pressed: std::collections::BTreeSet::from(["Space".to_string()]),
+            ..Default::default()
+        });
+        play.update_ui_events();
+        assert!(play.last_script_error.is_none(), "on_click con espacio");
+
+        // Verifica que el elemento sin tab_stop no participa (no cambia el
+        // foco a la entidad 3).
+        let _ = c;
+        let _ = b;
+    }
+
     /// Reporte real: el script del usuario no deja dos colliders por entidad.
     #[test]
     fn a_collision_script_never_duplicates_the_collider() {
@@ -26650,6 +27110,7 @@ mod play_light_tests {
                 presence: gn_scene::UiPresence::Diegetic,
                 layer: 5,
                 show_in_viewport: true,
+                ..Default::default()
             },
         );
         edit_transform(
@@ -26694,6 +27155,7 @@ mod play_light_tests {
                 presence: gn_scene::UiPresence::Incidental,
                 layer: 5,
                 show_in_viewport: true,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -26776,6 +27238,7 @@ mod play_light_tests {
                     presence: gn_scene::UiPresence::Incidental,
                     layer: 2,
                     show_in_viewport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();

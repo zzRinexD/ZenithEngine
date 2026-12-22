@@ -584,6 +584,10 @@ impl App for DemoApp {
         }
         info!("resize: {width}x{height}");
         self.current_size = (width, height);
+        if let Some(game) = &mut self.game {
+            // D133: layout 2D resuelto contra el viewport actual.
+            game.world.set_ui_viewport(width as f32, height as f32);
+        }
         if let Some(renderer) = self.renderer.as_mut()
             && let Err(err) = renderer.recreate(width, height, false)
         {
@@ -694,6 +698,10 @@ impl DemoApp {
         }
         let mut session =
             game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
+        // D133: layout 2D resuelto contra el viewport actual.
+        session
+            .world
+            .set_ui_viewport(self.current_size.0 as f32, self.current_size.1 as f32);
         session.start();
         info!("runtime: juego «{}» iniciado", project.manifest.name);
         self.game = Some(session);

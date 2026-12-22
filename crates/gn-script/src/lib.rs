@@ -42,8 +42,8 @@ pub const MAX_ISOLATION: u8 = 4;
 /// isolation del destino) o 2 (soberano, lo ignora).
 pub const MAX_REACH: u8 = 2;
 
-/// Propiedades reservadas de una UI (globales declarativas, D128/D130/D132).
-pub const UI_PROPERTIES: [&str; 18] = [
+/// Propiedades reservadas de una UI (globales declarativas, D128/D130/D132/D133).
+pub const UI_PROPERTIES: [&str; 23] = [
     "visible",
     "enabled",
     "layer",
@@ -62,15 +62,22 @@ pub const UI_PROPERTIES: [&str; 18] = [
     "position",
     "size",
     "rotation",
+    "anchor",
+    "dock",
+    "tab_stop",
+    "tab_index",
+    "focused",
 ];
 
-/// Callbacks reservados de ratón de una UI (D128/D130).
-pub const UI_CALLBACKS: [&str; 5] = [
+/// Callbacks reservados de UI (D128/D130/D133).
+pub const UI_CALLBACKS: [&str; 7] = [
     "on_hover_enter",
     "on_hover_exit",
     "on_pressed",
     "on_released",
     "on_click",
+    "on_focus",
+    "on_blur",
 ];
 
 /// Distancia de edición (Levenshtein) entre dos nombres.
@@ -207,6 +214,16 @@ pub struct UiState {
     pub layer: u32,
     pub visible: bool,
     pub enabled: bool,
+    /// ¿Tiene el foco de teclado? (D133)
+    pub focused: bool,
+    /// ¿Participa en navegación por Tab? (D133)
+    pub tab_stop: bool,
+    /// Orden de navegación por Tab (D133)
+    pub tab_index: i32,
+    /// Ancla de layout (D133).
+    pub anchor: UiAnchor,
+    /// Acoplamiento al contenedor (D133).
+    pub dock: UiDock,
 }
 
 impl Default for UiState {
@@ -216,6 +233,11 @@ impl Default for UiState {
             layer: 1,
             visible: true,
             enabled: true,
+            focused: false,
+            tab_stop: false,
+            tab_index: 0,
+            anchor: UiAnchor::default(),
+            dock: UiDock::default(),
         }
     }
 }
@@ -324,6 +346,100 @@ impl UiAlignment {
     }
 }
 
+/// Ancla de layout UI (D133): punto normalizado dentro del contenedor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiAnchor {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for UiAnchor {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0 }
+    }
+}
+
+impl UiAnchor {
+    /// Parsea un nombre canónico de ancla.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "top_left" => Self { x: 0.0, y: 0.0 },
+            "top_center" => Self { x: 0.5, y: 0.0 },
+            "top_right" => Self { x: 1.0, y: 0.0 },
+            "center_left" => Self { x: 0.0, y: 0.5 },
+            "center" => Self { x: 0.5, y: 0.5 },
+            "center_right" => Self { x: 1.0, y: 0.5 },
+            "bottom_left" => Self { x: 0.0, y: 1.0 },
+            "bottom_center" => Self { x: 0.5, y: 1.0 },
+            "bottom_right" => Self { x: 1.0, y: 1.0 },
+            _ => return None,
+        })
+    }
+
+    /// Nombre canónico, si coincide con un preset.
+    pub fn name(self) -> Option<&'static str> {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        Some(if close(self.x, 0.0) && close(self.y, 0.0) {
+            "top_left"
+        } else if close(self.x, 0.5) && close(self.y, 0.0) {
+            "top_center"
+        } else if close(self.x, 1.0) && close(self.y, 0.0) {
+            "top_right"
+        } else if close(self.x, 0.0) && close(self.y, 0.5) {
+            "center_left"
+        } else if close(self.x, 0.5) && close(self.y, 0.5) {
+            "center"
+        } else if close(self.x, 1.0) && close(self.y, 0.5) {
+            "center_right"
+        } else if close(self.x, 0.0) && close(self.y, 1.0) {
+            "bottom_left"
+        } else if close(self.x, 0.5) && close(self.y, 1.0) {
+            "bottom_center"
+        } else if close(self.x, 1.0) && close(self.y, 1.0) {
+            "bottom_right"
+        } else {
+            return None;
+        })
+    }
+}
+
+/// Acoplamiento de layout UI (D133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiDock {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Fill,
+}
+
+impl UiDock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiDock::None => "none",
+            UiDock::Top => "top",
+            UiDock::Bottom => "bottom",
+            UiDock::Left => "left",
+            UiDock::Right => "right",
+            UiDock::Fill => "fill",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => UiDock::None,
+            "top" => UiDock::Top,
+            "bottom" => UiDock::Bottom,
+            "left" => UiDock::Left,
+            "right" => UiDock::Right,
+            "fill" => UiDock::Fill,
+            _ => return None,
+        })
+    }
+}
+
 /// Propiedades visuales declarativas de una UI: la foto que el host usa
 /// para dibujar y hacer hit-test. Salen de las globales reservadas del script
 /// (`background_color`, `text`...), que el Inspector puede editar.
@@ -346,6 +462,16 @@ pub struct UiVisual {
     pub alignment: UiAlignment,
     /// Transform2D declarativo del script (position/size/rotation), D132.
     pub transform: UiTransform,
+    /// Ancla de layout (D133).
+    pub anchor: UiAnchor,
+    /// Acoplamiento al contenedor (D133).
+    pub dock: UiDock,
+    /// ¿Participa en navegación por Tab? (D133). `None` si el script no lo fija.
+    pub tab_stop: Option<bool>,
+    /// Orden de navegación por Tab (D133)
+    pub tab_index: i32,
+    /// ¿Tiene foco de teclado? (D133)
+    pub focused: bool,
 }
 
 impl Default for UiVisual {
@@ -367,6 +493,11 @@ impl Default for UiVisual {
             color: [1.0; 4],
             alignment: UiAlignment::Left,
             transform: UiTransform::default(),
+            anchor: UiAnchor::default(),
+            dock: UiDock::default(),
+            tab_stop: None,
+            tab_index: 0,
+            focused: false,
         }
     }
 }
@@ -408,10 +539,15 @@ pub struct PhysicsState {
 /// API + defaults reservados de UI) y devuelve sus propiedades visuales.
 /// Es lo que previsualiza el editor en modo edición sin arrancar el Play
 /// (D131): `layer`/`presence` iniciales salen del componente UI de la entidad.
+/// (D133) `anchor`/`dock`/`tab_stop`/`tab_index` también parten del componente.
 pub fn preview_ui_visual(
     source: &str,
     layer: u32,
     presence: UiPresence,
+    anchor: UiAnchor,
+    dock: UiDock,
+    tab_stop: bool,
+    tab_index: i32,
 ) -> Result<UiVisual, ScriptError> {
     let lua = Lua::new();
     api::sandbox(&lua);
@@ -428,6 +564,32 @@ pub fn preview_ui_visual(
     env.set("layer", layer.max(1))
         .map_err(|error| ScriptError::Lua(error.to_string()))?;
     env.set("presence", presence.as_str())
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    // D133: base del componente para no clobberar valores de escena.
+    let anchor_value = if let Some(name) = anchor.name() {
+        mlua::Value::String(
+            lua.create_string(name)
+                .map_err(|error| ScriptError::Lua(error.to_string()))?,
+        )
+    } else {
+        let table = lua
+            .create_table()
+            .map_err(|error| ScriptError::Lua(error.to_string()))?;
+        table
+            .set("x", anchor.x)
+            .map_err(|error| ScriptError::Lua(error.to_string()))?;
+        table
+            .set("y", anchor.y)
+            .map_err(|error| ScriptError::Lua(error.to_string()))?;
+        mlua::Value::Table(table)
+    };
+    env.set("anchor", anchor_value)
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    env.set("dock", dock.as_str())
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    env.set("tab_stop", tab_stop)
+        .map_err(|error| ScriptError::Lua(error.to_string()))?;
+    env.set("tab_index", tab_index)
         .map_err(|error| ScriptError::Lua(error.to_string()))?;
     let _ = lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(1_000_000),
@@ -560,6 +722,16 @@ pub enum HostCommand {
         entity: u64,
         transform: Transform2DState,
     },
+    /// Fijar el ancla de layout UI (D133).
+    SetUiAnchor { entity: u64, anchor: UiAnchor },
+    /// Fijar el acoplamiento de layout UI (D133).
+    SetUiDock { entity: u64, dock: UiDock },
+    /// Fijar si la UI participa en navegación por Tab (D133).
+    SetUiTabStop { entity: u64, tab_stop: bool },
+    /// Fijar el orden de navegación por Tab (D133).
+    SetUiTabIndex { entity: u64, tab_index: i32 },
+    /// Fijar o quitar el foco de teclado (D133).
+    SetUiFocus { entity: u64, focused: bool },
 }
 
 /// Gravedad de un mensaje de `log`.
@@ -625,7 +797,7 @@ pub enum ScriptEvent {
     Ui(UiEvent),
 }
 
-/// Evento de ratón de una UI (callbacks reservados en Lua, D128).
+/// Evento de ratón/foco de una UI (callbacks reservados en Lua, D128/D133).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiEvent {
     /// El cursor entró en el rectángulo.
@@ -638,6 +810,10 @@ pub enum UiEvent {
     Released,
     /// Pulsado y soltado dentro del mismo elemento.
     Click,
+    /// La UI ganó el foco de teclado (D133).
+    Focus,
+    /// La UI perdió el foco de teclado (D133).
+    Blur,
 }
 
 impl UiEvent {
@@ -649,6 +825,8 @@ impl UiEvent {
             UiEvent::Pressed => "on_pressed",
             UiEvent::Released => "on_released",
             UiEvent::Click => "on_click",
+            UiEvent::Focus => "on_focus",
+            UiEvent::Blur => "on_blur",
         }
     }
 }
@@ -1319,6 +1497,25 @@ impl ScriptManager {
             .collect()
     }
 
+    /// Sincroniza el foco de UI en la foto de estado visible para los
+    /// scripts (D133). Solo la entidad indicada queda enfocada.
+    pub fn sync_ui_focus(&mut self, focused_entity: Option<u64>) {
+        for instance in &self.instances {
+            if let Ok(mut state) = instance.state.try_borrow_mut() {
+                for (id, entry) in state.entities.iter_mut() {
+                    if let Some(ui) = &mut entry.ui {
+                        ui.focused = focused_entity == Some(*id);
+                    }
+                }
+            }
+            if !instance.ui || instance.is_failed() {
+                continue;
+            }
+            let focused = focused_entity == Some(instance.entity);
+            let _ = instance.env.set("focused", focused);
+        }
+    }
+
     /// Destruye todas las instancias y sus máquinas de Lua (parar el Play).
     pub fn clear(&mut self) {
         self.instances.clear();
@@ -1402,6 +1599,7 @@ mod tests {
                         layer: 2,
                         visible: true,
                         enabled: true,
+                        ..Default::default()
                     }),
                     transform2d: Some(crate::Transform2DState {
                         position: [10.0, 20.0],
@@ -2307,6 +2505,10 @@ mod tests {
             "#,
             1,
             UiPresence::Incidental,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
         )
         .expect("previsualiza");
         assert!(!visual.visible);
@@ -2325,7 +2527,16 @@ mod tests {
 
         // El anfitrión inyecta la capa/presencia del componente si el script
         // no las fija.
-        let defaults = preview_ui_visual("text = 'x'", 7, UiPresence::Diegetic).unwrap();
+        let defaults = preview_ui_visual(
+            "text = 'x'",
+            7,
+            UiPresence::Diegetic,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
+        )
+        .unwrap();
         assert_eq!(defaults.layer, 7);
         assert_eq!(defaults.presence, UiPresence::Diegetic);
     }
@@ -2342,6 +2553,10 @@ mod tests {
             "#,
             1,
             UiPresence::Incidental,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
         )
         .expect("previsualiza");
         assert_eq!(
@@ -2359,6 +2574,10 @@ mod tests {
             "position = { 150, 90 }\nsize = { width = 300, height = 80 }",
             1,
             UiPresence::Incidental,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
         )
         .expect("previsualiza posicional");
         assert_eq!(
@@ -2482,5 +2701,158 @@ mod tests {
         );
         assert_eq!(merged.size, [100.0, 40.0]);
         assert_eq!(merged.rotation, 20.0);
+    }
+
+    /// D133: la previsualización extrae anchor/dock/tab_stop/tab_index/focused.
+    #[test]
+    fn preview_extracts_layout_and_focus_properties() {
+        let visual = preview_ui_visual(
+            r#"
+            anchor = "bottom_right"
+            dock = "fill"
+            tab_stop = true
+            tab_index = 3
+            focused = false
+            "#,
+            1,
+            UiPresence::Incidental,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
+        )
+        .expect("previsualiza");
+        assert_eq!(visual.anchor, UiAnchor { x: 1.0, y: 1.0 });
+        assert_eq!(visual.dock, UiDock::Fill);
+        assert_eq!(visual.tab_stop, Some(true));
+        assert_eq!(visual.tab_index, 3);
+        assert!(!visual.focused);
+
+        let centered = preview_ui_visual(
+            "anchor = { x = 0.25, y = 0.75 }",
+            1,
+            UiPresence::Incidental,
+            UiAnchor::default(),
+            UiDock::default(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(centered.anchor, UiAnchor { x: 0.25, y: 0.75 });
+    }
+
+    /// D133: callbacks de foco y propiedades de layout/foco en globals UI.
+    #[test]
+    fn ui_focus_callbacks_and_layout_properties_work() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                1,
+                r#"
+                anchor = "center"
+                dock = "none"
+                tab_stop = true
+                tab_index = 2
+                function on_focus() log.info("focus") end
+                function on_blur() log.info("blur") end
+                function on_click() log.info("click") end
+                "#,
+            )
+        });
+        let context = context();
+        manager.start(&context);
+
+        let focus = manager.event(1, &ScriptEvent::Ui(UiEvent::Focus), &context);
+        assert!(
+            focus
+                .iter()
+                .any(|r| r.logs.iter().any(|l| l.message == "focus"))
+        );
+
+        let blur = manager.event(1, &ScriptEvent::Ui(UiEvent::Blur), &context);
+        assert!(
+            blur.iter()
+                .any(|r| r.logs.iter().any(|l| l.message == "blur"))
+        );
+
+        let click = manager.event(1, &ScriptEvent::Ui(UiEvent::Click), &context);
+        assert!(
+            click
+                .iter()
+                .any(|r| r.logs.iter().any(|l| l.message == "click"))
+        );
+
+        let visuals = manager.ui_visuals();
+        let (_, visual) = visuals.iter().find(|(id, _)| *id == 1).expect("visual");
+        assert_eq!(visual.anchor, UiAnchor { x: 0.5, y: 0.5 });
+        assert_eq!(visual.dock, UiDock::None);
+        assert_eq!(visual.tab_stop, Some(true));
+        assert_eq!(visual.tab_index, 2);
+    }
+
+    /// D133: escribir entity.ui.anchor/dock/tab_stop/tab_index/focused emite
+    /// comandos al host.
+    #[test]
+    fn ui_entity_layout_and_focus_commands() {
+        let mut manager = ScriptManager::new();
+        manager.add(ScriptSpec {
+            ui: true,
+            ..spec(
+                1,
+                r#"
+                function on_focus()
+                    entity.ui.anchor = "bottom_right"
+                    entity.ui.dock = "top"
+                    entity.ui.tab_stop = true
+                    entity.ui.tab_index = 5
+                    entity.ui.focused = true
+                end
+                "#,
+            )
+        });
+        let context = context();
+        manager.start(&context);
+        let reports = manager.event(1, &ScriptEvent::Ui(UiEvent::Focus), &context);
+        let commands: Vec<HostCommand> = reports
+            .iter()
+            .flat_map(|report| report.commands.clone())
+            .collect();
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SetUiAnchor { entity: 1, anchor }
+                    if *anchor == UiAnchor { x: 1.0, y: 1.0 }
+            )),
+            "commands: {commands:?}"
+        );
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiDock {
+                entity: 1,
+                dock: UiDock::Top
+            }
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiTabStop {
+                entity: 1,
+                tab_stop: true
+            }
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiTabIndex {
+                entity: 1,
+                tab_index: 5
+            }
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiFocus {
+                entity: 1,
+                focused: true
+            }
+        )));
     }
 }
