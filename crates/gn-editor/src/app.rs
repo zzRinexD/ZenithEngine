@@ -139,7 +139,7 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
 /// se arrastra con el derecho y oculta el puntero. `playing` true y pausa
 /// (F6) → liberar y mostrar para tocar la UI incidental y el editor. Con
 /// Play activo y sin pausa manda `locked`/`visible` pedidos por Lua.
-fn cursor_effective(
+pub(crate) fn cursor_effective(
     playing: bool,
     paused: bool,
     locked: bool,
@@ -7987,6 +7987,14 @@ impl EditorApp {
                     mouse_moved.0 += delta.x;
                     mouse_moved.1 += delta.y;
                 }
+            }
+            // Fallback igual que D81 (choose_delta): cuando eframe/egui en
+            // Windows no reenvía DeviceEvent::MouseMotion como
+            // egui::Event::MouseMoved con el cursor capturado, pointer.delta()
+            // sí lleva el movimiento crudo del ratón.
+            if mouse_moved == (0.0, 0.0) {
+                let pd = input.pointer.delta();
+                mouse_moved = (pd.x, pd.y);
             }
         });
         if !play.paused && play.play_cursor_locked {
@@ -26323,6 +26331,37 @@ end
             input.mouse_delta,
             [0.0, 0.0],
             "sin movimiento crudo el delta se consume y no se repite"
+        );
+    }
+
+    /// D135: en PlayMode con play_cursor_locked == true, cursor_effective
+    /// pide captura del cursor (grab=true) y oculta el puntero (visible=false),
+    /// igual que la navegación libre D81 en modo edición.
+    #[test]
+    fn cursor_effective_requests_grab_when_play_cursor_locked() {
+        // Play activo, sin pausa, cursor bloqueado por Lua => captura.
+        assert_eq!(
+            crate::app::cursor_effective(true, false, true, false, false),
+            (true, false),
+            "play + locked => grab=true, visible=false"
+        );
+        // Play activo, sin pausa, cursor desbloqueado => sin captura, visible.
+        assert_eq!(
+            crate::app::cursor_effective(true, false, false, true, false),
+            (false, true),
+            "play + unlocked => grab=false, visible=true"
+        );
+        // Play en pausa => liberar y mostrar, independientemente de locked.
+        assert_eq!(
+            crate::app::cursor_effective(true, true, true, false, false),
+            (false, true),
+            "play + paused => grab=false, visible=true"
+        );
+        // No playing => navegación libre D81.
+        assert_eq!(
+            crate::app::cursor_effective(false, false, false, true, true),
+            (true, false),
+            "edición + nav_captured => grab=true, visible=false"
         );
     }
 
