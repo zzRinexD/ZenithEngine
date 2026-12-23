@@ -134,6 +134,29 @@ fn choose_delta(mouse_moved: (f32, f32), pointer_delta: (f32, f32)) -> (f32, f32
     }
 }
 
+/// Estado efectivo de captura/visible del cursor (D135) para un frame.
+/// `playing` false → edición: navegación libre (D81) captura solo mientras
+/// se arrastra con el derecho y oculta el puntero. `playing` true y pausa
+/// (F6) → liberar y mostrar para tocar la UI incidental y el editor. Con
+/// Play activo y sin pausa manda `locked`/`visible` pedidos por Lua.
+fn cursor_effective(
+    playing: bool,
+    paused: bool,
+    locked: bool,
+    visible: bool,
+    nav_captured: bool,
+) -> (bool, bool) {
+    if !playing {
+        (nav_captured, !nav_captured)
+    } else if paused {
+        (false, true)
+    } else if locked {
+        (true, visible)
+    } else {
+        (false, visible)
+    }
+}
+
 /// Objeto creable desde el menú de la Jerarquía (5h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateKind {
@@ -4790,6 +4813,8 @@ pub struct EditorApp {
     texture_size: (u32, u32),
     /// Último `CursorGrab` enviado a la ventana (D81).
     cursor_grabbed: bool,
+    /// Último estado de visibilidad del cursor enviado a la ventana (D135).
+    cursor_visible_last: bool,
     /// Foco de ventana visto en el frame anterior: la captura se suelta al
     /// PERDERLO (flanco), no mientras nunca se haya tenido. Al arrancar,
     /// egui puede no haber visto aún ningún foco (su `focused` es solo
@@ -7194,6 +7219,7 @@ impl EditorApp {
             viewport_texture: None,
             texture_size: (0, 0),
             cursor_grabbed: false,
+            cursor_visible_last: true,
             window_had_focus: false,
             selection: Selection::new(),
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
@@ -13331,29 +13357,35 @@ impl EditorApp {
             // Acción sostenida: mientras se navega se repinta cada frame.
             ctx.request_repaint();
         }
-        // D81: capturar el cursor del sistema mientras dura la
-        // navegación (Locked, como `gn-app`); soltar al terminar. Sin
-        // esto el ratón salía del panel y el giro moría en los bordes.
-        let want_grab = self.nav.is_captured();
-        if want_grab != self.cursor_grabbed {
+        // D81 + D135: estado efectivo del cursor. En edición manda la
+        // navegación libre (capturar solo mientras se arrastra con el
+        // derecho, ocultando el puntero); durante el Modo Play manda el
+        // estado pedido por Lua, y al pausar con F6 (o al detener) se
+        // libera y se muestra el cursor para interactuar con la UI
+        // incidental y los controles del editor.
+        let (want_grab, want_visible) = match &self.play {
+            Some(play) => cursor_effective(
+                true,
+                play.paused,
+                play.play_cursor_locked,
+                play.play_cursor_visible,
+                false,
+            ),
+            None => cursor_effective(false, false, false, true, self.nav.is_captured()),
+        };
+        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
             debug!(
-                "viewport: grab {} -> {} (derecho={right_down} pulsado={right_pressed} capturado={} sobre_viewport={pointer_over_viewport} foco_ventana={} pos={pointer_pos:?})",
-                self.cursor_grabbed,
-                want_grab,
-                self.nav.is_captured(),
-                focused
+                "viewport: cursor grab={} visible={} (play={})",
+                want_grab, want_visible, self.play.is_some()
             );
             self.cursor_grabbed = want_grab;
+            self.cursor_visible_last = want_visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
                 egui::CursorGrab::Locked
             } else {
                 egui::CursorGrab::None
             }));
-            // D83: ocultar el cursor mientras dura la captura, como en
-            // `gn-app` (`set_cursor_visible(false)` tras el grab). El
-            // grab por sí solo lo deja visible en el centro en Windows
-            // y se percibe como «no capturado».
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_grab));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
             info!(
                 "viewport: cursor {} (grab del sistema)",
                 if want_grab { "capturado" } else { "liberado" }
@@ -27195,6 +27227,19 @@ end
 #[cfg(test)]
 mod play_light_tests {
     use super::*;
+
+/// D135: la pausa F6 libera y muestra el cursor; el lock de Lua lo mantiene
+    /// capturado/oculto (respetando visible); en edición manda la
+    /// navegación libre (D81), ocultando al capturar con el derecho.
+    #[test]
+    fn cursor_effective_releases_on_pause_and_respects_lock() {
+        assert_eq!(cursor_effective(true, true, true, false, false), (false, true));
+        assert_eq!(cursor_effective(true, false, true, false, false), (true, false));
+        assert_eq!(cursor_effective(true, false, true, true, false), (true, true));
+        assert_eq!(cursor_effective(true, false, false, true, false), (false, true));
+        assert_eq!(cursor_effective(false, false, false, true, true), (true, false));
+        assert_eq!(cursor_effective(false, false, false, true, false), (false, true));
+    }
 
     fn frame(ctx: &egui::Context, app: &mut EditorApp, events: Vec<egui::Event>, time: &mut f64) {
         *time += 0.016;
