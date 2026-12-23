@@ -7537,10 +7537,21 @@ impl EditorApp {
     }
 
     /// ¿Rotar esta entidad cambia la textura del Viewport (5e)? Si
-    /// tiene malla (su silueta gira) o luz direccional (su dirección
+    /// tiene malla (su silueta gira) o luz (su dirección
     /// cambia la iluminación y la sombra, como ya pasaba en 5d).
     fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
         self.world.mesh_renderer_of(entity).is_some() || self.world.light_of(entity).is_some()
+    }
+
+    /// ¿Mover esta entidad cambia la textura del Viewport? Una malla se
+    /// desplaza y una luz de punto, foco o área ilumina desde su posición;
+    /// la direccional es infinita y no depende de dónde esté.
+    fn position_affects_texture(&self, entity: gn_scene::Entity) -> bool {
+        self.draws_in_texture(entity)
+            || self
+                .world
+                .light_of(entity)
+                .is_some_and(|light| light.kind != gn_scene::LightKind::Directional)
     }
 
     /// Carpeta inicial de los diálogos de escena: la raíz del proyecto
@@ -9584,6 +9595,9 @@ impl EditorApp {
     ) -> bool {
         if from.rotation != to.rotation {
             self.rotation_affects_texture(entity)
+        } else if from.translation != to.translation {
+            // Mover una luz de punto, foco o área cambia la iluminación.
+            self.position_affects_texture(entity)
         } else {
             self.draws_in_texture(entity)
         }
@@ -12091,7 +12105,7 @@ impl EditorApp {
             crate::inspector::set_position(&mut self.world, entity, axis, value)?
         };
         if changed {
-            let affected = self.draws_in_texture(entity);
+            let affected = self.position_affects_texture(entity);
             self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
@@ -12106,7 +12120,7 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_global_position(&mut self.world, entity, target)?;
         if changed {
-            let affected = self.draws_in_texture(entity);
+            let affected = self.position_affects_texture(entity);
             self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
@@ -12392,7 +12406,7 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let changed = crate::inspector::set_local_transform(&mut self.world, entity, transform)?;
         if changed {
-            let affected = self.draws_in_texture(entity);
+            let affected = self.position_affects_texture(entity);
             self.refresh_after_transform_edit(affected);
         }
         Ok(changed)
@@ -24386,6 +24400,41 @@ end
             "intensidad de luz puntual (atenuación 1/d²)"
         );
         assert_eq!(app.world.name_of(entity).as_deref(), Some("Point light"));
+    }
+
+    /// Mover una luz de punto/foco/área re-renderiza el Viewport en el acto;
+    /// la direccional es infinita y moverla no cambia la imagen (antes
+    /// ninguna actualizaba hasta el Modo Play).
+    #[test]
+    fn moving_a_punctual_light_rerenders_the_viewport() {
+        let mut app =
+            EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
+        let point = app
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point))
+            .expect("luz de punto");
+        app.viewport_dirty = false;
+        assert!(app.apply_position_edit(point, 0, 3.0).expect("mover"));
+        assert!(
+            app.viewport_dirty,
+            "mover una luz de punto re-renderiza el Viewport"
+        );
+
+        let directional = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| {
+                app.world
+                    .light_of(*entity)
+                    .is_some_and(|light| light.kind == gn_scene::LightKind::Directional)
+            })
+            .expect("luz direccional de la escena de demostración");
+        app.viewport_dirty = false;
+        assert!(app.apply_position_edit(directional, 0, 5.0).expect("mover"));
+        assert!(
+            !app.viewport_dirty,
+            "mover la direccional no cambia la imagen"
+        );
     }
 
     /// 5h (ruta real de UI): con 8 luces el ítem «Luz direccional»
