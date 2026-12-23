@@ -4815,6 +4815,12 @@ pub struct EditorApp {
     cursor_grabbed: bool,
     /// Último estado de visibilidad del cursor enviado a la ventana (D135).
     cursor_visible_last: bool,
+    /// Pestaña activa cuya vista hay que desplazar la barra (D137): se
+    /// activa al cambiar de pestaña y se consume en un solo frame para que
+    /// el scrollbar del usuario no rebote hacia la activa.
+    scroll_tab_into_view: bool,
+    /// Última pestaña desplazada a la vista (D137).
+    last_scrolled_tab: Option<CentralTab>,
     /// Foco de ventana visto en el frame anterior: la captura se suelta al
     /// PERDERLO (flanco), no mientras nunca se haya tenido. Al arrancar,
     /// egui puede no haber visto aún ningún foco (su `focused` es solo
@@ -7220,6 +7226,8 @@ impl EditorApp {
             texture_size: (0, 0),
             cursor_grabbed: false,
             cursor_visible_last: true,
+            scroll_tab_into_view: false,
+            last_scrolled_tab: None,
             window_had_focus: false,
             selection: Selection::new(),
             hierarchy_state: crate::hierarchy::HierarchyState::new(),
@@ -10988,7 +10996,9 @@ impl EditorApp {
             return;
         }
         if self.lua_tabs.iter().any(|tab| tab.path == relative) {
-            self.central_tab = CentralTab::Lua(relative);
+            self.central_tab = CentralTab::Lua(relative.clone());
+            self.scroll_tab_into_view = true;
+            self.last_scrolled_tab = None;
             return;
         }
         let absolute = match &self.project {
@@ -11004,6 +11014,8 @@ impl EditorApp {
                     text,
                     ..Default::default()
                 });
+                self.scroll_tab_into_view = true;
+                self.last_scrolled_tab = None;
                 self.central_tab = CentralTab::Lua(relative);
             }
             Err(error) => error!(
@@ -12961,6 +12973,7 @@ impl EditorApp {
             // Jerarquía y Componentes; nunca fuerza el ancho mínimo del
             // panel central y desplaza a la pestaña activa al abrirla.
             let mut active_rect: Option<egui::Rect> = None;
+            let mut active_tab_id: Option<CentralTab> = None;
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -12971,9 +12984,12 @@ impl EditorApp {
                 let resp = central_tab(ui, self.i18n.t(key), self.central_tab == tab);
                 if self.central_tab == tab {
                     active_rect = Some(resp.rect);
+                    active_tab_id = Some(tab.clone());
                 }
                 if resp.clicked() && self.central_tab != tab {
                     self.central_tab = tab;
+                    self.scroll_tab_into_view = true;
+                    self.last_scrolled_tab = None;
                     // El contenido cambia: repintar la textura.
                     self.viewport_dirty = true;
                     ui.ctx().request_repaint();
@@ -13001,6 +13017,7 @@ impl EditorApp {
                     .inner;
                 if selected {
                     active_rect = Some(rect);
+                    active_tab_id = Some(CentralTab::Lua(document.path.clone()));
                 }
                 if clicked && !selected {
                     select = Some(document.path.clone());
@@ -13009,11 +13026,27 @@ impl EditorApp {
                     close = Some(document.path.clone());
                 }
             }
-            if let Some(rect) = active_rect {
-                ui.scroll_to_rect(rect, None);
+            if self.scroll_tab_into_view {
+                let current = self.central_tab.clone();
+                if active_tab_id.as_ref() == Some(&current) {
+                    if self.last_scrolled_tab != Some(current.clone()) {
+                        if let Some(rect) = active_rect {
+                            ui.scroll_to_rect(rect, None);
+                            self.last_scrolled_tab = Some(current.clone());
+                        }
+                    }
+                    // Consumir el flag: el usuario puede arrastrar el
+                    // scrollbar o usar la rueda sin que rebote a la activa.
+                    self.scroll_tab_into_view = false;
+                }
+                // Si el cambio de pestaña ocurrió en este frame, la pestaña
+                // activa dibujada aún es la anterior: se mantiene el flag
+                // y se desplaza en el siguiente frame, sin rebotes posteriores.
             }
             if let Some(path) = select {
-                self.central_tab = CentralTab::Lua(path);
+                self.central_tab = CentralTab::Lua(path.clone());
+                self.scroll_tab_into_view = true;
+                self.last_scrolled_tab = None;
                 self.viewport_dirty = true;
                 ui.ctx().request_repaint();
             }
@@ -27447,6 +27480,64 @@ mod play_light_tests {
         assert_eq!(many.lua_tabs.len(), 15);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir15);
+    }
+
+    /// D137: el flag `scroll_tab_into_view` se consume en el frame en que la
+    /// pestaña cambia y en frames posteriores no se fuerza scroll (sin
+    /// rebote del scrollbar horizontal).
+    #[test]
+    fn scroll_tab_into_view_is_consumed_after_one_frame() {
+        let dir = std::env::temp_dir().join(format!("gn_scroll_consume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        let scripts = dir.join("assets/scripts");
+        std::fs::create_dir_all(&scripts).expect("carpeta scripts");
+        for index in 0..3 {
+            std::fs::write(
+                scripts.join(format!("s{index}.lua")),
+                "function update(dt)\nend\n",
+            )
+            .expect("escribir script");
+        }
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.open_lua_tab("assets/scripts/s0.lua");
+        app.open_lua_tab("assets/scripts/s1.lua");
+        app.open_lua_tab("assets/scripts/s2.lua");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        assert!(
+            !app.scroll_tab_into_view,
+            "el flag se consume tras el frame del cambio"
+        );
+        assert_eq!(
+            app.last_scrolled_tab,
+            Some(CentralTab::Lua("assets/scripts/s2.lua".into()))
+        );
+
+        // Cambiar a Viewport (como un clic en la pestaña) y comprobar que el
+        // flag se consume en ese mismo frame y no se fuerza después.
+        app.central_tab = CentralTab::Viewport;
+        app.scroll_tab_into_view = true;
+        app.last_scrolled_tab = None;
+        frame(&ctx, &mut app, Vec::new(), &mut time);
+        assert!(
+            !app.scroll_tab_into_view,
+            "el flag se consume en el frame del cambio a Viewport"
+        );
+        assert_eq!(app.last_scrolled_tab, Some(CentralTab::Viewport));
+
+        // Frame posterior sin flag: no hay scroll forzado y el último
+        // desplazado se mantiene (el usuario puede mover el scrollbar libre).
+        frame(&ctx, &mut app, Vec::new(), &mut time);
+        assert!(!app.scroll_tab_into_view, "sin flag no se fuerza scroll");
+        assert_eq!(app.last_scrolled_tab, Some(CentralTab::Viewport));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// game.quit() en PlayMode detiene el Play y vuelve al editor; la
