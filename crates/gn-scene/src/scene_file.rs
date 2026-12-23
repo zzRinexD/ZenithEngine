@@ -284,6 +284,10 @@ fn default_scale() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_contact_offset() -> f32 {
+    0.1
+}
+
 /// Proyección serializada del componente cámara.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -370,6 +374,8 @@ pub struct ColliderFile {
     pub rotation: [f32; 3],
     #[serde(default = "default_scale")]
     pub scale: [f32; 3],
+    #[serde(default = "default_contact_offset")]
+    pub contact_offset: f32,
 }
 
 fn default_friction() -> f32 {
@@ -392,6 +398,7 @@ impl From<crate::Collider> for ColliderFile {
             offset: collider.offset.to_array(),
             rotation: collider.rotation,
             scale: collider.scale.to_array(),
+            contact_offset: collider.contact_offset,
         }
     }
 }
@@ -412,6 +419,7 @@ impl From<ColliderFile> for crate::Collider {
             offset: Vec3::from(collider.offset),
             rotation: collider.rotation,
             scale: Vec3::from(collider.scale),
+            contact_offset: collider.contact_offset,
         }
     }
 }
