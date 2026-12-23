@@ -1792,6 +1792,53 @@ impl World {
         self.global_2d_of(entity)
     }
 
+    /// Rectángulo de recorte efectivo para `entity` heredado de los
+    /// ancestros con `Ui.clip_children == true` (D134). Es la intersección
+    /// de los AABB (en coordenadas del plano, sin rotar) de cada contenedor
+    /// recortador. `None` si ningún ancestro recorta. Se calcula a partir
+    /// de las `GlobalTransform2D` ya propagadas.
+    pub fn ui_clip_rect(&self, entity: Entity) -> Option<(Vec2, Vec2)> {
+        let mut result: Option<(Vec2, Vec2)> = None;
+        let mut current = entity;
+        let mut ancestors: Vec<Entity> = Vec::new();
+        while let Some(parent) = self.parent_of(current) {
+            ancestors.push(parent);
+            current = parent;
+        }
+        // De la raíz al padre inmediato: cada contenedor recortador aplica
+        // su AABB en coordenadas del plano.
+        for ancestor in ancestors.iter().rev() {
+            let Some(ui) = self.ui_of(*ancestor) else {
+                continue;
+            };
+            if !ui.clip_children {
+                continue;
+            }
+            let Some(global) = self.global_transform2d_of(*ancestor) else {
+                continue;
+            };
+            let half = global.size * 0.5;
+            let center = global.rect_center();
+            let corners = [
+                center + rotate_2d(Vec2::new(-half.x, -half.y), global.rotation),
+                center + rotate_2d(Vec2::new(half.x, -half.y), global.rotation),
+                center + rotate_2d(Vec2::new(half.x, half.y), global.rotation),
+                center + rotate_2d(Vec2::new(-half.x, half.y), global.rotation),
+            ];
+            let mut min = Vec2::splat(f32::INFINITY);
+            let mut max = Vec2::splat(f32::NEG_INFINITY);
+            for corner in corners {
+                min = min.min(corner);
+                max = max.max(corner);
+            }
+            result = Some(match result {
+                None => (min, max),
+                Some((prev_min, prev_max)) => (prev_min.max(min), prev_max.min(max)),
+            });
+        }
+        result
+    }
+
     /// Todas las luces direccionales del mundo (4e, D105), en el
     /// orden de `entities()` (por índice de entidad: determinista).
     /// Dirección = -Z global de cada entidad; si una luz no tiene
@@ -3280,16 +3327,13 @@ pub fn ray_intersect_ui_plane(
     }
     let hit = ray_origin + ray_dir * t;
     let (u_axis, v_axis) = plane.axes();
-    let mut u = (hit - anchor).dot(u_axis);
-    let mut v = (hit - anchor).dot(v_axis);
     // Rotación inversa en el plano.
     let rad = -rotation_deg.to_radians();
-    let (cu, cv) = (u.cos() * u - v.sin() * v, u.sin() * u + v.cos() * v);
-    // Recalcular correctamente:
     let (c, s) = (rad.cos(), rad.sin());
-    u = c * ((hit - anchor).dot(u_axis)) + s * ((hit - anchor).dot(v_axis));
-    v = -s * ((hit - anchor).dot(u_axis)) + c * ((hit - anchor).dot(v_axis));
-    let _ = (cu, cv);
+    let du = (hit - anchor).dot(u_axis);
+    let dv = (hit - anchor).dot(v_axis);
+    let u = c * du + s * dv;
+    let v = -s * du + c * dv;
     if u < 0.0 || v < 0.0 || u > size.x || v > size.y {
         return None;
     }

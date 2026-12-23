@@ -251,6 +251,9 @@ struct PlayMode {
     collision_meshes: std::collections::HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
     /// Entidad UI con foco de teclado (D133).
     focused_ui: Option<gn_scene::Entity>,
+    /// Estado de hover/pulsación de la UI diegética entre frames (D134).
+    diegetic_hovered: Option<gn_scene::Entity>,
+    diegetic_pressed: Option<gn_scene::Entity>,
 }
 
 impl PlayMode {
@@ -273,6 +276,8 @@ impl PlayMode {
             audio_handles: std::collections::HashMap::new(),
             collision_meshes: std::collections::HashMap::new(),
             focused_ui: None,
+            diegetic_hovered: None,
+            diegetic_pressed: None,
         }
     }
 
@@ -579,6 +584,79 @@ impl PlayMode {
                 })
             })
             .collect()
+    }
+
+    /// Elementos diegéticos 3D listos para el renderer (D134).
+    fn ui3d_items(&self, i18n: I18n) -> Vec<gn_rhi::Ui3dItem> {
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let order: std::collections::HashMap<gn_scene::Entity, u32> = self
+            .world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity)| (entity, index as u32))
+            .collect();
+        let mut items = Vec::new();
+        for entity in self.world.draw_order() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Diegetic {
+                continue;
+            }
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            let visual = visuals.get(&entity).cloned().unwrap_or_default();
+            let text =
+                i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+            let plane_source = self
+                .world
+                .transform2d_of(entity)
+                .map(|t| t.plane)
+                .unwrap_or_default();
+            let plane = match plane_source.effective(ui.presence) {
+                gn_scene::UiPlane::Xy => gn_rhi::UiPlaneKind::Xy,
+                gn_scene::UiPlane::Xz => gn_rhi::UiPlaneKind::Xz,
+                gn_scene::UiPlane::Zy => gn_rhi::UiPlaneKind::Zy,
+            };
+            let clip = self
+                .world
+                .ui_clip_rect(entity)
+                .map(|(min, max)| (min.to_array(), max.to_array()));
+            items.push(gn_rhi::Ui3dItem {
+                position: global.position.to_array(),
+                size: global.size.to_array(),
+                rotation: global.rotation,
+                layer: visual.layer.max(1),
+                order: order.get(&entity).copied().unwrap_or(0),
+                plane,
+                anchor: global.anchor.to_array(),
+                clip_rect: clip,
+                background_color: visual.background_color,
+                border_color: visual.border_color,
+                border_width: visual.border_width,
+                corner_radius: visual.corner_radius,
+                texture: visual.texture.clone(),
+                tint_color: visual.tint_color,
+                text,
+                font_size: visual.font_size,
+                color: visual.color,
+                alignment: match visual.alignment {
+                    gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                    gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                    gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                },
+                visible: visual.visible,
+            });
+        }
+        items
     }
 
     /// Estado de las entidades tal como lo ven los scripts: Transform
@@ -12289,6 +12367,90 @@ impl EditorApp {
         preview
     }
 
+    /// Elementos diegéticos 3D en edición (D134), respetando interruptor
+    /// global y `show_in_viewport`.
+    fn ui_preview_3d_items(&mut self) -> Vec<gn_rhi::Ui3dItem> {
+        if !self.show_ui {
+            return Vec::new();
+        }
+        let (vw, vh) = self.viewport_size;
+        self.world.set_ui_viewport(vw as f32, vh as f32);
+        let i18n = self.i18n;
+        let mut items = Vec::new();
+        for (index, entity) in self.world.draw_order().into_iter().enumerate() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Diegetic {
+                continue;
+            }
+            if !ui.show_in_viewport {
+                continue;
+            }
+            let mut visual = gn_script::UiVisual::default();
+            for entry in self.world.scripts_of(entity) {
+                visual = self.preview_visual(&entry.path, ui);
+                for (name, value) in &entry.vars {
+                    apply_preview_override(&mut visual, name, value);
+                }
+            }
+            let dragging = self
+                .gizmo2d_drag
+                .as_ref()
+                .is_some_and(|drag| drag.entity == entity);
+            if !dragging {
+                self.apply_visual_transform(entity, &visual);
+            }
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            if !visual.visible {
+                continue;
+            }
+            let text = i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+            let plane_source = self
+                .world
+                .transform2d_of(entity)
+                .map(|t| t.plane)
+                .unwrap_or_default();
+            let plane = match plane_source.effective(ui.presence) {
+                gn_scene::UiPlane::Xy => gn_rhi::UiPlaneKind::Xy,
+                gn_scene::UiPlane::Xz => gn_rhi::UiPlaneKind::Xz,
+                gn_scene::UiPlane::Zy => gn_rhi::UiPlaneKind::Zy,
+            };
+            let clip = self
+                .world
+                .ui_clip_rect(entity)
+                .map(|(min, max)| (min.to_array(), max.to_array()));
+            items.push(gn_rhi::Ui3dItem {
+                position: global.position.to_array(),
+                size: global.size.to_array(),
+                rotation: global.rotation,
+                layer: visual.layer.max(1),
+                order: index as u32,
+                plane,
+                anchor: global.anchor.to_array(),
+                clip_rect: clip,
+                background_color: visual.background_color,
+                border_color: visual.border_color,
+                border_width: visual.border_width,
+                corner_radius: visual.corner_radius,
+                texture: visual.texture.clone(),
+                tint_color: visual.tint_color,
+                text,
+                font_size: visual.font_size,
+                color: visual.color,
+                alignment: match visual.alignment {
+                    gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                    gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                    gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                },
+                visible: visual.visible,
+            });
+        }
+        items
+    }
+
     /// Elementos 2D de la escena en edición. La entidad seleccionada lleva
     /// marco azul; las que no declaran texto se dibujan como marco para que
     /// nunca sean invisibles al editarlas.
@@ -12409,6 +12571,7 @@ impl EditorApp {
         renderer.set_lights(&lights, 0.15);
         // Sin Play no hay UI: limpia la del frame anterior.
         renderer.set_ui_items(&[]);
+        renderer.set_ui3d_vertices(Vec::new());
         match renderer.render_offscreen_from_matrices(
             width,
             height,
@@ -12457,6 +12620,7 @@ impl EditorApp {
     /// rejilla, ejes, gizmos ni contornos). Comparte las cachés del editor,
     /// así que arrancar el Modo Play no duplica memoria de video.
     fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
+        let i18n = self.i18n;
         if let Some(play) = &mut self.play {
             // D133: layout 2D resuelto contra el viewport actual.
             play.world.set_ui_viewport(width as f32, height as f32);
@@ -12488,19 +12652,36 @@ impl EditorApp {
             })
             .collect();
         let (ui_items, texture_keys) = self.play_ui_frame();
+        // Diegético 3D (D134): recolectar y subir texturas.
+        let ui3d_items: Vec<gn_rhi::Ui3dItem> = self
+            .play
+            .as_ref()
+            .map(|play| play.ui3d_items(i18n))
+            .unwrap_or_default();
+        let mut ui3d_texture_keys: Vec<String> = Vec::new();
+        for item in &ui3d_items {
+            if let Some(key) = &item.texture
+                && !key.is_empty()
+                && !ui3d_texture_keys.contains(key)
+            {
+                ui3d_texture_keys.push(key.clone());
+            }
+        }
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        for key in texture_keys {
-            if renderer.has_ui_texture(&key) {
+        for key in texture_keys.iter().chain(ui3d_texture_keys.iter()) {
+            if renderer.has_ui_texture(key) {
                 continue;
             }
-            if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
+            if let Some((width, height, pixels)) = &self.ui_texture_cache[key] {
                 renderer.upload_ui_texture(&key, *width, *height, pixels);
             }
         }
         renderer.set_lights(&lights, 0.15);
         renderer.set_ui_items(&ui_items);
+        let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
+        renderer.set_ui3d_vertices(ui3d_vertices);
         match renderer.render_offscreen_from_matrices(
             width,
             height,
@@ -12537,8 +12718,34 @@ impl EditorApp {
             for key in &keys {
                 self.ensure_ui_texture(key, &root);
             }
+            let ui3d_items_edit = self.ui_preview_3d_items();
+            for item in &ui3d_items_edit {
+                if let Some(key) = &item.texture
+                    && !key.is_empty()
+                {
+                    self.ensure_ui_texture(key, &root);
+                }
+            }
             (items, keys)
         };
+        // Diegético 3D (D134): items y texturas.
+        let ui3d_items = if playing {
+            self.play
+                .as_ref()
+                .map(|play| play.ui3d_items(self.i18n))
+                .unwrap_or_default()
+        } else {
+            self.ui_preview_3d_items()
+        };
+        let mut ui3d_texture_keys: Vec<String> = Vec::new();
+        for item in &ui3d_items {
+            if let Some(key) = &item.texture
+                && !key.is_empty()
+                && !ui3d_texture_keys.contains(key)
+            {
+                ui3d_texture_keys.push(key.clone());
+            }
+        }
         let snapshot_items: Vec<DrawItem>;
         let draw_items: &[DrawItem] = if let Some(play) = &self.play {
             snapshot_items = play
@@ -12568,15 +12775,17 @@ impl EditorApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        for key in texture_keys {
+        for key in texture_keys.iter().chain(ui3d_texture_keys.iter()) {
             if renderer.has_ui_texture(&key) {
                 continue;
             }
-            if let Some((width, height, pixels)) = &self.ui_texture_cache[&key] {
+            if let Some((width, height, pixels)) = &self.ui_texture_cache[key] {
                 renderer.upload_ui_texture(&key, *width, *height, pixels);
             }
         }
         renderer.set_ui_items(&ui_items);
+        let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
+        renderer.set_ui3d_vertices(ui3d_vertices);
         renderer.set_lights(&lights, 0.15);
         match renderer.render_offscreen_with_outline(
             width,

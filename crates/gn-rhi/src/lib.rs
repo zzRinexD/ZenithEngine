@@ -56,7 +56,7 @@ pub use ui2d::{
     UI_ATLAS_SIZE, UI_VERTICES_PER_QUAD, UiAtlas, UiItem, UiTextAlignment, UiVertex, rotate_point,
     sorted_visible, text_start_x, to_ndc, ui_vertices_bytes,
 };
-pub use ui3d_pipeline::{Ui3dPipeline, Ui3dVertex, UiPlaneKind};
+pub use ui3d_pipeline::{Ui3dItem, Ui3dPipeline, Ui3dVertex, UiPlaneKind};
 pub use uniform::{CameraUniform, MAX_DIRECTIONAL_LIGHTS, MAX_SHADOW_LIGHTS};
 
 /// Resultado de las operaciones del RHI.

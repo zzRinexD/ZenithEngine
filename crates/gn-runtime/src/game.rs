@@ -925,6 +925,79 @@ impl GameSession {
             .collect()
     }
 
+    /// Elementos diegéticos 3D listos para el renderer (D134).
+    pub fn ui3d_items(&self) -> Vec<gn_rhi::Ui3dItem> {
+        let i18n = gn_i18n::I18n::spanish();
+        let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+            std::collections::HashMap::new();
+        for (id, visual) in self.scripts.ui_visuals() {
+            if let Some(entity) = self.entity_by_id(id) {
+                visuals.insert(entity, visual);
+            }
+        }
+        let order: std::collections::HashMap<gn_scene::Entity, u32> = self
+            .world
+            .draw_order()
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity)| (entity, index as u32))
+            .collect();
+        let mut items = Vec::new();
+        for entity in self.world.draw_order() {
+            let Some(ui) = self.world.ui_of(entity) else {
+                continue;
+            };
+            if ui.presence != gn_scene::UiPresence::Diegetic {
+                continue;
+            }
+            let Some(global) = self.world.global_transform2d_of(entity) else {
+                continue;
+            };
+            let visual = visuals.get(&entity).cloned().unwrap_or_default();
+            let text = i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+            let plane_source = self
+                .world
+                .transform2d_of(entity)
+                .map(|t| t.plane)
+                .unwrap_or_default();
+            let plane = match plane_source.effective(ui.presence) {
+                gn_scene::UiPlane::Xy => gn_rhi::UiPlaneKind::Xy,
+                gn_scene::UiPlane::Xz => gn_rhi::UiPlaneKind::Xz,
+                gn_scene::UiPlane::Zy => gn_rhi::UiPlaneKind::Zy,
+            };
+            let clip = self
+                .world
+                .ui_clip_rect(entity)
+                .map(|(min, max)| (min.to_array(), max.to_array()));
+            items.push(gn_rhi::Ui3dItem {
+                position: global.position.to_array(),
+                size: global.size.to_array(),
+                rotation: global.rotation,
+                layer: visual.layer.max(1),
+                order: order.get(&entity).copied().unwrap_or(0),
+                plane,
+                anchor: global.anchor.to_array(),
+                clip_rect: clip,
+                background_color: visual.background_color,
+                border_color: visual.border_color,
+                border_width: visual.border_width,
+                corner_radius: visual.corner_radius,
+                texture: visual.texture.clone(),
+                tint_color: visual.tint_color,
+                text,
+                font_size: visual.font_size,
+                color: visual.color,
+                alignment: match visual.alignment {
+                    gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                    gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                    gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                },
+                visible: visual.visible,
+            });
+        }
+        items
+    }
+
     /// Foto del mundo que ven los scripts en esta llamada.
     fn context(&self, delta: f32) -> gn_script::FrameContext {
         gn_script::FrameContext {

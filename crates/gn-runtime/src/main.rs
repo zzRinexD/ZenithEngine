@@ -429,6 +429,7 @@ impl App for RuntimeApp {
             })
             .collect();
         let ui_items = session.ui_render_items();
+        let ui3d_items = session.ui3d_items();
         let texture_keys = session.ui_texture_keys();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
@@ -451,6 +452,8 @@ impl App for RuntimeApp {
         }
         renderer.set_lights(&lights, 0.15);
         renderer.set_ui_items(&ui_items);
+        let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
+        renderer.set_ui3d_vertices(ui3d_vertices);
         if let Err(err) = renderer.render(width, height, false, &self.camera, &items, false) {
             error!("runtime: error al renderizar: {err}");
         }

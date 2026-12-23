@@ -16,7 +16,7 @@ use crate::{
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
     MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
     SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture,
-    Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
+    Ui3dItem, Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
     clip_per_world, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
     create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
     destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
@@ -3891,6 +3891,13 @@ impl Renderer {
     pub fn set_ui_items(&mut self, items: &[UiItem]) {
         self.ui_items.clear();
         self.ui_items.extend_from_slice(items);
+    }
+
+    /// Construye los vértices de UI diegética 3D a partir de los elementos
+    /// resueltos por el anfitrión, reutilizando el atlas (glifos/imágenes).
+    /// Devuelve la lista lista para `set_ui3d_vertices`.
+    pub fn build_ui3d_vertices(&mut self, items: &[Ui3dItem]) -> Vec<Ui3dVertex> {
+        self.ui_atlas.build_3d_vertices(items)
     }
 
     /// Fija los vértices de UI diegética 3D del siguiente render (D134). Se
