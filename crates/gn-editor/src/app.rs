@@ -14749,7 +14749,8 @@ fn window_icon() -> Option<egui::IconData> {
 /// Arranca la ventana del editor. El título y los paneles salen de
 /// `gn-i18n`; el backend gráfico de la UI es wgpu/Vulkan (D80).
 pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
-    let i18n = I18n::spanish();
+    // Idioma nativo: inglés (el español queda como segundo idioma).
+    let i18n = I18n::default();
     // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho y 1/3 del
     // alto para el Explorador; el mínimo 1200x720 garantiza laterales de
     // 300 pt o más cuando se recalcula. Arranca maximizado (revisión de

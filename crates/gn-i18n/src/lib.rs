@@ -1,22 +1,26 @@
 //! Internacionalización de textos visibles al usuario (D66/D80).
 //!
 //! Ningún literal visible al usuario vive en `gn-editor`: todo pasa por un
-//! [`TextKey`] resuelto aquí. El español es el idioma inicial y único por
-//! ahora; añadir un idioma es añadir una variante a [`Locale`] y su tabla.
-//! Sin dependencias: compila en cualquier destino del motor.
+//! [`TextKey`] resuelto aquí. El inglés es el idioma nativo (por defecto); el
+//! español está disponible como segundo idioma. Añadir un idioma es añadir
+//! una variante a [`Locale`] y su tabla. Sin dependencias: compila en
+//! cualquier destino del motor.
 
-/// Idiomas disponibles. Solo español en 5a (etapa 1).
+/// Idiomas disponibles. El inglés es el nativo desde 5g.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Locale {
-    /// Español (único idioma implementado en esta etapa).
+    /// Inglés (idioma nativo del editor y del runtime).
     #[default]
+    English,
+    /// Español.
     Spanish,
 }
 
 impl Locale {
-    /// Código corto del idioma (`"es"`).
+    /// Código corto del idioma (`"en"` / `"es"`).
     pub fn code(self) -> &'static str {
         match self {
+            Locale::English => "en",
             Locale::Spanish => "es",
         }
     }
@@ -579,7 +583,12 @@ impl I18n {
         Self { locale }
     }
 
-    /// Español, el idioma por defecto del editor.
+    /// Inglés, el idioma nativo (equivale a [`I18n::default`]).
+    pub fn english() -> Self {
+        Self::new(Locale::English)
+    }
+
+    /// Español.
     pub fn spanish() -> Self {
         Self::new(Locale::Spanish)
     }
@@ -591,6 +600,7 @@ impl I18n {
     /// Texto de `key` en el idioma actual.
     pub fn t(self, key: TextKey) -> &'static str {
         match self.locale {
+            Locale::English => english(key),
             Locale::Spanish => spanish(key),
         }
     }
@@ -800,6 +810,197 @@ fn spanish(key: TextKey) -> &'static str {
     }
 }
 
+fn english(key: TextKey) -> &'static str {
+    match key {
+        TextKey::AppTitle => "GameDitor",
+        TextKey::Hierarchy => "Hierarchy",
+        TextKey::Explorer => "Explorer",
+        TextKey::Components => "Components",
+        TextKey::Viewport => "Viewport",
+        TextKey::ExplorerPlaceholder => "No files yet",
+        TextKey::NoSelection => "Nothing selected",
+        TextKey::DemoPlane => "Plane",
+        TextKey::DemoCube => "Cube 1",
+        TextKey::DemoCubeSecond => "Cube 2",
+        TextKey::PrimitiveCube => "Cube",
+        TextKey::DemoSphere => "Sphere",
+        TextKey::DemoCapsule => "Capsule",
+        TextKey::DemoEmpty => "Empty entity",
+        TextKey::DemoFolder => "Folder",
+        TextKey::FolderNoComponents => "Organization folder: it does not accept components",
+        TextKey::DemoCamera => "Camera",
+        TextKey::DemoLight => "Directional light",
+        TextKey::DemoLightSecondary => "Back light",
+        TextKey::DemoParent => "Parent",
+        TextKey::DemoChild => "Child",
+        TextKey::DeleteEntity => "Delete",
+        TextKey::DuplicateEntity => "Duplicate",
+        TextKey::FolderColor => "Folder color",
+        TextKey::FolderColorDefault => "Default",
+        TextKey::FolderColorRed => "Red",
+        TextKey::FolderColorOrange => "Orange",
+        TextKey::FolderColorYellow => "Yellow",
+        TextKey::FolderColorGreen => "Green",
+        TextKey::FolderColorCyan => "Cyan",
+        TextKey::FolderColorBlue => "Blue",
+        TextKey::FolderColorPurple => "Purple",
+        TextKey::FolderColorPink => "Pink",
+        TextKey::FolderColorGray => "Gray",
+        TextKey::ChannelR => "R",
+        TextKey::ChannelG => "G",
+        TextKey::ChannelB => "B",
+        TextKey::HexField => "HEX",
+        TextKey::ShadowCasting => "Casts shadow",
+        TextKey::Position => "Position",
+        TextKey::AxisX => "X",
+        TextKey::AxisY => "Y",
+        TextKey::AxisZ => "Z",
+        TextKey::Rotation => "Rotation",
+        TextKey::Scale => "Scale",
+        TextKey::ComponentTransform => "Transform",
+        TextKey::ComponentMesh => "Mesh",
+        TextKey::ComponentMaterial => "Material",
+        TextKey::Unassigned => "None",
+        TextKey::ComponentLight => "Light",
+        TextKey::ComponentTexture => "Texture",
+        TextKey::ComponentCamera => "Camera",
+        TextKey::ComponentCollider => "Collider",
+        TextKey::ComponentPhysics => "Physics",
+        TextKey::ComponentUi => "UI",
+        TextKey::ComponentTransform2D => "Transform 2D",
+        TextKey::UiPresence => "Presence",
+        TextKey::ShowUi => "Show UI",
+        TextKey::ShowInViewport => "Show in Viewport",
+        TextKey::UiPresenceIncidental => "Incidental",
+        TextKey::UiPresenceDiegetic => "Diegetic",
+        TextKey::UiLayer => "Layer",
+        TextKey::UiSize => "Size",
+        TextKey::UiPlane => "Plane",
+        TextKey::UiPlaneXy => "XY",
+        TextKey::UiPlaneXz => "XZ",
+        TextKey::UiPlaneZy => "ZY",
+        TextKey::UiWidth => "Width",
+        TextKey::UiHeight => "Height",
+        TextKey::DemoUi => "UI entity",
+        TextKey::IncompatibleSpatial => {
+            "2D (UI) and 3D components cannot be mixed in the same entity"
+        }
+        TextKey::ColliderShape => "Shape",
+        TextKey::ShapeBox => "Box",
+        TextKey::ShapeSphere => "Sphere",
+        TextKey::ShapeCapsule => "Capsule",
+        TextKey::ShapeMesh => "Mesh",
+        TextKey::ShapePlane => "Plane",
+        TextKey::ColliderTransform => "Local transform",
+        TextKey::ColliderOffset => "Offset",
+        TextKey::Friction => "Friction",
+        TextKey::Restitution => "Restitution",
+        TextKey::IsTrigger => "Is trigger",
+        TextKey::BodyType => "Body type",
+        TextKey::BodyDynamic => "Dynamic",
+        TextKey::BodyStatic => "Static",
+        TextKey::BodyKinematic => "Kinematic",
+        TextKey::Mass => "Mass",
+        TextKey::UseGravity => "Use gravity",
+        TextKey::Pushable => "Pushable",
+        TextKey::FreezeRotation => "Freeze rotation",
+        TextKey::ViewportSettings => "Viewport settings",
+        TextKey::SectionSceneViewport => "Scene / Viewport",
+        TextKey::ShowColliders => "Show colliders",
+        TextKey::Projection => "Projection",
+        TextKey::Perspective => "Perspective",
+        TextKey::Orthographic => "Orthographic",
+        TextKey::FieldOfView => "Field of view",
+        TextKey::OrthographicSize => "Orthographic size",
+        TextKey::NearPlane => "Near plane",
+        TextKey::FarPlane => "Far plane",
+        TextKey::MainCamera => "Main",
+        TextKey::NoActiveCamera => "There is no active camera in the scene",
+        TextKey::Play => "Play",
+        TextKey::StopPlay => "Stop",
+        TextKey::Playing => "Running",
+        TextKey::NoActiveCameraForPlay => {
+            "You need an active camera with a Transform to start Play mode"
+        }
+        TextKey::Pause => "Pause",
+        TextKey::Resume => "Resume",
+        TextKey::Step => "Step forward",
+        TextKey::NoEmbeddedTexture => "The model has no embedded texture",
+        TextKey::UseModelTexture => "Use model texture",
+        TextKey::LightColor => "Color",
+        TextKey::LightIntensity => "Intensity",
+        TextKey::ColorRed => "R",
+        TextKey::ColorGreen => "G",
+        TextKey::ColorBlue => "B",
+        TextKey::Reset => "Reset",
+        TextKey::ToolMove => "Move",
+        TextKey::ToolRotate => "Rotate",
+        TextKey::ToolScale => "Scale",
+        TextKey::UnnamedEntity => "Unnamed",
+        TextKey::HierarchySelectedHidden => "Contains the selection",
+        TextKey::ToolScaleUnavailable => "Scale does not apply to this entity type",
+        TextKey::FileMenu => "File",
+        TextKey::SaveScene => "Save",
+        TextKey::OpenScene => "Open",
+        TextKey::OpenProject => "Open project…",
+        TextKey::NewProject => "New project…",
+        TextKey::ExportGame => "Export…",
+        TextKey::ExportTitle => "Export game",
+        TextKey::GameName => "Game name",
+        TextKey::OutputFolder => "Output folder",
+        TextKey::Browse => "Browse…",
+        TextKey::WindowMode => "Window mode",
+        TextKey::WindowMode1280 => "Window (1280×720)",
+        TextKey::WindowMode1920 => "Window (1920×1080)",
+        TextKey::WindowModeMaximized => "Maximized",
+        TextKey::WindowModeFullscreen => "Fullscreen",
+        TextKey::Export => "Export",
+        TextKey::ExportCompiling => "Compiling the runtime in release…",
+        TextKey::ExportPackaging => "Packaging the game…",
+        TextKey::ExportDone => "Game exported",
+        TextKey::ExportFailed => "Export failed",
+        TextKey::Discard => "Discard",
+        TextKey::UnsavedChanges => "You have unsaved changes",
+        TextKey::NewScene => "New scene",
+        TextKey::Rename => "Rename",
+        TextKey::Delete => "Delete",
+        TextKey::Cancel => "Cancel",
+        TextKey::Search => "Search…",
+        TextKey::ViewGrid => "Grid",
+        TextKey::ViewList => "List",
+        TextKey::IconSize => "Icon size",
+        TextKey::DropToImport => "Drop to import here",
+        TextKey::ElementOne => "element",
+        TextKey::ElementMany => "elements",
+        TextKey::SceneFileType => "GameNgine scene",
+        TextKey::WorldRoot => "World",
+        TextKey::TransformSpaceLocal => "Local",
+        TextKey::TransformSpaceGlobal => "Global",
+        TextKey::Parental => "Parent",
+        TextKey::ClearParentInverse => "Clear inverse matrix",
+        TextKey::ColorPicker => "Color picker",
+        TextKey::Hex => "HEX",
+        TextKey::Copy => "Copy",
+        TextKey::ComponentScript => "Script",
+        TextKey::NoScript => "No script",
+        TextKey::ScriptPath => "File",
+        TextKey::CreateScript => "Create script",
+        TextKey::ScriptName => "Script name",
+        TextKey::Create => "Create",
+        TextKey::Reload => "Reload",
+        TextKey::ScriptVariables => "Public variables",
+        TextKey::MoveUp => "Move up",
+        TextKey::MoveDown => "Move down",
+        TextKey::ScriptNoProject => "Open a project to create scripts",
+        TextKey::Edit => "Edit",
+        TextKey::Line => "Line",
+        TextKey::Column => "Col",
+        TextKey::Save => "Save",
+        TextKey::Saved => "Saved",
+        TextKey::Close => "Close",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +1014,30 @@ mod tests {
                 "la clave {key:?} no tiene texto en español"
             );
         }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_ingles() {
+        let i18n = I18n::english();
+        for key in TextKey::ALL {
+            assert!(
+                !i18n.t(key).is_empty(),
+                "la clave {key:?} no tiene texto en inglés"
+            );
+        }
+    }
+
+    #[test]
+    fn el_idioma_nativo_es_ingles() {
+        assert_eq!(Locale::default(), Locale::English);
+        assert_eq!(I18n::default().locale(), Locale::English);
+        assert_eq!(Locale::English.code(), "en");
+        let i18n = I18n::default();
+        assert_eq!(i18n.t(TextKey::Hierarchy), "Hierarchy");
+        assert_eq!(i18n.t(TextKey::NoSelection), "Nothing selected");
+        assert_eq!(i18n.t(TextKey::UnnamedEntity), "Unnamed");
+        // El español sigue disponible como segundo idioma.
+        assert_eq!(I18n::spanish().t(TextKey::Hierarchy), "Jerarquía");
     }
 
     #[test]
