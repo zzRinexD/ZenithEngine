@@ -4745,7 +4745,7 @@ mod offscreen_tests {
     use gn_core::Camera;
     use gn_math::{Mat4, Vec3};
 
-    use super::{DrawItem, Renderer};
+    use super::{DrawItem, LightData, LightKind, Renderer};
     use crate::{Context, UiItem};
 
     fn srgb_8bit(linear: f32) -> u8 {
@@ -4772,8 +4772,7 @@ mod offscreen_tests {
     /// D80: el viewport del editor dibuja sin ventana ni swapchain y lee la
     /// imagen de vuelta: esquina = color de clear, centro = cubo tapándolo.
     #[test]
-    fn offscreen_render_shows_cube_over_clear_color() {
-        gn_log::init();
+    fn offscreen_render_shows_cube_over_clear_color() {        gn_log::init();
         gn_log::reset_validation_errors();
         // El `Arc` externo mantiene vivo el contexto hasta que el renderer
         // (declarado después, destruido antes) libera el allocator, igual
@@ -4819,6 +4818,66 @@ mod offscreen_tests {
             "el centro debe ser el cubo y no el fondo: centro={center:?} fondo={expected_clear:?}"
         );
         gn_log::assert_clean("test offscreen_render_shows_cube_over_clear_color");
+    }
+
+    /// Píxeles que una luz hace más brillantes que la escena sin luces (solo
+    /// diferencias positivas: sin luz el shader devuelve el albedo entero).
+    fn brighter_pixels(lit: &crate::CapturedImage, dark: &crate::CapturedImage) -> usize {
+        lit.rgba
+            .chunks(4)
+            .zip(dark.rgba.chunks(4))
+            .filter(|(lit, dark)| {
+                (0..3).any(|channel| i32::from(lit[channel]) - i32::from(dark[channel]) > 20)
+            })
+            .count()
+    }
+
+    /// Cada tipo de luz ilumina el cubo desde arriba: punto, foco y área
+    /// deben encender píxeles que la escena sin luces deja en albedo. Es la
+    /// verificación del término de atenuación en el shader.
+    #[test]
+    fn every_light_kind_lights_the_cube() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let items = vec![DrawItem {
+            mesh: renderer.cube_mesh(),
+            material: renderer.default_material(),
+            model: Mat4::from_scale(Vec3::splat(3.0)),
+        }];
+        renderer.set_lights(&[], 0.15);
+        let dark = renderer
+            .render_offscreen(64, 64, &camera, &items)
+            .expect("render sin luces");
+        for kind in [LightKind::Point, LightKind::Spot, LightKind::Area] {
+            renderer.set_lights(
+                &[LightData {
+                    kind,
+                    direction: [0.0, -1.0, 0.0],
+                    position: [0.0, 3.0, 0.0],
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 10.0,
+                    range: 10.0,
+                    inner_angle: 30.0,
+                    outer_angle: 60.0,
+                    size: 4.0,
+                    casts_shadow: true,
+                }],
+                0.15,
+            );
+            let lit = renderer
+                .render_offscreen(64, 64, &camera, &items)
+                .expect("render con luz");
+            let brighter = brighter_pixels(&lit, &dark);
+            assert!(
+                brighter > 20,
+                "{kind:?} debe iluminar el cubo: {brighter} píxeles más claros"
+            );
+        }
+        gn_log::assert_clean("test every_light_kind_lights_the_cube");
     }
 
     /// D129: el pase 2D dibuja el quad de UI encima de la escena (blending
