@@ -285,7 +285,7 @@ fn default_scale() -> [f32; 3] {
 }
 
 fn default_contact_offset() -> f32 {
-    0.1
+    0.01
 }
 
 /// Proyección serializada del componente cámara.
