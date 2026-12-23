@@ -425,7 +425,7 @@ pub fn light_markers(world: &World, view: &GizmoView) -> Vec<(Entity, LightMarke
         .entities()
         .into_iter()
         .filter_map(|entity| {
-            world.directional_light_of(entity)?;
+            world.light_of(entity)?;
             let global = world.global_transform_of(entity)?;
             let origin = global.transform_point3(Vec3::ZERO);
             let direction = (global * Vec4::new(0.0, 0.0, -1.0, 0.0))
@@ -1748,9 +1748,7 @@ mod tests {
                 },
             )
             .unwrap();
-        world
-            .insert(light, gn_scene::DirectionalLight::default())
-            .unwrap();
+        world.insert(light, gn_scene::Light::default()).unwrap();
         world.set_parent(light, parent).unwrap();
         world.propagate();
 

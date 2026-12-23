@@ -1498,9 +1498,8 @@ fn collider_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua
     Ok(table)
 }
 
-/// `entity.light`: color e intensidad de la luz. `range` solo existe en
-/// luces puntuales (el motor aún no las tiene): leerlo da nil y escribirlo
-/// avisa sin efecto.
+/// `entity.light`: color, intensidad y alcance de la luz. `range` es la
+/// distancia de atenuación de las luces de punto, foco y área.
 fn light_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let metatable = lua.create_table()?;
@@ -1550,10 +1549,22 @@ fn light_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::R
                     );
                 }
                 "range" => {
-                    write_state.borrow_mut().log(
-                        LogLevel::Warn,
-                        "entity.light.range solo aplica a PointLight (el motor aún no tiene luces puntuales)"
-                            .into(),
+                    let range = value_as_f32(&value)?;
+                    if range < 0.0 {
+                        return Err(mlua::Error::runtime(
+                            "entity.light.range no puede ser negativo",
+                        ));
+                    }
+                    write_component_scalar(
+                        &write_state,
+                        entity,
+                        range,
+                        |state, range| {
+                            if let Some(light) = &mut state.light {
+                                light.range = Some(range);
+                            }
+                        },
+                        HostCommand::SetLightRange { entity, range },
                     );
                 }
                 other => {

@@ -415,29 +415,99 @@ pub struct MeshRenderer {
     pub material: Handle<MaterialTag>,
 }
 
-/// Luz direccional: color lineal e intensidad. La dirección de propagación es
-/// el -Z local de la entidad (estilo Unity, D59).
+/// Tipo de luz del componente [`Light`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightKind {
+    /// Luz infinita (sol): sin atenuación, dirección = -Z global.
+    #[default]
+    Directional,
+    /// Luz de punto: emite en todas direcciones desde su posición.
+    Point,
+    /// Luz focal (spot): cono alrededor del -Z global.
+    Spot,
+    /// Luz de cuadrado (área): emite desde un cuadrado en su plano local.
+    Area,
+}
+
+impl LightKind {
+    /// Nombre corto estable (el que se guarda en `.zen` y usa la API).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LightKind::Directional => "directional",
+            LightKind::Point => "point",
+            LightKind::Spot => "spot",
+            LightKind::Area => "area",
+        }
+    }
+
+    /// Tipo por su nombre corto (`"point"`...); `None` si no se reconoce.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "directional" => Some(LightKind::Directional),
+            "point" => Some(LightKind::Point),
+            "spot" => Some(LightKind::Spot),
+            "area" => Some(LightKind::Area),
+            _ => None,
+        }
+    }
+}
+
+/// Luz del mundo: tipo, color lineal e intensidad.
 ///
-/// Con varias luces (4e, D105) cada una ilumina por su cuenta y se
-/// suman; solo una puede proyectar sombra (un solo mapa, el de 4c):
+/// - Direccional: la dirección de propagación es el -Z local (D59).
+/// - Punto, foco y área: se usan la posición global y un alcance (`range`).
+/// - Foco: el cono se abre alrededor del -Z local, entre `inner_angle` y
+///   `outer_angle` (grados).
+/// - Área: cuadrado de lado `size` en el plano XY local.
+///
+/// Con varias luces (4e, D105) cada una ilumina por su cuenta y se suman;
 /// `casts_shadow` marca candidatas y la regla determinista de cuál
-/// manda vive en el renderer (la primera marcada en el orden de
-/// `World::directional_lights`).
+/// proyecta sombra vive en el renderer (hoy solo las direccionales).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DirectionalLight {
+pub struct Light {
+    pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    /// Alcance en unidades del mundo (punto, foco y área).
+    pub range: f32,
+    /// Ángulo interior del cono del foco (grados, luz plena).
+    pub inner_angle: f32,
+    /// Ángulo exterior del cono del foco (grados, donde se apaga).
+    pub outer_angle: f32,
+    /// Lado del cuadrado de la luz de área.
+    pub size: f32,
     /// ¿Puede proyectar sombra? Por defecto `true` (como la única luz
     /// de antes de 4e). Si hay varias marcadas, manda la primera.
     pub casts_shadow: bool,
 }
 
-impl Default for DirectionalLight {
+impl Default for Light {
     fn default() -> Self {
         Self {
+            kind: LightKind::Directional,
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            range: 10.0,
+            inner_angle: 30.0,
+            outer_angle: 45.0,
+            size: 1.0,
             casts_shadow: true,
+        }
+    }
+}
+
+impl Light {
+    /// Luz de un tipo con valores pensados para verse al crearla: la
+    /// direccional mantiene la intensidad clásica (1) y las de punto,
+    /// foco y área usan atenuación inversa al cuadrado (intensidad 10).
+    pub fn of_kind(kind: LightKind) -> Self {
+        Self {
+            kind,
+            intensity: match kind {
+                LightKind::Directional => 1.0,
+                LightKind::Point | LightKind::Spot | LightKind::Area => 10.0,
+            },
+            ..Self::default()
         }
     }
 }
@@ -688,12 +758,20 @@ pub struct TransformProperties {
     pub scale: bool,
 }
 
-/// Luz resuelta del mundo: dirección de propagación en espacio mundo.
+/// Luz resuelta del mundo: tipo, geometría en espacio mundo y aspecto.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightData {
+    pub kind: LightKind,
+    /// Dirección de propagación en mundo (direccional y foco).
     pub direction: [f32; 3],
+    /// Posición en mundo (punto, foco y área).
+    pub position: [f32; 3],
     pub color: [f32; 3],
     pub intensity: f32,
+    pub range: f32,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub size: f32,
     /// ¿Está marcada para proyectar sombra? (4e, D105; la regla de
     /// cuál luz sombrea de verdad vive en el renderer).
     pub casts_shadow: bool,
@@ -1007,7 +1085,7 @@ fn is_spatial_3d<T: 'static>() -> bool {
         || id == TypeId::of::<TextureSource>()
         || id == TypeId::of::<Collider>()
         || id == TypeId::of::<Physics>()
-        || id == TypeId::of::<DirectionalLight>()
+        || id == TypeId::of::<Light>()
         || id == TypeId::of::<CameraComponent>()
 }
 
@@ -1202,10 +1280,7 @@ impl World {
                 .satisfies::<&MeshRenderer>(handle)
                 .unwrap_or(false)
             || self.inner.satisfies::<&MeshSource>(handle).unwrap_or(false)
-            || self
-                .inner
-                .satisfies::<&DirectionalLight>(handle)
-                .unwrap_or(false)
+            || self.inner.satisfies::<&Light>(handle).unwrap_or(false)
             || self.inner.satisfies::<&Collider>(handle).unwrap_or(false)
             || self.inner.satisfies::<&Physics>(handle).unwrap_or(false)
             || self
@@ -1737,11 +1812,11 @@ impl World {
         Some((*renderer).clone())
     }
 
-    /// Luz direccional de la entidad, si existe (para la sección de
-    /// componentes del Inspector, D96).
-    pub fn directional_light_of(&self, entity: Entity) -> Option<DirectionalLight> {
+    /// Luz de la entidad, si existe (para la sección de componentes del
+    /// Inspector, D96).
+    pub fn light_of(&self, entity: Entity) -> Option<Light> {
         let handle = self.he(entity).ok()?;
-        let light = self.inner.get::<&DirectionalLight>(handle).ok()?;
+        let light = self.inner.get::<&Light>(handle).ok()?;
         Some(*light)
     }
 
@@ -1761,7 +1836,7 @@ impl World {
             position: true,
             rotation: true,
             // Ni una luz ni una cámara tienen tamaño: su escala no se edita.
-            scale: self.directional_light_of(entity).is_none() && self.camera_of(entity).is_none(),
+            scale: self.light_of(entity).is_none() && self.camera_of(entity).is_none(),
         })
     }
 
@@ -1839,40 +1914,47 @@ impl World {
         result
     }
 
-    /// Todas las luces direccionales del mundo (4e, D105), en el
-    /// orden de `entities()` (por índice de entidad: determinista).
-    /// Dirección = -Z global de cada entidad; si una luz no tiene
-    /// `GlobalTransform` se usa (0,0,-1). Sin límite aquí: que el
-    /// render use como máximo 8 es decisión del renderer.
-    pub fn directional_lights(&self) -> Vec<LightData> {
+    /// Todas las luces del mundo (4e, D105), en el orden de `entities()`
+    /// (por índice de entidad: determinista). La dirección es el -Z global
+    /// (si no hay `GlobalTransform`, (0,0,-1)) y la posición la traslación
+    /// global. Sin límite aquí: que el render use como máximo 8 es decisión
+    /// del renderer.
+    pub fn lights(&self) -> Vec<LightData> {
         self.entities()
             .into_iter()
             .filter_map(|entity| {
-                let light = self.directional_light_of(entity)?;
-                let direction = self
-                    .global_transform_of(entity)
+                let light = self.light_of(entity)?;
+                let global = self.global_transform_of(entity);
+                let direction = global
                     .map(|g| {
                         (g * Vec4::new(0.0, 0.0, -1.0, 0.0))
                             .truncate()
                             .normalize_or_zero()
                     })
                     .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+                let position = global
+                    .map(|g| g.to_scale_rotation_translation().2)
+                    .unwrap_or(Vec3::ZERO);
                 Some(LightData {
+                    kind: light.kind,
                     direction: direction.into(),
+                    position: position.into(),
                     color: light.color,
                     intensity: light.intensity,
+                    range: light.range,
+                    inner_angle: light.inner_angle,
+                    outer_angle: light.outer_angle,
+                    size: light.size,
                     casts_shadow: light.casts_shadow,
                 })
             })
             .collect()
     }
 
-    /// Primera luz direccional del mundo (D59): la primera de
-    /// [`Self::directional_lights`] en el orden de `entities()`. Sin
-    /// luces devuelve `None`. Se conserva por compatibilidad; el
-    /// camino de varias luces es `directional_lights`.
-    pub fn directional_light(&self) -> Option<LightData> {
-        self.directional_lights().into_iter().next()
+    /// Primera luz del mundo (D59): la primera de [`Self::lights`] en el
+    /// orden de `entities()`. Sin luces devuelve `None`.
+    pub fn light(&self) -> Option<LightData> {
+        self.lights().into_iter().next()
     }
 
     /// Cámara de la entidad, si la tiene.
@@ -2326,10 +2408,11 @@ mod light_world_tests {
         world
             .insert(
                 e,
-                DirectionalLight {
+                Light {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.8,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .ok();
@@ -2341,15 +2424,27 @@ mod light_world_tests {
     fn scene_change_reason_cases() {
         use gn_core::redraw::RedrawReason;
         let a = Some(LightData {
+            kind: LightKind::Directional,
             direction: [0.0, 0.0, -1.0],
+            position: [0.0; 3],
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            range: 10.0,
+            inner_angle: 30.0,
+            outer_angle: 45.0,
+            size: 1.0,
             casts_shadow: true,
         });
         let b = Some(LightData {
+            kind: LightKind::Directional,
             direction: [1.0, 0.0, 0.0],
+            position: [0.0; 3],
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
+            range: 10.0,
+            inner_angle: 30.0,
+            outer_angle: 45.0,
+            size: 1.0,
             casts_shadow: true,
         });
         assert_eq!(scene_change_reason(a, a, None), None);
@@ -2374,29 +2469,30 @@ mod light_world_tests {
         world
             .insert(
                 e,
-                DirectionalLight {
+                Light {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.5,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .ok();
         world.propagate();
-        let l = world.directional_light().unwrap();
+        let l = world.light().unwrap();
         assert!((Vec3::from(l.direction) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
         assert_eq!(l.intensity, 0.5);
     }
     #[test]
     fn no_light_returns_none() {
         let world = World::new();
-        assert!(world.directional_light().is_none());
+        assert!(world.light().is_none());
     }
 
     #[test]
     fn rotation_zero_direction_is_minus_z() {
         let mut world = World::new();
         light_entity(&mut world, Vec3::ZERO, Quat::IDENTITY);
-        let l = world.directional_light().unwrap();
+        let l = world.light().unwrap();
         assert!((Vec3::from(l.direction) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
     }
 
@@ -2408,7 +2504,7 @@ mod light_world_tests {
             Vec3::ZERO,
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
         );
-        let l = world.directional_light().unwrap();
+        let l = world.light().unwrap();
         assert!((Vec3::from(l.direction) - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4);
     }
 
@@ -2420,15 +2516,16 @@ mod light_world_tests {
         world
             .insert(
                 e2,
-                DirectionalLight {
+                Light {
                     color: [0.0, 1.0, 0.0],
                     intensity: 0.1,
                     casts_shadow: false,
+                    ..Light::default()
                 },
             )
             .ok();
         world.propagate();
-        let l = world.directional_light().unwrap();
+        let l = world.light().unwrap();
         assert_eq!(l.intensity, 0.8);
     }
 
@@ -2439,8 +2536,8 @@ mod light_world_tests {
     #[test]
     fn directional_lights_returns_all_in_entity_order() {
         let mut world = World::new();
-        assert!(world.directional_lights().is_empty());
-        assert!(world.directional_light().is_none());
+        assert!(world.lights().is_empty());
+        assert!(world.light().is_none());
 
         // Una entidad sin luz entre medias no altera el orden.
         let _plain = world.spawn();
@@ -2458,10 +2555,11 @@ mod light_world_tests {
         world
             .insert(
                 second,
-                DirectionalLight {
+                Light {
                     color: [0.0, 1.0, 0.5],
                     intensity: 0.3,
                     casts_shadow: false,
+                    ..Light::default()
                 },
             )
             .unwrap();
@@ -2470,16 +2568,17 @@ mod light_world_tests {
         world
             .insert(
                 third,
-                DirectionalLight {
+                Light {
                     color: [0.25, 0.5, 1.0],
                     intensity: 1.4,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .unwrap();
         world.propagate();
 
-        let lights = world.directional_lights();
+        let lights = world.lights();
         assert_eq!(lights.len(), 3, "las tres luces del mundo: {lights:?}");
         assert_eq!(lights[0].intensity, 0.8);
         assert_eq!(lights[0].color, [1.0, 1.0, 1.0]);
@@ -2499,11 +2598,129 @@ mod light_world_tests {
         assert_eq!(lights[2].intensity, 1.4);
         assert!(lights[2].casts_shadow);
         assert_eq!(
-            world.directional_light(),
+            world.light(),
             Some(lights[0]),
             "la primera de la lista es la luz histórica (D59)"
         );
         let _ = (first, second, third);
+    }
+
+    /// Tipos de luz: la posición global alimenta punto, foco y área; la
+    /// direccional solo usa la dirección (-Z global).
+    #[test]
+    fn light_kinds_resolve_position_and_direction() {
+        let mut world = World::new();
+        let point = world.spawn();
+        world
+            .insert(
+                point,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                point,
+                Light {
+                    kind: LightKind::Point,
+                    range: 7.0,
+                    ..Light::default()
+                },
+            )
+            .unwrap();
+        let spot = world.spawn();
+        world
+            .insert(
+                spot,
+                Transform {
+                    translation: Vec3::new(-1.0, 0.0, 0.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                spot,
+                Light {
+                    kind: LightKind::Spot,
+                    inner_angle: 20.0,
+                    outer_angle: 35.0,
+                    ..Light::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let lights = world.lights();
+        assert_eq!(lights[0].kind, LightKind::Point);
+        assert_eq!(lights[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(lights[0].range, 7.0);
+        assert_eq!(lights[1].kind, LightKind::Spot);
+        assert_eq!(lights[1].position, [-1.0, 0.0, 0.0]);
+        assert_eq!(lights[1].inner_angle, 20.0);
+        assert_eq!(lights[1].outer_angle, 35.0);
+        assert!((Vec3::from(lights[1].direction) - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4);
+    }
+
+    /// El tipo y sus parámetros viajan al `.zen`; una escena antigua sin
+    /// `kind` carga como direccional.
+    #[test]
+    fn light_kinds_and_parameters_survive_the_file() {
+        let mut world = World::new();
+        for (index, kind) in [
+            LightKind::Directional,
+            LightKind::Point,
+            LightKind::Spot,
+            LightKind::Area,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entity = world.spawn();
+            world.insert(entity, Transform::default()).unwrap();
+            world
+                .insert(
+                    entity,
+                    Light {
+                        kind,
+                        color: [0.1 * index as f32, 0.5, 0.9],
+                        intensity: 2.0 + index as f32,
+                        range: 5.0 + index as f32,
+                        inner_angle: 15.0 + index as f32,
+                        outer_angle: 40.0 + index as f32,
+                        size: 1.5 + index as f32,
+                        casts_shadow: index % 2 == 0,
+                    },
+                )
+                .unwrap();
+        }
+        world.propagate();
+        let json = world.to_scene(None).to_json().unwrap();
+        let loaded = World::from_scene(&crate::SceneFile::from_json(&json).unwrap()).unwrap();
+        let before: Vec<Light> = world
+            .entities()
+            .into_iter()
+            .filter_map(|entity| world.light_of(entity))
+            .collect();
+        let after: Vec<Light> = loaded
+            .entities()
+            .into_iter()
+            .filter_map(|entity| loaded.light_of(entity))
+            .collect();
+        assert_eq!(before, after, "tipo y parámetros sobreviven al archivo");
+
+        let old = r#"{"version":1,"entities":[{"id":0,"light":{"color":[1.0,1.0,1.0],"intensity":2.0}}]}"#;
+        let old_world = World::from_scene(&crate::SceneFile::from_json(old).unwrap()).unwrap();
+        let light = old_world.light_of(old_world.entities()[0]).expect("luz");
+        assert_eq!(
+            light.kind,
+            LightKind::Directional,
+            "escena antigua = direccional"
+        );
+        assert_eq!(light.intensity, 2.0);
+        assert!(light.casts_shadow);
     }
 }
 
@@ -2559,14 +2776,15 @@ mod editor_api_tests {
         assert_eq!(renderer.mesh, mesh);
         assert_eq!(renderer.material, material);
 
-        assert!(world.directional_light_of(lone).is_none());
-        let light = DirectionalLight {
+        assert!(world.light_of(lone).is_none());
+        let light = Light {
             color: [1.0, 0.5, 0.25],
             intensity: 0.7,
             casts_shadow: false,
+            ..Light::default()
         };
         world.insert(lone, light).unwrap();
-        assert_eq!(world.directional_light_of(lone), Some(light));
+        assert_eq!(world.light_of(lone), Some(light));
 
         world.despawn(root);
         assert!(!world.contains(root));
@@ -2621,7 +2839,7 @@ mod editor_api_tests {
             world.transform_of(folder).is_none(),
             "una carpeta no tiene Transform"
         );
-        assert!(world.directional_light_of(folder).is_none());
+        assert!(world.light_of(folder).is_none());
     }
 
     /// La paleta y los hexadecimales se resuelven; "" e inválidos no.
@@ -2714,7 +2932,7 @@ mod editor_api_tests {
             )
             .unwrap();
         let light = world.spawn();
-        world.insert(light, DirectionalLight::default()).unwrap();
+        world.insert(light, Light::default()).unwrap();
         let both = world.spawn();
         world
             .insert(
@@ -2725,7 +2943,7 @@ mod editor_api_tests {
                 },
             )
             .unwrap();
-        world.insert(both, DirectionalLight::default()).unwrap();
+        world.insert(both, Light::default()).unwrap();
 
         let all = TransformProperties {
             position: true,
@@ -2921,7 +3139,7 @@ mod editor_api_tests {
         for component in [
             world.insert(ui, Collider::default()),
             world.insert(ui, Physics::default()),
-            world.insert(ui, DirectionalLight::default()),
+            world.insert(ui, Light::default()),
             world.insert(ui, CameraComponent::default()),
         ] {
             assert_eq!(component, Err(SceneError::IncompatibleSpatial));

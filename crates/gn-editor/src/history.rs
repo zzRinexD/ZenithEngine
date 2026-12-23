@@ -41,8 +41,8 @@ use gn_log::error;
 
 use gn_math::Mat4;
 use gn_scene::{
-    CameraComponent, Children, Collider, DirectionalLight, Entity, Folder, MeshRenderer,
-    MeshSource, Name, Physics, ScriptEntry, TextureSource, Transform, Transform2D, Ui, World,
+    CameraComponent, Children, Collider, Entity, Folder, Light, MeshRenderer, MeshSource, Name,
+    Physics, ScriptEntry, TextureSource, Transform, Transform2D, Ui, World,
 };
 
 use crate::inspector::{
@@ -193,7 +193,7 @@ pub struct EntitySnapshot {
     /// Cámara (componente Camera), si la tiene.
     pub camera: Option<CameraComponent>,
     /// Luz direccional, si la tiene.
-    pub light: Option<DirectionalLight>,
+    pub light: Option<Light>,
     /// Collider (forma de colisión), si lo tiene.
     pub collider: Option<Collider>,
     /// Physics (dinámica del cuerpo), si lo tiene.
@@ -226,7 +226,7 @@ pub struct EntityComponents {
     pub mesh_source: Option<MeshSource>,
     pub texture: Option<TextureSource>,
     pub camera: Option<CameraComponent>,
-    pub light: Option<DirectionalLight>,
+    pub light: Option<Light>,
     pub collider: Option<Collider>,
     pub physics: Option<Physics>,
     /// Componentes Script, en orden (vacío = ninguno).
@@ -244,7 +244,7 @@ impl EntityComponents {
             mesh_source: world.mesh_source_of(entity),
             texture: world.texture_source_of(entity),
             camera: world.camera_of(entity),
-            light: world.directional_light_of(entity),
+            light: world.light_of(entity),
             collider: world.collider_of(entity),
             physics: world.physics_of(entity),
             scripts: world.scripts_of(entity),
@@ -297,7 +297,7 @@ impl EntityComponents {
             Some(light) => {
                 let _ = world.insert(entity, light);
             }
-            None => world.remove::<DirectionalLight>(entity),
+            None => world.remove::<Light>(entity),
         }
         match self.collider {
             Some(collider) => {
@@ -1312,7 +1312,7 @@ mod tests {
     use super::*;
     use gn_core::store::{Handle, MaterialTag, MeshTag};
     use gn_math::{EulerRot, Quat, Vec3};
-    use gn_scene::{DirectionalLight, MeshRenderer, Name, Transform};
+    use gn_scene::{Light, MeshRenderer, Name, Transform};
 
     fn transform(x: f32, yaw_degrees: f32, scale: f32) -> Transform {
         Transform {
@@ -1470,10 +1470,11 @@ mod tests {
         world
             .insert(
                 entity,
-                DirectionalLight {
+                Light {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.85,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .unwrap();
@@ -1481,11 +1482,13 @@ mod tests {
             color: [1.0, 1.0, 1.0],
             intensity: 0.85,
             casts_shadow: true,
+            ..light_properties_of(&world, entity).expect("luz")
         };
         let after = LightProperties {
             color: [1.0, 0.85, 0.7],
             intensity: 0.5,
             casts_shadow: false,
+            ..before
         };
         let mut entities = registry(&[(9, entity)]);
 
@@ -1634,10 +1637,11 @@ mod tests {
         world
             .insert(
                 light,
-                DirectionalLight {
+                Light {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.85,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .unwrap();
@@ -1798,7 +1802,7 @@ mod tests {
         name: &str,
         transform: Transform,
         mesh: Option<MeshRenderer>,
-        light: Option<DirectionalLight>,
+        light: Option<Light>,
         parent: Option<u64>,
         children: &[u64],
         siblings: &[u64],
@@ -1851,7 +1855,7 @@ mod tests {
         let before = EntityComponents::of(&world, entity);
         let mut after = before.clone();
         after.transform = None;
-        after.light = Some(DirectionalLight::default());
+        after.light = Some(Light::default());
         let command = Command::set_components(id, before, after).expect("la composición cambia");
         let applied = history
             .execute(&mut world, &mut registry, command)
@@ -1859,15 +1863,15 @@ mod tests {
             .expect("se aplica");
         assert_eq!(applied, Applied::ComponentsChanged { entity });
         assert_eq!(world.transform_of(entity), None);
-        assert!(world.directional_light_of(entity).is_some());
+        assert!(world.light_of(entity).is_some());
 
         history.undo(&mut world, &mut registry).unwrap();
         assert_eq!(world.transform_of(entity), Some(transform));
-        assert!(world.directional_light_of(entity).is_none());
+        assert!(world.light_of(entity).is_none());
 
         history.redo(&mut world, &mut registry).unwrap();
         assert_eq!(world.transform_of(entity), None);
-        assert!(world.directional_light_of(entity).is_some());
+        assert!(world.light_of(entity).is_some());
     }
 
     /// 5h: ejecutar una creación, deshacerla y rehacerla recrea la
@@ -1935,10 +1939,11 @@ mod tests {
         let t_child = transform(2.0, 20.0, 1.0);
         let t_child_moved = transform(7.0, -40.0, 3.0);
         let t_grandchild = transform(3.0, 30.0, 1.0);
-        let light = DirectionalLight {
+        let light = Light {
             color: [1.0, 0.85, 0.7],
             intensity: 0.7,
             casts_shadow: true,
+            ..Light::default()
         };
         world_with(parent, &mut world, t_parent);
         world_with(child, &mut world, t_child_moved);
@@ -2017,7 +2022,7 @@ mod tests {
         assert_eq!(world.name_of(c2).as_deref(), Some("Hija"));
         assert_eq!(world.mesh_renderer_of(p2), Some(mesh_renderer(1)));
         assert_eq!(world.mesh_renderer_of(g2), Some(mesh_renderer(2)));
-        assert_eq!(world.directional_light_of(c2), Some(light));
+        assert_eq!(world.light_of(c2), Some(light));
         assert_eq!(world.parent_of(c2), Some(p2), "mismo padre");
         assert_eq!(world.parent_of(g2), Some(c2));
         assert_eq!(world.children(p2), vec![c2], "mismo orden entre hermanos");

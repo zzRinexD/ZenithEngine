@@ -13,13 +13,13 @@ use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 
 use crate::{
     Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
-    GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
-    MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
-    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem,
-    Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
-    clip_per_world, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
-    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
-    destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
+    GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_LIGHTS, MAX_SHADOW_LIGHTS,
+    PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
+    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem, Ui3dPipeline,
+    Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
+    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
+    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
+    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
     procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
 
@@ -387,9 +387,9 @@ pub struct Renderer {
     near: f32,
     last_acquire_ms: f32,
     /// Luces direccionales en uso (4e, D105): como máximo
-    /// `MAX_DIRECTIONAL_LIGHTS`, en el orden recibido. Vacío =
+    /// `MAX_LIGHTS`, en el orden recibido. Vacío =
     /// sin luz (el shader devuelve el albedo tal cual: `--no-light`).
-    lights: Vec<DirectionalLightData>,
+    lights: Vec<LightData>,
     /// Ambiente escalar, sumado una sola vez (no por luz).
     ambient: f32,
     /// Aviso de exceso de luces ya emitido para esta racha (el
@@ -409,52 +409,93 @@ pub struct Renderer {
     shadow_cache: [[Option<u64>; FRAMES_IN_FLIGHT]; MAX_SHADOW_LIGHTS],
 }
 
-/// Una luz direccional para el renderer (4e, D105): dirección de
-/// propagación, color lineal, intensidad y marca de sombra. Es el
-/// espejo renderizable de `gn_scene::LightData` (`gn-rhi` no depende
-/// de `gn-scene`); quien llama convierte campo a campo.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DirectionalLightData {
-    /// Dirección de propagación en mundo (hacia donde va la luz).
+/// Tipo de luz para el renderer (espejo de `gn_scene::LightKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightKind {
+    /// Luz infinita: sin atenuación, dirección = -Z de la entidad.
+    #[default]
+    Directional,
+    /// Luz de punto: atenúa con la distancia y el rango.
+    Point,
+    /// Luz focal: punto + cono alrededor de la dirección.
+    Spot,
+    /// Luz de cuadrado (área): punto representativo sobre un cuadrado.
+    Area,
+}
+
+impl LightKind {
+    /// Tipo por el nombre corto compartido con `gn_scene` (`"point"`...).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "directional" => Some(LightKind::Directional),
+            "point" => Some(LightKind::Point),
+            "spot" => Some(LightKind::Spot),
+            "area" => Some(LightKind::Area),
+            _ => None,
+        }
+    }
+
+    /// Valor que viaja en el UBO (`lights_pos.w`).
+    fn shader_code(self) -> f32 {
+        match self {
+            LightKind::Directional => 0.0,
+            LightKind::Point => 1.0,
+            LightKind::Spot => 2.0,
+            LightKind::Area => 3.0,
+        }
+    }
+}
+
+/// Una luz para el renderer (4e, D105): tipo, geometría en mundo, color
+/// lineal, intensidad y parámetros. Es el espejo renderizable de
+/// `gn_scene::LightData` (`gn-rhi` no depende de `gn-scene`); quien llama
+/// convierte campo a campo.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LightData {
+    pub kind: LightKind,
+    /// Dirección de propagación en mundo (direccional y foco).
     pub direction: [f32; 3],
+    /// Posición en mundo (punto, foco y área).
+    pub position: [f32; 3],
     /// Color lineal de la luz.
     pub color: [f32; 3],
     /// Intensidad que multiplica a color y al término N·L.
     pub intensity: f32,
-    /// Candidata a proyectar su propia sombra: las marcadas reciben
-    /// slot en orden (máximo `MAX_SHADOW_LIGHTS`); el resto ilumina
-    /// sin sombra.
+    /// Alcance en unidades del mundo (punto, foco y área).
+    pub range: f32,
+    /// Cono del foco en grados (interior pleno, exterior apagado).
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    /// Lado del cuadrado de la luz de área.
+    pub size: f32,
+    /// Candidata a proyectar su propia sombra: solo las direccionales
+    /// reciben slot (máximo `MAX_SHADOW_LIGHTS`); el resto ilumina sin
+    /// sombra.
     pub casts_shadow: bool,
 }
 
 /// Prepara la lista de luces para el UBO (4e, D105): se quedan las
-/// primeras `MAX_DIRECTIONAL_LIGHTS`; el segundo valor dice si hubo
+/// primeras `MAX_LIGHTS`; el segundo valor dice si hubo
 /// exceso que recortar. Función pura para poder fijar la regla con
 /// tests sin GPU.
-fn prepare_lights(lights: &[DirectionalLightData]) -> (Vec<DirectionalLightData>, bool) {
-    let overflow = lights.len() > MAX_DIRECTIONAL_LIGHTS;
-    (
-        lights
-            .iter()
-            .take(MAX_DIRECTIONAL_LIGHTS)
-            .copied()
-            .collect(),
-        overflow,
-    )
+fn prepare_lights(lights: &[LightData]) -> (Vec<LightData>, bool) {
+    let overflow = lights.len() > MAX_LIGHTS;
+    (lights.iter().take(MAX_LIGHTS).copied().collect(), overflow)
 }
 
 /// Regla de los slots de sombra (4e revisión, D105, determinista):
-/// cada luz marcada recibe el siguiente slot libre (0..4) en el
-/// orden de la lista ya recortada a 8; las no marcadas y las que
+/// cada luz DIRECCIONAL marcada recibe el siguiente slot libre (0..4) en
+/// el orden de la lista ya recortada a 8; las no marcadas, las de otros
+/// tipos (punto/foco/área, sin mapa de sombras por ahora) y las que
 /// exceden el tope de 4 reciben -1 (iluminan sin sombra). El segundo
 /// valor dice si hubo exceso sobre el tope. Función pura para fijar
 /// la regla con tests sin GPU.
-fn shadow_slots(lights: &[DirectionalLightData]) -> (Vec<i32>, bool) {
+fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
     let mut slots = Vec::with_capacity(lights.len());
     let mut next_slot = 0i32;
     let mut overflow = false;
     for light in lights {
-        if light.casts_shadow {
+        if light.casts_shadow && light.kind == LightKind::Directional {
             if (next_slot as usize) < MAX_SHADOW_LIGHTS {
                 slots.push(next_slot);
                 next_slot += 1;
@@ -1108,11 +1149,12 @@ impl Renderer {
             // Defecto histórico (antes de 4e): una luz blanca de 0.85
             // en (0.4,-1,0.3) con sombra, para quien renderice sin
             // llamar nunca a `set_light(s)`.
-            lights: vec![DirectionalLightData {
+            lights: vec![LightData {
                 direction: [0.4, -1.0, 0.3],
                 color: [1.0, 1.0, 1.0],
                 intensity: 0.85,
                 casts_shadow: true,
+                ..LightData::default()
             }],
             ambient: 0.15,
             lights_overflow_warned: false,
@@ -1227,13 +1269,13 @@ impl Renderer {
 
     /// Fija la lista completa de luces direccionales (4e, D105) y el
     /// ambiente (que se suma una sola vez, no por luz). Se usan como
-    /// máximo las primeras `MAX_DIRECTIONAL_LIGHTS` (8) y proyectan
+    /// máximo las primeras `MAX_LIGHTS` (8) y proyectan
     /// sombra como máximo las 4 primeras marcadas: los excesos se
     /// recortan avisando una vez por racha en el log. Lista vacía =
     /// sin luz (el shader devuelve el albedo tal cual). Devuelve
     /// `true` si esta llamada emitió alguno de los dos avisos (los
     /// llamantes que renuevan la lista cada frame pueden ignorarlo).
-    pub fn set_lights(&mut self, lights: &[DirectionalLightData], ambient: f32) -> bool {
+    pub fn set_lights(&mut self, lights: &[LightData], ambient: f32) -> bool {
         let (prepared, overflow) = prepare_lights(lights);
         let mut warned = false;
         if overflow {
@@ -1241,8 +1283,8 @@ impl Renderer {
                 warn!(
                     "luces: hay {} luces direccionales y el máximo es {}: se usan las primeras {} y el resto se ignora",
                     lights.len(),
-                    MAX_DIRECTIONAL_LIGHTS,
-                    MAX_DIRECTIONAL_LIGHTS
+                    MAX_LIGHTS,
+                    MAX_LIGHTS
                 );
                 self.lights_overflow_warned = true;
                 warned = true;
@@ -1281,11 +1323,12 @@ impl Renderer {
     ) {
         if enabled {
             self.set_lights(
-                &[DirectionalLightData {
+                &[LightData {
                     direction: dir,
                     color,
                     intensity,
                     casts_shadow: true,
+                    ..LightData::default()
                 }],
                 ambient,
             );
@@ -1788,9 +1831,13 @@ impl Renderer {
         let shadow_count = shadow_plans.len() as f32;
 
         // Arrays del UBO: dirección y slot (en w) en `lights_dir`,
-        // color e intensidad (en w) en `lights_color`; resto a cero.
-        let mut lights_dir = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
-        let mut lights_color = [[0.0f32; 4]; MAX_DIRECTIONAL_LIGHTS];
+        // color e intensidad (en w) en `lights_color`, posición y tipo
+        // (en w) en `lights_pos`, y parámetros en `lights_params`
+        // (rango, cosenos del cono y lado del área).
+        let mut lights_dir = [[0.0f32; 4]; MAX_LIGHTS];
+        let mut lights_color = [[0.0f32; 4]; MAX_LIGHTS];
+        let mut lights_pos = [[0.0f32; 4]; MAX_LIGHTS];
+        let mut lights_params = [[0.0f32; 4]; MAX_LIGHTS];
         for (index, light) in self.lights.iter().enumerate() {
             lights_dir[index] = [
                 light.direction[0],
@@ -1804,6 +1851,18 @@ impl Renderer {
                 light.color[2],
                 light.intensity,
             ];
+            lights_pos[index] = [
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                light.kind.shader_code(),
+            ];
+            lights_params[index] = [
+                light.range,
+                light.inner_angle.to_radians().cos(),
+                light.outer_angle.to_radians().cos(),
+                light.size,
+            ];
         }
 
         let uniform = CameraUniform {
@@ -1813,6 +1872,8 @@ impl Renderer {
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             lights_dir,
             lights_color,
+            lights_pos,
+            lights_params,
             ambient_intensity: [
                 self.ambient,
                 self.lights.len() as f32,
@@ -4941,7 +5002,7 @@ mod offscreen_tests {
     /// tras usar dos slots.
     #[test]
     fn shadow_cache_reuses_maps_until_inputs_change() {
-        use super::DirectionalLightData;
+        use super::LightData;
 
         gn_log::init();
         gn_log::reset_validation_errors();
@@ -4964,11 +5025,12 @@ mod offscreen_tests {
                 model: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
             }]
         };
-        let luz = |direction: [f32; 3], casts_shadow: bool| DirectionalLightData {
+        let luz = |direction: [f32; 3], casts_shadow: bool| LightData {
             direction,
             color: [1.0, 1.0, 1.0],
             intensity: 0.85,
             casts_shadow,
+            ..LightData::default()
         };
         renderer.set_lights(
             &[luz([0.4, -1.0, 0.3], true), luz([-0.8, -0.5, -0.6], true)],
@@ -5062,17 +5124,18 @@ mod multi_light_tests {
     use gn_math::{Mat4, Vec3};
 
     use super::{
-        Aabb, DirectionalLightData, DrawItem, MAX_DIRECTIONAL_LIGHTS, Renderer, prepare_lights,
+        Aabb, DrawItem, LightData, LightKind, MAX_LIGHTS, Renderer, prepare_lights,
         shadow_fingerprint, shadow_slots,
     };
     use crate::Context;
 
-    fn light(intensity: f32, casts_shadow: bool) -> DirectionalLightData {
-        DirectionalLightData {
+    fn light(intensity: f32, casts_shadow: bool) -> LightData {
+        LightData {
             direction: [0.4, -1.0, 0.3],
             color: [1.0, 1.0, 1.0],
             intensity,
             casts_shadow,
+            ..LightData::default()
         }
     }
 
@@ -5102,26 +5165,53 @@ mod multi_light_tests {
     /// se reporta el exceso; exactamente 4 no desborda.
     #[test]
     fn shadow_slots_cap_at_four_marked_lights() {
-        let six: Vec<DirectionalLightData> = (0..6).map(|i| light(i as f32, true)).collect();
+        let six: Vec<LightData> = (0..6).map(|i| light(i as f32, true)).collect();
         assert_eq!(
             shadow_slots(&six),
             (vec![0, 1, 2, 3, -1, -1], true),
             "solo proyectan las 4 primeras marcadas"
         );
-        let four: Vec<DirectionalLightData> = (0..4).map(|i| light(i as f32, true)).collect();
+        let four: Vec<LightData> = (0..4).map(|i| light(i as f32, true)).collect();
         assert_eq!(shadow_slots(&four), (vec![0, 1, 2, 3], false));
+    }
+
+    /// Solo la direccional usa el mapa ortográfico del pase de sombras: una
+    /// luz de punto, foco o área marcada no consume slot.
+    #[test]
+    fn shadow_slots_only_for_directional_lights() {
+        let punctual = LightData {
+            kind: LightKind::Point,
+            casts_shadow: true,
+            ..LightData::default()
+        };
+        let spot = LightData {
+            kind: LightKind::Spot,
+            casts_shadow: true,
+            ..LightData::default()
+        };
+        assert_eq!(
+            shadow_slots(&[punctual, light(0.5, true), spot]),
+            (vec![-1, 0, -1], false),
+            "solo la direccional marcada recibe slot"
+        );
+        let area = LightData {
+            kind: LightKind::Area,
+            casts_shadow: true,
+            ..LightData::default()
+        };
+        assert_eq!(shadow_slots(&[area]), (vec![-1], false));
     }
 
     #[test]
     fn prepare_lights_truncates_to_eight_and_reports_overflow() {
-        let many: Vec<DirectionalLightData> = (0..12).map(|i| light(i as f32, i == 11)).collect();
+        let many: Vec<LightData> = (0..12).map(|i| light(i as f32, i == 11)).collect();
         let (used, overflow) = prepare_lights(&many);
         assert!(overflow, "12 luces desborda el máximo de 8");
-        assert_eq!(used.len(), MAX_DIRECTIONAL_LIGHTS);
+        assert_eq!(used.len(), MAX_LIGHTS);
         assert_eq!(used[7].intensity, 7.0, "se quedan las 8 primeras");
         assert_eq!(
             shadow_slots(&used),
-            (vec![-1; MAX_DIRECTIONAL_LIGHTS], false),
+            (vec![-1; MAX_LIGHTS], false),
             "la única marcada era la 12: fuera del recorte no sombrea"
         );
 
@@ -5160,9 +5250,8 @@ mod multi_light_tests {
         // allocator, no al caer el campo `context` del renderer.
         let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
             .expect("renderer sin swapchain");
-        let marked = |count: usize| -> Vec<DirectionalLightData> {
-            (0..count).map(|_| light(0.85, true)).collect()
-        };
+        let marked =
+            |count: usize| -> Vec<LightData> { (0..count).map(|_| light(0.85, true)).collect() };
         assert!(
             renderer.set_lights(&marked(6), 0.15),
             "la primera llamada con 6 marcadas avisa"

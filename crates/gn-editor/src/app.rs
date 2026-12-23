@@ -104,17 +104,33 @@ fn winit_code(key: egui::Key) -> Option<KeyCode> {
 /// Todas las luces del mundo convertidas al espejo del renderer
 /// (4e etapa 2): el Viewport ilumina con todas, cada una con su
 /// marca de sombra, en el orden de `World::directional_lights`.
-fn directional_lights_for_renderer(world: &World) -> Vec<gn_rhi::DirectionalLightData> {
+fn lights_for_renderer(world: &World) -> Vec<gn_rhi::LightData> {
     world
-        .directional_lights()
+        .lights()
         .into_iter()
-        .map(|luz| gn_rhi::DirectionalLightData {
+        .map(|luz| gn_rhi::LightData {
+            kind: gn_rhi::LightKind::from_name(luz.kind.as_str()).unwrap_or_default(),
             direction: luz.direction,
+            position: luz.position,
             color: luz.color,
             intensity: luz.intensity,
+            range: luz.range,
+            inner_angle: luz.inner_angle,
+            outer_angle: luz.outer_angle,
+            size: luz.size,
             casts_shadow: luz.casts_shadow,
         })
         .collect()
+}
+
+/// Texto del tipo de luz (Inspector y menú de creación), desde `gn-i18n`.
+fn light_kind_label(i18n: I18n, kind: gn_scene::LightKind) -> &'static str {
+    match kind {
+        gn_scene::LightKind::Directional => i18n.t(TextKey::DemoLight),
+        gn_scene::LightKind::Point => i18n.t(TextKey::PointLight),
+        gn_scene::LightKind::Spot => i18n.t(TextKey::SpotLight),
+        gn_scene::LightKind::Area => i18n.t(TextKey::AreaLight),
+    }
 }
 
 /// ¿Hay que recrear la textura del viewport en vez de actualizarla con
@@ -173,7 +189,8 @@ enum CreateKind {
     Sphere,
     Capsule,
     Plane,
-    Light,
+    /// Luz del tipo indicado: Transform + componente Light.
+    Light(gn_scene::LightKind),
 }
 
 impl CreateKind {
@@ -189,7 +206,7 @@ impl CreateKind {
             CreateKind::Sphere => Some(gn_scene::MeshSource::Sphere),
             CreateKind::Capsule => Some(gn_scene::MeshSource::Capsule),
             CreateKind::Plane => Some(gn_scene::MeshSource::Plane),
-            CreateKind::Light => None,
+            CreateKind::Light(_) => None,
         }
     }
 
@@ -879,11 +896,11 @@ impl PlayMode {
                                 is_trigger: collider.is_trigger,
                             }
                         }),
-                        light: self.world.directional_light_of(entity).map(|light| {
+                        light: self.world.light_of(entity).map(|light| {
                             gn_script::LightState {
                                 color: light.color,
                                 intensity: light.intensity,
-                                // Las DirectionalLight no tienen rango;
+                                // Las Light no tienen rango;
                                 // reservado para una futura PointLight.
                                 range: None,
                             }
@@ -1090,7 +1107,7 @@ impl PlayMode {
                     // El renderer relee las luces del mundo en cada frame:
                     // cambiar el componente ya se ve en el Viewport.
                     if let Some(target) = self.entity_by_id(entity)
-                        && let Some(mut light) = self.world.directional_light_of(target)
+                        && let Some(mut light) = self.world.light_of(target)
                     {
                         light.color = color;
                         let _ = self.world.insert(target, light);
@@ -1098,9 +1115,17 @@ impl PlayMode {
                 }
                 gn_script::HostCommand::SetLightIntensity { entity, intensity } => {
                     if let Some(target) = self.entity_by_id(entity)
-                        && let Some(mut light) = self.world.directional_light_of(target)
+                        && let Some(mut light) = self.world.light_of(target)
                     {
                         light.intensity = intensity;
+                        let _ = self.world.insert(target, light);
+                    }
+                }
+                gn_script::HostCommand::SetLightRange { entity, range } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut light) = self.world.light_of(target)
+                    {
+                        light.range = range;
                         let _ = self.world.insert(target, light);
                     }
                 }
@@ -1639,12 +1664,18 @@ fn hierarchy_create_menu(
     item(ui, CreateKind::Sphere, TextKey::DemoSphere);
     item(ui, CreateKind::Capsule, TextKey::DemoCapsule);
     item(ui, CreateKind::Plane, TextKey::DemoPlane);
-    if ui
-        .add_enabled(can_add_light, egui::Button::new(i18n.t(TextKey::DemoLight)))
-        .clicked()
-    {
-        *pending_create = Some(CreateKind::Light);
-    }
+    ui.add_enabled_ui(can_add_light, |ui| {
+        for (kind, text) in [
+            (gn_scene::LightKind::Directional, TextKey::DemoLight),
+            (gn_scene::LightKind::Point, TextKey::PointLight),
+            (gn_scene::LightKind::Spot, TextKey::SpotLight),
+            (gn_scene::LightKind::Area, TextKey::AreaLight),
+        ] {
+            if ui.button(i18n.t(text)).clicked() {
+                *pending_create = Some(CreateKind::Light(kind));
+            }
+        }
+    });
     if let Some(entity) = target {
         ui.separator();
         if ui.button(i18n.t(TextKey::DuplicateEntity)).clicked() {
@@ -1694,6 +1725,16 @@ enum InspectorEdit {
     LightIntensity(f32),
     /// Casilla «Proyecta sombra» de la luz (4e etapa 2).
     LightShadow(bool),
+    /// Tipo de luz (direccional, punto, foco o área).
+    LightKind(gn_scene::LightKind),
+    /// Alcance de la luz (punto, foco y área).
+    LightRange(f32),
+    /// Ángulo interior del cono del foco.
+    LightInnerAngle(f32),
+    /// Ángulo exterior del cono del foco.
+    LightOuterAngle(f32),
+    /// Lado del cuadrado de la luz de área.
+    LightAreaSize(f32),
     /// Collider editado en el Inspector (un comando por interacción).
     SetCollider(gn_scene::Collider),
     /// Physics editado en el Inspector (un comando por interacción).
@@ -5221,7 +5262,7 @@ impl EditorApp {
         // 5h: menú contextual (crear siempre; eliminar solo sobre una
         // fila). La luz se deshabilita al llegar a las 8 del renderer.
         let i18n = self.i18n;
-        let can_add_light = self.world.directional_lights().len() < gn_rhi::MAX_DIRECTIONAL_LIGHTS;
+        let can_add_light = self.world.lights().len() < gn_rhi::MAX_LIGHTS;
         let mut pending_create: Option<CreateKind> = None;
         let mut pending_delete: Option<gn_scene::Entity> = None;
         let mut pending_duplicate: Option<gn_scene::Entity> = None;
@@ -5674,7 +5715,7 @@ impl EditorApp {
                         self.world.transform2d_of(entity).is_some(),
                         self.world.mesh_source_of(entity).is_some()
                             || self.world.mesh_renderer_of(entity).is_some(),
-                        self.world.directional_light_of(entity).is_some(),
+                        self.world.light_of(entity).is_some(),
                         self.world.texture_source_of(entity).is_some(),
                         self.world.camera_of(entity).is_some(),
                         self.world.collider_of(entity).is_some(),
@@ -6639,7 +6680,7 @@ impl EditorApp {
             }
         }
 
-        if let Some(light) = self.world.directional_light_of(entity) {
+        if let Some(light) = self.world.light_of(entity) {
             // 4e etapa 2: color, intensidad y sombra EDITABLES, con la
             // misma agrupación por interacción que el Transform (un
             // arrastre de campo = un comando; teclear y confirmar =
@@ -6791,11 +6832,105 @@ impl EditorApp {
                     if changed {
                         edit = Some(InspectorEdit::LightIntensity(intensity));
                     }
-                    let checkbox =
-                        toggle_switch(ui, &mut casts_shadow, i18n.t(TextKey::ShadowCasting));
-                    shadow_rect = Some(checkbox.rect);
-                    if checkbox.clicked() {
-                        edit = Some(InspectorEdit::LightShadow(casts_shadow));
+                    // Tipo de luz: cambio discreto (un comando por elección).
+                    let mut kind = light.kind;
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::LightType));
+                        egui::ComboBox::from_id_salt("inspector_light_kind")
+                            .selected_text(light_kind_label(i18n, kind))
+                            .show_ui(ui, |ui| {
+                                for candidate in [
+                                    gn_scene::LightKind::Directional,
+                                    gn_scene::LightKind::Point,
+                                    gn_scene::LightKind::Spot,
+                                    gn_scene::LightKind::Area,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut kind,
+                                            candidate,
+                                            light_kind_label(i18n, candidate),
+                                        )
+                                        .clicked()
+                                    {
+                                        edit = Some(InspectorEdit::LightKind(candidate));
+                                    }
+                                }
+                            });
+                    });
+                    // Parámetros propios de cada tipo, con la misma
+                    // agrupación por interacción que intensidad y color.
+                    let scalar_row = |ui: &mut egui::Ui,
+                                      label: TextKey,
+                                      value: &mut f32,
+                                      rects: &mut Vec<egui::Rect>|
+                     -> (bool, bool, bool) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.label(i18n.t(label));
+                            scalar_field(ui, value, layout.field_width, rects)
+                        })
+                        .inner
+                    };
+                    if kind != gn_scene::LightKind::Directional {
+                        let mut range = light.range;
+                        let (changed, started, ended) =
+                            scalar_row(ui, TextKey::LightRange, &mut range, &mut light_field_rects);
+                        light_started |= started;
+                        light_ended |= ended;
+                        if changed {
+                            edit = Some(InspectorEdit::LightRange(range));
+                        }
+                    }
+                    if kind == gn_scene::LightKind::Spot {
+                        let mut inner = light.inner_angle;
+                        let (changed, started, ended) = scalar_row(
+                            ui,
+                            TextKey::LightInnerAngle,
+                            &mut inner,
+                            &mut light_field_rects,
+                        );
+                        light_started |= started;
+                        light_ended |= ended;
+                        if changed {
+                            edit = Some(InspectorEdit::LightInnerAngle(inner));
+                        }
+                        let mut outer = light.outer_angle;
+                        let (changed, started, ended) = scalar_row(
+                            ui,
+                            TextKey::LightOuterAngle,
+                            &mut outer,
+                            &mut light_field_rects,
+                        );
+                        light_started |= started;
+                        light_ended |= ended;
+                        if changed {
+                            edit = Some(InspectorEdit::LightOuterAngle(outer));
+                        }
+                    }
+                    if kind == gn_scene::LightKind::Area {
+                        let mut size = light.size;
+                        let (changed, started, ended) = scalar_row(
+                            ui,
+                            TextKey::LightAreaSize,
+                            &mut size,
+                            &mut light_field_rects,
+                        );
+                        light_started |= started;
+                        light_ended |= ended;
+                        if changed {
+                            edit = Some(InspectorEdit::LightAreaSize(size));
+                        }
+                    }
+                    // La sombra del pase actual solo existe para la
+                    // direccional: en los demás tipos no se ofrece.
+                    if kind == gn_scene::LightKind::Directional {
+                        let checkbox =
+                            toggle_switch(ui, &mut casts_shadow, i18n.t(TextKey::ShadowCasting));
+                        shadow_rect = Some(checkbox.rect);
+                        if checkbox.clicked() {
+                            edit = Some(InspectorEdit::LightShadow(casts_shadow));
+                        }
                     }
                     edit
                 },
@@ -7173,10 +7308,11 @@ impl EditorApp {
             world
                 .insert(
                     contraluz,
-                    gn_scene::DirectionalLight {
+                    gn_scene::Light {
                         color: [1.0, 0.85, 0.7],
                         intensity: 0.7,
                         casts_shadow: true,
+                        ..gn_scene::Light::default()
                     },
                 )
                 .ok();
@@ -7404,8 +7540,7 @@ impl EditorApp {
     /// tiene malla (su silueta gira) o luz direccional (su dirección
     /// cambia la iluminación y la sombra, como ya pasaba en 5d).
     fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
-        self.world.mesh_renderer_of(entity).is_some()
-            || self.world.directional_light_of(entity).is_some()
+        self.world.mesh_renderer_of(entity).is_some() || self.world.light_of(entity).is_some()
     }
 
     /// Carpeta inicial de los diálogos de escena: la raíz del proyecto
@@ -8086,7 +8221,7 @@ impl EditorApp {
         // descartan en la copia efímera: solo un script adjunto puede
         // moverla, con sus comandos de Transform (D119).
         for entity in world.entities() {
-            if world.directional_light_of(entity).is_some() {
+            if world.light_of(entity).is_some() {
                 world.remove::<gn_scene::Collider>(entity);
                 world.remove::<gn_scene::Physics>(entity);
             }
@@ -9626,6 +9761,20 @@ impl EditorApp {
         self.apply_light_properties_edit(entity, properties)
     }
 
+    /// Aplica un cambio puntual sobre las propiedades actuales de la luz
+    /// (tipo, alcance, cono o tamaño) con el mismo agrupado de historial
+    /// que color e intensidad.
+    fn apply_light_field_edit(
+        &mut self,
+        entity: gn_scene::Entity,
+        change: impl FnOnce(&mut crate::inspector::LightProperties),
+    ) -> Result<bool, crate::inspector::EditError> {
+        let mut properties = crate::inspector::light_properties_of(&self.world, entity)
+            .ok_or(crate::inspector::EditError::StaleEntity)?;
+        change(&mut properties);
+        self.apply_light_properties_edit(entity, properties)
+    }
+
     /// Handle de GPU de la malla de un tipo creable (5h): el cubo y
     /// el plano ya están subidos; esfera y cápsula se generan y
     /// suben la primera vez y se comparten después (borrar una
@@ -9678,7 +9827,7 @@ impl EditorApp {
                 self.capsule_mesh_handle = Some(handle.clone());
                 Ok(handle)
             }
-            CreateKind::Light => Err(gn_rhi::RhiError::MissingRequirement(
+            CreateKind::Light(_) => Err(gn_rhi::RhiError::MissingRequirement(
                 "una luz no tiene malla".into(),
             )),
             CreateKind::Empty => Err(gn_rhi::RhiError::MissingRequirement(
@@ -9994,15 +10143,15 @@ impl EditorApp {
             CreateKind::Folder => (None, None, TextKey::DemoFolder),
             CreateKind::Camera => (None, None, TextKey::DemoCamera),
             CreateKind::Ui => (None, None, TextKey::DemoUi),
-            CreateKind::Light => (
-                None,
-                Some(gn_scene::DirectionalLight {
-                    color: [1.0, 1.0, 1.0],
-                    intensity: 0.85,
-                    casts_shadow: true,
-                }),
-                TextKey::DemoLight,
-            ),
+            CreateKind::Light(light_kind) => {
+                let key = match light_kind {
+                    gn_scene::LightKind::Directional => TextKey::DemoLight,
+                    gn_scene::LightKind::Point => TextKey::PointLight,
+                    gn_scene::LightKind::Spot => TextKey::SpotLight,
+                    gn_scene::LightKind::Area => TextKey::AreaLight,
+                };
+                (None, Some(gn_scene::Light::of_kind(light_kind)), key)
+            }
         };
         let name = self.unique_entity_name(self.i18n.t(base_key));
         // Una entidad vacía nace sin Transform; el plano con la escala
@@ -10086,7 +10235,7 @@ impl EditorApp {
             mesh_source: self.world.mesh_source_of(entity),
             texture: self.world.texture_source_of(entity),
             camera: self.world.camera_of(entity),
-            light: self.world.directional_light_of(entity),
+            light: self.world.light_of(entity),
             collider: self.world.collider_of(entity),
             physics: self.world.physics_of(entity),
             scripts: self.world.scripts_of(entity),
@@ -10566,6 +10715,21 @@ impl EditorApp {
             InspectorEdit::LightShadow(casts_shadow) => {
                 self.apply_light_shadow_edit(entity, casts_shadow)?
             }
+            InspectorEdit::LightKind(kind) => {
+                self.apply_light_field_edit(entity, |properties| properties.kind = kind)?
+            }
+            InspectorEdit::LightRange(value) => {
+                self.apply_light_field_edit(entity, |properties| properties.range = value)?
+            }
+            InspectorEdit::LightInnerAngle(value) => {
+                self.apply_light_field_edit(entity, |properties| properties.inner_angle = value)?
+            }
+            InspectorEdit::LightOuterAngle(value) => {
+                self.apply_light_field_edit(entity, |properties| properties.outer_angle = value)?
+            }
+            InspectorEdit::LightAreaSize(value) => {
+                self.apply_light_field_edit(entity, |properties| properties.size = value)?
+            }
             InspectorEdit::ClearParentInverse => self.apply_clear_parent_inverse(entity)?,
             InspectorEdit::AddComponent(kind) => self.apply_component_change(entity, kind, true)?,
             InspectorEdit::RemoveComponent(kind) => {
@@ -10686,7 +10850,7 @@ impl EditorApp {
                 }
             }
             ComponentKind::Light => {
-                after.light = add.then(gn_scene::DirectionalLight::default);
+                after.light = add.then(gn_scene::Light::default);
             }
             ComponentKind::Camera => {
                 after.camera = add.then(gn_scene::CameraComponent::default);
@@ -12020,7 +12184,7 @@ impl EditorApp {
         }
         let entity = self.selection.selected()?;
         if self.world.mesh_renderer_of(entity).is_none()
-            && self.world.directional_light_of(entity).is_none()
+            && self.world.light_of(entity).is_none()
             && self.world.camera_of(entity).is_none()
         {
             return None;
@@ -12054,7 +12218,7 @@ impl EditorApp {
     }
 
     /// Marcadores en pantalla de las luces del mundo para esta vista
-    /// (5e): uno por entidad con `DirectionalLight`, siguiendo su
+    /// (5e): uno por entidad con `Light`, siguiendo su
     /// posición y dirección globales.
     fn light_markers(
         &self,
@@ -12845,7 +13009,7 @@ impl EditorApp {
         let aspect = width as f32 / height.max(1) as f32;
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
-        let lights = directional_lights_for_renderer(&self.world);
+        let lights = lights_for_renderer(&self.world);
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -12921,7 +13085,7 @@ impl EditorApp {
         let aspect = width as f32 / height.max(1) as f32;
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
-        let lights = directional_lights_for_renderer(&play.world);
+        let lights = lights_for_renderer(&play.world);
         let draw_items: Vec<DrawItem> = play
             .world
             .instances()
@@ -12981,7 +13145,7 @@ impl EditorApp {
         // efímera desde la cámara libre (solo lectura): nunca el mundo del
         // editor, que está congelado.
         let playing = self.play.is_some();
-        let lights = directional_lights_for_renderer(self.inspected_world());
+        let lights = lights_for_renderer(self.inspected_world());
         // La UI se recalcula también en esta pestaña: si no, el pase 2D seguiría
         // dibujando la última lista fijada (p. ej. al editar Transform2D).
         // En edición se previsualiza la UI de la escena con sus valores
@@ -14940,7 +15104,7 @@ mod tests {
 
         assert_eq!(app.world.entities().len(), 1, "el mundo se sustituye");
         let entity = app.world.entities()[0];
-        assert!(app.world.directional_light_of(entity).is_some());
+        assert!(app.world.light_of(entity).is_some());
         assert_eq!(app.camera.position, gn_math::Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(app.camera.yaw, 0.5);
         assert_eq!(app.camera.pitch, -0.25);
@@ -15617,7 +15781,7 @@ mod tests {
         assert_eq!(app.world.entities().len(), before + 1);
         assert_eq!(app.world.transform_of(entity), None, "sin Transform");
         assert_eq!(app.world.mesh_renderer_of(entity), None, "sin malla");
-        assert_eq!(app.world.directional_light_of(entity), None, "sin luz");
+        assert_eq!(app.world.light_of(entity), None, "sin luz");
         assert!(
             app.world
                 .name_of(entity)
@@ -16254,7 +16418,7 @@ mod tests {
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        let lights = directional_lights_for_renderer(&app.world);
+        let lights = lights_for_renderer(&app.world);
         renderer.set_lights(&lights, 0.15);
         let image = renderer
             .render_offscreen(64, 64, &app.camera, &app.draw_items)
@@ -16290,7 +16454,7 @@ mod tests {
         gn_log::reset_validation_errors();
         let mut app =
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
-        let light = app.world.directional_light();
+        let light = app.world.light();
         let renderer = app.renderer.as_mut().expect("renderer creado");
         // Misma llamada que `render_viewport`: luz del mundo y ruta
         // offscreen con contorno (sin selección en esta prueba).
@@ -16298,11 +16462,12 @@ mod tests {
             |renderer: &mut Renderer, camera: &gn_core::Camera, draw_items: &[DrawItem]| {
                 if let Some(light) = light {
                     renderer.set_lights(
-                        &[gn_rhi::DirectionalLightData {
+                        &[gn_rhi::LightData {
                             direction: light.direction,
                             color: light.color,
                             intensity: light.intensity,
                             casts_shadow: light.casts_shadow,
+                            ..gn_rhi::LightData::default()
                         }],
                         0.15,
                     );
@@ -16383,7 +16548,7 @@ mod tests {
         app.selection.select(Some(cube));
 
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        let lights = directional_lights_for_renderer(&app.world);
+        let lights = lights_for_renderer(&app.world);
         renderer.set_lights(&lights, 0.15);
         let plain = renderer
             .render_offscreen(320, 240, &app.camera, &app.draw_items)
@@ -17035,6 +17200,21 @@ mod tests {
                     app.apply_light_intensity_edit(entity, value)
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
+                InspectorEdit::LightKind(kind) => {
+                    app.apply_light_field_edit(entity, |properties| properties.kind = kind)
+                }
+                InspectorEdit::LightRange(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.range = value)
+                }
+                InspectorEdit::LightInnerAngle(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.inner_angle = value)
+                }
+                InspectorEdit::LightOuterAngle(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.outer_angle = value)
+                }
+                InspectorEdit::LightAreaSize(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.size = value)
+                }
                 InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
                 InspectorEdit::AddComponent(kind) => app.apply_component_change(entity, kind, true),
                 InspectorEdit::RemoveComponent(kind) => {
@@ -17935,6 +18115,21 @@ end
                     app.apply_light_intensity_edit(entity, value)
                 }
                 InspectorEdit::LightShadow(casts) => app.apply_light_shadow_edit(entity, casts),
+                InspectorEdit::LightKind(kind) => {
+                    app.apply_light_field_edit(entity, |properties| properties.kind = kind)
+                }
+                InspectorEdit::LightRange(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.range = value)
+                }
+                InspectorEdit::LightInnerAngle(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.inner_angle = value)
+                }
+                InspectorEdit::LightOuterAngle(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.outer_angle = value)
+                }
+                InspectorEdit::LightAreaSize(value) => {
+                    app.apply_light_field_edit(entity, |properties| properties.size = value)
+                }
                 InspectorEdit::ClearParentInverse => app.apply_clear_parent_inverse(entity),
                 InspectorEdit::AddComponent(kind) => app.apply_component_change(entity, kind, true),
                 InspectorEdit::RemoveComponent(kind) => {
@@ -18874,7 +19069,7 @@ end
         height: u32,
     ) -> gn_rhi::CapturedImage {
         let renderer = app.renderer.as_mut().expect("renderer creado");
-        let lights = directional_lights_for_renderer(&app.world);
+        let lights = lights_for_renderer(&app.world);
         renderer.set_lights(&lights, 0.15);
         renderer
             .render_offscreen_with_outline(width, height, &app.camera, &app.draw_items, None)
@@ -19532,11 +19727,7 @@ end
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let light = find_demo(&app, "Luz direccional");
         app.selection.select(Some(light));
-        let before_direction = app
-            .world
-            .directional_light()
-            .expect("luz del mundo")
-            .direction;
+        let before_direction = app.world.light().expect("luz del mundo").direction;
         let before_rotation = app.world.transform_of(light).expect("transform de la luz");
 
         let _ = render_with_world_light(&mut app, 800, 600);
@@ -19556,11 +19747,7 @@ end
             app.viewport_dirty,
             "la edición ensucia el Viewport como en el Inspector"
         );
-        let after_direction = app
-            .world
-            .directional_light()
-            .expect("luz del mundo")
-            .direction;
+        let after_direction = app.world.light().expect("luz del mundo").direction;
         let dot = gn_math::Vec3::from(before_direction)
             .dot(gn_math::Vec3::from(after_direction))
             .clamp(-1.0, 1.0);
@@ -19755,7 +19942,7 @@ end
         let light = find_demo(&app, "Luz direccional");
         app.selection.select(Some(light));
         let before = app.world.transform_of(light).expect("transform antes");
-        let direction_before = app.world.directional_light().expect("luz del mundo");
+        let direction_before = app.world.light().expect("luz del mundo");
 
         let _ = render_with_world_light(&mut app, 800, 600);
         let image_before = render_with_world_light(&mut app, 800, 600);
@@ -19841,7 +20028,7 @@ end
             image_after.rgba, image_before.rgba,
             "mover la luz no cambia la iluminación: la imagen queda idéntica"
         );
-        let direction_after = app.world.directional_light().expect("luz del mundo");
+        let direction_after = app.world.light().expect("luz del mundo");
         assert_eq!(
             direction_after.direction, direction_before.direction,
             "la dirección no cambia al mover"
@@ -19897,12 +20084,8 @@ end
         app.selection.select(Some(light));
         app.tool = crate::gizmo::GizmoTool::Rotate;
         let before = app.world.transform_of(light).expect("transform antes");
-        let direction_before = gn_math::Vec3::from(
-            app.world
-                .directional_light()
-                .expect("luz del mundo")
-                .direction,
-        );
+        let direction_before =
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction);
 
         let _ = render_with_world_light(&mut app, 800, 600);
         let image_before = render_with_world_light(&mut app, 800, 600);
@@ -20003,12 +20186,8 @@ end
             "la selección se conserva"
         );
 
-        let direction_after = gn_math::Vec3::from(
-            app.world
-                .directional_light()
-                .expect("luz del mundo")
-                .direction,
-        );
+        let direction_after =
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction);
         let direction_dot = direction_before.dot(direction_after).clamp(-1.0, 1.0);
         // Yaw puro: la componente Y de la dirección no cambia, así que
         // el coseno no baja de 0.8 aunque el giro sea de 45 grados; el
@@ -21077,12 +21256,8 @@ end
         app.selection.select(Some(light));
         app.tool = crate::gizmo::GizmoTool::Rotate;
         let before = app.world.transform_of(light).expect("transform antes");
-        let direction_before = gn_math::Vec3::from(
-            app.world
-                .directional_light()
-                .expect("luz del mundo")
-                .direction,
-        );
+        let direction_before =
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction);
 
         let ctx = egui::Context::default();
         let mut time = 0.0;
@@ -21129,12 +21304,8 @@ end
         }
         frame(vec![press(last, false)], &mut app);
         let after = app.world.transform_of(light).expect("transform tras rotar");
-        let direction_after = gn_math::Vec3::from(
-            app.world
-                .directional_light()
-                .expect("luz del mundo")
-                .direction,
-        );
+        let direction_after =
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction);
         assert!(
             direction_before.dot(direction_after) < 0.97,
             "la dirección gira con el arrastre: {direction_before:?} -> {direction_after:?}"
@@ -21148,12 +21319,7 @@ end
             "deshacer devuelve el cuaternión exacto de la luz"
         );
         assert_eq!(
-            gn_math::Vec3::from(
-                app.world
-                    .directional_light()
-                    .expect("luz del mundo")
-                    .direction
-            ),
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction),
             direction_before,
             "y con él su dirección original"
         );
@@ -21161,12 +21327,7 @@ end
         frame(history_key_events(egui::Key::Y, false), &mut app);
         assert_eq!(app.world.transform_of(light), Some(after), "rehacer exacto");
         assert_eq!(
-            gn_math::Vec3::from(
-                app.world
-                    .directional_light()
-                    .expect("luz del mundo")
-                    .direction
-            ),
+            gn_math::Vec3::from(app.world.light().expect("luz del mundo").direction),
             direction_after,
             "y la dirección girada vuelve exacta"
         );
@@ -21778,7 +21939,7 @@ end
         gn_log::reset_validation_errors();
         let app = EditorApp::new_with_options(I18n::spanish(), None, true)
             .expect("editor con segunda luz");
-        let lights = app.world.directional_lights();
+        let lights = app.world.lights();
         assert_eq!(lights.len(), 2, "dos luces con el flag: {lights:?}");
         assert!(
             lights.iter().all(|luz| luz.casts_shadow),
@@ -21793,17 +21954,11 @@ end
                     == Some(I18n::spanish().t(TextKey::DemoLightSecondary))
             })
             .expect("la contraluz tiene su entidad");
-        assert_eq!(
-            app.world
-                .directional_light_of(contraluz)
-                .expect("luz")
-                .intensity,
-            0.7
-        );
+        assert_eq!(app.world.light_of(contraluz).expect("luz").intensity, 0.7);
 
         let app = EditorApp::new(I18n::spanish(), None).expect("editor por defecto");
         assert_eq!(
-            app.world.directional_lights().len(),
+            app.world.lights().len(),
             1,
             "sin flag la escena por defecto no cambia"
         );
@@ -22162,7 +22317,7 @@ end
             &mut time,
         );
         assert!(
-            app.world.directional_light_of(light).is_some(),
+            app.world.light_of(light).is_some(),
             "con el campo en edición, Supr no borra la luz"
         );
         gn_log::assert_clean("test delete_key_removes_the_selection_and_respects_text_focus");
@@ -23516,6 +23671,7 @@ end
         assert!(app.apply_scale_edit(cube, 2, 0.001).unwrap());
         // Y en la luz: posición larga y color/intensidad largos.
         assert!(app.apply_position_edit(light, 0, -157.426).unwrap());
+        let light_now = crate::inspector::light_properties_of(&app.world, light).expect("luz");
         assert!(
             crate::inspector::set_light_properties(
                 &mut app.world,
@@ -23524,6 +23680,7 @@ end
                     color: [12345.678, 0.001, 1000.0],
                     intensity: 12345.678,
                     casts_shadow: true,
+                    ..light_now
                 },
             )
             .unwrap()
@@ -24213,6 +24370,24 @@ end
         gn_log::assert_clean("test creating_each_kind_from_the_hierarchy_menu");
     }
 
+    /// Crear una luz de punto desde el mismo camino que el menú: tipo
+    /// Point, intensidad pensada para la atenuación 1/d² y nombre propio.
+    #[test]
+    fn creating_a_point_light_sets_its_kind_and_defaults() {
+        let mut app =
+            EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
+        let entity = app
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point))
+            .expect("luz de punto");
+        let light = app.world.light_of(entity).expect("componente luz");
+        assert_eq!(light.kind, gn_scene::LightKind::Point);
+        assert_eq!(
+            light.intensity, 10.0,
+            "intensidad de luz puntual (atenuación 1/d²)"
+        );
+        assert_eq!(app.world.name_of(entity).as_deref(), Some("Point light"));
+    }
+
     /// 5h (ruta real de UI): con 8 luces el ítem «Luz direccional»
     /// del menú está deshabilitado (click sin efecto); al borrar una
     /// vuelve a crear; sin ninguna luz la imagen va sin iluminar.
@@ -24233,28 +24408,24 @@ end
             let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
             click_menu_item(&ctx, &mut app, &mut time, &out, "Luz direccional");
         }
-        assert_eq!(
-            app.world.directional_lights().len(),
-            8,
-            "ocho luces creadas"
-        );
+        assert_eq!(app.world.lights().len(), 8, "ocho luces creadas");
         let empty_point = hierarchy_empty_point(&app);
         let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
         click_menu_item(&ctx, &mut app, &mut time, &out, "Luz direccional");
         assert_eq!(
-            app.world.directional_lights().len(),
+            app.world.lights().len(),
             8,
             "con 8 el ítem está deshabilitado: no crea la novena"
         );
 
         let lit = render_with_world_light(&mut app, 800, 600);
         for entity in app.world.entities() {
-            if app.world.directional_light_of(entity).is_some() {
+            if app.world.light_of(entity).is_some() {
                 let copied = entity;
                 app.execute_delete_entity(copied);
             }
         }
-        assert!(app.world.directional_lights().is_empty(), "sin ninguna luz");
+        assert!(app.world.lights().is_empty(), "sin ninguna luz");
         let unlit = render_with_world_light(&mut app, 800, 600);
         let differing = lit
             .rgba
@@ -24646,7 +24817,7 @@ end
         // Píxeles blancos de contorno en un render con la selección actual.
         let outline_pixels = |app: &mut EditorApp| -> usize {
             let renderer = app.renderer.as_mut().expect("renderer creado");
-            let lights = directional_lights_for_renderer(&app.world);
+            let lights = lights_for_renderer(&app.world);
             renderer.set_lights(&lights, 0.15);
             let items = crate::selection::pick_items(&app.world);
             let Some(spec) = crate::outline::outline_spec(&app.world, app.selection, &items) else {
@@ -24781,7 +24952,7 @@ end
             },
         )
         .expect("editor con dos luces");
-        assert_eq!(app.world.directional_lights().len(), 2);
+        assert_eq!(app.world.lights().len(), 2);
         let before = render_with_world_light(&mut app, 800, 600);
         let _ = render_with_world_light(&mut app, 800, 600);
 
@@ -25056,7 +25227,7 @@ end
         assert!(app.world.transform_of(entity).is_some(), "con Transform");
         assert!(app.world.camera_of(entity).is_some(), "con Camera");
         assert_eq!(app.world.mesh_renderer_of(entity), None);
-        assert_eq!(app.world.directional_light_of(entity), None);
+        assert_eq!(app.world.light_of(entity), None);
         app.history
             .undo(&mut app.world, &mut app.registry)
             .expect("deshacer");
@@ -25962,7 +26133,7 @@ end
         assert!(app.world.is_folder(folder));
         assert!(app.world.transform_of(folder).is_none(), "sin Transform");
         assert!(app.world.mesh_source_of(folder).is_none(), "sin malla");
-        assert!(app.world.directional_light_of(folder).is_none());
+        assert!(app.world.light_of(folder).is_none());
         assert!(app.world.camera_of(folder).is_none());
         assert_eq!(app.world.name_of(folder).as_deref(), Some("Carpeta"));
         assert_eq!(
@@ -27217,9 +27388,7 @@ end
                 },
             )
             .unwrap();
-        world
-            .insert(cube, gn_scene::DirectionalLight::default())
-            .unwrap();
+        world.insert(cube, gn_scene::Light::default()).unwrap();
         world.propagate();
         let mut play = PlayMode::new(world);
         play.physics = Some(gn_physics::PhysicsSimulation::from_world(
@@ -27247,13 +27416,7 @@ end
         let collider = play.world.collider_of(cube).expect("Collider");
         assert_eq!(collider.scale, gn_math::Vec3::splat(2.0));
         assert!(collider.is_trigger);
-        assert_eq!(
-            play.world
-                .directional_light_of(cube)
-                .expect("luz")
-                .intensity,
-            3.5
-        );
+        assert_eq!(play.world.light_of(cube).expect("luz").intensity, 3.5);
         assert!(!play.world.physics_of(cube).expect("Physics").use_gravity);
         // Y el collider de Rapier se reconstruyó con la forma nueva.
         let (min, max) = play
@@ -27945,9 +28108,7 @@ mod play_light_tests {
                 },
             )
             .unwrap();
-        world
-            .insert(light, gn_scene::DirectionalLight::default())
-            .unwrap();
+        world.insert(light, gn_scene::Light::default()).unwrap();
         world.propagate();
         let before = world.transform_of(light).unwrap().rotation;
         let mut play = PlayMode::new(world);
@@ -27997,7 +28158,7 @@ mod play_light_tests {
             app.world.transform2d_of(entity).is_some(),
             app.world.mesh_source_of(entity).is_some()
                 || app.world.mesh_renderer_of(entity).is_some(),
-            app.world.directional_light_of(entity).is_some(),
+            app.world.light_of(entity).is_some(),
             app.world.texture_source_of(entity).is_some(),
             app.world.camera_of(entity).is_some(),
             app.world.collider_of(entity).is_some(),

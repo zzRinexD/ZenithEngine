@@ -449,31 +449,40 @@ pub fn set_local_transform(
     })
 }
 
-/// Foto editable de una luz direccional (4e etapa 2): color lineal,
-/// intensidad y marca de sombra. Es el estado que el historial
-/// deshace/rehace por completo (sin pasar por el Transform).
+/// Foto editable de una luz (4e etapa 2): tipo, color lineal,
+/// intensidad, parámetros del tipo y marca de sombra. Es el estado que
+/// el historial deshace/rehace por completo (sin pasar por el Transform).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightProperties {
+    pub kind: gn_scene::LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    pub range: f32,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub size: f32,
     pub casts_shadow: bool,
 }
 
 /// Propiedades actuales de la luz de la entidad, si la tiene.
 pub fn light_properties_of(world: &World, entity: Entity) -> Option<LightProperties> {
-    world
-        .directional_light_of(entity)
-        .map(|light| LightProperties {
-            color: light.color,
-            intensity: light.intensity,
-            casts_shadow: light.casts_shadow,
-        })
+    world.light_of(entity).map(|light| LightProperties {
+        kind: light.kind,
+        color: light.color,
+        intensity: light.intensity,
+        range: light.range,
+        inner_angle: light.inner_angle,
+        outer_angle: light.outer_angle,
+        size: light.size,
+        casts_shadow: light.casts_shadow,
+    })
 }
 
 /// Pone las propiedades editables de la luz de `entity` (4e etapa 2):
-/// color e intensidad finitos (intensidad además >= 0) o error sin
-/// tocar el mundo; entidad sin luz o muerta es `StaleEntity`.
-/// Devuelve `true` si algo cambió de verdad.
+/// color e intensidad finitos (intensidad además >= 0), alcance positivo,
+/// ángulos del cono 0..=180 con interior <= exterior y tamaño no negativo;
+/// si no, error sin tocar el mundo. Entidad sin luz o muerta es
+/// `StaleEntity`. Devuelve `true` si algo cambió de verdad.
 pub fn set_light_properties(
     world: &mut World,
     entity: Entity,
@@ -487,6 +496,20 @@ pub fn set_light_properties(
     if !properties.intensity.is_finite() || properties.intensity < 0.0 {
         return Err(EditError::InvalidValue(properties.intensity));
     }
+    if !properties.range.is_finite() || properties.range <= 0.0 {
+        return Err(EditError::InvalidValue(properties.range));
+    }
+    for angle in [properties.inner_angle, properties.outer_angle] {
+        if !angle.is_finite() || !(0.0..=180.0).contains(&angle) {
+            return Err(EditError::InvalidValue(angle));
+        }
+    }
+    if properties.inner_angle > properties.outer_angle {
+        return Err(EditError::InvalidValue(properties.inner_angle));
+    }
+    if !properties.size.is_finite() || properties.size < 0.0 {
+        return Err(EditError::InvalidValue(properties.size));
+    }
     let current = light_properties_of(world, entity).ok_or(EditError::StaleEntity)?;
     if current == properties {
         return Ok(false);
@@ -494,9 +517,14 @@ pub fn set_light_properties(
     world
         .insert(
             entity,
-            gn_scene::DirectionalLight {
+            gn_scene::Light {
+                kind: properties.kind,
                 color: properties.color,
                 intensity: properties.intensity,
+                range: properties.range,
+                inner_angle: properties.inner_angle,
+                outer_angle: properties.outer_angle,
+                size: properties.size,
                 casts_shadow: properties.casts_shadow,
             },
         )
@@ -1147,7 +1175,7 @@ mod tests {
     #[test]
     fn reset_shown_transform_resets_only_the_shown_properties() {
         use gn_core::store::{Handle, MaterialTag, MeshTag};
-        use gn_scene::{DirectionalLight, MeshRenderer, Name};
+        use gn_scene::{Light, MeshRenderer, Name};
 
         let mut world = World::new();
         let custom = Transform {
@@ -1160,7 +1188,7 @@ mod tests {
         // Inspector no muestra) queda intacta.
         let light = world.spawn();
         world.insert(light, custom).unwrap();
-        world.insert(light, DirectionalLight::default()).unwrap();
+        world.insert(light, Light::default()).unwrap();
         world.propagate();
         assert!(reset_transform_shown(&mut world, light).unwrap());
         let light_after = world.transform_of(light).unwrap();
@@ -1373,15 +1401,15 @@ mod tests {
     /// D59). Es la misma fuente que lee `render_viewport`.
     #[test]
     fn editing_the_light_rotation_changes_the_world_light_direction() {
-        use gn_scene::DirectionalLight;
+        use gn_scene::Light;
 
         let mut world = World::new();
         let light = world.spawn();
         world.insert(light, Transform::default()).unwrap();
-        world.insert(light, DirectionalLight::default()).unwrap();
+        world.insert(light, Light::default()).unwrap();
         world.propagate();
 
-        let before = world.directional_light().expect("luz del mundo");
+        let before = world.light().expect("luz del mundo");
         assert!(
             close(before.direction, [0.0, 0.0, -1.0]),
             "identidad = -Z: {:?}",
@@ -1389,7 +1417,7 @@ mod tests {
         );
 
         assert!(set_rotation_degrees(&mut world, light, 1, 90.0).unwrap());
-        let after = world.directional_light().expect("luz del mundo");
+        let after = world.light().expect("luz del mundo");
         assert!(
             close(after.direction, [-1.0, 0.0, 0.0]),
             "yaw 90 debe girar la dirección a -X: {:?}",
@@ -1457,25 +1485,31 @@ mod tests {
     /// los valores inválidos no tocan el mundo y sin luz es error.
     #[test]
     fn set_light_properties_validates_and_applies() {
-        use gn_scene::DirectionalLight;
+        use gn_scene::Light;
 
         let mut world = World::new();
         let light = world.spawn();
         world
             .insert(
                 light,
-                DirectionalLight {
+                Light {
                     color: [1.0, 1.0, 1.0],
                     intensity: 0.85,
                     casts_shadow: true,
+                    ..Light::default()
                 },
             )
             .unwrap();
         let plain = world.spawn();
 
         let updated = LightProperties {
+            kind: gn_scene::LightKind::Point,
             color: [1.0, 0.85, 0.7],
             intensity: 0.5,
+            range: 8.0,
+            inner_angle: 20.0,
+            outer_angle: 35.0,
+            size: 2.0,
             casts_shadow: false,
         };
         assert!(set_light_properties(&mut world, light, updated).unwrap());
@@ -1496,6 +1530,19 @@ mod tests {
             },
             LightProperties {
                 color: [f32::INFINITY, 0.0, 0.0],
+                ..updated
+            },
+            LightProperties {
+                range: 0.0,
+                ..updated
+            },
+            LightProperties {
+                inner_angle: 90.0,
+                outer_angle: 45.0,
+                ..updated
+            },
+            LightProperties {
+                size: -1.0,
                 ..updated
             },
         ] {

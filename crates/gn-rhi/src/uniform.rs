@@ -5,20 +5,21 @@ use std::mem::{offset_of, size_of};
 /// Máximo de luces direccionales que suma el shader (4e, D105): el
 /// array fijo del UBO. Con más luces en la llamada se usan las
 /// primeras 8 y el renderer avisa una vez en el log.
-pub const MAX_DIRECTIONAL_LIGHTS: usize = 8;
+pub const MAX_LIGHTS: usize = 8;
 /// Máximo de luces que proyectan sombra a la vez (4e revisión,
 /// D105): cada una tiene su propio mapa de 4096² (un slot por luz,
 /// dos imágenes por slot, una por frame en vuelo). De las marcadas
 /// proyectan las 4 primeras; el renderer avisa una vez por racha.
 pub const MAX_SHADOW_LIGHTS: usize = 4;
 
-/// Cámara + luz + sombras por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
+/// Cámara + luces + sombras por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
 /// Layout std140: view@0, proj@64, view_proj@128, camera_pos@192,
 /// lights_dir@208 (8 vec4, w=slot de sombra o -1), lights_color@336
-/// (8 vec4, w=intensidad), ambient_intensity@464,
-/// light_view_projs@480 (4 mat4, una por luz con sombra),
-/// shadow_params@736 (4 vec4: clip por mundo, bias base, bias de
-/// pendiente y texel en mundo, por slot), shadow_pcf@800, size 816.
+/// (8 vec4, w=intensidad), lights_pos@464 (8 vec4, w=tipo de luz),
+/// lights_params@592 (8 vec4), ambient_intensity@720,
+/// light_view_projs@736 (4 mat4, una por luz con sombra),
+/// shadow_params@992 (4 vec4: clip por mundo, bias base, bias de
+/// pendiente y texel en mundo, por slot), shadow_pcf@1056, size 1072.
 /// (4e: el UBO era de 352 B con una sola luz y una sola matriz;
 /// ver D105.)
 #[repr(C)]
@@ -31,9 +32,15 @@ pub struct CameraUniform {
     /// Direcciones de propagación de las luces (mundo); solo valen
     /// las primeras `ambient_intensity.y`. `w` = slot de sombra de
     /// esta luz (0..MAX_SHADOW_LIGHTS) o -1 si no proyecta.
-    pub lights_dir: [[f32; 4]; MAX_DIRECTIONAL_LIGHTS],
+    pub lights_dir: [[f32; 4]; MAX_LIGHTS],
     /// Color lineal de cada luz; `w` = su intensidad.
-    pub lights_color: [[f32; 4]; MAX_DIRECTIONAL_LIGHTS],
+    pub lights_color: [[f32; 4]; MAX_LIGHTS],
+    /// Posición en mundo de cada luz; `w` = tipo (0 direccional,
+    /// 1 punto, 2 foco, 3 área).
+    pub lights_pos: [[f32; 4]; MAX_LIGHTS],
+    /// Por luz: x=alcance, y=cos(ángulo interior), z=cos(ángulo
+    /// exterior), w=lado del cuadrado de la luz de área.
+    pub lights_params: [[f32; 4]; MAX_LIGHTS],
     /// x=ambiente (una sola vez, D105), y=número de luces,
     /// z=iluminación habilitada (1 si hay luces), w=número de luces
     /// con sombra asignadas (informativo; el shader decide por slot).
@@ -58,6 +65,8 @@ impl CameraUniform {
     pub const OFFSET_CAMERA_POS: usize = offset_of!(Self, camera_pos);
     pub const OFFSET_LIGHT_DIR: usize = offset_of!(Self, lights_dir);
     pub const OFFSET_LIGHT_COLOR: usize = offset_of!(Self, lights_color);
+    pub const OFFSET_LIGHT_POS: usize = offset_of!(Self, lights_pos);
+    pub const OFFSET_LIGHT_PARAMS: usize = offset_of!(Self, lights_params);
     pub const OFFSET_AMBIENT_INTENSITY: usize = offset_of!(Self, ambient_intensity);
     pub const OFFSET_LIGHT_VIEW_PROJ: usize = offset_of!(Self, light_view_projs);
     pub const OFFSET_SHADOW_PARAMS: usize = offset_of!(Self, shadow_params);
@@ -70,19 +79,21 @@ mod tests {
 
     #[test]
     fn std140_layout_matches_shader() {
-        // 4e (D105): el array de 8 luces desplaza lo que va detrás;
+        // 4e (D105) + tipos de luz: los arrays desplazan lo que va detrás;
         // el orden y el tamaño son el contrato con triangle.wgsl.
-        assert_eq!(CameraUniform::SIZE, 816);
+        assert_eq!(CameraUniform::SIZE, 1072);
         assert_eq!(CameraUniform::OFFSET_VIEW, 0);
         assert_eq!(CameraUniform::OFFSET_PROJ, 64);
         assert_eq!(CameraUniform::OFFSET_VIEW_PROJ, 128);
         assert_eq!(CameraUniform::OFFSET_CAMERA_POS, 192);
         assert_eq!(CameraUniform::OFFSET_LIGHT_DIR, 208);
         assert_eq!(CameraUniform::OFFSET_LIGHT_COLOR, 336);
-        assert_eq!(CameraUniform::OFFSET_AMBIENT_INTENSITY, 464);
-        assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 480);
-        assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 736);
-        assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 800);
+        assert_eq!(CameraUniform::OFFSET_LIGHT_POS, 464);
+        assert_eq!(CameraUniform::OFFSET_LIGHT_PARAMS, 592);
+        assert_eq!(CameraUniform::OFFSET_AMBIENT_INTENSITY, 720);
+        assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 736);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 992);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 1056);
         for offset in [
             CameraUniform::OFFSET_VIEW,
             CameraUniform::OFFSET_PROJ,
@@ -90,6 +101,8 @@ mod tests {
             CameraUniform::OFFSET_CAMERA_POS,
             CameraUniform::OFFSET_LIGHT_DIR,
             CameraUniform::OFFSET_LIGHT_COLOR,
+            CameraUniform::OFFSET_LIGHT_POS,
+            CameraUniform::OFFSET_LIGHT_PARAMS,
             CameraUniform::OFFSET_AMBIENT_INTENSITY,
             CameraUniform::OFFSET_LIGHT_VIEW_PROJ,
             CameraUniform::OFFSET_SHADOW_PARAMS,

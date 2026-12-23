@@ -16,7 +16,7 @@ use gn_scene::{Entity, World};
 pub enum HierarchyIconKind {
     /// Entidad con `MeshRenderer`.
     Mesh,
-    /// Sin malla pero con `DirectionalLight` (la luz de la demo).
+    /// Sin malla pero con `Light` (la luz de la demo).
     Light,
     /// Carpeta organizativa.
     Folder,
@@ -30,7 +30,7 @@ pub fn icon_kind(world: &World, entity: Entity) -> HierarchyIconKind {
         HierarchyIconKind::Folder
     } else if world.mesh_renderer_of(entity).is_some() {
         HierarchyIconKind::Mesh
-    } else if world.directional_light_of(entity).is_some() {
+    } else if world.light_of(entity).is_some() {
         HierarchyIconKind::Light
     } else {
         HierarchyIconKind::Empty
@@ -188,7 +188,7 @@ fn collect(
 mod tests {
     use super::*;
     use gn_core::store::{Handle, MaterialTag, MeshTag};
-    use gn_scene::{DirectionalLight, MeshRenderer, Name};
+    use gn_scene::{Light, MeshRenderer, Name};
 
     fn world_with_tree() -> (World, Entity, Entity, Entity, Entity) {
         let mut world = World::new();
@@ -272,7 +272,7 @@ mod tests {
             )
             .unwrap();
         let light = world.spawn();
-        world.insert(light, DirectionalLight::default()).unwrap();
+        world.insert(light, Light::default()).unwrap();
         let empty = world.spawn();
         let both = world.spawn();
         world
@@ -284,7 +284,7 @@ mod tests {
                 },
             )
             .unwrap();
-        world.insert(both, DirectionalLight::default()).unwrap();
+        world.insert(both, Light::default()).unwrap();
 
         assert_eq!(icon_kind(&world, mesh), HierarchyIconKind::Mesh);
         assert_eq!(icon_kind(&world, light), HierarchyIconKind::Light);
