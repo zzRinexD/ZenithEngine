@@ -226,14 +226,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             var to_light = camera.lights_pos[li].xyz - input.world_pos;
             if (kind == 3) {
                 // Área cuadrada: punto representativo (el más cercano del
-                // cuadrado, en el plano perpendicular a la dirección).
+                // cuadrado, en un plano horizontal). El cuadrado emite
+                // hacia abajo, independientemente de la rotación de la
+                // luz, para que la referencia visual y la iluminación
+                // coincidan.
+                let area_axis = vec3f(0.0, -1.0, 0.0);
                 let up_ref = select(
                     vec3f(0.0, 1.0, 0.0),
                     vec3f(0.0, 0.0, 1.0),
-                    abs(axis.y) > 0.99,
+                    abs(area_axis.y) > 0.99,
                 );
-                let right = normalize(cross(up_ref, axis));
-                let up = cross(axis, right);
+                let right = normalize(cross(up_ref, area_axis));
+                let up = cross(area_axis, right);
                 let half_size = max(camera.lights_params[li].w, 0.0) * 0.5;
                 let rel = input.world_pos - camera.lights_pos[li].xyz;
                 let closest = camera.lights_pos[li].xyz

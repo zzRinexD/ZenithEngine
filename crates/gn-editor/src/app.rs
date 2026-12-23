@@ -14296,7 +14296,6 @@ impl EditorApp {
             };
             let (_, _, pos) = global.to_scale_rotation_translation();
             let (_, _, pos) = global.to_scale_rotation_translation();
-            let rotation = global.to_scale_rotation_translation().1;
             let size = 0.4f32;
             let color = match light.kind {
                 gn_scene::LightKind::Directional => egui::Color32::from_rgb(255, 200, 80),
@@ -14373,21 +14372,14 @@ impl EditorApp {
                     }
                 }
                 gn_scene::LightKind::Area => {
-                    // Cuadrado en el plano perpendicular a la dirección.
-                    let (_, rot, _) = global.to_scale_rotation_translation();
-                    let dir = (rot * gn_math::Vec3::NEG_Z).normalize_or_zero();
-                    let right = if dir.y.abs() > 0.99 {
-                        gn_math::Vec3::X
-                    } else {
-                        gn_math::Vec3::Y.cross(dir).normalize_or_zero()
-                    };
-                    let up = dir.cross(right).normalize_or_zero();
+                    // Cuadrado horizontal (plano XZ), como un panel de
+                    // techo que emite hacia abajo.
                     let half = light.size * 0.5;
                     let corners = [
-                        pos + right * (-half) + up * (-half),
-                        pos + right * (half) + up * (-half),
-                        pos + right * (half) + up * (half),
-                        pos + right * (-half) + up * (half),
+                        pos + gn_math::Vec3::new(-half, 0.0, -half),
+                        pos + gn_math::Vec3::new(half, 0.0, -half),
+                        pos + gn_math::Vec3::new(half, 0.0, half),
+                        pos + gn_math::Vec3::new(-half, 0.0, half),
                     ];
                     for i in 0..4 {
                         world_segments.push((corners[i], corners[(i + 1) % 4]));
