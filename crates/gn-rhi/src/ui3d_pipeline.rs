@@ -8,8 +8,8 @@ use std::slice;
 
 use ash::vk;
 
-use crate::{Context, Result, RhiError};
 use crate::ui2d::UiTextAlignment;
+use crate::{Context, Result, RhiError};
 
 /// Vértice de UI diegética 3D (formato del `ui3d.wgsl`).
 #[repr(C)]

@@ -418,20 +418,31 @@ impl PlayMode {
                 let mut best_layer: u32 = 0;
                 let mut best_dist: f32 = f32::MAX;
                 if let Some(cam_entity) = self.world.active_camera() {
-                    let (Some(_cam), Some(global)) = (self.world.camera_of(cam_entity), self.world.global_transform_of(cam_entity)) else {
+                    let (Some(_cam), Some(global)) = (
+                        self.world.camera_of(cam_entity),
+                        self.world.global_transform_of(cam_entity),
+                    ) else {
                         return;
                     };
                     let (_, rotation, translation) = global.to_scale_rotation_translation();
                     let origin = translation;
                     let dir = (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero();
                     for entity in self.world.draw_order() {
-                        let Some(ui) = self.world.ui_of(entity) else { continue; };
-                        if ui.presence != gn_scene::UiPresence::Diegetic { continue; }
-                        let Some(g) = self.world.global_transform2d_of(entity) else { continue; };
+                        let Some(ui) = self.world.ui_of(entity) else {
+                            continue;
+                        };
+                        if ui.presence != gn_scene::UiPresence::Diegetic {
+                            continue;
+                        }
+                        let Some(g) = self.world.global_transform2d_of(entity) else {
+                            continue;
+                        };
                         let visual = visuals.get(&entity);
                         let visible = visual.map(|v| v.visible).unwrap_or(true);
                         let enabled = visual.map(|v| v.enabled).unwrap_or(true);
-                        if !visible || !enabled { continue; }
+                        if !visible || !enabled {
+                            continue;
+                        }
                         // clip_rect containment of hit point handled after raycast
                         let plane = self
                             .world
@@ -439,22 +450,37 @@ impl PlayMode {
                             .map(|t| t.plane)
                             .unwrap_or_default()
                             .effective(ui.presence);
-                        let hit = gn_scene::ray_intersect_ui_plane(plane, origin, dir, g.anchor, g.rotation, g.size);
-                        let Some(hit_pt) = hit else { continue; };
+                        let hit = gn_scene::ray_intersect_ui_plane(
+                            plane, origin, dir, g.anchor, g.rotation, g.size,
+                        );
+                        let Some(hit_pt) = hit else {
+                            continue;
+                        };
                         // clip_rect
                         if let Some(clip) = self.world.ui_clip_rect(entity) {
                             let (min, max) = clip;
-                            if hit_pt.x < min.x || hit_pt.y < min.y || hit_pt.x > max.x || hit_pt.y > max.y {
+                            if hit_pt.x < min.x
+                                || hit_pt.y < min.y
+                                || hit_pt.x > max.x
+                                || hit_pt.y > max.y
+                            {
                                 continue;
                             }
                         }
                         let n = plane.normal();
                         let denom = dir.dot(n);
-                        if denom.abs() < 1e-6 { continue; }
+                        if denom.abs() < 1e-6 {
+                            continue;
+                        }
                         let t = (g.anchor - origin).dot(n) / denom;
-                        if t < 0.0 { continue; }
+                        if t < 0.0 {
+                            continue;
+                        }
                         let layer = visual.map(|v| v.layer).unwrap_or(ui.layer);
-                        if best_entity.is_none() || layer > best_layer || (layer == best_layer && t < best_dist) {
+                        if best_entity.is_none()
+                            || layer > best_layer
+                            || (layer == best_layer && t < best_dist)
+                        {
                             best_entity = Some(entity);
                             best_layer = layer;
                             best_dist = t;
@@ -466,12 +492,20 @@ impl PlayMode {
                 if new_hovered != self.diegetic_hovered {
                     if let Some(prev) = self.diegetic_hovered {
                         let context = self.script_context(0.0);
-                        let reports = self.scripts.event(u64::from(prev.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverExit), &context);
+                        let reports = self.scripts.event(
+                            u64::from(prev.index()),
+                            &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverExit),
+                            &context,
+                        );
                         self.handle_script_reports(reports);
                     }
                     if let Some(cur) = new_hovered {
                         let context = self.script_context(0.0);
-                        let reports = self.scripts.event(u64::from(cur.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverEnter), &context);
+                        let reports = self.scripts.event(
+                            u64::from(cur.index()),
+                            &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverEnter),
+                            &context,
+                        );
                         self.handle_script_reports(reports);
                     }
                     self.diegetic_hovered = new_hovered;
@@ -481,22 +515,37 @@ impl PlayMode {
                         self.diegetic_pressed = Some(entity);
                         self.set_focus(Some(entity));
                         let context = self.script_context(0.0);
-                        let reports = self.scripts.event(u64::from(entity.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Pressed), &context);
+                        let reports = self.scripts.event(
+                            u64::from(entity.index()),
+                            &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Pressed),
+                            &context,
+                        );
                         self.handle_script_reports(reports);
                     }
                 }
                 if self.input.left_released {
                     if let Some(pressed) = self.diegetic_pressed.take() {
                         let context = self.script_context(0.0);
-                        let reports = self.scripts.event(u64::from(pressed.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Released), &context);
+                        let reports = self.scripts.event(
+                            u64::from(pressed.index()),
+                            &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Released),
+                            &context,
+                        );
                         self.handle_script_reports(reports);
                         if new_hovered == Some(pressed) {
-                            let reports = self.scripts.event(u64::from(pressed.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click), &context);
+                            let reports = self.scripts.event(
+                                u64::from(pressed.index()),
+                                &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click),
+                                &context,
+                            );
                             self.handle_script_reports(reports);
                         }
                     }
                 }
-                if !self.input.left_down && self.diegetic_pressed.is_some() && !self.input.left_released {
+                if !self.input.left_down
+                    && self.diegetic_pressed.is_some()
+                    && !self.input.left_released
+                {
                     self.diegetic_pressed = None;
                 }
             }
@@ -12558,7 +12607,8 @@ impl EditorApp {
             if !visual.visible {
                 continue;
             }
-            let text = i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+            let text =
+                i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
             let plane_source = self
                 .world
                 .transform2d_of(entity)
@@ -12977,83 +13027,83 @@ impl EditorApp {
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-            for (tab, key) in [
-                (CentralTab::Viewport, TextKey::Viewport),
-                (CentralTab::Camera, TextKey::DemoCamera),
-            ] {
-                let resp = central_tab(ui, self.i18n.t(key), self.central_tab == tab);
-                if self.central_tab == tab {
-                    active_rect = Some(resp.rect);
-                    active_tab_id = Some(tab.clone());
-                }
-                if resp.clicked() && self.central_tab != tab {
-                    self.central_tab = tab;
-                    self.scroll_tab_into_view = true;
-                    self.last_scrolled_tab = None;
-                    // El contenido cambia: repintar la textura.
-                    self.viewport_dirty = true;
-                    ui.ctx().request_repaint();
-                }
-            }
-            // Pestañas de código Lua abiertas: nombre, • si hay cambios sin
-            // guardar y × para cerrarlas. Se pueden tener varias a la vez.
-            let mut select: Option<String> = None;
-            let mut close: Option<String> = None;
-            for document in &self.lua_tabs {
-                let selected = matches!(
-                    &self.central_tab,
-                    CentralTab::Lua(active) if *active == document.path
-                );
-                let (clicked, close_clicked, rect) = ui
-                    .scope(|ui| {
-                        let (c, cl) = lua_tab(
-                            ui,
-                            &document.file_name(),
-                            document.is_modified(),
-                            selected,
-                        );
-                        (c, cl, ui.min_rect())
-                    })
-                    .inner;
-                if selected {
-                    active_rect = Some(rect);
-                    active_tab_id = Some(CentralTab::Lua(document.path.clone()));
-                }
-                if clicked && !selected {
-                    select = Some(document.path.clone());
-                }
-                if close_clicked {
-                    close = Some(document.path.clone());
-                }
-            }
-            if self.scroll_tab_into_view {
-                let current = self.central_tab.clone();
-                if active_tab_id.as_ref() == Some(&current) {
-                    if self.last_scrolled_tab != Some(current.clone()) {
-                        if let Some(rect) = active_rect {
-                            ui.scroll_to_rect(rect, None);
-                            self.last_scrolled_tab = Some(current.clone());
+                    for (tab, key) in [
+                        (CentralTab::Viewport, TextKey::Viewport),
+                        (CentralTab::Camera, TextKey::DemoCamera),
+                    ] {
+                        let resp = central_tab(ui, self.i18n.t(key), self.central_tab == tab);
+                        if self.central_tab == tab {
+                            active_rect = Some(resp.rect);
+                            active_tab_id = Some(tab.clone());
+                        }
+                        if resp.clicked() && self.central_tab != tab {
+                            self.central_tab = tab;
+                            self.scroll_tab_into_view = true;
+                            self.last_scrolled_tab = None;
+                            // El contenido cambia: repintar la textura.
+                            self.viewport_dirty = true;
+                            ui.ctx().request_repaint();
                         }
                     }
-                    // Consumir el flag: el usuario puede arrastrar el
-                    // scrollbar o usar la rueda sin que rebote a la activa.
-                    self.scroll_tab_into_view = false;
-                }
-                // Si el cambio de pestaña ocurrió en este frame, la pestaña
-                // activa dibujada aún es la anterior: se mantiene el flag
-                // y se desplaza en el siguiente frame, sin rebotes posteriores.
-            }
-            if let Some(path) = select {
-                self.central_tab = CentralTab::Lua(path.clone());
-                self.scroll_tab_into_view = true;
-                self.last_scrolled_tab = None;
-                self.viewport_dirty = true;
-                ui.ctx().request_repaint();
-            }
-            if let Some(path) = close {
-                self.request_close_lua_tab(&path);
-            }
-                });// fin del ScrollArea horizontal (D136)
+                    // Pestañas de código Lua abiertas: nombre, • si hay cambios sin
+                    // guardar y × para cerrarlas. Se pueden tener varias a la vez.
+                    let mut select: Option<String> = None;
+                    let mut close: Option<String> = None;
+                    for document in &self.lua_tabs {
+                        let selected = matches!(
+                            &self.central_tab,
+                            CentralTab::Lua(active) if *active == document.path
+                        );
+                        let (clicked, close_clicked, rect) = ui
+                            .scope(|ui| {
+                                let (c, cl) = lua_tab(
+                                    ui,
+                                    &document.file_name(),
+                                    document.is_modified(),
+                                    selected,
+                                );
+                                (c, cl, ui.min_rect())
+                            })
+                            .inner;
+                        if selected {
+                            active_rect = Some(rect);
+                            active_tab_id = Some(CentralTab::Lua(document.path.clone()));
+                        }
+                        if clicked && !selected {
+                            select = Some(document.path.clone());
+                        }
+                        if close_clicked {
+                            close = Some(document.path.clone());
+                        }
+                    }
+                    if self.scroll_tab_into_view {
+                        let current = self.central_tab.clone();
+                        if active_tab_id.as_ref() == Some(&current) {
+                            if self.last_scrolled_tab != Some(current.clone()) {
+                                if let Some(rect) = active_rect {
+                                    ui.scroll_to_rect(rect, None);
+                                    self.last_scrolled_tab = Some(current.clone());
+                                }
+                            }
+                            // Consumir el flag: el usuario puede arrastrar el
+                            // scrollbar o usar la rueda sin que rebote a la activa.
+                            self.scroll_tab_into_view = false;
+                        }
+                        // Si el cambio de pestaña ocurrió en este frame, la pestaña
+                        // activa dibujada aún es la anterior: se mantiene el flag
+                        // y se desplaza en el siguiente frame, sin rebotes posteriores.
+                    }
+                    if let Some(path) = select {
+                        self.central_tab = CentralTab::Lua(path.clone());
+                        self.scroll_tab_into_view = true;
+                        self.last_scrolled_tab = None;
+                        self.viewport_dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(path) = close {
+                        self.request_close_lua_tab(&path);
+                    }
+                }); // fin del ScrollArea horizontal (D136)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let i18n = self.i18n;
                 let gear = gear_button(ui).on_hover_text(i18n.t(TextKey::ViewportSettings));
@@ -13435,7 +13485,9 @@ impl EditorApp {
         if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
             debug!(
                 "viewport: cursor grab={} visible={} (play={})",
-                want_grab, want_visible, self.play.is_some()
+                want_grab,
+                want_visible,
+                self.play.is_some()
             );
             self.cursor_grabbed = want_grab;
             self.cursor_visible_last = want_visible;
@@ -27287,17 +27339,35 @@ end
 mod play_light_tests {
     use super::*;
 
-/// D135: la pausa F6 libera y muestra el cursor; el lock de Lua lo mantiene
+    /// D135: la pausa F6 libera y muestra el cursor; el lock de Lua lo mantiene
     /// capturado/oculto (respetando visible); en edición manda la
     /// navegación libre (D81), ocultando al capturar con el derecho.
     #[test]
     fn cursor_effective_releases_on_pause_and_respects_lock() {
-        assert_eq!(cursor_effective(true, true, true, false, false), (false, true));
-        assert_eq!(cursor_effective(true, false, true, false, false), (true, false));
-        assert_eq!(cursor_effective(true, false, true, true, false), (true, true));
-        assert_eq!(cursor_effective(true, false, false, true, false), (false, true));
-        assert_eq!(cursor_effective(false, false, false, true, true), (true, false));
-        assert_eq!(cursor_effective(false, false, false, true, false), (false, true));
+        assert_eq!(
+            cursor_effective(true, true, true, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            cursor_effective(true, false, true, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            cursor_effective(true, false, true, true, false),
+            (true, true)
+        );
+        assert_eq!(
+            cursor_effective(true, false, false, true, false),
+            (false, true)
+        );
+        assert_eq!(
+            cursor_effective(false, false, false, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            cursor_effective(false, false, false, true, false),
+            (false, true)
+        );
     }
 
     fn frame(ctx: &egui::Context, app: &mut EditorApp, events: Vec<egui::Event>, time: &mut f64) {

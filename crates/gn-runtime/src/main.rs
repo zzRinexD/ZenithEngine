@@ -31,7 +31,11 @@ use gn_log::{assert_clean, error, info, warn};
 use gn_math::Vec3;
 use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{Context, DrawItem, MaterialHandle, Renderer};
-use winit::{event::WindowEvent, keyboard::KeyCode, window::{CursorGrabMode, Window}};
+use winit::{
+    event::WindowEvent,
+    keyboard::KeyCode,
+    window::{CursorGrabMode, Window},
+};
 
 const HELP: &str = "\
 gn-runtime: ejecuta un juego exportado de Zenith Engine
@@ -136,7 +140,9 @@ fn main() {
     let window = project.window_config().window;
     let (width, height) = window.resolution();
     let desc = WindowDesc {
-        title: project.manifest.name.clone(),
+        // D137: título = nombre de la escena (o nombre del .zen sin
+        // extensión), no el nombre interno del proyecto (.zenproj).
+        title: game::scene_window_title(&project),
         width,
         height,
         maximized: window.maximized(),
@@ -170,6 +176,18 @@ struct RuntimeApp {
     left_down: bool,
     left_pressed: bool,
     left_released: bool,
+    /// Posición absoluta del cursor y delta acumulado por CursorMoved cuando
+    /// está libre (D137); cuando está bloqueado se usa el delta relativo de
+    /// `DeviceEvent::MouseMotion` que aporta la plataforma.
+    cursor_pos: (i32, i32),
+    cursor_delta: (f32, f32),
+    /// Botón derecho/medio mantenido y flancos (D137).
+    right_down: bool,
+    right_pressed: bool,
+    right_released: bool,
+    middle_down: bool,
+    middle_pressed: bool,
+    middle_released: bool,
     /// Imágenes de UI decodificadas (ruta -> RGBA8) para no releerlas por frame.
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
@@ -189,6 +207,14 @@ impl RuntimeApp {
             left_down: false,
             left_pressed: false,
             left_released: false,
+            cursor_pos: (0, 0),
+            cursor_delta: (0.0, 0.0),
+            right_down: false,
+            right_pressed: false,
+            right_released: false,
+            middle_down: false,
+            middle_pressed: false,
+            middle_released: false,
             ui_texture_cache: std::collections::HashMap::new(),
         }
     }
@@ -351,35 +377,96 @@ impl App for RuntimeApp {
         self.context = Some(context);
         self.renderer = Some(renderer);
         self.start_game();
+        // D137: el título refleja la escena cargada (nombre o nombre del .zen).
+        let _ = window.set_title(&game::scene_window_title(&self.project));
         assert_clean("inicio del runtime");
     }
 
     fn on_event(&mut self, event: &WindowEvent, _window: &Window) {
-        if let WindowEvent::MouseInput { state, button, .. } = event
-            && *button == winit::event::MouseButton::Left
-        {
-            match state {
-                winit::event::ElementState::Pressed => {
-                    self.left_down = true;
-                    self.left_pressed = true;
+        match event {
+            // D137: posición absoluta del cursor y delta para cuando está
+            // libre; cuando está bloqueado la plataforma aporta el delta
+            // relativo por DeviceEvent::MouseMotion (no se suma aquí).
+            WindowEvent::CursorMoved { position, .. } => {
+                let new_pos = (position.x as i32, position.y as i32);
+                let locked = self
+                    .session
+                    .as_ref()
+                    .map(|session| session.cursor_locked)
+                    .unwrap_or(false);
+                if !locked {
+                    let delta = (
+                        (new_pos.0 - self.cursor_pos.0) as f32,
+                        (new_pos.1 - self.cursor_pos.1) as f32,
+                    );
+                    self.cursor_delta.0 += delta.0;
+                    self.cursor_delta.1 += delta.1;
                 }
-                winit::event::ElementState::Released => {
-                    self.left_down = false;
-                    self.left_released = true;
+                self.cursor_pos = new_pos;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = *state == winit::event::ElementState::Pressed;
+                match button {
+                    winit::event::MouseButton::Left => {
+                        self.left_down = pressed;
+                        if pressed {
+                            self.left_pressed = true;
+                        } else {
+                            self.left_released = true;
+                        }
+                    }
+                    winit::event::MouseButton::Right => {
+                        self.right_down = pressed;
+                        if pressed {
+                            self.right_pressed = true;
+                        } else {
+                            self.right_released = true;
+                        }
+                    }
+                    winit::event::MouseButton::Middle => {
+                        self.middle_down = pressed;
+                        if pressed {
+                            self.middle_pressed = true;
+                        } else {
+                            self.middle_released = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
+            _ => {}
         }
     }
 
     fn on_update(&mut self, dt: f32, input: &InputState) {
-        let mut snapshot =
-            game::input_snapshot(&input.keys, &self.previous_keys, input.mouse_delta);
+        let locked = self
+            .session
+            .as_ref()
+            .map(|session| session.cursor_locked)
+            .unwrap_or(false);
+        // D137: delta del ratón — relativo (DeviceEvent::MouseMotion) cuando
+        // está bloqueado; absoluto (CursorMoved) cuando está libre, para que
+        // la UI siga respondiendo con el puntero libre.
+        let mouse_delta = if locked {
+            input.mouse_delta
+        } else {
+            self.cursor_delta
+        };
+        let mut snapshot = game::input_snapshot(&input.keys, &self.previous_keys, mouse_delta);
         // El puntero alimenta el hit-test de la UI: coordenadas de ventana
-        // (origen arriba-izquierda) y flancos del botón izquierdo.
-        snapshot.cursor = Some([input.cursor_pos.0 as f32, input.cursor_pos.1 as f32]);
+        // (origen arriba-izquierda) y flancos de los botones.
+        snapshot.cursor = Some([self.cursor_pos.0 as f32, self.cursor_pos.1 as f32]);
         snapshot.left_down = self.left_down;
         snapshot.left_pressed = std::mem::take(&mut self.left_pressed);
         snapshot.left_released = std::mem::take(&mut self.left_released);
+        snapshot.right_down = self.right_down;
+        snapshot.right_pressed = std::mem::take(&mut self.right_pressed);
+        snapshot.right_released = std::mem::take(&mut self.right_released);
+        snapshot.middle_down = self.middle_down;
+        snapshot.middle_pressed = std::mem::take(&mut self.middle_pressed);
+        snapshot.middle_released = std::mem::take(&mut self.middle_released);
+        // Consumir el delta acumulado por CursorMoved en este frame.
+        self.cursor_delta = (0.0, 0.0);
         self.previous_keys = input.keys.clone();
         let Some(session) = &mut self.session else {
             return;
@@ -397,6 +484,24 @@ impl App for RuntimeApp {
             camera_rotation,
         ));
         sync_camera(&mut self.camera, &session.world);
+    }
+
+    /// D137: aplica la captura/visibilidad del cursor justo después del step,
+    /// para que el cambio pedido por Lua (`input.set_cursor_locked` /
+    /// `set_cursor_visible`) llegue a la ventana en el mismo frame.
+    fn on_update_with_window(&mut self, dt: f32, input: &InputState, window: &Window) {
+        self.on_update(dt, input);
+        if let Some(session) = &self.session {
+            apply_cursor(window, session.cursor_locked, session.cursor_visible);
+        }
+    }
+
+    /// D137: con el cursor bloqueado el Host acumula `DeviceEvent::MouseMotion`
+    /// en `InputState::mouse_delta` para que el delta relativo fluya.
+    fn wants_mouse_capture(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.cursor_locked)
     }
 
     fn on_render(&mut self, window: &Window) {
@@ -456,9 +561,6 @@ impl App for RuntimeApp {
         renderer.set_ui3d_vertices(ui3d_vertices);
         if let Err(err) = renderer.render(width, height, false, &self.camera, &items, false) {
             error!("runtime: error al renderizar: {err}");
-        }
-        if let Some(session) = &self.session {
-            apply_cursor(window, session.cursor_locked, session.cursor_visible);
         }
     }
 

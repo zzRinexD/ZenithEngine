@@ -113,6 +113,12 @@ pub fn input_snapshot(ctx: &egui::Context) -> InputSnapshot {
             left_released: input.pointer.button_released(egui::PointerButton::Primary),
             cursor_locked: false,
             cursor_visible: true,
+            right_down: false,
+            right_pressed: false,
+            right_released: false,
+            middle_down: false,
+            middle_pressed: false,
+            middle_released: false,
         }
     })
 }

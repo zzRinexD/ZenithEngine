@@ -465,6 +465,9 @@ pub struct GameSession {
     pub cursor_locked: bool,
     /// Estado de visibilidad del cursor (D135).
     pub cursor_visible: bool,
+    /// Hover/pulsación de la UI diegética 3D entre frames (D134).
+    diegetic_hovered: Option<gn_scene::Entity>,
+    diegetic_pressed: Option<gn_scene::Entity>,
 }
 
 impl GameSession {
@@ -566,6 +569,8 @@ impl GameSession {
             focused_ui: None,
             cursor_locked: false,
             cursor_visible: true,
+            diegetic_hovered: None,
+            diegetic_pressed: None,
         }
     }
 
@@ -706,6 +711,145 @@ impl GameSession {
                 &context,
             );
             self.handle_reports(reports);
+        }
+        // D134: UI diegética 3D — si la incidental no capturó el puntero,
+        // rayo desde la cámara activa sobre paneles diegéticos (visible y
+        // enabled, clip_rect, prioridad de capa y más cercano), con los
+        // mismos eventos y consumo que el PlayMode del editor.
+        let incidental_hit = cursor.and_then(|p| gn_scene::hit_test_ui(&rects, p));
+        if incidental_hit.is_none() {
+            let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+                std::collections::HashMap::new();
+            for (id, visual) in self.scripts.ui_visuals() {
+                if let Some(entity) = self.entity_by_id(id) {
+                    visuals.insert(entity, visual);
+                }
+            }
+            let mut best_entity: Option<gn_scene::Entity> = None;
+            let mut best_layer: u32 = 0;
+            let mut best_dist: f32 = f32::MAX;
+            if let Some(cam_entity) = self.world.active_camera() {
+                let Some(global) = self.world.global_transform_of(cam_entity) else {
+                    return;
+                };
+                let (_, rotation, translation) = global.to_scale_rotation_translation();
+                let origin = translation;
+                let dir = (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                for entity in self.world.draw_order() {
+                    let Some(ui) = self.world.ui_of(entity) else {
+                        continue;
+                    };
+                    if ui.presence != gn_scene::UiPresence::Diegetic {
+                        continue;
+                    }
+                    let Some(g) = self.world.global_transform2d_of(entity) else {
+                        continue;
+                    };
+                    let visual = visuals.get(&entity);
+                    let visible = visual.map(|v| v.visible).unwrap_or(true);
+                    let enabled = visual.map(|v| v.enabled).unwrap_or(true);
+                    if !visible || !enabled {
+                        continue;
+                    }
+                    let plane = self
+                        .world
+                        .transform2d_of(entity)
+                        .map(|t| t.plane)
+                        .unwrap_or_default()
+                        .effective(ui.presence);
+                    let Some(hit_pt) = gn_scene::ray_intersect_ui_plane(
+                        plane, origin, dir, g.anchor, g.rotation, g.size,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(clip) = self.world.ui_clip_rect(entity) {
+                        let (min, max) = clip;
+                        if hit_pt.x < min.x
+                            || hit_pt.y < min.y
+                            || hit_pt.x > max.x
+                            || hit_pt.y > max.y
+                        {
+                            continue;
+                        }
+                    }
+                    let n = plane.normal();
+                    let denom = dir.dot(n);
+                    if denom.abs() < 1e-6 {
+                        continue;
+                    }
+                    let t = (g.anchor - origin).dot(n) / denom;
+                    if t < 0.0 {
+                        continue;
+                    }
+                    let layer = visual.map(|v| v.layer).unwrap_or(ui.layer);
+                    if best_entity.is_none()
+                        || layer > best_layer
+                        || (layer == best_layer && t < best_dist)
+                    {
+                        best_entity = Some(entity);
+                        best_layer = layer;
+                        best_dist = t;
+                    }
+                }
+            }
+            let new_hovered = best_entity;
+            if new_hovered != self.diegetic_hovered {
+                if let Some(prev) = self.diegetic_hovered {
+                    let context = self.context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(prev.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverExit),
+                        &context,
+                    );
+                    self.handle_reports(reports);
+                }
+                if let Some(cur) = new_hovered {
+                    let context = self.context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(cur.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverEnter),
+                        &context,
+                    );
+                    self.handle_reports(reports);
+                }
+                self.diegetic_hovered = new_hovered;
+            }
+            if self.input.left_pressed {
+                if let Some(entity) = new_hovered {
+                    self.diegetic_pressed = Some(entity);
+                    self.set_focus(Some(entity));
+                    let context = self.context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(entity.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Pressed),
+                        &context,
+                    );
+                    self.handle_reports(reports);
+                }
+            }
+            if self.input.left_released {
+                if let Some(pressed) = self.diegetic_pressed.take() {
+                    let context = self.context(0.0);
+                    let reports = self.scripts.event(
+                        u64::from(pressed.index()),
+                        &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Released),
+                        &context,
+                    );
+                    self.handle_reports(reports);
+                    if new_hovered == Some(pressed) {
+                        let reports = self.scripts.event(
+                            u64::from(pressed.index()),
+                            &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click),
+                            &context,
+                        );
+                        self.handle_reports(reports);
+                    }
+                }
+            }
+            if !self.input.left_down && self.diegetic_pressed.is_some() && !self.input.left_released
+            {
+                self.diegetic_pressed = None;
+            }
         }
         self.update_ui_keyboard();
     }
@@ -960,7 +1104,8 @@ impl GameSession {
                 continue;
             };
             let visual = visuals.get(&entity).cloned().unwrap_or_default();
-            let text = i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+            let text =
+                i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
             let plane_source = self
                 .world
                 .transform2d_of(entity)
@@ -1738,6 +1883,154 @@ mod tests {
         assert_eq!(
             visuals[0].1.text, "clic",
             "el click llega al script de la UI"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D137: la UI diegética 3D recibe el click en el runtime: el rayo desde
+    /// la cámara activa la captura (anclada a una entidad 3D) y dispara
+    /// on_click() en su script.
+    #[test]
+    fn diegetic_ui_receives_click_in_the_runtime() {
+        let dir = temp_project("diegetic_click");
+        let mut world = gn_scene::World::new();
+        // Cámara activa mirando -Z desde el origen.
+        let camera = world.spawn();
+        world
+            .insert(
+                camera,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::ZERO,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                camera,
+                gn_scene::CameraComponent {
+                    is_main: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Panel diegético en el plano XY a z=-5, hijo de una entidad 3D
+        // (el anclaje 3D viene del padre, D127) y cubriendo toda la pantalla
+        // para que cualquier puntero lo capture.
+        let anchor = world.spawn();
+        world
+            .insert(
+                anchor,
+                gn_scene::Transform {
+                    translation: gn_math::Vec3::new(0.0, 0.0, -5.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ui = world.spawn_empty();
+        world
+            .insert(
+                ui,
+                gn_scene::Ui {
+                    presence: gn_scene::UiPresence::Diegetic,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                ui,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(-100.0, -100.0),
+                    size: gn_math::Vec2::new(200.0, 200.0),
+                    plane: gn_scene::UiPlane::Xy,
+                    rotation: 0.0,
+                },
+            )
+            .unwrap();
+        world.set_parent(ui, anchor).unwrap();
+        world
+            .insert(
+                ui,
+                gn_scene::Scripts(vec![gn_scene::ScriptEntry {
+                    path: "assets/scripts/diegetic.lua".into(),
+                    vars: Default::default(),
+                }]),
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("assets/scripts/diegetic.lua"),
+            "function on_click() text = 'clic' end",
+        )
+        .unwrap();
+        world.propagate();
+        let mut session = GameSession::with_collision_meshes(
+            dir.clone(),
+            world,
+            std::collections::HashMap::new(),
+        );
+        session.start();
+        // Pulsa y suelta con el puntero sobre el panel (la incidental no lo
+        // captura: el rayo diegético sí, por el centro de la cámara).
+        session.set_input(gn_script::InputSnapshot {
+            cursor: Some([2.0, 2.0]),
+            left_down: true,
+            left_pressed: true,
+            ..Default::default()
+        });
+        session.update(1.0 / 60.0);
+        session.set_input(gn_script::InputSnapshot {
+            cursor: Some([2.0, 2.0]),
+            left_released: true,
+            ..Default::default()
+        });
+        session.update(1.0 / 60.0);
+        let visuals = session.scripts.ui_visuals();
+        assert_eq!(
+            visuals[0].1.text, "clic",
+            "el click diegético llega al script (D137)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D137: `input.set_cursor_locked(true)` se aplica al GameSession y el
+    /// delta de ratón llega acumulado en su snapshot.
+    #[test]
+    fn set_cursor_locked_applies_and_carries_mouse_delta() {
+        let dir = temp_project("cursor_lock");
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn_empty();
+        world
+            .insert(
+                entity,
+                gn_scene::Scripts(vec![gn_scene::ScriptEntry {
+                    path: "assets/scripts/cursor.lua".into(),
+                    vars: Default::default(),
+                }]),
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("assets/scripts/cursor.lua"),
+            "function update(dt) input.set_cursor_locked(true) end",
+        )
+        .unwrap();
+        world.propagate();
+        let mut session = GameSession::with_collision_meshes(
+            dir.clone(),
+            world,
+            std::collections::HashMap::new(),
+        );
+        session.start();
+        session.set_input(gn_script::InputSnapshot {
+            mouse_delta: [12.0, -4.0],
+            ..Default::default()
+        });
+        session.update(1.0 / 60.0);
+        assert!(session.cursor_locked, "set_cursor_locked(true) se aplica");
+        assert_eq!(
+            session.input.mouse_delta,
+            [12.0, -4.0],
+            "el delta de ratón llega acumulado al snapshot (D137)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

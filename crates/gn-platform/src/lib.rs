@@ -487,6 +487,18 @@ pub trait App: 'static {
     fn on_event(&mut self, event: &WindowEvent, window: &Window);
     /// Actualización lógica. `dt` en segundos; `input` con teclado/ratón.
     fn on_update(&mut self, dt: f32, input: &InputState);
+    /// Igual que `on_update` pero con la ventana disponible, para aplicar
+    /// estado del sistema justo después del step (D137: captura de cursor).
+    /// Por defecto delega en `on_update`; los que necesiten la ventana lo
+    /// sobrescriben.
+    fn on_update_with_window(&mut self, dt: f32, input: &InputState, _window: &Window) {
+        self.on_update(dt, input);
+    }
+    /// true si la app quiere el ratón capturado para deltas relativos
+    /// (D137: `input.set_cursor_locked(true)` desde Lua). Por defecto false.
+    fn wants_mouse_capture(&self) -> bool {
+        false
+    }
     fn on_render(&mut self, window: &Window);
     fn on_resize(&mut self, width: u32, height: u32);
     fn on_occlusion(&mut self, _occluded: bool) {}
@@ -534,6 +546,13 @@ struct Host<A: App> {
     raw_right_down: bool,
     /// Último intento de captura: limita los reintentos por movimiento.
     last_capture_attempt: Option<Instant>,
+}
+
+/// ¿Se acumula el delta de `DeviceEvent::MouseMotion`? (D137: el cursor
+/// bloqueado desde Lua pide captura aunque el Host no la haya activado con
+/// el botón derecho.)
+fn accumulates_mouse_motion(captured: bool, wants_capture: bool) -> bool {
+    captured || wants_capture
 }
 
 impl<A: App> Host<A> {
@@ -1165,7 +1184,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
         }
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.input.mouse_captured {
+            if accumulates_mouse_motion(self.input.mouse_captured, self.app.wants_mouse_capture()) {
                 self.input.mouse_delta.0 += delta.0 as f32;
                 self.input.mouse_delta.1 += delta.1 as f32;
             } else {
@@ -1191,7 +1210,10 @@ impl<A: App> ApplicationHandler for Host<A> {
         } else {
             dt
         };
-        self.app.on_update(dt, &self.input);
+        match &self.window {
+            Some(window) => self.app.on_update_with_window(dt, &self.input, window),
+            None => self.app.on_update(dt, &self.input),
+        }
         if self.app.should_exit() {
             self.exit(event_loop);
             return;
@@ -1327,8 +1349,8 @@ mod tests {
         App, CAPTURE_RETRY_INTERVAL, CaptureState, EventCounters, EventTrace, FocusPolicy,
         HeldAction, HeldActions, Host, InputState, KeyEvent, MOVEMENT_KEYS, MouseButton,
         MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc, WindowEvent,
-        format_event_trace, format_mouse_trace, key_event_from_winit, movement_axes,
-        next_render_deadline, release_all_state, window_event_name,
+        accumulates_mouse_motion, format_event_trace, format_mouse_trace, key_event_from_winit,
+        movement_axes, next_render_deadline, release_all_state, window_event_name,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -1469,6 +1491,14 @@ mod tests {
             "mouse-trace: +1234ms MouseInput button=Right state=Pressed foco=true captura_antes=false captura_despues=true teclas_movimiento=[KeyW]"
         );
         eprintln!("{line}");
+    }
+
+    #[test]
+    fn mouse_motion_accumulates_when_the_app_requests_capture() {
+        assert!(accumulates_mouse_motion(false, true));
+        assert!(accumulates_mouse_motion(true, false));
+        assert!(!accumulates_mouse_motion(false, false));
+        assert!(accumulates_mouse_motion(true, true));
     }
 
     #[test]
