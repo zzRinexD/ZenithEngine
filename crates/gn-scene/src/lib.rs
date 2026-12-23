@@ -579,7 +579,7 @@ impl Default for Collider {
             offset: Vec3::ZERO,
             rotation: [0.0; 3],
             scale: Vec3::ONE,
-            contact_offset: 0.1,
+            contact_offset: 0.01,
         }
     }
 }
