@@ -1056,7 +1056,10 @@ impl PlayMode {
                         );
                     }
                 }
-                gn_script::HostCommand::SetUiClipChildren { entity, clip_children } => {
+                gn_script::HostCommand::SetUiClipChildren {
+                    entity,
+                    clip_children,
+                } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
                         let _ = self.world.insert(

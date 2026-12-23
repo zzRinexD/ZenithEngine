@@ -1375,7 +1375,10 @@ impl GameSession {
                         );
                     }
                 }
-                gn_script::HostCommand::SetUiClipChildren { entity, clip_children } => {
+                gn_script::HostCommand::SetUiClipChildren {
+                    entity,
+                    clip_children,
+                } => {
                     if let Some(target) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(target).unwrap_or_default();
                         let _ = self.world.insert(

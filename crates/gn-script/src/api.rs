@@ -2099,7 +2099,10 @@ fn ui_table(
                     write_state
                         .borrow_mut()
                         .commands
-                        .push(HostCommand::SetUiClipChildren { entity, clip_children });
+                        .push(HostCommand::SetUiClipChildren {
+                            entity,
+                            clip_children,
+                        });
                     Value::Boolean(clip_children)
                 }
                 "focused" => {
