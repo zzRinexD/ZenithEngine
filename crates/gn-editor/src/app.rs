@@ -7061,13 +7061,13 @@ impl EditorApp {
                         0.01,
                         0.0..=1.0,
                     );
-                     commit |= numeric_inspector_row(
-                         ui,
-                         i18n.t(TextKey::ContactOffset),
-                         &mut edited.contact_offset,
-                         0.01,
-                         0.0..=1.0,
-                     );
+                    commit |= numeric_inspector_row(
+                        ui,
+                        i18n.t(TextKey::ContactOffset),
+                        &mut edited.contact_offset,
+                        0.01,
+                        0.0..=1.0,
+                    );
                     if toggle_switch(ui, &mut edited.is_trigger, i18n.t(TextKey::IsTrigger))
                         .clicked()
                     {
@@ -14295,39 +14295,109 @@ impl EditorApp {
                 continue;
             };
             let (_, _, pos) = global.to_scale_rotation_translation();
+            let (_, _, pos) = global.to_scale_rotation_translation();
+            let rotation = global.to_scale_rotation_translation().1;
             let size = 0.4f32;
-            let c = [
-                pos + gn_math::Vec3::new(-size, -size, -size),
-                pos + gn_math::Vec3::new(size, -size, -size),
-                pos + gn_math::Vec3::new(size, size, -size),
-                pos + gn_math::Vec3::new(-size, size, -size),
-                pos + gn_math::Vec3::new(-size, -size, size),
-                pos + gn_math::Vec3::new(size, -size, size),
-                pos + gn_math::Vec3::new(size, size, size),
-                pos + gn_math::Vec3::new(-size, size, size),
-            ];
-            let edges = [
-                (0, 1),
-                (1, 2),
-                (2, 3),
-                (3, 0),
-                (4, 5),
-                (5, 6),
-                (6, 7),
-                (7, 4),
-                (0, 4),
-                (1, 5),
-                (2, 6),
-                (3, 7),
-            ];
             let color = match light.kind {
                 gn_scene::LightKind::Directional => egui::Color32::from_rgb(255, 200, 80),
                 gn_scene::LightKind::Point => egui::Color32::from_rgb(255, 255, 120),
                 gn_scene::LightKind::Spot => egui::Color32::from_rgb(120, 200, 255),
                 gn_scene::LightKind::Area => egui::Color32::from_rgb(200, 120, 255),
             };
-            for (a, b) in edges {
-                let (a, b) = (c[a], c[b]);
+            // Generar segmentos 3D según el tipo de luz.
+            let mut world_segments: Vec<(gn_math::Vec3, gn_math::Vec3)> = Vec::new();
+            match light.kind {
+                gn_scene::LightKind::Directional | gn_scene::LightKind::Spot => {
+                    // Flecha en la dirección de propagación.
+                    let (_, rot, _) = global.to_scale_rotation_translation();
+                    let dir = (rot * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                    let tip = pos + dir * 1.0;
+                    world_segments.push((pos, tip));
+                    // Punta de flecha.
+                    let up = if dir.y.abs() > 0.99 {
+                        gn_math::Vec3::X
+                    } else {
+                        gn_math::Vec3::Y
+                    };
+                    let right = dir.cross(up).normalize_or_zero();
+                    let up2 = right.cross(dir).normalize_or_zero();
+                    let base = tip - dir * 0.2;
+                    world_segments.push((base + right * 0.1, tip));
+                    world_segments.push((base - right * 0.1, tip));
+                    world_segments.push((base + up2 * 0.1, tip));
+                    world_segments.push((base - up2 * 0.1, tip));
+                    if light.kind == gn_scene::LightKind::Spot {
+                        // Cono: base circular en la posición, ápice en pos+dir.
+                        let radius = 0.3f32;
+                        let segments = 8;
+                        let base_center = pos;
+                        let apex = pos + dir * 0.8;
+                        for i in 0..segments {
+                            let a = (i as f32 / segments as f32) * std::f32::consts::TAU;
+                            let b = ((i + 1) as f32 / segments as f32) * std::f32::consts::TAU;
+                            let pa = base_center + (right * a.cos() + up2 * a.sin()) * radius;
+                            let pb = base_center + (right * b.cos() + up2 * b.sin()) * radius;
+                            world_segments.push((pa, pb));
+                            world_segments.push((pa, apex));
+                        }
+                    }
+                }
+                gn_scene::LightKind::Point => {
+                    // Cubo de alambre.
+                    let c = [
+                        pos + gn_math::Vec3::new(-size, -size, -size),
+                        pos + gn_math::Vec3::new(size, -size, -size),
+                        pos + gn_math::Vec3::new(size, size, -size),
+                        pos + gn_math::Vec3::new(-size, size, -size),
+                        pos + gn_math::Vec3::new(-size, -size, size),
+                        pos + gn_math::Vec3::new(size, -size, size),
+                        pos + gn_math::Vec3::new(size, size, size),
+                        pos + gn_math::Vec3::new(-size, size, size),
+                    ];
+                    let edges = [
+                        (0, 1),
+                        (1, 2),
+                        (2, 3),
+                        (3, 0),
+                        (4, 5),
+                        (5, 6),
+                        (6, 7),
+                        (7, 4),
+                        (0, 4),
+                        (1, 5),
+                        (2, 6),
+                        (3, 7),
+                    ];
+                    for (a, b) in edges {
+                        world_segments.push((c[a], c[b]));
+                    }
+                }
+                gn_scene::LightKind::Area => {
+                    // Cuadrado en el plano perpendicular a la dirección.
+                    let (_, rot, _) = global.to_scale_rotation_translation();
+                    let dir = (rot * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                    let right = if dir.y.abs() > 0.99 {
+                        gn_math::Vec3::X
+                    } else {
+                        gn_math::Vec3::Y.cross(dir).normalize_or_zero()
+                    };
+                    let up = dir.cross(right).normalize_or_zero();
+                    let half = light.size * 0.5;
+                    let corners = [
+                        pos + right * (-half) + up * (-half),
+                        pos + right * (half) + up * (-half),
+                        pos + right * (half) + up * (half),
+                        pos + right * (-half) + up * (half),
+                    ];
+                    for i in 0..4 {
+                        world_segments.push((corners[i], corners[(i + 1) % 4]));
+                    }
+                    // Diagonales.
+                    world_segments.push((corners[0], corners[2]));
+                    world_segments.push((corners[1], corners[3]));
+                }
+            }
+            for (a, b) in world_segments {
                 let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b) else {
                     continue;
                 };
