@@ -23,4 +23,5 @@ pub mod scene;
 pub mod scene_io;
 pub mod scripting;
 pub mod selection;
+pub mod settings;
 pub mod theme;

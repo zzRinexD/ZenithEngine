@@ -3001,25 +3001,16 @@ fn panel_title(ui: &mut egui::Ui, text: &str, icon: PanelIcon) {
     panel_tab_header(ui, text, icon, |_, _| {});
 }
 
-/// Botón de menú con la MISMA cápsula que el grupo de controles de
-/// simulación (mismos colores y borde): texto que abre un menú
-/// desplegable. Al pasar el cursor solo se aviva el texto.
-fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut egui::Ui)) {
+/// Texto de un botón del menú superior, SIN cápsula propia: la cápsula la
+/// pinta el grupo que agrupa varios botones (File/Preferences). Al pasar el
+/// cursor solo se aviva el texto.
+fn menu_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let galley =
         ui.painter()
             .layout_no_wrap(text.to_string(), font.clone(), crate::theme::TEXT_NORMAL);
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(galley.size().x + 20.0, 24.0),
-        egui::Sense::click(),
-    );
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(6),
-        crate::theme::CONTROL_BAR_BG,
-        egui::Stroke::new(2.0, crate::theme::CONTROL_BAR_BORDER),
-        egui::StrokeKind::Inside,
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x, 24.0), egui::Sense::click());
     let color = if response.hovered() {
         crate::theme::TEXT_NORMAL
     } else {
@@ -3032,6 +3023,13 @@ fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut eg
         font,
         color,
     );
+    response
+}
+
+/// Botón de menú con la MISMA cápsula que el grupo de controles de
+/// simulación: texto que abre un menú desplegable.
+fn flat_menu_button(ui: &mut egui::Ui, text: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    let response = menu_text_button(ui, text);
     egui::Popup::menu(&response).show(|ui| contents(ui));
 }
 
@@ -4848,6 +4846,11 @@ fn vec2_edit_row(
 
 pub struct EditorApp {
     i18n: I18n,
+    /// ¿Está abierto el panel flotante de preferencias?
+    show_preferences: bool,
+    /// Archivo de preferencias globales (idioma del editor). `None` si el
+    /// entorno no tiene carpeta de configuración: entonces no se persiste.
+    settings_path: Option<std::path::PathBuf>,
     // Orden de declaración = orden de destrucción: el renderer (con el
     // allocator GPU) cae antes que el contexto, como en `gn-app`.
     renderer: Option<Renderer>,
@@ -7266,6 +7269,8 @@ impl EditorApp {
 
         Ok(Self {
             i18n,
+            show_preferences: false,
+            settings_path: crate::settings::settings_path(),
             renderer: Some(renderer),
             context: Some(context),
             world,
@@ -7721,6 +7726,55 @@ impl EditorApp {
         self.export.open = open;
         if start {
             self.start_export();
+        }
+    }
+
+    /// Panel flotante de preferencias: idioma de la interfaz. El cambio se
+    /// aplica al instante y se guarda en las preferencias globales, así que
+    /// se conserva entre arranques y al cambiar de proyecto.
+    fn preferences_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_preferences {
+            return;
+        }
+        let i18n = self.i18n;
+        let mut open = self.show_preferences;
+        let mut chosen: Option<gn_i18n::Locale> = None;
+        egui::Window::new(i18n.t(TextKey::Preferences))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                ui.label(i18n.t(TextKey::Language));
+                for locale in [gn_i18n::Locale::English, gn_i18n::Locale::Spanish] {
+                    let label = match locale {
+                        gn_i18n::Locale::English => i18n.t(TextKey::LanguageEnglish),
+                        gn_i18n::Locale::Spanish => i18n.t(TextKey::LanguageSpanish),
+                    };
+                    if ui.radio(i18n.locale() == locale, label).clicked() {
+                        chosen = Some(locale);
+                    }
+                }
+            });
+        self.show_preferences = open;
+        if let Some(locale) = chosen {
+            self.set_locale(locale);
+        }
+    }
+
+    /// Cambia el idioma de la interfaz y lo persiste en las preferencias
+    /// globales del editor.
+    fn set_locale(&mut self, locale: gn_i18n::Locale) {
+        if self.i18n.locale() == locale {
+            return;
+        }
+        self.i18n = I18n::new(locale);
+        info!("preferencias: idioma {}", locale.code());
+        if let Some(path) = &self.settings_path
+            && let Err(error) = crate::settings::save_locale_at(path, locale)
+        {
+            warn!("preferencias: {error}");
         }
     }
 
@@ -14446,12 +14500,43 @@ impl EditorApp {
         let mut toggle_play = false;
         let mut toggle_pause = false;
         let mut step_once = false;
+        let mut open_preferences = false;
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(menu_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                flat_menu_button(ui, self.i18n.t(TextKey::FileMenu), |ui| {
+                // File y Preferences comparten UNA sola cápsula, centrada en
+                // la barra igual que el grupo de controles de simulación.
+                let font = egui::FontId::proportional(13.0);
+                let file_text = self.i18n.t(TextKey::FileMenu);
+                let preferences_text = self.i18n.t(TextKey::Preferences);
+                let text_width = |text: &str, font: egui::FontId| {
+                    ui.painter()
+                        .layout_no_wrap(text.to_string(), font, crate::theme::TEXT_NORMAL)
+                        .size()
+                        .x
+                };
+                let inner_width =
+                    text_width(file_text, font.clone()) + 10.0 + text_width(preferences_text, font);
+                let capsule_rect = egui::Rect::from_min_size(
+                    egui::pos2(menu_rect.left(), menu_rect.center().y - 12.0),
+                    egui::vec2(inner_width + 20.0, 24.0),
+                );
+                ui.painter().rect(
+                    capsule_rect,
+                    egui::CornerRadius::same(6),
+                    crate::theme::CONTROL_BAR_BG,
+                    egui::Stroke::new(2.0, crate::theme::CONTROL_BAR_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                let mut menu_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(capsule_rect.shrink2(egui::vec2(10.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                menu_ui.spacing_mut().item_spacing.x = 10.0;
+                flat_menu_button(&mut menu_ui, file_text, |ui| {
                     if ui.button(self.i18n.t(TextKey::NewProject)).clicked() {
                         file_action = Some(FileAction::NewProject);
                         ui.close();
@@ -14473,8 +14558,14 @@ impl EditorApp {
                         ui.close();
                     }
                 });
+                if menu_text_button(&mut menu_ui, preferences_text).clicked() {
+                    open_preferences = true;
+                }
             },
         );
+        if open_preferences {
+            self.show_preferences = true;
+        }
         // Grupo de controles de simulación centrado (como en Prowl):
         // ejecutar/parar, pausa y avanzar un paso.
         let playing = self.play.is_some();
@@ -14521,6 +14612,8 @@ impl EditorApp {
         }
         // Modal de exportación (se abre desde el menú o ya estaba abierto).
         self.export_dialog(ui.ctx());
+        // Panel flotante de preferencias (idioma).
+        self.preferences_dialog(ui.ctx());
         if toggle_play {
             self.toggle_play(ui.ctx());
         }
@@ -14749,8 +14842,11 @@ fn window_icon() -> Option<egui::IconData> {
 /// Arranca la ventana del editor. El título y los paneles salen de
 /// `gn-i18n`; el backend gráfico de la UI es wgpu/Vulkan (D80).
 pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
-    // Idioma nativo: inglés (el español queda como segundo idioma).
-    let i18n = I18n::default();
+    // Idioma guardado en las preferencias globales del editor (nativo:
+    // inglés). Sin archivo o con un código desconocido, arranca en inglés.
+    let i18n = crate::settings::settings_path()
+        .map(|path| I18n::new(crate::settings::load_locale(&path)))
+        .unwrap_or_default();
     // 5f etapa 2: distribución fija a 1/4 + 1/2 + 1/4 del ancho y 1/3 del
     // alto para el Explorador; el mínimo 1200x720 garantiza laterales de
     // 300 pt o más cuando se recalcula. Arranca maximizado (revisión de
@@ -20544,6 +20640,82 @@ end
         let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
         output.textures_delta.clear();
         output
+    }
+
+    /// Preferencias por la ruta real de UI: el botón de la barra abre el
+    /// panel flotante, elegir Español cambia el idioma al instante y lo
+    /// guarda en las preferencias globales (persistentes entre proyectos).
+    #[test]
+    fn preferences_panel_changes_and_persists_the_language() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let dir = std::env::temp_dir().join(format!("gng_editor_prefs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let mut app =
+            EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
+        // No tocar las preferencias reales del usuario durante el test.
+        app.settings_path = Some(settings_path.clone());
+        assert_eq!(app.i18n.locale(), gn_i18n::Locale::English);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        let text_center = |output: &egui::FullOutput, text: &str| -> Option<egui::Pos2> {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.pos + t.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+        };
+        let modifiers = egui::Modifiers::default();
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for _ in 0..3 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        let preferences =
+            text_center(&output, "Preferences").expect("botón Preferences en la barra");
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(preferences)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(preferences, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(preferences, false)], &mut time);
+        assert!(app.show_preferences, "el botón abre el panel flotante");
+        let output = panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        let spanish = text_center(&output, "Español").expect("opción Español en el panel");
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(spanish)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(spanish, true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(spanish, false)], &mut time);
+        assert_eq!(
+            app.i18n.locale(),
+            gn_i18n::Locale::Spanish,
+            "el idioma cambia al instante"
+        );
+        assert_eq!(
+            crate::settings::load_locale(&settings_path),
+            gn_i18n::Locale::Spanish,
+            "el idioma queda guardado para el próximo arranque"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        gn_log::assert_clean("test preferences_panel_changes_and_persists_the_language");
     }
 
     /// Eventos de atajo de historial (Ctrl+Z/Y, con Shift opcional):
