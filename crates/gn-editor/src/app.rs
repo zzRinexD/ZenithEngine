@@ -8213,10 +8213,22 @@ impl EditorApp {
                     input.pointer.button_released(egui::PointerButton::Primary),
                 )
             });
+            // El layout de la UI del juego y su hit-test viven en los
+            // píxeles FÍSICOS del Viewport (viewport_size = rect * ppp);
+            // el puntero de egui viene en puntos, así que se convierte
+            // igual que en `ui_at`. Sin esto, con escala 125 % el clic
+            // cae desplazado y un botón acoplado abajo/derecha no se puede
+            // pulsar nunca (sí funcionaba en el juego exportado).
+            let pixels_per_point = ctx.pixels_per_point();
             snapshot.cursor = viewport
                 .zip(position)
                 .filter(|(rect, pos)| rect.contains(*pos))
-                .map(|(rect, pos)| [pos.x - rect.left(), pos.y - rect.top()]);
+                .map(|(rect, pos)| {
+                    [
+                        (pos.x - rect.left()) * pixels_per_point,
+                        (pos.y - rect.top()) * pixels_per_point,
+                    ]
+                });
             snapshot.left_down = left_down;
             snapshot.left_pressed = left_pressed;
             snapshot.left_released = left_released;
@@ -26711,6 +26723,48 @@ end
         let mut output = ctx.run_ui(unfocused, |ctx| app.apply_play_input(ctx));
         output.textures_delta.clear();
         assert!(app.play.as_ref().expect("play").input.keys_down.is_empty());
+    }
+
+    /// El cursor que ve el juego en Play se convierte a píxeles físicos del
+    /// Viewport, el mismo espacio que el layout y el hit-test de la UI. A
+    /// 125 % de escala, un punto de egui vale 1.25 px.
+    #[test]
+    fn play_mode_cursor_is_in_physical_viewport_pixels() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        app.central_tab = CentralTab::Camera;
+        app.viewport_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(800.0, 600.0),
+        ));
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let pos = egui::pos2(60.0, 70.0);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::PointerMoved(pos)],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.apply_play_input(ctx),
+        );
+        output.textures_delta.clear();
+        let cursor = app
+            .play
+            .as_ref()
+            .expect("play")
+            .input
+            .cursor
+            .expect("cursor dentro del viewport");
+        assert_eq!(
+            cursor,
+            [(60.0 - 10.0) * 1.25, (70.0 - 20.0) * 1.25],
+            "el cursor va en píxeles físicos del Viewport"
+        );
     }
 
     /// D137: en PlayMode con el cursor bloqueado por Lua (`play_cursor_locked`)
