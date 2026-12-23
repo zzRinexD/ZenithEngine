@@ -495,7 +495,7 @@ fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
     let mut next_slot = 0i32;
     let mut overflow = false;
     for light in lights {
-        if light.casts_shadow && light.kind == LightKind::Directional {
+        if light.casts_shadow && (light.kind == LightKind::Directional || light.kind == LightKind::Spot) {
             if (next_slot as usize) < MAX_SHADOW_LIGHTS {
                 slots.push(next_slot);
                 next_slot += 1;
