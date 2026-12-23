@@ -660,6 +660,7 @@ impl GameSession {
                 order: order.get(&entity).copied().unwrap_or(0),
                 visible: visual.map(|visual| visual.visible).unwrap_or(true),
                 enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
+                clip_rect: None,
             });
         }
         rects
@@ -976,6 +977,7 @@ impl GameSession {
                             focused: self.focused_ui == Some(entity),
                             tab_stop: ui.tab_stop,
                             tab_index: ui.tab_index,
+                            clip_children: ui.clip_children,
                             anchor: gn_script::UiAnchor {
                                 x: ui.anchor.0.x,
                                 y: ui.anchor.0.y,
@@ -1353,6 +1355,18 @@ impl GameSession {
                             target,
                             gn_scene::Ui {
                                 tab_index,
+                                ..current
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetUiClipChildren { entity, clip_children } => {
+                    if let Some(target) = self.entity_by_id(entity) {
+                        let current = self.world.ui_of(target).unwrap_or_default();
+                        let _ = self.world.insert(
+                            target,
+                            gn_scene::Ui {
+                                clip_children,
                                 ..current
                             },
                         );

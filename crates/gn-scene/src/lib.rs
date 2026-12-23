@@ -90,6 +90,26 @@ pub enum UiPlane {
 }
 
 impl UiPlane {
+    /// Normal del plano en espacio 3D (eje que no pertenece al plano).
+    pub fn normal(self) -> Vec3 {
+        match self {
+            UiPlane::Xy => Vec3::Z,
+            UiPlane::Xz => Vec3::Y,
+            UiPlane::Zy => Vec3::X,
+        }
+    }
+
+    /// Ejes (u, v) del plano en espacio 3D (columna mayor primero).
+    pub fn axes(self) -> (Vec3, Vec3) {
+        match self {
+            UiPlane::Xy => (Vec3::X, Vec3::Y),
+            UiPlane::Xz => (Vec3::X, Vec3::Z),
+            UiPlane::Zy => (Vec3::Z, Vec3::Y),
+        }
+    }
+}
+
+impl UiPlane {
     /// Plano efectivo según la presencia: una UI incidental siempre es XY.
     pub fn effective(self, presence: UiPresence) -> Self {
         match presence {
@@ -234,6 +254,8 @@ pub struct Ui {
     pub tab_stop: bool,
     /// Orden explícito de navegación por teclado (D133).
     pub tab_index: i32,
+    /// ¿Recorta visualmente y en hit-testing a sus hijos UI? (D134)
+    pub clip_children: bool,
 }
 
 impl Ui {
@@ -251,6 +273,7 @@ impl Ui {
             dock: UiDock::default(),
             tab_stop: false,
             tab_index: 0,
+            clip_children: false,
         }
     }
 }
@@ -265,6 +288,7 @@ impl Default for Ui {
             dock: UiDock::default(),
             tab_stop: false,
             tab_index: 0,
+            clip_children: false,
         }
     }
 }
@@ -740,6 +764,9 @@ pub struct UiHitRect {
     pub visible: bool,
     /// ¿Acepta eventos?
     pub enabled: bool,
+    /// Rectángulo de recorte heredado de un padre con `clip_children`
+    /// (min, max en el mismo espacio). `None` = sin recorte (D134).
+    pub clip_rect: Option<(Vec2, Vec2)>,
 }
 
 impl UiHitRect {
@@ -752,7 +779,14 @@ impl UiHitRect {
         let (sin, cos) = (-self.rotation).to_radians().sin_cos();
         let local = point - self.position;
         let rotated = Vec2::new(cos * local.x - sin * local.y, sin * local.x + cos * local.y);
-        rotated.x.abs() <= self.size.x * 0.5 && rotated.y.abs() <= self.size.y * 0.5
+        let inside = rotated.x.abs() <= self.size.x * 0.5 && rotated.y.abs() <= self.size.y * 0.5;
+        if !inside {
+            return false;
+        }
+        if let Some((min, max)) = self.clip_rect {
+            return point.x >= min.x && point.y >= min.y && point.x <= max.x && point.y <= max.y;
+        }
+        true
     }
 }
 
@@ -2943,6 +2977,7 @@ mod editor_api_tests {
             order,
             visible,
             enabled,
+            clip_rect: None,
         };
         assert_eq!(
             hit_test_ui(
@@ -3003,6 +3038,7 @@ mod editor_api_tests {
             order,
             visible: true,
             enabled: true,
+            clip_rect: None,
         };
         assert_eq!(
             hit_test_ui(&[rect(first, 0), rect(child, 1)], Vec2::ZERO),
@@ -3033,6 +3069,7 @@ mod editor_api_tests {
             order: 0,
             visible: true,
             enabled: true,
+            clip_rect: None,
         };
         let rects = [rect(bottom, 1), rect(top, 2)];
         let mut input = UiInputState::default();
@@ -3217,5 +3254,76 @@ mod editor_api_tests {
 
         let g_fill = world.global_transform2d_of(fill).unwrap();
         assert_eq!(g_fill.size, Vec2::new(1920.0, 1080.0));
+    }
+}
+
+/// Intersección rayo 3D ↔ plano UI diegético (D134). Devuelve las
+/// coordenadas locales 2D (esquina superior izquierda = (0,0)) si el rayo
+/// golpea dentro del rectángulo, o `None` en caso contrario. `anchor` es el
+/// origen mundial del rect, `rotation_deg` la rotación en el plano.
+pub fn ray_intersect_ui_plane(
+    plane: UiPlane,
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+    anchor: Vec3,
+    rotation_deg: f32,
+    size: Vec2,
+) -> Option<Vec2> {
+    let n = plane.normal();
+    let denom = ray_dir.dot(n);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (anchor - ray_origin).dot(n) / denom;
+    if t < 0.0 {
+        return None;
+    }
+    let hit = ray_origin + ray_dir * t;
+    let (u_axis, v_axis) = plane.axes();
+    let mut u = (hit - anchor).dot(u_axis);
+    let mut v = (hit - anchor).dot(v_axis);
+    // Rotación inversa en el plano.
+    let rad = -rotation_deg.to_radians();
+    let (cu, cv) = (u.cos() * u - v.sin() * v, u.sin() * u + v.cos() * v);
+    // Recalcular correctamente:
+    let (c, s) = (rad.cos(), rad.sin());
+    u = c * ((hit - anchor).dot(u_axis)) + s * ((hit - anchor).dot(v_axis));
+    v = -s * ((hit - anchor).dot(u_axis)) + c * ((hit - anchor).dot(v_axis));
+    let _ = (cu, cv);
+    if u < 0.0 || v < 0.0 || u > size.x || v > size.y {
+        return None;
+    }
+    Some(Vec2::new(u, v))
+}
+
+#[cfg(test)]
+mod diegetic_raycast_tests {
+    use super::*;
+    #[test]
+    fn ray_hits_xy_plane_center() {
+        let hit = ray_intersect_ui_plane(
+            UiPlane::Xy,
+            Vec3::new(50.0, 25.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ZERO,
+            0.0,
+            Vec2::new(100.0, 50.0),
+        );
+        assert!(hit.is_some());
+        let h = hit.unwrap();
+        assert!((h.x - 50.0).abs() < 1e-3);
+        assert!((h.y - 25.0).abs() < 1e-3);
+    }
+    #[test]
+    fn ray_misses_outside_rect() {
+        let hit = ray_intersect_ui_plane(
+            UiPlane::Xy,
+            Vec3::new(200.0, 25.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ZERO,
+            0.0,
+            Vec2::new(100.0, 50.0),
+        );
+        assert!(hit.is_none());
     }
 }
