@@ -7989,10 +7989,7 @@ impl EditorApp {
                 }
             }
         });
-        if !play.paused
-            && play.play_cursor_locked
-            && crate::scripting::play_captures_input(camera_tab, focused, play.paused)
-        {
+        if !play.paused && play.play_cursor_locked {
             snapshot.mouse_delta = [mouse_moved.0, mouse_moved.1];
         }
         play.set_input(snapshot);

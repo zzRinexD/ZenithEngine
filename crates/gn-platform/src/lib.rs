@@ -1048,9 +1048,7 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_mouse_button(*button, *state);
-                if *button != MouseButton::Right
-                    && let Some(window) = self.window.as_ref()
-                {
+                if let Some(window) = self.window.as_ref() {
                     self.app.on_event(&event, window);
                 }
             }

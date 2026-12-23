@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use gn_log::{info, warn};
-use gn_math::{EulerRot, Quat, Vec3};
+use gn_log::{debug, info, warn};
+use gn_math::{EulerRot, Quat, Vec2, Vec3};
 use gn_project::{GameConfig, PROJECT_MANIFEST, ProjectManifest};
 
 /// Proyecto de juego localizado: raíz, manifiesto y escena inicial.
@@ -711,6 +711,19 @@ impl GameSession {
             self.input.left_pressed,
             self.input.left_released,
         );
+        if let Some(cursor_pos) = cursor {
+            if rects.is_empty() {
+                debug!(
+                    "runtime: clic UI: cursor en {:?} pero no hay rects de hit-test",
+                    cursor_pos
+                );
+            } else if events.is_empty() {
+                debug!(
+                    "runtime: clic UI: cursor en {:?} fuera de todos los rects de hit-test",
+                    cursor_pos
+                );
+            }
+        }
         for event in events {
             let (entity, ui_event) = match event {
                 gn_scene::UiInputEvent::HoverEnter(entity) => {
@@ -2179,6 +2192,69 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let error = load_project(&dir).expect_err("sin manifiesto");
         assert!(error.contains(".zenproj"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D132: apply_ui_visual_transforms aplica position/size/rotation
+    /// declarados en un script .lua al Transform2D de la entidad UI.
+    #[test]
+    fn ui_visual_transform_applies_from_lua_script() {
+        let dir = temp_project("ui_transform");
+        std::fs::write(
+            dir.join("assets/scripts/button.lua"),
+            "position = { x = 100.0, y = 200.0 }\nsize = { w = 300.0, h = 80.0 }\nrotation = 45.0\n",
+        )
+        .unwrap();
+
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn_empty();
+        world
+            .insert(
+                entity,
+                gn_scene::Ui {
+                    presence: gn_scene::UiPresence::Incidental,
+                    layer: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::Transform2D {
+                    position: Vec2::ZERO,
+                    size: Vec2::ZERO,
+                    rotation: 0.0,
+                    plane: gn_scene::UiPlane::Xy,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::Scripts(vec![gn_scene::ScriptEntry {
+                    path: "assets/scripts/button.lua".into(),
+                    vars: Default::default(),
+                }]),
+            )
+            .unwrap();
+        world.propagate();
+
+        crate::apply_ui_visual_transforms(&mut world, &dir);
+
+        let transform = world.transform2d_of(entity).unwrap();
+        assert_eq!(
+            transform.position,
+            Vec2::new(100.0, 200.0),
+            "position desde el script .lua"
+        );
+        assert_eq!(
+            transform.size,
+            Vec2::new(300.0, 80.0),
+            "size desde el script .lua"
+        );
+        assert_eq!(transform.rotation, 45.0, "rotación desde el script .lua");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
