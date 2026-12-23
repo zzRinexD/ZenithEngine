@@ -153,6 +153,8 @@ fn main() {
         fullscreen: window.fullscreen(),
         // Un juego no captura el cursor con el botón derecho.
         capture_mouse: false,
+        // En un juego Esc es una tecla más (pausa, menú...): no cierra.
+        escape_quits: false,
         // Sin límite de 15 FPS al perder el foco.
         background_fps: None,
         redraw: RedrawMode::Continuous,

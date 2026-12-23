@@ -363,6 +363,29 @@ impl CaptureState {
     }
 }
 
+/// Qué hace la tecla Esc en el Host cuando llega pulsada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// Hay ratón capturado: soltarlo (no cerrar).
+    ReleaseMouse,
+    /// Cerrar la aplicación (comportamiento del editor/visor).
+    Quit,
+    /// No hacer nada: Esc sigue como tecla normal para la app y los scripts.
+    Pass,
+}
+
+/// Decide el efecto de Esc según la captura del ratón y si la app quiere que
+/// Esc cierre. Pura para probarla sin ventana.
+pub fn escape_action(mouse_captured: bool, escape_quits: bool) -> EscapeAction {
+    if mouse_captured {
+        EscapeAction::ReleaseMouse
+    } else if escape_quits {
+        EscapeAction::Quit
+    } else {
+        EscapeAction::Pass
+    }
+}
+
 /// Limpieza común al cierre de ventana, `Host::exit()` o fallo de captura del
 /// cursor: vacía input, captura y acciones sostenidas. Si había acciones
 /// sostenidas registra un motivo Input para que arranque el margen de 250 ms
@@ -435,6 +458,10 @@ pub struct WindowDesc {
     /// ¿El clic derecho captura el cursor? Los juegos exportados navegan sin
     /// captura; el editor y el visor de gn-app la mantienen.
     pub capture_mouse: bool,
+    /// ¿Esc cierra la app cuando el ratón no está capturado? El runtime de
+    /// juegos lo desactiva: allí Esc es una tecla más para los scripts (en el
+    /// editor es "salir del modo Play", pero en un juego cierra sin querer).
+    pub escape_quits: bool,
     /// Política de fondo: `None` = a tope, `Some(0.0)` = pausa, `Some(n)` = throttle n fps.
     pub background_fps: Option<f32>,
     /// Fuerza render Always (captura/frames/tests).
@@ -465,6 +492,7 @@ impl Default for WindowDesc {
             maximized: false,
             fullscreen: false,
             capture_mouse: true,
+            escape_quits: true,
             background_fps: None,
             force_always: false,
             debug_unfocused: false,
@@ -1035,11 +1063,12 @@ impl<A: App> ApplicationHandler for Host<A> {
                         winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
                     )
                 {
-                    if self.input.mouse_captured {
-                        // Esc libera el ratón, no cierra la app.
-                        self.set_mouse_captured(false);
-                    } else {
-                        self.exit(event_loop);
+                    match escape_action(self.input.mouse_captured, self.desc.escape_quits) {
+                        // Esc suelta el ratón antes de cerrar.
+                        EscapeAction::ReleaseMouse => self.set_mouse_captured(false),
+                        EscapeAction::Quit => self.exit(event_loop),
+                        // El runtime de juegos deja que Esc llegue a la app.
+                        EscapeAction::Pass => {}
                     }
                 }
                 if let Some(window) = self.window.as_ref() {
@@ -1346,11 +1375,12 @@ pub mod input {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, CAPTURE_RETRY_INTERVAL, CaptureState, EventCounters, EventTrace, FocusPolicy,
-        HeldAction, HeldActions, Host, InputState, KeyEvent, MOVEMENT_KEYS, MouseButton,
-        MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc, WindowEvent,
-        accumulates_mouse_motion, format_event_trace, format_mouse_trace, key_event_from_winit,
-        movement_axes, next_render_deadline, release_all_state, window_event_name,
+        App, CAPTURE_RETRY_INTERVAL, CaptureState, EscapeAction, EventCounters, EventTrace,
+        FocusPolicy, HeldAction, HeldActions, Host, InputState, KeyEvent, MOVEMENT_KEYS,
+        MouseButton, MouseTrace, MoveAxes, RedrawReason, RedrawState, Window, WindowDesc,
+        WindowEvent, accumulates_mouse_motion, escape_action, format_event_trace,
+        format_mouse_trace, key_event_from_winit, movement_axes, next_render_deadline,
+        release_all_state, window_event_name,
     };
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
@@ -2130,6 +2160,16 @@ mod tests {
         // Botón derecho pulsado sin foco (p. ej. antes de enfocar la ventana).
         assert!(!state.right_button(true));
         assert!(!state.is_captured());
+    }
+
+    /// Esc suelta el ratón capturado siempre; cierra solo si la app lo pide
+    /// (el runtime de juegos no: allí Esc es una tecla más).
+    #[test]
+    fn escape_releases_mouse_and_only_quits_when_allowed() {
+        assert_eq!(escape_action(true, true), EscapeAction::ReleaseMouse);
+        assert_eq!(escape_action(true, false), EscapeAction::ReleaseMouse);
+        assert_eq!(escape_action(false, true), EscapeAction::Quit);
+        assert_eq!(escape_action(false, false), EscapeAction::Pass);
     }
 
     #[test]
