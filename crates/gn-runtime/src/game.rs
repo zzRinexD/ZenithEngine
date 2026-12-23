@@ -1112,7 +1112,7 @@ impl GameSession {
     /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
     /// para el renderer. Solo UI incidental en esta fase.
     pub fn ui_render_items(&self) -> Vec<gn_rhi::UiItem> {
-        let i18n = gn_i18n::I18n::spanish();
+        let i18n = gn_i18n::I18n::default();
         let mut visuals: HashMap<gn_scene::Entity, gn_script::UiVisual> = HashMap::new();
         for (id, visual) in self.scripts.ui_visuals() {
             if let Some(entity) = self.entity_by_id(id) {
@@ -1160,7 +1160,7 @@ impl GameSession {
 
     /// Elementos diegéticos 3D listos para el renderer (D134).
     pub fn ui3d_items(&self) -> Vec<gn_rhi::Ui3dItem> {
-        let i18n = gn_i18n::I18n::spanish();
+        let i18n = gn_i18n::I18n::default();
         let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
             std::collections::HashMap::new();
         for (id, visual) in self.scripts.ui_visuals() {
