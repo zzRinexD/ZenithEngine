@@ -31,6 +31,10 @@ use gn_log::{assert_clean, error, info, warn};
 use gn_math::Vec3;
 use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{Context, DrawItem, MaterialHandle, Renderer};
+use gn_script::{
+    UiAnchor as ScriptUiAnchor, UiDock as ScriptUiDock, UiPresence as ScriptUiPresence,
+    preview_ui_visual,
+};
 use winit::{
     event::WindowEvent,
     keyboard::KeyCode,
@@ -161,6 +165,92 @@ fn main() {
     }
 }
 
+/// Aplica el transform declarativo (position/size/rotation) declarado en
+/// los scripts `.lua` de las entidades UI sobre su `Transform2D`, igual
+/// que hace el editor en `ui_preview` (D132). Usa el último script de
+/// cada entidad (gana la última instancia).
+pub(crate) fn apply_ui_visual_transforms(
+    world: &mut gn_scene::World,
+    project_root: &std::path::Path,
+) {
+    let entities: Vec<gn_scene::Entity> = world.entities();
+    for entity in entities {
+        let Some(ui) = world.ui_of(entity) else {
+            continue;
+        };
+        let Some(current_transform) = world.transform2d_of(entity) else {
+            continue;
+        };
+        let scripts = world.scripts_of(entity);
+        if scripts.is_empty() {
+            continue;
+        }
+        let Some(last_entry) = scripts.last() else {
+            continue;
+        };
+        let script_path = project_root.join(&last_entry.path);
+        let source = match std::fs::read_to_string(&script_path) {
+            Ok(source) => source,
+            Err(_) => continue,
+        };
+        let presence = match ui.presence {
+            gn_scene::UiPresence::Incidental => ScriptUiPresence::Incidental,
+            gn_scene::UiPresence::Diegetic => ScriptUiPresence::Diegetic,
+        };
+        let anchor = ScriptUiAnchor {
+            x: ui.anchor.0.x,
+            y: ui.anchor.0.y,
+        };
+        let dock = match ui.dock {
+            gn_scene::UiDock::None => ScriptUiDock::None,
+            gn_scene::UiDock::Top => ScriptUiDock::Top,
+            gn_scene::UiDock::Bottom => ScriptUiDock::Bottom,
+            gn_scene::UiDock::Left => ScriptUiDock::Left,
+            gn_scene::UiDock::Right => ScriptUiDock::Right,
+            gn_scene::UiDock::Fill => ScriptUiDock::Fill,
+        };
+        let visual = match preview_ui_visual(
+            &source,
+            ui.layer,
+            presence,
+            anchor,
+            dock,
+            ui.tab_stop,
+            ui.tab_index,
+        ) {
+            Ok(visual) => visual,
+            Err(err) => {
+                warn!(
+                    "runtime: no se pudo previsualizar el script UI {}: {err}",
+                    last_entry.path
+                );
+                continue;
+            }
+        };
+        if visual.transform.is_empty() {
+            continue;
+        }
+        let current = gn_script::Transform2DState {
+            position: current_transform.position.to_array(),
+            size: current_transform.size.to_array(),
+            rotation: current_transform.rotation,
+        };
+        let next = visual.transform.merged(current);
+        if next == current {
+            continue;
+        }
+        let _ = world.insert(
+            entity,
+            gn_scene::Transform2D {
+                position: gn_math::Vec2::from(next.position),
+                size: gn_math::Vec2::from(next.size),
+                rotation: next.rotation,
+                plane: current_transform.plane,
+            },
+        );
+    }
+}
+
 /// Aplicación mínima del juego: renderer Vulkan + sesión de juego.
 struct RuntimeApp {
     project: game::GameProject,
@@ -176,10 +266,10 @@ struct RuntimeApp {
     left_down: bool,
     left_pressed: bool,
     left_released: bool,
-    /// Posición absoluta del cursor y delta acumulado por CursorMoved cuando
-    /// está libre (D137); cuando está bloqueado se usa el delta relativo de
-    /// `DeviceEvent::MouseMotion` que aporta la plataforma.
-    cursor_pos: (i32, i32),
+    /// Posición absoluta del cursor en coordenadas lógicas (puntos), acumulada
+    /// por CursorMoved cuando está libre (D137); cuando está bloqueado se usa
+    /// el delta relativo de `DeviceEvent::MouseMotion` que aporta la plataforma.
+    cursor_pos: (f32, f32),
     cursor_delta: (f32, f32),
     /// Botón derecho/medio mantenido y flancos (D137).
     right_down: bool,
@@ -188,6 +278,9 @@ struct RuntimeApp {
     middle_down: bool,
     middle_pressed: bool,
     middle_released: bool,
+    /// Factor de escala DPI de la ventana (para convertir posición física del
+    /// cursor a coordenadas lógicas que coincidan con `set_ui_viewport`).
+    scale_factor: f64,
     /// Imágenes de UI decodificadas (ruta -> RGBA8) para no releerlas por frame.
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
@@ -207,7 +300,7 @@ impl RuntimeApp {
             left_down: false,
             left_pressed: false,
             left_released: false,
-            cursor_pos: (0, 0),
+            cursor_pos: (0.0, 0.0),
             cursor_delta: (0.0, 0.0),
             right_down: false,
             right_pressed: false,
@@ -215,6 +308,7 @@ impl RuntimeApp {
             middle_down: false,
             middle_pressed: false,
             middle_released: false,
+            scale_factor: 1.0,
             ui_texture_cache: std::collections::HashMap::new(),
         }
     }
@@ -254,6 +348,11 @@ impl RuntimeApp {
         session
             .world
             .set_ui_viewport(self.size.0 as f32, self.size.1 as f32);
+        // D132: aplicar position/size/rotation declarados en los scripts .lua
+        // de las entidades UI antes del primer frame, igual que el editor en
+        // ui_preview, para que un botón no tenga size = (0, 0) ni posición
+        // desfasada en runtime.
+        apply_ui_visual_transforms(&mut session.world, &project.root);
         session.start();
         info!("runtime: juego «{}» iniciado", project.manifest.name);
         self.session = Some(session);
@@ -350,6 +449,7 @@ impl App for RuntimeApp {
     fn on_start(&mut self, window: &Window) {
         let size = window.inner_size();
         self.size = (size.width, size.height);
+        self.scale_factor = window.scale_factor();
         self.minimized = size.width == 0 || size.height == 0;
         let context = match Context::new(window) {
             Ok(context) => Arc::new(context),
@@ -388,21 +488,25 @@ impl App for RuntimeApp {
             // libre; cuando está bloqueado la plataforma aporta el delta
             // relativo por DeviceEvent::MouseMotion (no se suma aquí).
             WindowEvent::CursorMoved { position, .. } => {
-                let new_pos = (position.x as i32, position.y as i32);
+                // position es PhysicalPosition; convertir a coordenadas lógicas
+                // dividiendo por scale_factor para que coincida con el viewport
+                // 2D de la UI (set_ui_viewport usa tamaño lógico).
+                let scale = self.scale_factor as f32;
+                let new_pos = (position.x as f32 / scale, position.y as f32 / scale);
                 let locked = self
                     .session
                     .as_ref()
                     .map(|session| session.cursor_locked)
                     .unwrap_or(false);
                 if !locked {
-                    let delta = (
-                        (new_pos.0 - self.cursor_pos.0) as f32,
-                        (new_pos.1 - self.cursor_pos.1) as f32,
-                    );
+                    let delta = (new_pos.0 - self.cursor_pos.0, new_pos.1 - self.cursor_pos.1);
                     self.cursor_delta.0 += delta.0;
                     self.cursor_delta.1 += delta.1;
                 }
                 self.cursor_pos = new_pos;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_factor = *scale_factor;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == winit::event::ElementState::Pressed;
