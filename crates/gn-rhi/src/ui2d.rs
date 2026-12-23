@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
-use gn_math::Vec2;
+use crate::ui3d_pipeline::{Ui3dItem, Ui3dVertex, UiPlaneKind};
+use gn_math::{Vec2, Vec3};
 
 /// Lado del atlas de UI en texels (RGBA8: 4096² = 64 MiB; 1024² = 4 MiB).
 pub const UI_ATLAS_SIZE: u32 = 1024;
@@ -367,6 +368,122 @@ impl UiAtlas {
         })
     }
 
+    /// Genera todos los vértices 3D del frame para la UI diegética: fondos,
+    /// imágenes y glifos, proyectados sobre el plano del rectángulo y
+    /// recortados jerárquicamente. `items` vienen en cualquier orden; se
+    /// ordenan por `(layer, order)` y los invisibles se descartan.
+    pub fn build_3d_vertices(&mut self, items: &[Ui3dItem]) -> Vec<Ui3dVertex> {
+        let mut items: Vec<&Ui3dItem> = items.iter().filter(|item| item.visible).collect();
+        items.sort_by_key(|item| (item.layer, item.order));
+        let mut vertices = Vec::new();
+        for item in items {
+            self.push_item_3d(&mut vertices, item);
+        }
+        vertices
+    }
+
+    fn push_item_3d(&mut self, out: &mut Vec<Ui3dVertex>, item: &Ui3dItem) {
+        let size = Vec2::new(item.size[0].max(0.0), item.size[1].max(0.0));
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return;
+        }
+        let half = size * 0.5;
+        let top_left = Vec2::from(item.position);
+        let center = top_left + rotate_point(half, item.rotation);
+        let plane = item.plane;
+        let anchor = item.anchor;
+        let clip = item.clip_rect;
+        let image = item
+            .texture
+            .as_deref()
+            .and_then(|key| self.images.get(key))
+            .and_then(|rect| *rect);
+        let uv = image.map(|rect| rect.uv(self.size));
+        let mode = if image.is_some() { 1.0 } else { 0.0 };
+        let color = if image.is_some() {
+            item.tint_color
+        } else {
+            item.background_color
+        };
+        push_quad_3d(
+            out,
+            center,
+            half,
+            item.rotation,
+            color,
+            item.border_color,
+            item.corner_radius,
+            item.border_width,
+            uv,
+            mode,
+            plane,
+            anchor,
+            clip,
+        );
+        if item.text.is_empty() {
+            return;
+        }
+        self.push_text_3d(out, item, center, half, plane, anchor, clip);
+    }
+
+    fn push_text_3d(
+        &mut self,
+        out: &mut Vec<Ui3dVertex>,
+        item: &Ui3dItem,
+        center: Vec2,
+        half: Vec2,
+        plane: UiPlaneKind,
+        anchor: [f32; 3],
+        clip: Option<([f32; 2], [f32; 2])>,
+    ) {
+        let px = item.font_size.round().max(1.0) as u32;
+        let Some((total, advances, ascent, descent)) = self.text_metrics(&item.text, px) else {
+            return;
+        };
+        let baseline = (ascent + descent) * 0.5;
+        let start = text_start_x(
+            match item.alignment {
+                UiTextAlignment::Left => UiTextAlignment::Left,
+                UiTextAlignment::Center => UiTextAlignment::Center,
+                UiTextAlignment::Right => UiTextAlignment::Right,
+            },
+            half.x,
+            total,
+        );
+        let positions = pen_positions(&advances);
+        for (character, pen) in item.text.chars().zip(positions) {
+            let Some(glyph) = self.glyph(character, px) else {
+                continue;
+            };
+            if glyph.rect.width > 0 && glyph.rect.height > 0 {
+                let min = Vec2::new(start + pen + glyph.bearing[0], baseline + glyph.bearing[1]);
+                let glyph_half = Vec2::new(
+                    glyph.rect.width as f32 * 0.5,
+                    glyph.rect.height as f32 * 0.5,
+                );
+                let glyph_center = min + glyph_half;
+                let rotated_center = center + rotate_point(glyph_center, item.rotation);
+                let glyph_half_size = glyph_half + Vec2::new(0.5, 0.5);
+                let uv = glyph.rect.uv(self.size);
+                push_quad_3d(
+                    out,
+                    rotated_center,
+                    glyph_half_size,
+                    item.rotation,
+                    item.color,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                    Some(uv),
+                    1.0,
+                    plane,
+                    anchor,
+                    clip,
+                );
+            }
+        }
+    }
+
     /// Genera todos los vértices del frame: fondo de cada elemento y texto.
     /// `width`/`height` son el tamaño de la vista en píxeles (NDC).
     pub fn build_vertices(&mut self, items: &[UiItem], width: u32, height: u32) -> Vec<UiVertex> {
@@ -541,7 +658,172 @@ fn push_quad(
     }
 }
 
-/// Píxeles (origen arriba-izquierda, Y hacia abajo) a NDC con Y hacia arriba,
+/// Añade un quad 3D diegético sobre un plano XY/XZ/ZY, con recorte
+/// jerárquico opcional en coordenadas del plano (D134). Genera entre 0 y 6
+/// vértices por quad (triangulación abanico tras recortar el rectángulo
+/// contra el AABB de recorte).
+#[allow(clippy::too_many_arguments)]
+fn push_quad_3d(
+    out: &mut Vec<Ui3dVertex>,
+    center: Vec2,
+    half: Vec2,
+    rotation: f32,
+    color: [f32; 4],
+    border_color: [f32; 4],
+    corner_radius: f32,
+    border_width: f32,
+    uv: Option<[f32; 4]>,
+    mode: f32,
+    plane: UiPlaneKind,
+    anchor: [f32; 3],
+    clip: Option<([f32; 2], [f32; 2])>,
+) {
+    let (u_axis, v_axis) = match plane {
+        UiPlaneKind::Xy => (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        UiPlaneKind::Xz => (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        UiPlaneKind::Zy => (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+    };
+    let to_world = |p: Vec2| -> [f32; 3] {
+        [
+            anchor[0] + u_axis.x * p.x + v_axis.x * p.y,
+            anchor[1] + u_axis.y * p.x + v_axis.y * p.y,
+            anchor[2] + u_axis.z * p.x + v_axis.z * p.y,
+        ]
+    };
+    let uv = uv.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    // Esquinas en coordenadas del plano (sin rotar), relativas al centro.
+    let corners_local = [
+        (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+        (1.0, -1.0, 1.0, 0.0),
+        (1.0, 1.0, 1.0, 1.0),
+        (-1.0, 1.0, 0.0, 1.0),
+    ];
+    let mut poly: Vec<(Vec2, Vec2, [f32; 2])> = corners_local
+        .iter()
+        .map(|&(sx, sy, u, v)| {
+            let local = Vec2::new(sx * half.x, sy * half.y);
+            let plane_point = center + rotate_point(local, rotation);
+            let uv_pt = [
+                uv[0] + (uv[2] - uv[0]) * u,
+                uv[1] + (uv[3] - uv[1]) * v,
+            ];
+            (plane_point, local, uv_pt)
+        })
+        .collect();
+
+    // Recorte jerárquico contra el AABB (si existe).
+    if let Some((min_arr, max_arr)) = clip {
+        let min = Vec2::from(min_arr);
+        let max = Vec2::from(max_arr);
+        let mut result = poly.clone();
+        // left
+        result = clip_edge_3d(&result, |p| p.0.x >= min.x, min.x, true);
+        // right
+        result = clip_edge_3d(&result, |p| p.0.x <= max.x, max.x, false);
+        // top (v >= min.y)
+        result = clip_edge_3d_y(&result, |p| p.0.y >= min.y, min.y, true);
+        // bottom (v <= max.y)
+        result = clip_edge_3d_y(&result, |p| p.0.y <= max.y, max.y, false);
+        poly = result;
+    }
+
+    if poly.len() < 3 {
+        return;
+    }
+    // Abanico.
+    for i in 1..poly.len() - 1 {
+        for qv in [poly[0].clone(), poly[i].clone(), poly[i + 1].clone()] {
+            out.push(Ui3dVertex {
+                position: to_world(qv.0),
+                uv: qv.2,
+                color,
+                border_color,
+                local: qv.1.to_array(),
+                half_size: half.to_array(),
+                corner_radius,
+                border_width,
+                mode,
+            });
+        }
+    }
+}
+
+fn clip_edge_3d(
+    poly: &[(Vec2, Vec2, [f32; 2])],
+    inside: impl Fn(&(Vec2, Vec2, [f32; 2])) -> bool,
+    boundary: f32,
+    left: bool,
+) -> Vec<(Vec2, Vec2, [f32; 2])> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let n = poly.len();
+    for i in 0..n {
+        let a = &poly[i];
+        let b = &poly[(i + 1) % n];
+        let a_in = inside(a);
+        let b_in = inside(b);
+        if a_in && b_in {
+            out.push(b.clone());
+        } else if a_in && !b_in {
+            // interpolar en x = boundary
+            let t = (boundary - a.0.x) / (b.0.x - a.0.x);
+            out.push(interp_3d(a, b, t));
+        } else if !a_in && b_in {
+            let t = (boundary - a.0.x) / (b.0.x - a.0.x);
+            out.push(interp_3d(a, b, t));
+            out.push(b.clone());
+        }
+        let _ = left;
+    }
+    out
+}
+
+fn clip_edge_3d_y(
+    poly: &[(Vec2, Vec2, [f32; 2])],
+    inside: impl Fn(&(Vec2, Vec2, [f32; 2])) -> bool,
+    boundary: f32,
+    _top: bool,
+) -> Vec<(Vec2, Vec2, [f32; 2])> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let n = poly.len();
+    for i in 0..n {
+        let a = &poly[i];
+        let b = &poly[(i + 1) % n];
+        let a_in = inside(a);
+        let b_in = inside(b);
+        if a_in && b_in {
+            out.push(b.clone());
+        } else if a_in && !b_in {
+            let t = (boundary - a.0.y) / (b.0.y - a.0.y);
+            out.push(interp_3d(a, b, t));
+        } else if !a_in && b_in {
+            let t = (boundary - a.0.y) / (b.0.y - a.0.y);
+            out.push(interp_3d(a, b, t));
+            out.push(b.clone());
+        }
+    }
+    out
+}
+
+fn interp_3d(
+    a: &(Vec2, Vec2, [f32; 2]),
+    b: &(Vec2, Vec2, [f32; 2]),
+    t: f32,
+) -> (Vec2, Vec2, [f32; 2]) {
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        [
+            a.2[0] + (b.2[0] - a.2[0]) * t,
+            a.2[1] + (b.2[1] - a.2[1]) * t,
+        ],
+    )
+}
 /// la convención con la que el renderer dibuja (el mismo espacio que la
 /// proyección 3D): la fila 0 de la vista queda en NDC y = +1.
 pub fn to_ndc(point: Vec2, width: u32, height: u32) -> [f32; 2] {

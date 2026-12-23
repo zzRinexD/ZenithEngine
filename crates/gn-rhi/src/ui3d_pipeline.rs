@@ -9,6 +9,7 @@ use std::slice;
 use ash::vk;
 
 use crate::{Context, Result, RhiError};
+use crate::ui2d::UiTextAlignment;
 
 /// Vértice de UI diegética 3D (formato del `ui3d.wgsl`).
 #[repr(C)]
@@ -266,6 +267,71 @@ impl Ui3dVertex {
             border_width: 0.0,
             mode: 0.0,
         })
+    }
+}
+
+/// Elemento de UI diegética 3D listo para dibujar: geometría resuelta del
+/// mundo (posición 2D en el plano, tamaño, rotación, ancla 3D) más las
+/// propiedades visuales declaradas en el script. Es el análogo 3D de
+/// [`UiItem`]; el renderer sube los vértices con `Renderer::set_ui3d_vertices`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ui3dItem {
+    /// Esquina superior izquierda del rectángulo en coordenadas 2D del plano
+    /// (coincide con `GlobalTransform2D.position`).
+    pub position: [f32; 2],
+    /// Tamaño completo del rectángulo.
+    pub size: [f32; 2],
+    /// Rotación en grados sobre la normal del plano.
+    pub rotation: f32,
+    /// Capa macro: mayor se dibuja encima.
+    pub layer: u32,
+    /// Orden dentro de la capa (índice jerárquico de dibujo).
+    pub order: u32,
+    /// Plano de dibujo (XY, XZ o ZY).
+    pub plane: UiPlaneKind,
+    /// Ancla 3D (traslación mundial del padre) como punto de origen del plano.
+    pub anchor: [f32; 3],
+    /// Rectángulo de recorte heredado de un padre con `clip_children`
+    /// (min, max en coordenadas del plano). `None` = sin recorte (D134).
+    pub clip_rect: Option<([f32; 2], [f32; 2])>,
+    pub background_color: [f32; 4],
+    pub border_color: [f32; 4],
+    pub border_width: f32,
+    pub corner_radius: f32,
+    /// Clave de una textura subida con `Renderer::upload_ui_texture`.
+    pub texture: Option<String>,
+    pub tint_color: [f32; 4],
+    pub text: String,
+    pub font_size: f32,
+    pub color: [f32; 4],
+    pub alignment: UiTextAlignment,
+    /// ¿Se dibuja? (los invisibles ni siquiera generan vértices)
+    pub visible: bool,
+}
+
+impl Default for Ui3dItem {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 2],
+            size: [100.0, 40.0],
+            rotation: 0.0,
+            layer: 1,
+            order: 0,
+            plane: UiPlaneKind::Xy,
+            anchor: [0.0; 3],
+            clip_rect: None,
+            background_color: [0.0; 4],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            corner_radius: 0.0,
+            texture: None,
+            tint_color: [1.0; 4],
+            text: String::new(),
+            font_size: 18.0,
+            color: [1.0; 4],
+            alignment: UiTextAlignment::Left,
+            visible: true,
+        }
     }
 }
 
