@@ -174,3 +174,8 @@ end
 ```text
 ▸ main · Zenith Engine 0.9-beta · Rust + Vulkan · 0 errores de validación
 ```
+
+## Licencia
+
+Zenith Engine es software libre distribuido bajo la [Licencia MIT](LICENSE).
+
