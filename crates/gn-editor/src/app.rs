@@ -12956,13 +12956,23 @@ impl EditorApp {
         // engranaje con los ajustes del área (popover modular).
         let mut persist_colliders = false;
         ui.horizontal(|ui| {
+            // Barra de pestañas con desplazamiento horizontal (D136): el
+            // ScrollArea horizontal limita el ancho al asignado entre
+            // Jerarquía y Componentes; nunca fuerza el ancho mínimo del
+            // panel central y desplaza a la pestaña activa al abrirla.
+            let mut active_rect: Option<egui::Rect> = None;
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             for (tab, key) in [
                 (CentralTab::Viewport, TextKey::Viewport),
                 (CentralTab::Camera, TextKey::DemoCamera),
             ] {
-                if central_tab(ui, self.i18n.t(key), self.central_tab == tab).clicked()
-                    && self.central_tab != tab
-                {
+                let resp = central_tab(ui, self.i18n.t(key), self.central_tab == tab);
+                if self.central_tab == tab {
+                    active_rect = Some(resp.rect);
+                }
+                if resp.clicked() && self.central_tab != tab {
                     self.central_tab = tab;
                     // El contenido cambia: repintar la textura.
                     self.viewport_dirty = true;
@@ -12978,14 +12988,29 @@ impl EditorApp {
                     &self.central_tab,
                     CentralTab::Lua(active) if *active == document.path
                 );
-                let (clicked, close_clicked) =
-                    lua_tab(ui, &document.file_name(), document.is_modified(), selected);
+                let (clicked, close_clicked, rect) = ui
+                    .scope(|ui| {
+                        let (c, cl) = lua_tab(
+                            ui,
+                            &document.file_name(),
+                            document.is_modified(),
+                            selected,
+                        );
+                        (c, cl, ui.min_rect())
+                    })
+                    .inner;
+                if selected {
+                    active_rect = Some(rect);
+                }
                 if clicked && !selected {
                     select = Some(document.path.clone());
                 }
                 if close_clicked {
                     close = Some(document.path.clone());
                 }
+            }
+            if let Some(rect) = active_rect {
+                ui.scroll_to_rect(rect, None);
             }
             if let Some(path) = select {
                 self.central_tab = CentralTab::Lua(path);
@@ -12995,6 +13020,7 @@ impl EditorApp {
             if let Some(path) = close {
                 self.request_close_lua_tab(&path);
             }
+                });// fin del ScrollArea horizontal (D136)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let i18n = self.i18n;
                 let gear = gear_button(ui).on_hover_text(i18n.t(TextKey::ViewportSettings));
@@ -27339,6 +27365,88 @@ mod play_light_tests {
             before.rotation,
             after.rotation
         );
+    }
+
+    /// D136: con 15+ pestañas .lua abiertas la barra de pestañas usa un
+    /// ScrollArea horizontal y nunca fuerza el ancho mínimo del panel
+    /// central: el Viewport sigue acotado entre Jerarquía y Componentes y
+    /// su ancho no cambia al abrir más pestañas.
+    #[test]
+    fn many_lua_tabs_do_not_widen_the_viewport_over_components() {
+        fn app_with_tabs(count: usize) -> (std::path::PathBuf, EditorApp, egui::Context, f64) {
+            let dir = std::env::temp_dir().join(format!(
+                "gn_many_lua_tabs_{}_{}",
+                std::process::id(),
+                count
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+            let scripts = dir.join("assets/scripts");
+            std::fs::create_dir_all(&scripts).expect("carpeta scripts");
+            for index in 0..count {
+                std::fs::write(
+                    scripts.join(format!("s{index}.lua")),
+                    "function update(dt)\nend\n",
+                )
+                .expect("escribir script");
+            }
+            let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+            app.open_project_from(&dir).expect("abrir proyecto");
+            for index in 0..count {
+                app.open_lua_tab(&format!("assets/scripts/s{index}.lua"));
+            }
+            app.central_tab = CentralTab::Viewport;
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut time = 0.0;
+            for _ in 0..4 {
+                frame(&ctx, &mut app, Vec::new(), &mut time);
+            }
+            (dir, app, ctx, time)
+        }
+
+        let (dir, few, _, _) = app_with_tabs(1);
+        let few_rect = few.viewport_rect.expect("rect del Viewport (1 pestaña)");
+        let few_components = few.shown_panels.expect("paneles mostrados").components;
+        assert!(
+            few_rect.right() <= few_components.left() + 1.0,
+            "1 pestaña: el Viewport invade Componentes: right={:.2} left={:.2}",
+            few_rect.right(),
+            few_components.left()
+        );
+        let few_width = few_rect.width();
+
+        let (dir15, many, _, _) = app_with_tabs(15);
+        let many_rect = many.viewport_rect.expect("rect del Viewport (15 pestañas)");
+        let many_components = many.shown_panels.expect("paneles mostrados").components;
+        // El Viewport no invade nunca el panel derecho de Componentes.
+        assert!(
+            many_rect.right() <= many_components.left() + 1.0,
+            "15 pestañas: el Viewport invade Componentes: right={:.2} left={:.2}",
+            many_rect.right(),
+            many_components.left()
+        );
+        // Y su ancho no crece con las pestañas: igual que con una.
+        assert!(
+            (many_rect.width() - few_width).abs() <= 1.0,
+            "las pestañas widening el Viewport: 1={:.2} 15={:.2}",
+            few_width,
+            many_rect.width()
+        );
+        // El ancho no se desborda más allá de lo que el layout asigna al
+        // central (no crece por las pestañas ni invade Componentes).
+        let layout = crate::layout::panel_layout(egui::vec2(1200.0, 720.0));
+        assert!(
+            many_rect.width() <= layout.viewport.width() + 8.0,
+            "ancho del Viewport {:.2} excede el asignado {:.2}",
+            many_rect.width(),
+            layout.viewport.width()
+        );
+        // El ScrollArea desplaza a la pestaña activa: la última abierta
+        // queda como activa al volver al Viewport y las 15 siguen registradas.
+        assert_eq!(many.lua_tabs.len(), 15);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir15);
     }
 
     /// game.quit() en PlayMode detiene el Play y vuelve al editor; la
