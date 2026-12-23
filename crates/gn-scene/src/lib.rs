@@ -564,6 +564,9 @@ pub struct Collider {
     pub rotation: [f32; 3],
     /// Multiplicador de tamaño local de la colisión.
     pub scale: Vec3,
+    /// Margen de vacío alrededor del collider: distancia mínima a la que
+    /// otro collider puede acercarse sin tocarse realmente. Por defecto 0.1.
+    pub contact_offset: f32,
 }
 
 impl Default for Collider {
@@ -576,6 +579,7 @@ impl Default for Collider {
             offset: Vec3::ZERO,
             rotation: [0.0; 3],
             scale: Vec3::ONE,
+            contact_offset: 0.1,
         }
     }
 }
