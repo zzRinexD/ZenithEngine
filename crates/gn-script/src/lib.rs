@@ -1979,6 +1979,37 @@ mod tests {
         );
     }
 
+    /// Asignar un eje individual (`entity.position.x`, `entity.rotation.y`)
+    /// lee el vector actual de la foto, lo completa con los otros ejes y
+    /// apila la orden del vector completo, por lo que la transformada se
+    /// actualiza realmente (no solo el eje tocado).
+    #[test]
+    fn set_por_eje_actualiza_vector_completo_y_apila_orden() {
+        let source = r#"
+            function update(dt)
+                entity.position.x = 5
+                entity.rotation.y = 45
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        let reports = manager.update(&context());
+        assert_eq!(
+            reports[0].commands,
+            vec![
+                HostCommand::SetPosition {
+                    entity: 1,
+                    position: [5.0, 2.0, 3.0],
+                },
+                HostCommand::SetRotation {
+                    entity: 1,
+                    rotation: [0.0, 45.0, 0.0],
+                },
+            ],
+            "asignar un eje lee el vector actual de la foto, lo completa y apila la orden"
+        );
+    }
+
     /// Las sub-tablas de componentes leen la foto, escriben en ella y apilan
     /// una orden por cambio; sin componente devuelven nil.
     #[test]

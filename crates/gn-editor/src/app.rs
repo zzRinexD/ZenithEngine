@@ -7975,6 +7975,26 @@ impl EditorApp {
             snapshot.left_pressed = left_pressed;
             snapshot.left_released = left_released;
         }
+        // D137: con el cursor bloqueado por Lua, el puntero no se mueve y
+        // `pointer.delta()` es cero; el movimiento real llega crudo
+        // (DeviceEvent::MouseMotion → `Event::MouseMoved`). Lo acumulamos
+        // aquí mismo (sin depender de la captura del editor) y lo usamos como
+        // `mouse_delta` de los scripts.
+        let mut mouse_moved = (0.0f32, 0.0f32);
+        ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::MouseMoved(delta) = event {
+                    mouse_moved.0 += delta.x;
+                    mouse_moved.1 += delta.y;
+                }
+            }
+        });
+        if !play.paused
+            && play.play_cursor_locked
+            && crate::scripting::play_captures_input(camera_tab, focused, play.paused)
+        {
+            snapshot.mouse_delta = [mouse_moved.0, mouse_moved.1];
+        }
         play.set_input(snapshot);
     }
 
@@ -26247,6 +26267,66 @@ end
         let mut output = ctx.run_ui(unfocused, |ctx| app.apply_play_input(ctx));
         output.textures_delta.clear();
         assert!(app.play.as_ref().expect("play").input.keys_down.is_empty());
+    }
+
+    /// D137: en PlayMode con el cursor bloqueado por Lua (`play_cursor_locked`)
+    /// y sin clic derecho, el movimiento crudo del ratón (`DeviceEvent`
+    /// `MouseMotion` → `Event::MouseMoved`) se acumula y se pasa al
+    /// `input.mouse_delta` de los scripts. Con el cursor capturado
+    /// `pointer.delta()` es cero, así que sin este acumulador el delta
+    /// llegaría vacío y una cámara orbital no recibiría movimiento.
+    #[test]
+    fn play_mode_feed_mouse_delta_when_cursor_locked() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        app.central_tab = CentralTab::Camera;
+        let play = app.play.as_mut().expect("play");
+        play.play_cursor_locked = true;
+        play.paused = false;
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        // Movimiento crudo del ratón con la ventana enfocada y sin botón
+        // derecho: con el cursor bloqueado es el único delta que llega.
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::MouseMoved(egui::vec2(7.0, -3.0))],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.apply_play_input(ctx),
+        );
+        output.textures_delta.clear();
+        let input = &app.play.as_ref().expect("play").input;
+        assert_eq!(
+            input.mouse_delta,
+            [7.0, -3.0],
+            "mouse_delta se alimenta del movimiento crudo con el cursor bloqueado"
+        );
+        // Un frame siguiente sin movimiento no deja un delta residual.
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.apply_play_input(ctx),
+        );
+        output.textures_delta.clear();
+        let input = &app.play.as_ref().expect("play").input;
+        assert_eq!(
+            input.mouse_delta,
+            [0.0, 0.0],
+            "sin movimiento crudo el delta se consume y no se repite"
+        );
     }
 
     /// Un script de `update` mueve la entidad del mundo efímero del Play.
