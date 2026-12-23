@@ -191,6 +191,7 @@ pub enum TextKey {
     Friction,
     /// Rebote del collider.
     Restitution,
+    ContactOffset,
     /// Marca de disparador del collider.
     IsTrigger,
     /// Tipo de cuerpo rígido del componente Physics.
@@ -750,6 +751,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ColliderOffset => "Desplazamiento",
         TextKey::Friction => "Fricción",
         TextKey::Restitution => "Rebote",
+        TextKey::ContactOffset => "Margen de contacto",
         TextKey::IsTrigger => "Es disparador",
         TextKey::BodyType => "Tipo de cuerpo",
         TextKey::BodyDynamic => "Dinámico",
@@ -953,6 +955,7 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ColliderOffset => "Offset",
         TextKey::Friction => "Friction",
         TextKey::Restitution => "Restitution",
+        TextKey::ContactOffset => "Contact Offset",
         TextKey::IsTrigger => "Is trigger",
         TextKey::BodyType => "Body type",
         TextKey::BodyDynamic => "Dynamic",

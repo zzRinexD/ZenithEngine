@@ -7061,6 +7061,13 @@ impl EditorApp {
                         0.01,
                         0.0..=1.0,
                     );
+                     commit |= numeric_inspector_row(
+                         ui,
+                         i18n.t(TextKey::ContactOffset),
+                         &mut edited.contact_offset,
+                         0.01,
+                         0.0..=1.0,
+                     );
                     if toggle_switch(ui, &mut edited.is_trigger, i18n.t(TextKey::IsTrigger))
                         .clicked()
                     {
