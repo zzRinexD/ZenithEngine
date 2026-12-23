@@ -329,12 +329,12 @@ impl PhysicsSimulation {
         // impulsos explosivos al corregirse la penetración.
         physics
             .integration_parameters
-            .normalized_max_corrective_velocity = 2.0;
+            .normalized_max_corrective_velocity = 0.5;
         // Error lineal permitido explícito (el defecto ya es 0.005): el
         // sesgo de posición no acumula más penetración que esta.
         physics
             .integration_parameters
-            .normalized_allowed_linear_error = 0.005;
+            .normalized_allowed_linear_error = 0.01;
         let mut bodies = HashMap::new();
         let mut colliders = HashMap::new();
         let mut non_pushable = HashSet::new();
