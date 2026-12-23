@@ -235,6 +235,9 @@ struct PlayMode {
     /// Un script pidió `game.quit()`: el editor detiene el Play al terminar
     /// el frame (la ventana del editor sigue abierta).
     quit_requested: bool,
+    /// Estado de captura/visible del cursor pedido por Lua (D135).
+    play_cursor_locked: bool,
+    play_cursor_visible: bool,
     /// Pasos fijos ejecutados (tests y profiler futuro).
     fixed_steps: u64,
     /// Audio del Modo Play: mezclador, caché de muestras y oyente. Se
@@ -270,6 +273,8 @@ impl PlayMode {
             accumulator: 0.0,
             paused: false,
             quit_requested: false,
+            play_cursor_locked: false,
+            play_cursor_visible: true,
             fixed_steps: 0,
             audio: gn_audio::AudioEngine::new(),
             asset_root: std::path::PathBuf::new(),
@@ -1249,6 +1254,13 @@ impl PlayMode {
                             },
                         );
                     }
+                }
+                gn_script::HostCommand::SetCursorLocked { locked } => {
+                    self.play_cursor_locked = locked;
+                    self.play_cursor_visible = !locked;
+                }
+                gn_script::HostCommand::SetCursorVisible { visible } => {
+                    self.play_cursor_visible = visible;
                 }
                 gn_script::HostCommand::SetUiFocus { entity, focused } => {
                     if let Some(target) = self.entity_by_id(entity) {

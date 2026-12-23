@@ -31,7 +31,7 @@ use gn_log::{assert_clean, error, info, warn};
 use gn_math::Vec3;
 use gn_platform::{App, InputState, WindowDesc};
 use gn_rhi::{Context, DrawItem, MaterialHandle, Renderer};
-use winit::{event::WindowEvent, keyboard::KeyCode, window::Window};
+use winit::{event::WindowEvent, keyboard::KeyCode, window::{CursorGrabMode, Window}};
 
 const HELP: &str = "\
 gn-runtime: ejecuta un juego exportado de Zenith Engine
@@ -457,6 +457,9 @@ impl App for RuntimeApp {
         if let Err(err) = renderer.render(width, height, false, &self.camera, &items, false) {
             error!("runtime: error al renderizar: {err}");
         }
+        if let Some(session) = &self.session {
+            apply_cursor(window, session.cursor_locked, session.cursor_visible);
+        }
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
@@ -494,6 +497,30 @@ impl App for RuntimeApp {
         self.context = None;
         assert_clean("salida del runtime");
     }
+}
+
+/// Aplica la captura y visibilidad del cursor solicitada por el script.
+/// `Locked` requiere ocultar el cursor del sistema; `Confined` es fallback
+/// cuando el WM no soporta bloqueo real.
+fn apply_cursor(window: &Window, locked: bool, visible: bool) {
+    let grab = if locked {
+        match window.set_cursor_grab(CursorGrabMode::Locked) {
+            Ok(()) => CursorGrabMode::Locked,
+            Err(_) => {
+                warn!("runtime: grab Locked no soportado, usando Confined");
+                if window.set_cursor_grab(CursorGrabMode::Confined).is_err() {
+                    warn!("runtime: no se pudo capturar el cursor");
+                }
+                CursorGrabMode::Confined
+            }
+        }
+    } else {
+        if window.set_cursor_grab(CursorGrabMode::None).is_err() {
+            warn!("runtime: no se pudo liberar el cursor");
+        }
+        CursorGrabMode::None
+    };
+    let _ = window.set_cursor_visible(visible || grab == CursorGrabMode::None);
 }
 
 /// Sube una malla preparada al renderer.
