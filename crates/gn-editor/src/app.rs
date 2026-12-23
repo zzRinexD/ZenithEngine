@@ -14276,7 +14276,63 @@ impl EditorApp {
                 }
             }
         }
-        // Contorno de las formas de colisión (opción del engranaje):
+        // Gizmo 3D de las luces: una pequeña esfera de alambre en su
+        // posición, para que se vean en el mundo (como el frustum de la
+        // cámara). Color por tipo.
+        let mut light_gizmo_segments: Vec<(egui::Pos2, egui::Pos2, egui::Color32)> = Vec::new();
+        for entity in inspected.entities() {
+            let Some(light) = inspected.light_of(entity) else {
+                continue;
+            };
+            let Some(global) = inspected.global_transform_of(entity) else {
+                continue;
+            };
+            let (_, _, pos) = global.to_scale_rotation_translation();
+            let size = 0.4f32;
+            let c = [
+                pos + gn_math::Vec3::new(-size, -size, -size),
+                pos + gn_math::Vec3::new(size, -size, -size),
+                pos + gn_math::Vec3::new(size, size, -size),
+                pos + gn_math::Vec3::new(-size, size, -size),
+                pos + gn_math::Vec3::new(-size, -size, size),
+                pos + gn_math::Vec3::new(size, -size, size),
+                pos + gn_math::Vec3::new(size, size, size),
+                pos + gn_math::Vec3::new(-size, size, size),
+            ];
+            let edges = [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            let color = match light.kind {
+                gn_scene::LightKind::Directional => egui::Color32::from_rgb(255, 200, 80),
+                gn_scene::LightKind::Point => egui::Color32::from_rgb(255, 255, 120),
+                gn_scene::LightKind::Spot => egui::Color32::from_rgb(120, 200, 255),
+                gn_scene::LightKind::Area => egui::Color32::from_rgb(200, 120, 255),
+            };
+            for (a, b) in edges {
+                let (a, b) = (c[a], c[b]);
+                let Some((a, b)) = clip_segment_to_view(&editor_view, VIEW_CLIP_NEAR, a, b) else {
+                    continue;
+                };
+                if let (Some(from), Some(to)) = (view.project(a), view.project(b)) {
+                    light_gizmo_segments.push((
+                        egui::pos2(from.x, from.y),
+                        egui::pos2(to.x, to.y),
+                        color,
+                    ));
+                }
+            }
+        }
         // verde suave y con el mismo recorte seguro contra el plano
         // cercano que el frustum. En el Modo Play sale del collider REAL de
         // Rapier (fuente única): lo dibujado es lo que colisiona. En
@@ -14368,6 +14424,9 @@ impl EditorApp {
                     (crate::theme::ACCENT_TEXT, 1.0)
                 };
                 painter.line_segment([*from, *to], egui::Stroke::new(width, color));
+            }
+            for (from, to, color) in &light_gizmo_segments {
+                painter.line_segment([*from, *to], egui::Stroke::new(1.5, *color));
             }
             // Colisiones debajo del gizmo: el gizmo manda si se solapan.
             for (from, to) in &collider_segments {
