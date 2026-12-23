@@ -11,8 +11,8 @@ use gn_core::{
 use gn_i18n::{I18n, TextKey};
 use gn_math::Vec3;
 use gn_scene::{
-    CameraComponent, Collider, ColliderShape, DirectionalLight, Entity, MeshRenderer, MeshSource,
-    Name, Physics, Transform, World,
+    CameraComponent, Collider, ColliderShape, Entity, Light, MeshRenderer, MeshSource, Name,
+    Physics, Transform, World,
 };
 
 /// Entidades de la escena demo, para referenciarlas desde la Jerarquía.
@@ -165,10 +165,11 @@ pub fn build_demo_scene(
     world
         .insert(
             light,
-            DirectionalLight {
+            Light {
                 color: [1.0, 1.0, 1.0],
                 intensity: 0.85,
                 casts_shadow: true,
+                ..Light::default()
             },
         )
         .ok();
@@ -297,7 +298,7 @@ mod tests {
         // azimut 225 (el Euler pedido en la convención de los editores).
         let light = local(entities.light);
         assert_eq!(light.translation, Vec3::ZERO);
-        let light_data = world.directional_light().expect("luz direccional");
+        let light_data = world.light().expect("luz direccional");
         let direction = Vec3::from(light_data.direction);
         let expected_sun = Vec3::new(-0.5, -std::f32::consts::FRAC_1_SQRT_2, 0.5);
         assert!(
@@ -341,7 +342,7 @@ mod tests {
             .transform_of(entities.light)
             .expect("transform de la luz")
             .rotation;
-        let light = world.directional_light().expect("luz de la demo");
+        let light = world.light().expect("luz de la demo");
         let direction = Vec3::from(light.direction);
         let expected = (rotation * gn_math::Vec3::NEG_Z).normalize();
         assert!(

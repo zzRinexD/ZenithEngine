@@ -216,10 +216,11 @@ impl App for DemoApp {
             self.light_world
                 .insert(
                     e,
-                    gn_scene::DirectionalLight {
+                    gn_scene::Light {
                         color: self.light_color,
                         intensity: self.light_intensity,
                         casts_shadow: true,
+                        ..gn_scene::Light::default()
                     },
                 )
                 .ok();
@@ -245,10 +246,11 @@ impl App for DemoApp {
                 self.light_world
                     .insert(
                         e,
-                        gn_scene::DirectionalLight {
+                        gn_scene::Light {
                             color: [extra.color.0, extra.color.1, extra.color.2],
                             intensity: extra.intensity,
                             casts_shadow: extra.casts_shadow,
+                            ..gn_scene::Light::default()
                         },
                     )
                     .ok();
@@ -412,11 +414,7 @@ impl App for DemoApp {
         if dump_now
             && (!self.light_enabled
                 || !self.shadows_enabled
-                || self
-                    .light_world
-                    .directional_lights()
-                    .iter()
-                    .all(|luz| !luz.casts_shadow))
+                || self.scene_lights().iter().all(|luz| !luz.casts_shadow))
         {
             warn!(
                 "shadowmap: volcado omitido (sin pase de sombras: --no-light/--no-shadows o ninguna luz con sombra)"
@@ -437,23 +435,29 @@ impl App for DemoApp {
             .unwrap_or_default();
         let mut captured_image = None;
         let mut shadow_dump = None;
+        // 4e (D105): todas las luces de la escena activa (mundo del juego
+        // o mundo de luz del visor), en orden; el renderer recorta a 8 con
+        // aviso y elige las sombras direccionales. Sin luces la lista va
+        // vacía y el shader devuelve el albedo. Se resuelve antes de prestar
+        // el renderer para no pedir `self` entero con el préstamo vivo.
+        let lights: Vec<gn_rhi::LightData> = self
+            .scene_lights()
+            .into_iter()
+            .map(|luz| gn_rhi::LightData {
+                kind: gn_rhi::LightKind::from_name(luz.kind.as_str()).unwrap_or_default(),
+                direction: luz.direction,
+                position: luz.position,
+                color: luz.color,
+                intensity: luz.intensity,
+                range: luz.range,
+                inner_angle: luz.inner_angle,
+                outer_angle: luz.outer_angle,
+                size: luz.size,
+                casts_shadow: luz.casts_shadow,
+            })
+            .collect();
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
-            // 4e (D105): todas las luces del mundo de luz (principal
-            // de los flags + extras), en orden; el renderer recorta
-            // a 8 con aviso y elige la sombra. Sin luces (o con
-            // `--no-light`, que no spawnea ninguna) la lista va vacía.
-            let lights: Vec<gn_rhi::DirectionalLightData> = self
-                .light_world
-                .directional_lights()
-                .into_iter()
-                .map(|luz| gn_rhi::DirectionalLightData {
-                    direction: luz.direction,
-                    color: luz.color,
-                    intensity: luz.intensity,
-                    casts_shadow: luz.casts_shadow,
-                })
-                .collect();
             renderer.set_lights(&lights, self.ambient);
             renderer.set_ui_items(&ui_items);
             let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
@@ -611,6 +615,16 @@ impl App for DemoApp {
 }
 
 impl DemoApp {
+    /// Luces de la escena activa para el renderer: el mundo del juego si hay
+    /// una sesión cargada (con todos sus tipos de luz) o el mundo de luz del
+    /// visor de escenas.
+    fn scene_lights(&self) -> Vec<gn_scene::LightData> {
+        match &self.game {
+            Some(session) => session.world.lights(),
+            None => self.light_world.lights(),
+        }
+    }
+
     /// Acumula el dt que recibe la cámara; se arma con la primera tecla de
     /// movimiento. La línea de traza la emite `trace_camera_frame`, una por
     /// frame realmente dibujado.
@@ -697,7 +711,7 @@ impl DemoApp {
                 .asin()
                 .clamp(-89f32.to_radians(), 89f32.to_radians());
         }
-        if let Some(light) = world.directional_lights().first() {
+        if let Some(light) = world.lights().first() {
             self.light_dir = light.direction;
             self.light_color = light.color;
             self.light_intensity = light.intensity;

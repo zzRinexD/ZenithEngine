@@ -27,6 +27,11 @@ struct Camera {
     // lights_dir, w = slot de sombra de esa luz (-1 si no proyecta).
     lights_dir: array<vec4f, 8>,
     lights_color: array<vec4f, 8>,
+    // Extensión para tipos de luz: posición (w = tipo: 0 direccional,
+    // 1 punto, 2 foco, 3 área) y parámetros (rango, cosenos del cono,
+    // lado del cuadrado del área).
+    lights_pos: array<vec4f, 8>,
+    lights_params: array<vec4f, 8>,
     // x=ambiente (una sola vez), y=número de luces, z=habilitada,
     // w=número de luces con sombra asignadas.
     ambient_intensity: vec4f,
@@ -210,7 +215,50 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let light_count = i32(camera.ambient_intensity.y);
     var radiance = vec3f(camera.ambient_intensity.x);
     for (var li = 0; li < light_count; li = li + 1) {
-        let l = normalize(-camera.lights_dir[li].xyz);
+        // Tipo de luz en lights_pos.w: 0 direccional, 1 punto, 2 foco,
+        // 3 área. La direccional conserva la aritmética clásica
+        // (sin atenuación) para no mover los goldens.
+        let kind = i32(camera.lights_pos[li].w);
+        let axis = normalize(camera.lights_dir[li].xyz);
+        var l = -axis;
+        var attenuation = 1.0;
+        if (kind != 0) {
+            var to_light = camera.lights_pos[li].xyz - input.world_pos;
+            if (kind == 3) {
+                // Área cuadrada: punto representativo (el más cercano del
+                // cuadrado, en el plano perpendicular a la dirección).
+                let up_ref = select(
+                    vec3f(0.0, 1.0, 0.0),
+                    vec3f(0.0, 0.0, 1.0),
+                    abs(axis.y) > 0.99,
+                );
+                let right = normalize(cross(up_ref, axis));
+                let up = cross(axis, right);
+                let half_size = max(camera.lights_params[li].w, 0.0) * 0.5;
+                let rel = input.world_pos - camera.lights_pos[li].xyz;
+                let closest = camera.lights_pos[li].xyz
+                    + right * clamp(dot(rel, right), -half_size, half_size)
+                    + up * clamp(dot(rel, up), -half_size, half_size);
+                to_light = closest - input.world_pos;
+            }
+            let dist = length(to_light);
+            l = to_light / max(dist, 1e-4);
+            // Atenuación inversa al cuadrado con ventana suave que llega
+            // a cero en el rango.
+            let range = max(camera.lights_params[li].x, 1e-4);
+            let ratio = clamp(dist / range, 0.0, 1.0);
+            let window = 1.0 - ratio * ratio;
+            attenuation = window * window / (dist * dist + 1.0);
+            if (kind == 2) {
+                // Cono del foco: 1 dentro del ángulo interior y 0 fuera
+                // del exterior (rampa suave entre ambos cosenos).
+                let cos_angle = dot(-l, axis);
+                let inner = camera.lights_params[li].y;
+                let outer = camera.lights_params[li].z;
+                let t = clamp((cos_angle - outer) / max(inner - outer, 1e-4), 0.0, 1.0);
+                attenuation *= t * t * (3.0 - 2.0 * t);
+            }
+        }
         let ndotl = max(0.0, dot(n, l));
 
         // Sombra (D75/D76, 4e revisión): cada luz con slot muestrea
@@ -232,7 +280,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl);
             }
         }
-        radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow;
+        radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow * attenuation;
     }
 
     let lit = base.rgb * radiance;

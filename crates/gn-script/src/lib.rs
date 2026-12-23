@@ -527,7 +527,8 @@ pub struct LightState {
     pub color: [f32; 3],
     /// Intensidad.
     pub intensity: f32,
-    /// Distancia de atenuación: solo en luces puntuales (hoy ninguna).
+    /// Distancia de atenuación de las luces de punto, foco y área
+    /// (None en la direccional).
     pub range: Option<f32>,
 }
 
@@ -682,6 +683,8 @@ pub enum HostCommand {
     SetLightColor { entity: u64, color: [f32; 3] },
     /// Fijar la intensidad de la luz.
     SetLightIntensity { entity: u64, intensity: f32 },
+    /// Alcance de una luz de punto, foco o área.
+    SetLightRange { entity: u64, range: f32 },
     /// Fijar la gravedad del cuerpo físico.
     SetPhysicsGravity { entity: u64, use_gravity: bool },
     /// Fijar la masa del cuerpo físico.
@@ -2023,6 +2026,7 @@ mod tests {
                 entity.collider.is_trigger = true
                 entity.light.color = { r = 0.5, g = 0.25, b = 0.125 }
                 entity.light.intensity = 2.5
+                entity.light.range = 7.5
                 entity.physics.use_gravity = false
                 entity.physics.mass = 4
                 entity.physics.pushable = true
@@ -2061,6 +2065,10 @@ mod tests {
                 HostCommand::SetLightIntensity {
                     entity: 1,
                     intensity: 2.5,
+                },
+                HostCommand::SetLightRange {
+                    entity: 1,
+                    range: 7.5,
                 },
                 HostCommand::SetPhysicsGravity {
                     entity: 1,

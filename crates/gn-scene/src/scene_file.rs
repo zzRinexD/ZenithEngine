@@ -16,7 +16,7 @@ use gn_math::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DirectionalLight, Entity, Name, ParentInverse, SceneError, Transform, Transform2D, Ui,
+    Entity, Light, LightKind, Name, ParentInverse, SceneError, Transform, Transform2D, Ui,
     UiAnchor, UiDock, UiPlane, UiPresence, World,
 };
 
@@ -172,17 +172,108 @@ pub struct CameraPose {
     pub pitch: f32,
 }
 
-/// Luz direccional serializada (el color es lineal, como en `DirectionalLight`).
+/// Luz serializada (el color es lineal, como en [`Light`]).
+/// Los campos nuevos tienen default: las escenas antiguas cargan como
+/// direccional.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LightFile {
+    #[serde(default)]
+    pub kind: LightKindFile,
     pub color: [f32; 3],
     pub intensity: f32,
     #[serde(default = "default_casts_shadow")]
     pub casts_shadow: bool,
+    #[serde(default = "default_light_range")]
+    pub range: f32,
+    #[serde(default = "default_light_inner")]
+    pub inner_angle: f32,
+    #[serde(default = "default_light_outer")]
+    pub outer_angle: f32,
+    #[serde(default = "default_light_size")]
+    pub size: f32,
+}
+
+/// Tipo de luz serializado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightKindFile {
+    #[default]
+    Directional,
+    Point,
+    Spot,
+    Area,
 }
 
 fn default_casts_shadow() -> bool {
     true
+}
+
+fn default_light_range() -> f32 {
+    Light::default().range
+}
+
+fn default_light_inner() -> f32 {
+    Light::default().inner_angle
+}
+
+fn default_light_outer() -> f32 {
+    Light::default().outer_angle
+}
+
+fn default_light_size() -> f32 {
+    Light::default().size
+}
+
+impl From<LightKind> for LightKindFile {
+    fn from(kind: LightKind) -> Self {
+        match kind {
+            LightKind::Directional => LightKindFile::Directional,
+            LightKind::Point => LightKindFile::Point,
+            LightKind::Spot => LightKindFile::Spot,
+            LightKind::Area => LightKindFile::Area,
+        }
+    }
+}
+
+impl From<LightKindFile> for LightKind {
+    fn from(kind: LightKindFile) -> Self {
+        match kind {
+            LightKindFile::Directional => LightKind::Directional,
+            LightKindFile::Point => LightKind::Point,
+            LightKindFile::Spot => LightKind::Spot,
+            LightKindFile::Area => LightKind::Area,
+        }
+    }
+}
+
+impl From<Light> for LightFile {
+    fn from(light: Light) -> Self {
+        Self {
+            kind: light.kind.into(),
+            color: light.color,
+            intensity: light.intensity,
+            casts_shadow: light.casts_shadow,
+            range: light.range,
+            inner_angle: light.inner_angle,
+            outer_angle: light.outer_angle,
+            size: light.size,
+        }
+    }
+}
+
+impl From<LightFile> for Light {
+    fn from(light: LightFile) -> Self {
+        Self {
+            kind: light.kind.into(),
+            color: light.color,
+            intensity: light.intensity,
+            casts_shadow: light.casts_shadow,
+            range: light.range,
+            inner_angle: light.inner_angle,
+            outer_angle: light.outer_angle,
+            size: light.size,
+        }
+    }
 }
 
 fn default_rotation() -> [f32; 4] {
@@ -756,11 +847,7 @@ impl World {
             parent_inverse: self.parent_inverse_of(entity).map(|m| m.to_cols_array()),
             mesh: self.mesh_source_of(entity),
             texture: self.texture_source_of(entity),
-            light: self.directional_light_of(entity).map(|light| LightFile {
-                color: light.color,
-                intensity: light.intensity,
-                casts_shadow: light.casts_shadow,
-            }),
+            light: self.light_of(entity).map(LightFile::from),
             camera: self.camera_of(entity).map(CameraFile::from),
             collider: self.collider_of(entity).map(ColliderFile::from),
             physics: self.physics_of(entity).map(PhysicsFile::from),
@@ -842,14 +929,7 @@ impl World {
                 world.insert(entity, texture.clone())?;
             }
             if let Some(light) = &file.light {
-                world.insert(
-                    entity,
-                    DirectionalLight {
-                        color: light.color,
-                        intensity: light.intensity,
-                        casts_shadow: light.casts_shadow,
-                    },
-                )?;
+                world.insert(entity, Light::from(*light))?;
             }
             if let Some(camera) = file.camera {
                 world.insert(entity, crate::CameraComponent::from(camera))?;
@@ -1057,10 +1137,11 @@ mod tests {
         world
             .insert(
                 light,
-                DirectionalLight {
+                Light {
                     color: [0.9, 0.8, 0.7],
                     intensity: 2.5,
                     casts_shadow: false,
+                    ..Light::default()
                 },
             )
             .unwrap();
@@ -1123,10 +1204,7 @@ mod tests {
         );
         let light = by_name(&loaded, "Sol");
         let original_light = by_name(&world, "Sol");
-        assert_eq!(
-            loaded.directional_light_of(light),
-            world.directional_light_of(original_light)
-        );
+        assert_eq!(loaded.light_of(light), world.light_of(original_light));
         // Collider y Physics del padre sobreviven al viaje.
         assert_eq!(
             loaded.collider_of(parent),

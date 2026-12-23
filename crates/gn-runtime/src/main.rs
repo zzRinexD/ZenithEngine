@@ -661,14 +661,20 @@ impl App for RuntimeApp {
                 model,
             })
             .collect();
-        let lights: Vec<gn_rhi::DirectionalLightData> = session
+        let lights: Vec<gn_rhi::LightData> = session
             .world
-            .directional_lights()
+            .lights()
             .into_iter()
-            .map(|light| gn_rhi::DirectionalLightData {
+            .map(|light| gn_rhi::LightData {
+                kind: gn_rhi::LightKind::from_name(light.kind.as_str()).unwrap_or_default(),
                 direction: light.direction,
+                position: light.position,
                 color: light.color,
                 intensity: light.intensity,
+                range: light.range,
+                inner_angle: light.inner_angle,
+                outer_angle: light.outer_angle,
+                size: light.size,
                 casts_shadow: light.casts_shadow,
             })
             .collect();

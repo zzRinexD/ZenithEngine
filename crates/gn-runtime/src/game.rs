@@ -1272,13 +1272,15 @@ impl GameSession {
                                 is_trigger: collider.is_trigger,
                             }
                         }),
-                        light: self.world.directional_light_of(entity).map(|light| {
-                            gn_script::LightState {
+                        light: self
+                            .world
+                            .light_of(entity)
+                            .map(|light| gn_script::LightState {
                                 color: light.color,
                                 intensity: light.intensity,
-                                range: None,
-                            }
-                        }),
+                                range: (light.kind != gn_scene::LightKind::Directional)
+                                    .then_some(light.range),
+                            }),
                         physics: self.world.physics_of(entity).map(|physics| {
                             gn_script::PhysicsState {
                                 use_gravity: physics.use_gravity,
@@ -1459,7 +1461,7 @@ impl GameSession {
                 }
                 gn_script::HostCommand::SetLightColor { entity, color } => {
                     if let Some(target) = self.entity_by_id(entity)
-                        && let Some(mut light) = self.world.directional_light_of(target)
+                        && let Some(mut light) = self.world.light_of(target)
                     {
                         light.color = color;
                         let _ = self.world.insert(target, light);
@@ -1467,9 +1469,17 @@ impl GameSession {
                 }
                 gn_script::HostCommand::SetLightIntensity { entity, intensity } => {
                     if let Some(target) = self.entity_by_id(entity)
-                        && let Some(mut light) = self.world.directional_light_of(target)
+                        && let Some(mut light) = self.world.light_of(target)
                     {
                         light.intensity = intensity;
+                        let _ = self.world.insert(target, light);
+                    }
+                }
+                gn_script::HostCommand::SetLightRange { entity, range } => {
+                    if let Some(target) = self.entity_by_id(entity)
+                        && let Some(mut light) = self.world.light_of(target)
+                    {
+                        light.range = range;
                         let _ = self.world.insert(target, light);
                     }
                 }

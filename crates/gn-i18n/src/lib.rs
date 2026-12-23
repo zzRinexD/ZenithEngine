@@ -401,11 +401,27 @@ pub enum TextKey {
     LanguageEnglish,
     /// Nombre del idioma español en el selector.
     LanguageSpanish,
+    /// Tipo de luz en el Inspector.
+    LightType,
+    /// Luz de punto (menú de creación e Inspector).
+    PointLight,
+    /// Luz focal (menú de creación e Inspector).
+    SpotLight,
+    /// Luz de cuadrado/área (menú de creación e Inspector).
+    AreaLight,
+    /// Alcance de una luz de punto, foco o área.
+    LightRange,
+    /// Ángulo interior del cono del foco.
+    LightInnerAngle,
+    /// Ángulo exterior del cono del foco.
+    LightOuterAngle,
+    /// Lado del cuadrado de la luz de área.
+    LightAreaSize,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 160] = [
+    pub const ALL: [TextKey; 168] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -566,6 +582,14 @@ impl TextKey {
         TextKey::Language,
         TextKey::LanguageEnglish,
         TextKey::LanguageSpanish,
+        TextKey::LightType,
+        TextKey::PointLight,
+        TextKey::SpotLight,
+        TextKey::AreaLight,
+        TextKey::LightRange,
+        TextKey::LightInnerAngle,
+        TextKey::LightOuterAngle,
+        TextKey::LightAreaSize,
     ];
 }
 
@@ -833,6 +857,14 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Language => "Idioma",
         TextKey::LanguageEnglish => "Inglés",
         TextKey::LanguageSpanish => "Español",
+        TextKey::LightType => "Tipo",
+        TextKey::PointLight => "Luz de punto",
+        TextKey::SpotLight => "Luz focal",
+        TextKey::AreaLight => "Luz de cuadrado",
+        TextKey::LightRange => "Alcance",
+        TextKey::LightInnerAngle => "Ángulo interior",
+        TextKey::LightOuterAngle => "Ángulo exterior",
+        TextKey::LightAreaSize => "Tamaño",
     }
 }
 
@@ -1028,6 +1060,14 @@ fn english(key: TextKey) -> &'static str {
         TextKey::Language => "Language",
         TextKey::LanguageEnglish => "English",
         TextKey::LanguageSpanish => "Español",
+        TextKey::LightType => "Type",
+        TextKey::PointLight => "Point light",
+        TextKey::SpotLight => "Spot light",
+        TextKey::AreaLight => "Square light",
+        TextKey::LightRange => "Range",
+        TextKey::LightInnerAngle => "Inner angle",
+        TextKey::LightOuterAngle => "Outer angle",
+        TextKey::LightAreaSize => "Size",
     }
 }
 
