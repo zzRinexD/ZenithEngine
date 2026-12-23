@@ -502,8 +502,10 @@ impl App for RuntimeApp {
                     let delta = (new_pos.0 - self.cursor_pos.0, new_pos.1 - self.cursor_pos.1);
                     self.cursor_delta.0 += delta.0;
                     self.cursor_delta.1 += delta.1;
+                    self.cursor_pos = new_pos;
                 }
-                self.cursor_pos = new_pos;
+                // Cuando está bloqueado, cursor_pos se actualiza desde
+                // mouse_delta en on_update (no desde CursorMoved).
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = *scale_factor;
@@ -556,6 +558,14 @@ impl App for RuntimeApp {
         } else {
             self.cursor_delta
         };
+        // Cuando el cursor está bloqueado (grabado), CursorMoved no reporta
+        // movimiento real: acumular el delta relativo en la posición absoluta
+        // para que el hit-test de la UI siga funcionando.
+        if locked {
+            let scale = self.scale_factor as f32;
+            self.cursor_pos.0 += mouse_delta.0 / scale;
+            self.cursor_pos.1 += mouse_delta.1 / scale;
+        }
         let mut snapshot = game::input_snapshot(&input.keys, &self.previous_keys, mouse_delta);
         // El puntero alimenta el hit-test de la UI: coordenadas de ventana
         // (origen arriba-izquierda) y flancos de los botones.
@@ -603,9 +613,11 @@ impl App for RuntimeApp {
     /// D137: con el cursor bloqueado el Host acumula `DeviceEvent::MouseMotion`
     /// en `InputState::mouse_delta` para que el delta relativo fluya.
     fn wants_mouse_capture(&self) -> bool {
-        self.session
+        let want = self
+            .session
             .as_ref()
-            .is_some_and(|session| session.cursor_locked)
+            .is_some_and(|session| session.cursor_locked);
+        want
     }
 
     fn on_render(&mut self, window: &Window) {
@@ -714,15 +726,21 @@ fn apply_cursor(window: &Window, locked: bool, visible: bool) {
             Ok(()) => CursorGrabMode::Locked,
             Err(_) => {
                 warn!("runtime: grab Locked no soportado, usando Confined");
-                if window.set_cursor_grab(CursorGrabMode::Confined).is_err() {
-                    warn!("runtime: no se pudo capturar el cursor");
+                match window.set_cursor_grab(CursorGrabMode::Confined) {
+                    Ok(()) => CursorGrabMode::Confined,
+                    Err(_) => {
+                        warn!("runtime: no se pudo capturar el cursor");
+                        CursorGrabMode::None
+                    }
                 }
-                CursorGrabMode::Confined
             }
         }
     } else {
-        if window.set_cursor_grab(CursorGrabMode::None).is_err() {
-            warn!("runtime: no se pudo liberar el cursor");
+        match window.set_cursor_grab(CursorGrabMode::None) {
+            Ok(()) => {}
+            Err(e) => {
+                warn!("runtime: no se pudo liberar el cursor: {e}");
+            }
         }
         CursorGrabMode::None
     };

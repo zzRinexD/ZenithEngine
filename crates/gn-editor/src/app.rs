@@ -146,7 +146,7 @@ pub(crate) fn cursor_effective(
     visible: bool,
     nav_captured: bool,
 ) -> (bool, bool) {
-    if !playing {
+    let result = if !playing {
         (nav_captured, !nav_captured)
     } else if paused {
         (false, true)
@@ -154,7 +154,8 @@ pub(crate) fn cursor_effective(
         (true, visible)
     } else {
         (false, visible)
-    }
+    };
+    result
 }
 
 /// Objeto creable desde el menú de la Jerarquía (5h).
