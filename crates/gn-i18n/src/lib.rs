@@ -24,6 +24,16 @@ impl Locale {
             Locale::Spanish => "es",
         }
     }
+
+    /// Idioma por su código corto (`"en"`/`"es"`, sin distinguir mayúsculas
+    /// ni espacios). `None` si no se reconoce.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "en" => Some(Locale::English),
+            "es" => Some(Locale::Spanish),
+            _ => None,
+        }
+    }
 }
 
 /// Clave de un texto visible al usuario. El conjunto es cerrado y tipado:
@@ -383,11 +393,19 @@ pub enum TextKey {
     Saved,
     /// Cerrar una pestaña o un aviso.
     Close,
+    /// Botón/panel de preferencias del editor.
+    Preferences,
+    /// Etiqueta del selector de idioma.
+    Language,
+    /// Nombre del idioma inglés en el selector.
+    LanguageEnglish,
+    /// Nombre del idioma español en el selector.
+    LanguageSpanish,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 156] = [
+    pub const ALL: [TextKey; 160] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -544,6 +562,10 @@ impl TextKey {
         TextKey::Save,
         TextKey::Saved,
         TextKey::Close,
+        TextKey::Preferences,
+        TextKey::Language,
+        TextKey::LanguageEnglish,
+        TextKey::LanguageSpanish,
     ];
 }
 
@@ -807,6 +829,10 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Save => "Guardar",
         TextKey::Saved => "Guardado",
         TextKey::Close => "Cerrar",
+        TextKey::Preferences => "Preferencias",
+        TextKey::Language => "Idioma",
+        TextKey::LanguageEnglish => "Inglés",
+        TextKey::LanguageSpanish => "Español",
     }
 }
 
@@ -998,6 +1024,10 @@ fn english(key: TextKey) -> &'static str {
         TextKey::Save => "Save",
         TextKey::Saved => "Saved",
         TextKey::Close => "Close",
+        TextKey::Preferences => "Preferences",
+        TextKey::Language => "Language",
+        TextKey::LanguageEnglish => "English",
+        TextKey::LanguageSpanish => "Español",
     }
 }
 
@@ -1038,6 +1068,10 @@ mod tests {
         assert_eq!(i18n.t(TextKey::UnnamedEntity), "Unnamed");
         // El español sigue disponible como segundo idioma.
         assert_eq!(I18n::spanish().t(TextKey::Hierarchy), "Jerarquía");
+        // El código guardado en preferencias vuelve al Locale.
+        assert_eq!(Locale::from_code("es"), Some(Locale::Spanish));
+        assert_eq!(Locale::from_code(" EN "), Some(Locale::English));
+        assert_eq!(Locale::from_code("fr"), None);
     }
 
     #[test]
