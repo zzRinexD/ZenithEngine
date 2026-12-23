@@ -131,7 +131,7 @@ Each Script component runs in its own Lua 5.4 machine and environment.
 | `entity` | `name`, `id`, `position`, `rotation`, `scale`, `translate`, `rotate`, `collider`, `light`, `physics`, `ui`, `transform2d`, `get_script(path)`, `send(message, data)` |
 | `physics` | `set_velocity`, `get_velocity`, `apply_impulse`, `apply_force` |
 | `audio` | `play`, `play_loop`, `play_at`, `play_on`, `loop_on`, `pause`, `resume`, `stop`, `set_volume`, `stop_all` |
-| `input` | `is_key_down`, `is_key_just_pressed`, `get_axis`, `mouse_delta`, `is_mouse_button_down` |
+| `input` | `is_key_down`, `is_key_just_pressed`, `get_axis`, `mouse_delta`, `is_mouse_button_down`, `set_cursor_locked`, `is_cursor_locked`, `set_cursor_visible`, `is_cursor_visible` |
 | `world` | `find(name)` |
 | `time` | `delta`, `elapsed` |
 | `log` | `info`, `warn`, `error` |

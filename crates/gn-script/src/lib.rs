@@ -640,6 +640,10 @@ pub struct InputSnapshot {
     pub left_pressed: bool,
     /// Flanco de suelta del botón izquierdo.
     pub left_released: bool,
+    /// Estado consultable del cursor capturado (D135).
+    pub cursor_locked: bool,
+    /// Estado consultable de la visibilidad del cursor (D135).
+    pub cursor_visible: bool,
 }
 
 /// Orden que un script pide al anfitrión que aplique al mundo o a la física.
@@ -741,6 +745,10 @@ pub enum HostCommand {
     SetUiFocus { entity: u64, focused: bool },
     /// Fijar si la UI recorta a sus hijos (D134).
     SetUiClipChildren { entity: u64, clip_children: bool },
+    /// Capturar/liberar el cursor del sistema (D135).
+    SetCursorLocked { locked: bool },
+    /// Mostrar/ocultar el cursor del sistema (D135).
+    SetCursorVisible { visible: bool },
 }
 
 /// Gravedad de un mensaje de `log`.
@@ -1579,6 +1587,8 @@ mod tests {
                 left_down: true,
                 left_pressed: false,
                 left_released: false,
+                cursor_locked: false,
+                cursor_visible: true,
             },
             entities: vec![
                 EntityState {
@@ -2060,6 +2070,37 @@ mod tests {
                 "0.5,2.0"
             ]
         );
+    }
+
+    /// `input.set_cursor_locked/is_cursor_locked` y
+    /// `input.set_cursor_visible/is_cursor_visible` sincronizan el estado
+    /// consultable en el mismo frame y apilan los comandos del host.
+    #[test]
+    fn the_cursor_api_queues_commands_and_is_readable_the_same_frame() {
+        let source = r#"
+            function update(dt)
+                input.set_cursor_locked(true)
+                log.info(tostring(input.is_cursor_locked()) .. "," .. tostring(input.is_cursor_visible()))
+                input.set_cursor_visible(false)
+                log.info(tostring(input.is_cursor_visible()) .. "," .. tostring(input.is_cursor_locked()))
+                input.set_cursor_locked(false)
+                log.info(tostring(input.is_cursor_locked()) .. "," .. tostring(input.is_cursor_visible()))
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        let reports = manager.update(&context());
+        assert_eq!(
+            messages(&reports[0]),
+            ["true,false", "false,true", "false,false"]
+        );
+        assert!(reports[0]
+            .commands
+            .contains(&HostCommand::SetCursorLocked { locked: true }));
+        assert!(reports[0].commands.contains(&HostCommand::SetCursorVisible { visible: false }));
+        assert!(reports[0]
+            .commands
+            .contains(&HostCommand::SetCursorLocked { locked: false }));
     }
 
     /// La tabla `audio` existe en todos los scripts y cada función apila su

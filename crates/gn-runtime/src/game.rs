@@ -461,6 +461,10 @@ pub struct GameSession {
     collision_meshes: HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
     /// Entidad UI con foco de teclado (D133).
     focused_ui: Option<gn_scene::Entity>,
+    /// Estado del cursor capturado (D135).
+    pub cursor_locked: bool,
+    /// Estado de visibilidad del cursor (D135).
+    pub cursor_visible: bool,
 }
 
 impl GameSession {
@@ -560,6 +564,8 @@ impl GameSession {
             audio_handles: HashMap::new(),
             collision_meshes,
             focused_ui: None,
+            cursor_locked: false,
+            cursor_visible: true,
         }
     }
 
@@ -1462,6 +1468,14 @@ impl GameSession {
                             },
                         );
                     }
+                }
+                gn_script::HostCommand::SetCursorLocked { locked } => {
+                    // Apply via platform window not available here; store desired state.
+                    self.cursor_locked = locked;
+                    self.cursor_visible = !locked;
+                }
+                gn_script::HostCommand::SetCursorVisible { visible } => {
+                    self.cursor_visible = visible;
                 }
                 gn_script::HostCommand::SetUiFocus { entity, focused } => {
                     if let Some(target) = self.entity_by_id(entity) {
