@@ -640,6 +640,14 @@ pub struct InputSnapshot {
     pub left_pressed: bool,
     /// Flanco de suelta del botón izquierdo.
     pub left_released: bool,
+    /// Botón derecho mantenido y flancos (D137).
+    pub right_down: bool,
+    pub right_pressed: bool,
+    pub right_released: bool,
+    /// Botón del medio mantenido y flancos (D137).
+    pub middle_down: bool,
+    pub middle_pressed: bool,
+    pub middle_released: bool,
     /// Estado consultable del cursor capturado (D135).
     pub cursor_locked: bool,
     /// Estado consultable de la visibilidad del cursor (D135).
@@ -1587,6 +1595,12 @@ mod tests {
                 left_down: true,
                 left_pressed: false,
                 left_released: false,
+                right_down: false,
+                right_pressed: false,
+                right_released: false,
+                middle_down: false,
+                middle_pressed: false,
+                middle_released: false,
                 cursor_locked: false,
                 cursor_visible: true,
             },
@@ -2094,13 +2108,21 @@ mod tests {
             messages(&reports[0]),
             ["true,false", "false,true", "false,false"]
         );
-        assert!(reports[0]
-            .commands
-            .contains(&HostCommand::SetCursorLocked { locked: true }));
-        assert!(reports[0].commands.contains(&HostCommand::SetCursorVisible { visible: false }));
-        assert!(reports[0]
-            .commands
-            .contains(&HostCommand::SetCursorLocked { locked: false }));
+        assert!(
+            reports[0]
+                .commands
+                .contains(&HostCommand::SetCursorLocked { locked: true })
+        );
+        assert!(
+            reports[0]
+                .commands
+                .contains(&HostCommand::SetCursorVisible { visible: false })
+        );
+        assert!(
+            reports[0]
+                .commands
+                .contains(&HostCommand::SetCursorLocked { locked: false })
+        );
     }
 
     /// La tabla `audio` existe en todos los scripts y cada función apila su

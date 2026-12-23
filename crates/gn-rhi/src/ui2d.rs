@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use crate::ui3d_pipeline::{Ui3dItem, Ui3dVertex, UiPlaneKind};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use gn_math::{Vec2, Vec3};
 
 /// Lado del atlas de UI en texels (RGBA8: 4096² = 64 MiB; 1024² = 4 MiB).
@@ -703,10 +703,7 @@ fn push_quad_3d(
         .map(|&(sx, sy, u, v)| {
             let local = Vec2::new(sx * half.x, sy * half.y);
             let plane_point = center + rotate_point(local, rotation);
-            let uv_pt = [
-                uv[0] + (uv[2] - uv[0]) * u,
-                uv[1] + (uv[3] - uv[1]) * v,
-            ];
+            let uv_pt = [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v];
             (plane_point, local, uv_pt)
         })
         .collect();

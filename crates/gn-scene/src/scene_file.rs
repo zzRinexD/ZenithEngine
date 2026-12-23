@@ -656,6 +656,10 @@ pub struct EntityFile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneFile {
     pub version: u32,
+    /// Nombre visible de la escena (D137). Opcional: si está vacío el
+    /// título usa el nombre del archivo `.zen` sin extensión.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub camera: Option<CameraPose>,
     #[serde(default)]
@@ -728,6 +732,7 @@ impl World {
         }
         SceneFile {
             version: SCENE_VERSION,
+            name: String::new(),
             camera,
             entities: ordered
                 .into_iter()
@@ -1250,6 +1255,7 @@ mod tests {
     fn scene_load_rejects_duplicate_ids() {
         let scene = SceneFile {
             version: SCENE_VERSION,
+            name: String::new(),
             camera: None,
             entities: vec![
                 EntityFile {
@@ -1302,6 +1308,7 @@ mod tests {
     fn scene_load_rejects_missing_parent() {
         let scene = SceneFile {
             version: SCENE_VERSION,
+            name: String::new(),
             camera: None,
             entities: vec![EntityFile {
                 id: 0,
@@ -1352,6 +1359,7 @@ mod tests {
         };
         let scene = SceneFile {
             version: SCENE_VERSION,
+            name: String::new(),
             camera: None,
             entities: vec![entity(0, 1), entity(1, 0)],
         };

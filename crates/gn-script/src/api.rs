@@ -560,14 +560,21 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
         "is_mouse_button_down",
         lua.create_function(move |_, button: String| {
             let button = normalize_mouse_button(&button);
-            Ok(button_state.borrow().input.mouse_buttons_down.contains(&button))
+            Ok(button_state
+                .borrow()
+                .input
+                .mouse_buttons_down
+                .contains(&button))
         })?,
     )?;
     let locked_state = state.clone();
     table.set(
         "set_cursor_locked",
         lua.create_function(move |_, locked: bool| {
-            locked_state.borrow_mut().commands.push(HostCommand::SetCursorLocked { locked });
+            locked_state
+                .borrow_mut()
+                .commands
+                .push(HostCommand::SetCursorLocked { locked });
             locked_state.borrow_mut().input.cursor_locked = locked;
             if locked {
                 locked_state.borrow_mut().input.cursor_visible = false;
@@ -584,7 +591,10 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
     table.set(
         "set_cursor_visible",
         lua.create_function(move |_, visible: bool| {
-            visible_state.borrow_mut().commands.push(HostCommand::SetCursorVisible { visible });
+            visible_state
+                .borrow_mut()
+                .commands
+                .push(HostCommand::SetCursorVisible { visible });
             visible_state.borrow_mut().input.cursor_visible = visible;
             Ok(())
         })?,
