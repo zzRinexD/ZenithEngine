@@ -15,8 +15,8 @@ use crate::{
     Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
     MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
-    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, UiAtlas,
-    UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
+    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture,
+    Ui3dPipeline, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
     composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
     create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
     destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
@@ -335,6 +335,8 @@ pub struct Renderer {
     line_vertex_count: usize,
     /// Pipeline 2D de UI (encima del 3D, sin profundidad) y su atlas.
     ui_pipeline: UiPipeline,
+    /// Pipeline de UI diegética 3D (D134), con test de profundidad.
+    ui3d_pipeline: Ui3dPipeline,
     /// Pool y set del atlas: todo el pase comparte una sola textura.
     ui_pool: vk::DescriptorPool,
     ui_set: vk::DescriptorSet,
@@ -647,6 +649,7 @@ impl Renderer {
         )?;
         let composite_pipeline = CompositePipeline::new(&ctx, format)?;
         let ui_pipeline = UiPipeline::new(&ctx, format, depth_format)?;
+        let ui3d_pipeline = Ui3dPipeline::new(&ctx, format, depth_format)?;
         let ui_pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
@@ -1032,6 +1035,7 @@ impl Renderer {
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
             ui_pipeline,
+            ui3d_pipeline,
             ui_pool,
             ui_set,
             ui_sampler,
@@ -4114,6 +4118,7 @@ impl Drop for Renderer {
             self.background_pipeline.destroy(device);
             self.line_pipeline.destroy(device);
             self.ui_pipeline.destroy(device);
+            self.ui3d_pipeline.destroy(device);
             if let Some(texture) = self.ui_texture.take() {
                 destroy_texture(&self.ctx, &mut self.allocator, texture)
                     .expect("no se pudo liberar el atlas de UI");
