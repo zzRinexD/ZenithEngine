@@ -372,6 +372,107 @@ impl PlayMode {
             );
             self.handle_script_reports(reports);
         }
+        // Diegético 3D (D134): si la incidental no capturó el puntero y no
+        // estamos en pausa, lanzar un rayo desde la cámara activa.
+        if !self.paused {
+            let incidental_hit = cursor.and_then(|p| gn_scene::hit_test_ui(&rects, p));
+            if incidental_hit.is_none() {
+                // visuals
+                let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
+                    std::collections::HashMap::new();
+                for (id, visual) in self.scripts.ui_visuals() {
+                    if let Some(entity) = self.entity_by_id(id) {
+                        visuals.insert(entity, visual);
+                    }
+                }
+                // rayo
+                let mut best_entity: Option<gn_scene::Entity> = None;
+                let mut best_layer: u32 = 0;
+                let mut best_dist: f32 = f32::MAX;
+                if let Some(cam_entity) = self.world.active_camera() {
+                    let (Some(_cam), Some(global)) = (self.world.camera_of(cam_entity), self.world.global_transform_of(cam_entity)) else {
+                        return;
+                    };
+                    let (_, rotation, translation) = global.to_scale_rotation_translation();
+                    let origin = translation;
+                    let dir = (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                    for entity in self.world.draw_order() {
+                        let Some(ui) = self.world.ui_of(entity) else { continue; };
+                        if ui.presence != gn_scene::UiPresence::Diegetic { continue; }
+                        let Some(g) = self.world.global_transform2d_of(entity) else { continue; };
+                        let visual = visuals.get(&entity);
+                        let visible = visual.map(|v| v.visible).unwrap_or(true);
+                        let enabled = visual.map(|v| v.enabled).unwrap_or(true);
+                        if !visible || !enabled { continue; }
+                        // clip_rect containment of hit point handled after raycast
+                        let plane = self
+                            .world
+                            .transform2d_of(entity)
+                            .map(|t| t.plane)
+                            .unwrap_or_default()
+                            .effective(ui.presence);
+                        let hit = gn_scene::ray_intersect_ui_plane(plane, origin, dir, g.anchor, g.rotation, g.size);
+                        let Some(hit_pt) = hit else { continue; };
+                        // clip_rect
+                        if let Some(clip) = self.world.ui_clip_rect(entity) {
+                            let (min, max) = clip;
+                            if hit_pt.x < min.x || hit_pt.y < min.y || hit_pt.x > max.x || hit_pt.y > max.y {
+                                continue;
+                            }
+                        }
+                        let n = plane.normal();
+                        let denom = dir.dot(n);
+                        if denom.abs() < 1e-6 { continue; }
+                        let t = (g.anchor - origin).dot(n) / denom;
+                        if t < 0.0 { continue; }
+                        let layer = visual.map(|v| v.layer).unwrap_or(ui.layer);
+                        if best_entity.is_none() || layer > best_layer || (layer == best_layer && t < best_dist) {
+                            best_entity = Some(entity);
+                            best_layer = layer;
+                            best_dist = t;
+                        }
+                    }
+                }
+                // transitions
+                let new_hovered = best_entity;
+                if new_hovered != self.diegetic_hovered {
+                    if let Some(prev) = self.diegetic_hovered {
+                        let context = self.script_context(0.0);
+                        let reports = self.scripts.event(u64::from(prev.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverExit), &context);
+                        self.handle_script_reports(reports);
+                    }
+                    if let Some(cur) = new_hovered {
+                        let context = self.script_context(0.0);
+                        let reports = self.scripts.event(u64::from(cur.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::HoverEnter), &context);
+                        self.handle_script_reports(reports);
+                    }
+                    self.diegetic_hovered = new_hovered;
+                }
+                if self.input.left_pressed {
+                    if let Some(entity) = new_hovered {
+                        self.diegetic_pressed = Some(entity);
+                        self.set_focus(Some(entity));
+                        let context = self.script_context(0.0);
+                        let reports = self.scripts.event(u64::from(entity.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Pressed), &context);
+                        self.handle_script_reports(reports);
+                    }
+                }
+                if self.input.left_released {
+                    if let Some(pressed) = self.diegetic_pressed.take() {
+                        let context = self.script_context(0.0);
+                        let reports = self.scripts.event(u64::from(pressed.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Released), &context);
+                        self.handle_script_reports(reports);
+                        if new_hovered == Some(pressed) {
+                            let reports = self.scripts.event(u64::from(pressed.index()), &gn_script::ScriptEvent::Ui(gn_script::UiEvent::Click), &context);
+                            self.handle_script_reports(reports);
+                        }
+                    }
+                }
+                if !self.input.left_down && self.diegetic_pressed.is_some() && !self.input.left_released {
+                    self.diegetic_pressed = None;
+                }
+            }
+        }
         self.update_ui_keyboard();
     }
 
