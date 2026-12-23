@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gn_log::{debug, info, warn};
-use gn_math::{EulerRot, Quat, Vec2, Vec3};
+use gn_math::{EulerRot, Quat, Vec3};
 use gn_project::{GameConfig, PROJECT_MANIFEST, ProjectManifest};
 
 /// Proyecto de juego localizado: raíz, manifiesto y escena inicial.
@@ -1805,6 +1805,7 @@ fn set_global_rotation(world: &mut gn_scene::World, entity: gn_scene::Entity, ta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gn_math::Vec2;
 
     fn temp_project(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gng_runtime_{}_{name}", std::process::id()));
