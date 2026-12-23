@@ -459,6 +459,53 @@ pub fn input_snapshot(
     snapshot
 }
 
+/// Estado del puntero del runtime entre frames, en el espacio de la UI:
+/// píxeles físicos de la ventana, el mismo que usan `World::set_ui_viewport`
+/// y el renderer. El cursor solo alimenta el hit-test mientras está dentro
+/// de la ventana (como en el modo Play del editor, que lo descarta fuera del
+/// rectángulo del Viewport).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PointerState {
+    position: (f32, f32),
+    inside: bool,
+}
+
+impl PointerState {
+    /// El cursor se movió a `position` (píxeles físicos). Devuelve el delta
+    /// desde la posición anterior, o cero al entrar en la ventana para no
+    /// arrastrar un salto desde la última posición conocida.
+    pub fn moved_to(&mut self, position: (f32, f32)) -> (f32, f32) {
+        let delta = if self.inside {
+            (position.0 - self.position.0, position.1 - self.position.1)
+        } else {
+            (0.0, 0.0)
+        };
+        self.position = position;
+        self.inside = true;
+        delta
+    }
+
+    /// El cursor salió de la ventana (CursorLeft o pérdida de foco).
+    pub fn left(&mut self) {
+        self.inside = false;
+    }
+
+    /// Acumula un delta relativo (cursor bloqueado por Lua) y marca el
+    /// cursor dentro: con el cursor capturado, CursorMoved no informa del
+    /// movimiento real y la posición se reconstruye con el delta crudo.
+    pub fn accumulate(&mut self, delta: (f32, f32)) {
+        self.position.0 += delta.0;
+        self.position.1 += delta.1;
+        self.inside = true;
+    }
+
+    /// Posición para el hit-test de la UI, o `None` si el cursor no está
+    /// sobre la ventana.
+    pub fn cursor(&self) -> Option<[f32; 2]> {
+        self.inside.then_some([self.position.0, self.position.1])
+    }
+}
+
 /// Sesión de juego del runtime: mundo cargado, scripts, física y audio.
 pub struct GameSession {
     pub world: gn_scene::World,
@@ -714,12 +761,12 @@ impl GameSession {
         if let Some(cursor_pos) = cursor {
             if rects.is_empty() {
                 debug!(
-                    "runtime: clic UI: cursor en {:?} pero no hay rects de hit-test",
+                    "runtime: ratón UI: cursor en {:?} pero no hay rects de hit-test",
                     cursor_pos
                 );
-            } else if events.is_empty() {
+            } else if gn_scene::hit_test_ui(&rects, cursor_pos).is_none() {
                 debug!(
-                    "runtime: clic UI: cursor en {:?} fuera de todos los rects de hit-test",
+                    "runtime: ratón UI: cursor en {:?} fuera de todos los rects de hit-test",
                     cursor_pos
                 );
             }
@@ -2256,6 +2303,56 @@ mod tests {
         );
         assert_eq!(transform.rotation, 45.0, "rotación desde el script .lua");
 
+        let global = world
+            .global_transform2d_of(entity)
+            .expect("GlobalTransform2D tras aplicar el script");
+        assert_eq!(
+            global.size,
+            Vec2::new(300.0, 80.0),
+            "el hit-test y el dibujo leen el global propagado"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// El puntero solo alimenta el hit-test dentro de la ventana y, al
+    /// entrar o reentrar, no arrastra un salto desde la última posición.
+    #[test]
+    fn pointer_only_feeds_hit_test_inside_the_window() {
+        let mut pointer = PointerState::default();
+        assert_eq!(
+            pointer.cursor(),
+            None,
+            "al arrancar el cursor no está sobre la ventana"
+        );
+        assert_eq!(
+            pointer.moved_to((320.0, 180.0)),
+            (0.0, 0.0),
+            "al entrar no hay salto"
+        );
+        assert_eq!(pointer.cursor(), Some([320.0, 180.0]));
+        assert_eq!(
+            pointer.moved_to((330.0, 175.0)),
+            (10.0, -5.0),
+            "delta mientras está dentro"
+        );
+        pointer.left();
+        assert_eq!(pointer.cursor(), None, "fuera de la ventana no hay hover");
+        assert_eq!(
+            pointer.moved_to((100.0, 100.0)),
+            (0.0, 0.0),
+            "al reentrar no hay salto"
+        );
+    }
+
+    /// Con el cursor bloqueado por Lua, el delta crudo (píxeles físicos) se
+    /// acumula en la posición y el cursor vuelve a estar dentro.
+    #[test]
+    fn locked_pointer_accumulates_raw_delta() {
+        let mut pointer = PointerState::default();
+        pointer.accumulate((12.0, -4.0));
+        assert_eq!(pointer.cursor(), Some([12.0, -4.0]));
+        pointer.accumulate((1.5, 2.0));
+        assert_eq!(pointer.cursor(), Some([13.5, -2.0]));
     }
 }

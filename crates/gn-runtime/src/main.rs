@@ -249,6 +249,9 @@ pub(crate) fn apply_ui_visual_transforms(
             },
         );
     }
+    // El hit-test y el dibujo de la UI leen `GlobalTransform2D`: sin propagar,
+    // los transforms aplicados aquí no llegan al primer frame (D132/D133).
+    world.propagate();
 }
 
 /// Aplicación mínima del juego: renderer Vulkan + sesión de juego.
@@ -266,10 +269,9 @@ struct RuntimeApp {
     left_down: bool,
     left_pressed: bool,
     left_released: bool,
-    /// Posición absoluta del cursor en coordenadas lógicas (puntos), acumulada
-    /// por CursorMoved cuando está libre (D137); cuando está bloqueado se usa
-    /// el delta relativo de `DeviceEvent::MouseMotion` que aporta la plataforma.
-    cursor_pos: (f32, f32),
+    /// Posición del cursor en el espacio 2D de la UI (píxeles físicos de la
+    /// ventana, igual que el viewport y el renderer) y si está dentro (D137).
+    pointer: game::PointerState,
     cursor_delta: (f32, f32),
     /// Botón derecho/medio mantenido y flancos (D137).
     right_down: bool,
@@ -278,9 +280,6 @@ struct RuntimeApp {
     middle_down: bool,
     middle_pressed: bool,
     middle_released: bool,
-    /// Factor de escala DPI de la ventana (para convertir posición física del
-    /// cursor a coordenadas lógicas que coincidan con `set_ui_viewport`).
-    scale_factor: f64,
     /// Imágenes de UI decodificadas (ruta -> RGBA8) para no releerlas por frame.
     ui_texture_cache: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
@@ -300,7 +299,7 @@ impl RuntimeApp {
             left_down: false,
             left_pressed: false,
             left_released: false,
-            cursor_pos: (0.0, 0.0),
+            pointer: game::PointerState::default(),
             cursor_delta: (0.0, 0.0),
             right_down: false,
             right_pressed: false,
@@ -308,7 +307,6 @@ impl RuntimeApp {
             middle_down: false,
             middle_pressed: false,
             middle_released: false,
-            scale_factor: 1.0,
             ui_texture_cache: std::collections::HashMap::new(),
         }
     }
@@ -449,7 +447,6 @@ impl App for RuntimeApp {
     fn on_start(&mut self, window: &Window) {
         let size = window.inner_size();
         self.size = (size.width, size.height);
-        self.scale_factor = window.scale_factor();
         self.minimized = size.width == 0 || size.height == 0;
         let context = match Context::new(window) {
             Ok(context) => Arc::new(context),
@@ -484,31 +481,46 @@ impl App for RuntimeApp {
 
     fn on_event(&mut self, event: &WindowEvent, _window: &Window) {
         match event {
-            // D137: posición absoluta del cursor y delta para cuando está
-            // libre; cuando está bloqueado la plataforma aporta el delta
-            // relativo por DeviceEvent::MouseMotion (no se suma aquí).
+            // D137: posición absoluta del cursor en píxeles físicos de la
+            // ventana: el mismo espacio que `set_ui_viewport` y el renderer.
             WindowEvent::CursorMoved { position, .. } => {
-                // position es PhysicalPosition; convertir a coordenadas lógicas
-                // dividiendo por scale_factor para que coincida con el viewport
-                // 2D de la UI (set_ui_viewport usa tamaño lógico).
-                let scale = self.scale_factor as f32;
-                let new_pos = (position.x as f32 / scale, position.y as f32 / scale);
                 let locked = self
                     .session
                     .as_ref()
                     .map(|session| session.cursor_locked)
                     .unwrap_or(false);
                 if !locked {
-                    let delta = (new_pos.0 - self.cursor_pos.0, new_pos.1 - self.cursor_pos.1);
+                    let delta = self
+                        .pointer
+                        .moved_to((position.x as f32, position.y as f32));
                     self.cursor_delta.0 += delta.0;
                     self.cursor_delta.1 += delta.1;
-                    self.cursor_pos = new_pos;
                 }
-                // Cuando está bloqueado, cursor_pos se actualiza desde
-                // mouse_delta en on_update (no desde CursorMoved).
+                // Con el cursor bloqueado, CursorMoved no informa del
+                // movimiento real: la posición se acumula desde mouse_delta
+                // en on_update.
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale_factor = *scale_factor;
+            WindowEvent::CursorLeft { .. } => {
+                // Fuera de la ventana no hay hover, igual que el modo Play
+                // del editor descarta el puntero fuera del Viewport.
+                self.pointer.left();
+                self.cursor_delta = (0.0, 0.0);
+            }
+            WindowEvent::Focused(false) => {
+                // Sin foco no llegan los flancos de suelta: se sueltan los
+                // botones para no dejar pulsaciones pendientes (lo mismo que
+                // hace el release_all de la plataforma con su InputState).
+                self.left_down = false;
+                self.left_pressed = false;
+                self.left_released = false;
+                self.right_down = false;
+                self.right_pressed = false;
+                self.right_released = false;
+                self.middle_down = false;
+                self.middle_pressed = false;
+                self.middle_released = false;
+                self.pointer.left();
+                self.cursor_delta = (0.0, 0.0);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == winit::event::ElementState::Pressed;
@@ -551,8 +563,8 @@ impl App for RuntimeApp {
             .map(|session| session.cursor_locked)
             .unwrap_or(false);
         // D137: delta del ratón — relativo (DeviceEvent::MouseMotion) cuando
-        // está bloqueado; absoluto (CursorMoved) cuando está libre, para que
-        // la UI siga respondiendo con el puntero libre.
+        // está bloqueado; absoluto (CursorMoved, píxeles físicos) cuando está
+        // libre, para que la UI siga respondiendo con el puntero libre.
         let mouse_delta = if locked {
             input.mouse_delta
         } else {
@@ -562,14 +574,23 @@ impl App for RuntimeApp {
         // movimiento real: acumular el delta relativo en la posición absoluta
         // para que el hit-test de la UI siga funcionando.
         if locked {
-            let scale = self.scale_factor as f32;
-            self.cursor_pos.0 += mouse_delta.0 / scale;
-            self.cursor_pos.1 += mouse_delta.1 / scale;
+            self.pointer.accumulate(mouse_delta);
         }
         let mut snapshot = game::input_snapshot(&input.keys, &self.previous_keys, mouse_delta);
-        // El puntero alimenta el hit-test de la UI: coordenadas de ventana
-        // (origen arriba-izquierda) y flancos de los botones.
-        snapshot.cursor = Some([self.cursor_pos.0 as f32, self.cursor_pos.1 as f32]);
+        // El puntero alimenta el hit-test de la UI: píxeles físicos de la
+        // ventana (origen arriba-izquierda) y flancos de los botones.
+        snapshot.cursor = self.pointer.cursor();
+        // Botones mantenidos: misma API que el modo Play del editor
+        // (input.is_mouse_button_down).
+        for (down, name) in [
+            (self.left_down, "Left"),
+            (self.right_down, "Right"),
+            (self.middle_down, "Middle"),
+        ] {
+            if down {
+                snapshot.mouse_buttons_down.insert(name.to_string());
+            }
+        }
         snapshot.left_down = self.left_down;
         snapshot.left_pressed = std::mem::take(&mut self.left_pressed);
         snapshot.left_released = std::mem::take(&mut self.left_released);
