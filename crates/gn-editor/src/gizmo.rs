@@ -14,7 +14,7 @@
 
 use gn_core::Camera;
 use gn_math::{Quat, Vec2, Vec3, Vec4};
-use gn_scene::{Entity, World};
+use gn_scene::{Entity, LightKind, World};
 
 /// Longitud en pantalla de cada eje del gizmo, en puntos de egui: es la
 /// `constante en pantalla` pedida (no depende de la distancia).
@@ -53,6 +53,14 @@ pub const LIGHT_MARKER_ARROW_LEN_PX: f32 = 48.0;
 /// Radio de agarre del disco del marcador de una luz (5e): un poco más
 /// que el disco pintado, para acertar sin puntería fina.
 pub const LIGHT_MARKER_HIT_RADIUS_PX: f32 = 11.0;
+/// Largo en pantalla del cono del marcador de un foco (luz focal).
+pub const SPOT_CONE_LEN_PX: f32 = 28.0;
+/// Semiancho en pantalla de la base del cono del foco.
+pub const SPOT_CONE_HALF_WIDTH_PX: f32 = 9.0;
+/// Semilado en pantalla del cuadrado del marcador de una luz de área.
+pub const AREA_MARKER_HALF_PX: f32 = 9.0;
+/// Largo en pantalla de los rayos del marcador de una luz de punto.
+pub const POINT_RAY_LEN_PX: f32 = 6.0;
 
 /// Herramienta activa del gizmo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,20 +122,71 @@ pub struct RingSegment {
     pub points: Vec<Vec2>,
 }
 
-/// Marcador en pantalla de una luz direccional (5e): disco solar en la
-/// posición global de la entidad y extremo de su flecha en la dirección
-/// global de la luz (-Z global, la misma que usa el mundo para
+/// Marcador en pantalla de una luz (5e): su forma depende del tipo de luz.
+/// El centro está en la posición global proyectada y `arrow_end` en la
+/// dirección global de la luz (-Z global, la misma que usa el mundo para
 /// iluminar). Tamaño constante en pantalla, como el gizmo (D97): es un
 /// overlay 2D de egui, siempre encima de la escena.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightMarker {
-    /// Centro del disco (posición global proyectada).
+    /// Centro del marcador (posición global proyectada).
     pub center: Vec2,
     /// Punta de la flecha de dirección (a `LIGHT_MARKER_ARROW_LEN_PX`
     /// del centro en la dirección en pantalla de la luz; igual al
     /// centro si la luz apunta casi a la cámara y no hay dirección
     /// útil en pantalla).
     pub arrow_end: Vec2,
+    /// Tipo de luz: direccional (sol + flecha), punto (bombilla con
+    /// rayos), foco (cono) o área (cuadrado).
+    pub kind: LightKind,
+}
+
+impl LightMarker {
+    /// Dirección de la luz en pantalla, normalizada; hacia arriba si la
+    /// flecha quedó degenerada (la luz apunta a la cámara).
+    pub fn screen_dir(&self) -> Vec2 {
+        let delta = self.arrow_end - self.center;
+        if delta.length() < 1e-4 {
+            Vec2::new(0.0, -1.0)
+        } else {
+            delta / delta.length()
+        }
+    }
+
+    /// Triángulo del cono del foco: ápice en el centro y base a
+    /// `SPOT_CONE_LEN_PX` hacia la dirección de la luz.
+    pub fn spot_cone(&self) -> [Vec2; 3] {
+        let dir = self.screen_dir();
+        let perp = Vec2::new(-dir.y, dir.x) * SPOT_CONE_HALF_WIDTH_PX;
+        let base = self.center + dir * SPOT_CONE_LEN_PX;
+        [self.center, base + perp, base - perp]
+    }
+
+    /// Cuatro esquinas del cuadrado (billboard en pantalla) del marcador
+    /// de una luz de área.
+    pub fn area_square(&self) -> [Vec2; 4] {
+        let half = AREA_MARKER_HALF_PX;
+        [
+            self.center + Vec2::new(-half, -half),
+            self.center + Vec2::new(half, -half),
+            self.center + Vec2::new(half, half),
+            self.center + Vec2::new(-half, half),
+        ]
+    }
+
+    /// Cuatro rayos alrededor del disco del marcador de una luz de punto
+    /// (arriba, abajo, izquierda y derecha), como pares (inicio, fin).
+    pub fn point_rays(&self) -> [(Vec2, Vec2); 4] {
+        let inner = LIGHT_MARKER_RADIUS_PX + 2.0;
+        let outer = inner + POINT_RAY_LEN_PX;
+        [
+            (Vec2::new(0.0, -inner), Vec2::new(0.0, -outer)),
+            (Vec2::new(0.0, inner), Vec2::new(0.0, outer)),
+            (Vec2::new(-inner, 0.0), Vec2::new(-outer, 0.0)),
+            (Vec2::new(inner, 0.0), Vec2::new(outer, 0.0)),
+        ]
+        .map(|(a, b)| (self.center + a, self.center + b))
+    }
 }
 
 /// Base ortonormal `(u, v)` del plano del anillo del eje `axis_dir`, con
@@ -260,12 +319,17 @@ impl GizmoView {
     /// eje (`screen_dir`), perpendicular (`major`, el radio mayor) y
     /// factor de escorzo del radio menor. La comparten el dibujo del
     /// anillo y la medición de respaldo cuando el anillo se ve de canto.
-    /// Marcador de una luz en `origin_world` apuntando hacia
-    /// `direction_world` (5e): el extremo de la flecha va a
-    /// `LIGHT_MARKER_ARROW_LEN_PX` del centro en la dirección en
-    /// pantalla de la luz, como los segmentos de eje. `None` si el
-    /// origen queda tras la cámara.
-    pub fn light_marker(&self, origin_world: Vec3, direction_world: Vec3) -> Option<LightMarker> {
+    /// Marcador de una luz de `kind` en `origin_world` apuntando hacia
+    /// `direction_world` (5e): la forma depende de `kind` y el extremo de
+    /// la flecha va a `LIGHT_MARKER_ARROW_LEN_PX` del centro en la
+    /// dirección en pantalla de la luz, como los segmentos de eje. `None`
+    /// si el origen queda tras la cámara.
+    pub fn light_marker_kind(
+        &self,
+        origin_world: Vec3,
+        direction_world: Vec3,
+        kind: LightKind,
+    ) -> Option<LightMarker> {
         let center = self.project(origin_world)?;
         let arrow_end = match self.project(origin_world + direction_world) {
             Some(head) => {
@@ -279,7 +343,16 @@ impl GizmoView {
             }
             None => center,
         };
-        Some(LightMarker { center, arrow_end })
+        Some(LightMarker {
+            center,
+            arrow_end,
+            kind,
+        })
+    }
+
+    /// Atajo direccional de [`Self::light_marker_kind`].
+    pub fn light_marker(&self, origin_world: Vec3, direction_world: Vec3) -> Option<LightMarker> {
+        self.light_marker_kind(origin_world, direction_world, LightKind::Directional)
     }
 
     pub fn ring_screen_basis(
@@ -407,31 +480,48 @@ pub fn hit_ring(rings: &[RingSegment], point: Vec2, tolerance_px: f32) -> Option
     best.map(|(axis, _)| axis)
 }
 
-/// ¿Está `point` sobre el marcador de una luz (5e)? Vale el disco
-/// (con un poco de margen) y el vástago de la flecha con la tolerancia
-/// habitual de agarre del gizmo: lo que se ve es lo que se agarra.
+/// ¿Está `point` sobre el marcador de una luz (5e)? Vale el disco (con
+/// un poco de margen), el vástago de la flecha de la direccional, las
+/// aristas del cono del foco y las del cuadrado del área, con la
+/// tolerancia habitual de agarre del gizmo: lo que se ve es lo que se
+/// agarra.
 pub fn hit_light_marker(marker: &LightMarker, point: Vec2) -> bool {
-    point.distance(marker.center) <= LIGHT_MARKER_HIT_RADIUS_PX
-        || point_segment_distance(marker.center, marker.arrow_end, point) <= HIT_TOLERANCE_PX
+    if point.distance(marker.center) <= LIGHT_MARKER_HIT_RADIUS_PX {
+        return true;
+    }
+    let near_segments = |points: &[Vec2]| {
+        (0..points.len()).any(|index| {
+            point_segment_distance(points[index], points[(index + 1) % points.len()], point)
+                <= HIT_TOLERANCE_PX
+        })
+    };
+    match marker.kind {
+        LightKind::Directional => {
+            point_segment_distance(marker.center, marker.arrow_end, point) <= HIT_TOLERANCE_PX
+        }
+        LightKind::Spot => near_segments(&marker.spot_cone()),
+        LightKind::Area => near_segments(&marker.area_square()),
+        LightKind::Point => false,
+    }
 }
 
-/// Marcadores en pantalla de todas las luces direccionales del mundo
-/// (5e), en el orden de `World::entities()`. La posición y la dirección
-/// salen de la `GlobalTransform` de cada luz (con padre, la global
-/// completa manda, igual que al iluminar). Las que queden tras la
-/// cámara no tienen marcador.
+/// Marcadores en pantalla de todas las luces del mundo (5e), en el orden
+/// de `World::entities()`. La posición y la dirección salen de la
+/// `GlobalTransform` de cada luz (con padre, la global completa manda,
+/// igual que al iluminar). Las que queden tras la cámara no tienen
+/// marcador.
 pub fn light_markers(world: &World, view: &GizmoView) -> Vec<(Entity, LightMarker)> {
     world
         .entities()
         .into_iter()
         .filter_map(|entity| {
-            world.light_of(entity)?;
+            let light = world.light_of(entity)?;
             let global = world.global_transform_of(entity)?;
             let origin = global.transform_point3(Vec3::ZERO);
             let direction = (global * Vec4::new(0.0, 0.0, -1.0, 0.0))
                 .truncate()
                 .normalize_or_zero();
-            view.light_marker(origin, direction)
+            view.light_marker_kind(origin, direction, light.kind)
                 .map(|marker| (entity, marker))
         })
         .collect()
@@ -1694,6 +1784,7 @@ mod tests {
         let marker = LightMarker {
             center: Vec2::new(100.0, 100.0),
             arrow_end: Vec2::new(148.0, 100.0),
+            kind: LightKind::Directional,
         };
         assert!(
             hit_light_marker(&marker, Vec2::new(100.0, 100.0)),
@@ -1768,6 +1859,65 @@ mod tests {
             markers[0].1.arrow_end.x < markers[0].1.center.x - 10.0,
             "la flecha sigue a la dirección global (-X): {:?}",
             markers[0].1
+        );
+    }
+
+    /// Cada tipo de luz tiene su forma en pantalla: cono del foco,
+    /// cuadrado del área y rayos del punto; el hit-test agarra lo que se
+    /// dibuja.
+    #[test]
+    fn light_marker_shapes_differ_by_kind() {
+        let base = LightMarker {
+            center: Vec2::new(100.0, 100.0),
+            arrow_end: Vec2::new(100.0, 52.0),
+            kind: LightKind::Spot,
+        };
+        let cone = base.spot_cone();
+        assert_eq!(cone[0], base.center, "el ápice del cono está en el centro");
+        let base_center = (cone[1] + cone[2]) / 2.0;
+        assert!(
+            ((base_center - base.center).length() - SPOT_CONE_LEN_PX).abs() < 1e-3,
+            "la base del cono está a {SPOT_CONE_LEN_PX} px"
+        );
+        assert!(
+            (cone[1] - cone[2]).dot(base.screen_dir()).abs() < 1e-3,
+            "la base es perpendicular a la dirección"
+        );
+        assert!(
+            hit_light_marker(&base, cone[1]),
+            "la arista del cono se agarra"
+        );
+
+        let area = LightMarker {
+            kind: LightKind::Area,
+            ..base
+        };
+        let square = area.area_square();
+        assert_eq!(square[0].x, area.center.x - AREA_MARKER_HALF_PX);
+        assert_eq!(square[2].y, area.center.y + AREA_MARKER_HALF_PX);
+        assert!(
+            hit_light_marker(&area, square[1]),
+            "la esquina del cuadrado se agarra"
+        );
+        assert!(
+            !hit_light_marker(&area, area.center + Vec2::new(30.0, 30.0)),
+            "lejos del cuadrado no"
+        );
+
+        let point = LightMarker {
+            kind: LightKind::Point,
+            ..base
+        };
+        for (from, to) in point.point_rays() {
+            assert!(
+                from.distance(point.center) >= LIGHT_MARKER_RADIUS_PX,
+                "los rayos nacen fuera del disco"
+            );
+            assert!(((to - from).length() - POINT_RAY_LEN_PX).abs() < 1e-3);
+        }
+        assert!(
+            !hit_light_marker(&point, point.center + Vec2::new(0.0, -20.0)),
+            "la luz de punto no tiene flecha ni cono que agarrar"
         );
     }
 

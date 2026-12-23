@@ -4141,12 +4141,12 @@ fn draw_tool_icon(
     }
 }
 
-/// Pinta el marcador de una luz direccional en el Viewport (5e):
-/// disco solar amarillo con borde oscuro y una flecha en la dirección
-/// de la luz (triángulo en la punta). Mismo overlay que el gizmo
-/// (D97): tamaño constante en pantalla y siempre encima de la escena.
-/// Seleccionada lleva un anillo blanco exterior y el disco crece un
-/// poco; bajo el cursor (sin seleccionar) lleva un anillo fino claro.
+/// Pinta el marcador de una luz en el Viewport (5e), con forma según su
+/// tipo: sol con flecha (direccional), bombilla con rayos (punto), cono
+/// (foco) o cuadrado (área). Mismo overlay que el gizmo (D97): tamaño
+/// constante en pantalla y siempre encima de la escena. Seleccionada
+/// lleva un anillo blanco exterior y el disco crece un poco; bajo el
+/// cursor (sin seleccionar) lleva un anillo fino claro.
 fn draw_light_marker(
     painter: &egui::Painter,
     marker: &crate::gizmo::LightMarker,
@@ -4157,20 +4157,65 @@ fn draw_light_marker(
     let center = egui::pos2(marker.center.x, marker.center.y);
     let end = egui::pos2(marker.arrow_end.x, marker.arrow_end.y);
     let delta = end - center;
-    if delta.length() > 2.0 {
-        let dir = delta / delta.length();
-        painter.line_segment(
-            [center + dir * 6.0, end],
-            egui::Stroke::new(if selected { 4.5 } else { 3.5 }, yellow),
-        );
-        let tip = end;
-        let base = end - dir * 9.0;
-        let perp = egui::vec2(-dir.y, dir.x) * 5.0;
-        painter.add(egui::Shape::convex_polygon(
-            vec![tip, base + perp, base - perp],
-            yellow,
-            egui::Stroke::new(1.0, crate::theme::VIEWPORT_FRAME_BG),
-        ));
+    let width = if selected { 2.5 } else { 2.0 };
+    match marker.kind {
+        gn_scene::LightKind::Directional => {
+            // Sol con flecha en la dirección de propagación.
+            if delta.length() > 2.0 {
+                let dir = delta / delta.length();
+                painter.line_segment(
+                    [center + dir * 6.0, end],
+                    egui::Stroke::new(if selected { 4.5 } else { 3.5 }, yellow),
+                );
+                let tip = end;
+                let base = end - dir * 9.0;
+                let perp = egui::vec2(-dir.y, dir.x) * 5.0;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, base + perp, base - perp],
+                    yellow,
+                    egui::Stroke::new(1.0, crate::theme::VIEWPORT_FRAME_BG),
+                ));
+            }
+        }
+        gn_scene::LightKind::Spot => {
+            // Cono del foco relleno y su eje.
+            let cone = marker.spot_cone();
+            let points: Vec<egui::Pos2> = cone.iter().map(|p| egui::pos2(p.x, p.y)).collect();
+            painter.add(egui::Shape::convex_polygon(
+                points,
+                egui::Color32::from_rgba_unmultiplied(255, 200, 60, 36),
+                egui::Stroke::new(width, yellow),
+            ));
+            let dir = marker.screen_dir();
+            painter.line_segment(
+                [
+                    center,
+                    center + egui::vec2(dir.x, dir.y) * crate::gizmo::SPOT_CONE_LEN_PX,
+                ],
+                egui::Stroke::new(1.0, yellow),
+            );
+        }
+        gn_scene::LightKind::Area => {
+            // Cuadrado de la superficie emisora con sus diagonales.
+            let square = marker.area_square();
+            let points: Vec<egui::Pos2> = square.iter().map(|p| egui::pos2(p.x, p.y)).collect();
+            painter.add(egui::Shape::closed_line(
+                points.clone(),
+                egui::Stroke::new(width, yellow),
+            ));
+            let thin = egui::Stroke::new(1.0, yellow);
+            painter.line_segment([points[0], points[2]], thin);
+            painter.line_segment([points[1], points[3]], thin);
+        }
+        gn_scene::LightKind::Point => {
+            // Bombilla sin cono: disco con rayos en cruz.
+            for (from, to) in marker.point_rays() {
+                painter.line_segment(
+                    [egui::pos2(from.x, from.y), egui::pos2(to.x, to.y)],
+                    egui::Stroke::new(width, yellow),
+                );
+            }
+        }
     }
     let radius = if selected {
         crate::gizmo::LIGHT_MARKER_RADIUS_PX + 2.0
