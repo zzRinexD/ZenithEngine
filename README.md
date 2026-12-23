@@ -5,142 +5,142 @@
 <h1 align="center">Zenith Engine <code>0.9-beta</code></h1>
 
 <p align="center">
-  Motor de juegos 3D ligero y de alto rendimiento, escrito desde cero en <b>Rust + Vulkan</b>.
+  Lightweight, high-performance 3D game engine written from scratch in <b>Rust + Vulkan</b>.
 </p>
 
 <p align="center">
-  <code>GameDitor</code> · <code>GameNgine / gn-runtime</code> · <code>Lua 5.4 embebido</code>
+  <code>GameDitor</code> · <code>GameNgine / gn-runtime</code> · <code>Embedded Lua 5.4</code>
 </p>
 
 ---
 
 ```text
 ┌─ GameDitor ───────────────────────────────────── 0.9-beta ─┐
-│  Archivo  Editar  Ver  Escena  Ayuda     ▸M  ⟳  ⤢          │
+│  File  Edit  View  Scene  Help     ▸M  ⟳  ⤢          │
 ├────────────────┬───────────────────────┬───────────────────┤
-│ ▾ JERARQUÍA    │ VIEWPORT              │ ▾ INSPECTOR       │
-│   ◆ Cámara     │            Y          │ Entidad  Motor    │
-│   ◆ Luz        │            │          │ Versión  0.9-beta │
-│   ◆ Cubo       │            ●──── X    │ Rust     ed. 2024 │
-│   ◆ Panel UI   │           ╱           │ Vulkan   1.3      │
+│ ▾ HIERARCHY    │ VIEWPORT              │ ▾ INSPECTOR       │
+│   ◆ Camera     │            Y          │ Entity  Engine    │
+│   ◆ Light      │            │          │ Version  0.9-beta │
+│   ◆ Cube       │            ●──── X    │ Rust     ed. 2024 │
+│   ◆ UI Panel   │           ╱           │ Vulkan   1.3      │
 │                │          Z            │ Scripts  Lua 5.4  │
-│                │                       │ Física   Rapier   │
+│                │                       │ Physics  Rapier   │
 ├────────────────┴───────────────────────┴───────────────────┤
-│ ▸ main · 0 errores de validación          FPS 60           │
+│ ▸ main · 0 validation errors          FPS 60           │
 └────────────────────────────────────────────────────────────┘
 ```
 
 ## ◈ Viewport
 
-Zenith Engine es el conjunto de motor, herramientas y repositorio:
+Zenith Engine is the set of engine, tools and repository:
 
-| Elemento | Qué es | Dónde vive |
+| Element | What it is | Where it lives |
 |---|---|---|
-| **GameDitor** | El editor visual de escenas, componentes y scripts | `gn-editor` |
-| **GameNgine** | El ejecutor ligero de juegos exportados | `gn-runtime` |
-| **Scripting** | Lua 5.4 embebido con API del motor y aislamiento | `gn-script` |
+| **GameDitor** | Visual scene, component and script editor | `gn-editor` |
+| **GameNgine** | Lightweight runner for exported games | `gn-runtime` |
+| **Scripting** | Embedded Lua 5.4 with engine API and isolation | `gn-script` |
 
-## ▸ Qué incluye 0.9-beta
+## ▸ What 0.9-beta includes
 
-| Propiedad | Valor |
+| Property | Value |
 |---|---|
-| **Render** | Vulkan 1.3 puro (`gn-rhi`), sombras dinámicas multi-luz, glTF/GLB y caché de texturas en VRAM sin duplicados |
-| **Editor** | GameDitor con Jerarquía, Explorador en tiempo real, Inspector con deshacer/rehacer, gizmos 3D y 2D, Modo Play instantáneo y editor de código Lua con resaltado |
-| **Física** | Rapier 3D (`gn-physics`) con colliders transformables y `on_collision`, `on_collision_exit`, `on_trigger`, `on_trigger_exit` |
-| **Audio** | 2D y 3D bajo demanda (`gn-audio` + rodio): `play`, `play_loop`, `play_at`, `loop_on`, `pause`, `resume`, `stop` |
-| **Scripts** | Comunicación con permisos explícitos (`isolation(0..4)`, `reach(0..2)`) y componentes reactivos (`entity.collider`, `entity.light`, `entity.physics`) |
-| **UI** | Pase 2D propio en Vulkan con SDF, atlas de texto y eventos de ratón; sin widgets prefabricados: se componen en Lua |
-| **Exportar** | Archivo → Exportar… → ejecutable independiente para PC (`gn-runtime`) |
+| **Rendering** | Pure Vulkan 1.3 (`gn-rhi`), dynamic multi-light shadows, glTF/GLB and VRAM texture cache with no duplicates |
+| **Editor** | GameDitor with Hierarchy, real-time Explorer, Inspector with undo/redo, 3D and 2D gizmos, instant Play Mode and Lua code editor with syntax highlighting |
+| **Physics** | Rapier 3D (`gn-physics`) with transformable colliders and `on_collision`, `on_collision_exit`, `on_trigger`, `on_trigger_exit` |
+| **Audio** | On-demand 2D and 3D (`gn-audio` + rodio): `play`, `play_loop`, `play_at`, `loop_on`, `pause`, `resume`, `stop` |
+| **Scripts** | Communication with explicit permissions (`isolation(0..4)`, `reach(0..2)`) and reactive components (`entity.collider`, `entity.light`, `entity.physics`) |
+| **UI** | Own Vulkan 2D pass with SDF, text atlas and mouse events; no prefabricated widgets: composed in Lua |
+| **Export** | File → Export… → standalone executable for PC (`gn-runtime`) |
 
-## 🗂 Explorador
+## 🗂 Explorer
 
 ```text
 ZenithEngine/
-├─ assets/shaders/        WGSL compilado a SPIR-V en build.rs
+├─ assets/shaders/        WGSL compiled to SPIR-V in build.rs
 ├─ crates/
-│  ├─ gn-rhi/             render Vulkan (único crate con unsafe)
-│  ├─ gn-scene/           ECS y escena sobre hecs (sin exponerlo)
-│  ├─ gn-assets/          carga glTF/GLB en CPU
-│  ├─ gn-physics/         Rapier 3D tras fachada propia
-│  ├─ gn-script/          Lua 5.4 embebido + API
-│  ├─ gn-audio/           audio 2D/3D con rodio
-│  ├─ gn-project/         manifiesto .zenproj
-│  ├─ gn-i18n/            textos visibles por clave
+│  ├─ gn-rhi/             Vulkan rendering (only crate with unsafe)
+│  ├─ gn-scene/           ECS and scene on top of hecs (not exposed)
+│  ├─ gn-assets/          glTF/GLB loading on CPU
+│  ├─ gn-physics/         Rapier 3D behind its own facade
+│  ├─ gn-script/          Embedded Lua 5.4 + API
+│  ├─ gn-audio/           2D/3D audio with rodio
+│  ├─ gn-project/         .zenproj manifest
+│  ├─ gn-i18n/            visible texts by key
 │  ├─ gn-editor/          GameDitor
-│  ├─ gn-runtime/         ejecutor de juegos exportados
-│  ├─ gn-platform/        ventana, eventos e input (winit)
-│  ├─ gn-core/            tiempo, cámara, FPS, handles
-│  ├─ gn-math/            glam reexportado
-│  ├─ gn-log/             logging + errores de validación
-│  └─ gn-app/             entrada de desarrollo y demos
+│  ├─ gn-runtime/         runner for exported games
+│  ├─ gn-platform/        window, events and input (winit)
+│  ├─ gn-core/            time, camera, FPS, handles
+│  ├─ gn-math/            glam re-exported
+│  ├─ gn-log/             logging + validation errors
+│  └─ gn-app/             development entry point and demos
 └─ docs/                  DECISIONES · ARCHITECTURE · EDITOR_DESIGN · ROADMAP · UI_DESIGN
 ```
 
-`unsafe` está confinado a `gn-rhi`. Ningún crate externo (hecs, rapier3d, mlua, gltf) filtra sus tipos a la API del motor.
+`unsafe` is confined to `gn-rhi`. No external crate (hecs, rapier3d, mlua, gltf) leaks its types into the engine API.
 
-## ⌨ Consola
+## ⌨ Console
 
-Requisitos: Rust con edition 2024 (Windows: `x86_64-pc-windows-msvc` + Visual Studio), Vulkan SDK con validation layers en debug y GPU con Vulkan 1.3.
+Requirements: Rust with edition 2024 (Windows: `x86_64-pc-windows-msvc` + Visual Studio), Vulkan SDK with validation layers in debug and a GPU with Vulkan 1.3.
 
 ```console
-# Abrir el editor
+# Open the editor
 $ cargo run --release -p gn-editor
 
-# Ejecutar un juego exportado
-$ gn-runtime --game <ruta>
+# Run an exported game
+$ gn-runtime --game <path>
 
-# ...o desde el workspace
-$ cargo run --release -p gn-runtime -- --game <ruta>
+# ...or from the workspace
+$ cargo run --release -p gn-runtime -- --game <path>
 
-# Validar un paquete sin abrir ventana
-$ cargo run --release -p gn-runtime -- --game <ruta> --validate
+# Validate a package without opening a window
+$ cargo run --release -p gn-runtime -- --game <path> --validate
 
-# Suite de tests
+# Test suite
 $ cargo test --workspace
 ```
 
-> Los tests de `gn-app` abren una ventana Vulkan real: `cargo test -p gn-app -- --test-threads=1`.
+> `gn-app` tests open a real Vulkan window: `cargo test -p gn-app -- --test-threads=1`.
 
 ## 📜 Scripting
 
-Cada componente Script corre en su propia máquina de Lua 5.4 y su propio entorno.
+Each Script component runs in its own Lua 5.4 machine and environment.
 
-**Ciclo de vida**
+**Lifecycle**
 
-| Función | Cuándo se llama |
+| Function | When it is called |
 |---|---|
-| `start()` | Una vez al arrancar el Modo Play |
-| `update(dt)` | Una vez por frame |
-| `fixed_update(dt)` | Por paso fijo de física (1/60 s) |
-| `on_collision(otra)` / `on_collision_exit(otra)` | Al empezar / terminar un contacto |
-| `on_trigger(otra)` / `on_trigger_exit(otra)` | Al entrar / salir de un disparador |
-| `on_message(mensaje, dato)` | Al recibir `entidad:send(mensaje, dato)` |
-| `on_hover_enter/exit`, `on_pressed/released`, `on_click` | Eventos de ratón sobre la UI |
+| `start()` | Once when Play Mode starts |
+| `update(dt)` | Once per frame |
+| `fixed_update(dt)` | Per fixed physics step (1/60 s) |
+| `on_collision(other)` / `on_collision_exit(other)` | When a contact starts / ends |
+| `on_trigger(other)` / `on_trigger_exit(other)` | When entering / leaving a trigger |
+| `on_message(message, data)` | On receiving `entity:send(message, data)` |
+| `on_hover_enter/exit`, `on_pressed/released`, `on_click` | Mouse events over UI |
 
-**Permisos**
+**Permissions**
 
-| Función | Significado |
+| Function | Meaning |
 |---|---|
-| `isolation(0..4)` | Entrada: 0 hermético (por defecto) … 4 abierto |
-| `reach(0..2)` | Salida: 0 no interactúa, 1 respeta el isolation del destino, 2 lo ignora |
+| `isolation(0..4)` | Input: 0 hermetic (default) … 4 open |
+| `reach(0..2)` | Output: 0 does not interact, 1 respects the destination's isolation, 2 ignores it |
 
 **Namespaces**
 
-| Namespace | Llamadas |
+| Namespace | Calls |
 |---|---|
-| `entity` | `name`, `id`, `position`, `rotation`, `scale`, `translate`, `rotate`, `collider`, `light`, `physics`, `ui`, `transform2d`, `get_script(ruta)`, `send(mensaje, dato)` |
+| `entity` | `name`, `id`, `position`, `rotation`, `scale`, `translate`, `rotate`, `collider`, `light`, `physics`, `ui`, `transform2d`, `get_script(path)`, `send(message, data)` |
 | `physics` | `set_velocity`, `get_velocity`, `apply_impulse`, `apply_force` |
 | `audio` | `play`, `play_loop`, `play_at`, `play_on`, `loop_on`, `pause`, `resume`, `stop`, `set_volume`, `stop_all` |
 | `input` | `is_key_down`, `is_key_just_pressed`, `get_axis`, `mouse_delta`, `is_mouse_button_down` |
-| `world` | `find(nombre)` |
+| `world` | `find(name)` |
 | `time` | `delta`, `elapsed` |
 | `log` | `info`, `warn`, `error` |
 | `game` | `quit()` |
 
 ```lua
 function start()
-    isolation(2) -- permite leer otros scripts
-    reach(1)     -- respeta el aislamiento del destino
+    isolation(2) -- allows reading other scripts
+    reach(1)     -- respects the destination's isolation
 end
 
 function update(dt)
@@ -152,30 +152,29 @@ end
 
 ## ⌖ Gizmo
 
-| Eje | Color | Herramienta |
+| Axis | Color | Tool |
 |---|---|---|
-| **X** | rojo | Mover · lado derecho |
-| **Y** | verde | Mover · arriba |
-| **Z** | azul | Mover · profundidad |
+| **X** | red | Move · right |
+| **Y** | green | Move · up |
+| **Z** | blue | Move · depth |
 
-`W` Mover · `E` Rotar · `R` Escalar. El click de la UI 2D se resuelve antes que el picking 3D, por capa (`layer`) y orden jerárquico.
+`W` Move · `E` Rotate · `R` Scale. 2D UI click is resolved before 3D picking, by layer (`layer`) and hierarchical order.
 
-## ▤ Documentación
+## ▤ Documentation
 
-| Archivo | Contenido |
+| File | Contents |
 |---|---|
-| `docs/DECISIONES.md` | decisiones técnicas y sus motivos |
-| `docs/ARCHITECTURE.md` | mapa del motor y flujo de un frame |
-| `docs/EDITOR_DESIGN.md` | diseño del editor |
-| `docs/UI_DESIGN.md` | sistema de UI |
-| `docs/ROADMAP.md` | tablero de pendientes rumbo a la 1.0 |
-| `AGENTS.md` | convenciones de trabajo |
+| `docs/DECISIONES.md` | technical decisions and their rationale |
+| `docs/ARCHITECTURE.md` | engine map and frame flow |
+| `docs/EDITOR_DESIGN.md` | editor design |
+| `docs/UI_DESIGN.md` | UI system |
+| `docs/ROADMAP.md` | pending work towards 1.0 |
+| `AGENTS.md` | working conventions |
 
 ```text
-▸ main · Zenith Engine 0.9-beta · Rust + Vulkan · 0 errores de validación
+▸ main · Zenith Engine 0.9-beta · Rust + Vulkan · 0 validation errors
 ```
 
-## Licencia
+## License
 
-Zenith Engine es software libre distribuido bajo la [Licencia MIT](LICENSE).
-
+Zenith Engine is free software distributed under the [MIT License](LICENSE).
