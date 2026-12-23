@@ -19147,6 +19147,57 @@ end
             .expect("render por la ruta del Viewport")
     }
 
+    /// Una luz de área fuerte cambia la imagen del Viewport por la ruta real
+    /// del editor (`lights_for_renderer` + render offscreen): si no, el tipo
+    /// nuevo no estaría llegando al renderer.
+    #[test]
+    fn area_light_changes_the_editor_viewport() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
+        // Sin la luz direccional de la demo, para medir solo la de área.
+        for entity in app.world.entities() {
+            if app.world.light_of(entity).is_some() {
+                let _ = app.world.remove::<gn_scene::Light>(entity);
+            }
+        }
+        app.world.propagate();
+        let dark = render_with_world_light(&mut app, 160, 120);
+        let area = app
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Area))
+            .expect("luz de área");
+        let mut transform = app.world.transform_of(area).expect("transform");
+        transform.translation = gn_math::Vec3::new(0.0, 2.0, 0.0);
+        app.world.insert(area, transform).unwrap();
+        app.world
+            .insert(
+                area,
+                gn_scene::Light {
+                    intensity: 50.0,
+                    range: 20.0,
+                    size: 8.0,
+                    ..gn_scene::Light::default()
+                },
+            )
+            .unwrap();
+        app.world.propagate();
+        let lit = render_with_world_light(&mut app, 160, 120);
+        let brighter = lit
+            .rgba
+            .chunks(4)
+            .zip(dark.rgba.chunks(4))
+            .filter(|(lit, dark)| {
+                (0..3).any(|channel| i32::from(lit[channel]) - i32::from(dark[channel]) > 10)
+            })
+            .count();
+        assert!(
+            brighter > 50,
+            "la luz de área ilumina el Viewport: {brighter} píxeles más claros"
+        );
+        gn_log::assert_clean("test area_light_changes_the_editor_viewport");
+    }
+
     fn shadow_bbox(
         with_shadows: &gn_rhi::CapturedImage,
         shadows_off: &gn_rhi::CapturedImage,
