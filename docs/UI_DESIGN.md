@@ -284,6 +284,25 @@ rotation = 30                -- grados
 Límite conocido: el literal reescrito se formatea con 3 decimales y un script
 compartido por varias entidades UI aplica sus declaraciones a todas ellas.
 
+## UI diegética en 3D (D134)
+
+Las entidades con `Ui.presence == Diegetic` se dibujan dentro del espacio
+3D del mundo con el mismo shader SDF (`background_color`, `border_color`,
+`border_width`, `corner_radius`, atlas de texto/texturas), pero en un
+pipeline propio (`ui3d.wgsl`) con test de profundidad activo: los muros y
+objetos 3D ocluyen los carteles detrás de ellos, y la UI Incidental de
+pantalla nunca se ve afectada.
+
+Convención de conversión rectángulo 2D → vértice 3D (`Ui3dVertex::from_rect`):
+
+- Se usan exactamente los mismos ejes que `UiPlane::axes()`: `Xy` →
+  `A + (u, v, 0)`, `Xz` → `A + (u, 0, v)`, `Zy` → `A + (0, v, u)`,
+  donde `A` es el ancla 3D (posición mundial del padre si existe).
+- `position` (esquina superior izquierda) se proyecta al espacio del
+  plano; `local` es el centro relativo a la esquina rotado por
+  `-rotation` (misma convención que `UiHitRect::contains`), y
+  `half_size = size / 2`.
+
 ## Fases
 
 1. **Fase 1 (D127, hecha): cimientos espaciales.** Componentes `Ui` y

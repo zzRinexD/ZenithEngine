@@ -938,6 +938,15 @@ Varias teclas de la misma dirección **no se suman**: Control+C+Q dan -1 igual q
 - Foco: `entity.ui.focused` (lectura/escritura), callbacks `on_focus()`/`on_blur()` al ganar/perder foco (Tab, clic izquierdo o asignación Lua); con foco y visible/enabled, Enter o Space disparan `on_click()`.
 - Tab/Shift+Tab ciclan `tab_stop` visibles/habilitados por `tab_index` y orden jerárquico.
 
+### D134 (UI diegética en 3D, raycasting de entrada y recorte de contenedores, 2026-12-22): pipeline ui3d.wgsl con depth test y clip_children
+
+- **Render**: entidades Ui.presence == Diegetic se dibujan en el pase 3D con el shader ui3d.wgsl (misma SDF, borde, atlas de texto/texturas) pero con test de profundidad activo: los muros y objetos 3D ocluyen los carteles detrás de ellos; la UI Incidental nunca se afecta.
+- **Proyección**: rectángulo 2D resuelto (GlobalTransform2D + plano XY/XZ/ZY) se convierte a vértice 3D con la convención de ejes de UiPlane y rotación alrededor del centro idéntica a UiHitRect::contains; Ui3dVertex::from_rect implementa ese mapeo (5c.3a).
+- **Conversión rectángulo 2D → vértice 3D**: position se proyecta al espacio del plano; local es el centro relativo a la esquina rotado por -rotation; half_size = size / 2.
+- **Entrada**: prioridad Incidental > Diegetic > Mundo 3D; el rayo diegético usa 
+ay_intersect_ui_plane y la entidad capturada dispara los mismos eventos Lua y consume el evento.
+- **Recorte**: Ui.clip_children propaga UiHitRect.clip_rect y el clip en el pipeline 3D a hijos.
+
 ### D132 (sincronización bidireccional en vivo Transform2D ↔ Lua UI, 2026-12-22): posición, tamaño y rotación declarativos
 
 - **Qué**: el `Transform2D` de una entidad UI y los globales Lua `position`, `size` y `rotation` se mantienen sincronizados en los dos sentidos: en edición al guardar/recargar el `.lua` o al mover/editar el `Transform2D`, y en Play cuando el script modifica esos globales.
