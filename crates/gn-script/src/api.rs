@@ -1909,6 +1909,9 @@ pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
     if let Ok(value) = env.get::<bool>("focused") {
         visual.focused = value;
     }
+    if let Ok(value) = env.get::<bool>("clip_children") {
+        visual.clip_children = value;
+    }
     visual.transform = read_ui_transform(env);
     Some(visual)
 }
@@ -1962,6 +1965,7 @@ fn ui_table(
                 "focused" => Value::Boolean(current.focused),
                 "tab_stop" => Value::Boolean(current.tab_stop),
                 "tab_index" => Value::Integer(i64::from(current.tab_index)),
+                "clip_children" => Value::Boolean(current.clip_children),
                 "anchor" => anchor_to_lua(&read_caller.lua, current.anchor)?,
                 "dock" => Value::String(read_caller.lua.create_string(current.dock.as_str())?),
                 // El resto de propiedades visuales solo existen en el script
@@ -2090,6 +2094,14 @@ fn ui_table(
                         .push(HostCommand::SetUiTabIndex { entity, tab_index });
                     Value::Integer(i64::from(tab_index))
                 }
+                "clip_children" => {
+                    let clip_children = value_as_bool(&value)?;
+                    write_state
+                        .borrow_mut()
+                        .commands
+                        .push(HostCommand::SetUiClipChildren { entity, clip_children });
+                    Value::Boolean(clip_children)
+                }
                 "focused" => {
                     let focused = value_as_bool(&value)?;
                     write_state
@@ -2118,6 +2130,7 @@ fn ui_table(
                     tab_index: visual.tab_index,
                     anchor: visual.anchor,
                     dock: visual.dock,
+                    clip_children: visual.clip_children,
                 });
             }
             Ok(())

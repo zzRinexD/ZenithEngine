@@ -457,6 +457,9 @@ pub struct UiFile {
     /// Orden de navegación por Tab (D133).
     #[serde(default)]
     pub tab_index: i32,
+    /// ¿Recorta visualmente y en hit-testing a sus hijos UI? (D134)
+    #[serde(default)]
+    pub clip_children: bool,
 }
 
 fn default_ui_layer() -> u32 {
@@ -542,6 +545,7 @@ impl From<Ui> for UiFile {
             dock: UiDockFile::from(ui.dock),
             tab_stop: ui.tab_stop,
             tab_index: ui.tab_index,
+            clip_children: ui.clip_children,
         }
     }
 }
@@ -560,6 +564,7 @@ impl From<UiFile> for Ui {
         loaded.dock = UiDock::from(ui.dock);
         loaded.tab_stop = ui.tab_stop;
         loaded.tab_index = ui.tab_index;
+        loaded.clip_children = ui.clip_children;
         loaded
     }
 }

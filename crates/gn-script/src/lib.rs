@@ -43,7 +43,7 @@ pub const MAX_ISOLATION: u8 = 4;
 pub const MAX_REACH: u8 = 2;
 
 /// Propiedades reservadas de una UI (globales declarativas, D128/D130/D132/D133).
-pub const UI_PROPERTIES: [&str; 23] = [
+pub const UI_PROPERTIES: [&str; 24] = [
     "visible",
     "enabled",
     "layer",
@@ -67,6 +67,7 @@ pub const UI_PROPERTIES: [&str; 23] = [
     "tab_stop",
     "tab_index",
     "focused",
+    "clip_children",
 ];
 
 /// Callbacks reservados de UI (D128/D130/D133).
@@ -224,6 +225,8 @@ pub struct UiState {
     pub anchor: UiAnchor,
     /// Acoplamiento al contenedor (D133).
     pub dock: UiDock,
+    /// ¿Recorta a sus hijos? (D134)
+    pub clip_children: bool,
 }
 
 impl Default for UiState {
@@ -238,6 +241,7 @@ impl Default for UiState {
             tab_index: 0,
             anchor: UiAnchor::default(),
             dock: UiDock::default(),
+            clip_children: false,
         }
     }
 }
@@ -472,6 +476,8 @@ pub struct UiVisual {
     pub tab_index: i32,
     /// ¿Tiene foco de teclado? (D133)
     pub focused: bool,
+    /// ¿Recorta visualmente y en hit-testing a sus hijos UI? (D134)
+    pub clip_children: bool,
 }
 
 impl Default for UiVisual {
@@ -498,6 +504,7 @@ impl Default for UiVisual {
             tab_stop: None,
             tab_index: 0,
             focused: false,
+            clip_children: false,
         }
     }
 }
@@ -732,6 +739,8 @@ pub enum HostCommand {
     SetUiTabIndex { entity: u64, tab_index: i32 },
     /// Fijar o quitar el foco de teclado (D133).
     SetUiFocus { entity: u64, focused: bool },
+    /// Fijar si la UI recorta a sus hijos (D134).
+    SetUiClipChildren { entity: u64, clip_children: bool },
 }
 
 /// Gravedad de un mensaje de `log`.
