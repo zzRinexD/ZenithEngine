@@ -309,6 +309,7 @@ fn collider_builder(
             .friction(collider.friction.max(0.0))
             .restitution(collider.restitution.clamp(0.0, 1.0))
             .sensor(collider.is_trigger)
+            .contact_skin(collider.contact_offset.max(0.0))
             // Contactos y disparadores se reportan al anfitrión (scripts).
             .active_events(ActiveEvents::COLLISION_EVENTS),
     )
