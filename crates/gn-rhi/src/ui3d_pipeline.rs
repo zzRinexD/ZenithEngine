@@ -12,7 +12,7 @@ use crate::{Context, Result, RhiError};
 
 /// Vértice de UI diegética 3D (formato del `ui3d.wgsl`).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Ui3dVertex {
     /// Posición en el espacio del padre (3D).
     pub position: [f32; 3],
@@ -112,9 +112,11 @@ impl Ui3dPipeline {
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         // UI diegética: test de profundidad activo (ocluye detrás de
         // muros) y escritura de profundidad para particiones laterales.
+        // Reverse-Z (D29): el depth de la escena es mayor cuanto más cerca.
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(true)
-            .depth_write_enable(true);
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::GREATER);
         let color_attachment = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(
                 vk::ColorComponentFlags::R

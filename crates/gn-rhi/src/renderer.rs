@@ -16,10 +16,10 @@ use crate::{
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_DIRECTIONAL_LIGHTS,
     MAX_SHADOW_LIGHTS, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
     SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture,
-    Ui3dPipeline, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
-    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
-    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
-    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
+    Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
+    clip_per_world, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
+    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
     procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
 
@@ -337,9 +337,13 @@ pub struct Renderer {
     ui_pipeline: UiPipeline,
     /// Pipeline de UI diegética 3D (D134), con test de profundidad.
     ui3d_pipeline: Ui3dPipeline,
-    /// Pool y set del atlas: todo el pase comparte una sola textura.
+    /// Pool compartido por los sets de UI 2D y 3D.
     ui_pool: vk::DescriptorPool,
     ui_set: vk::DescriptorSet,
+    /// Set del pase 3D: atlas (0/1) + UBO `view_proj` (2).
+    ui3d_set: vk::DescriptorSet,
+    /// UBO de 64 B (Mat4 `view_proj`) para la UI diegética 3D.
+    ui3d_ubo: Option<GpuBuffer>,
     ui_sampler: vk::Sampler,
     ui_atlas: UiAtlas,
     /// Atlas en VRAM (se recrea cuando entran glifos o imágenes nuevas).
@@ -350,6 +354,12 @@ pub struct Renderer {
     ui_vertex_buffers: Vec<Option<GpuBuffer>>,
     /// Nº de vértices de UI del frame que se está grabando.
     ui_vertex_count: u32,
+    /// Vértices de UI diegética 3D pendientes del siguiente render (D134).
+    ui3d_vertices: Vec<Ui3dVertex>,
+    /// Vértices de UI diegética 3D por frame en vuelo.
+    ui3d_vertex_buffers: Vec<Option<GpuBuffer>>,
+    /// Nº de vértices de UI diegética 3D del frame que se está grabando.
+    ui3d_vertex_count: u32,
     depths: Vec<DepthImage>,
     /// Mapas de sombras por slot y frame en vuelo (D75, 4e revisión):
     /// índice `[slot][frame]`, con un mapa de 4096² por luz que
@@ -650,27 +660,55 @@ impl Renderer {
         let composite_pipeline = CompositePipeline::new(&ctx, format)?;
         let ui_pipeline = UiPipeline::new(&ctx, format, depth_format)?;
         let ui3d_pipeline = Ui3dPipeline::new(&ctx, format, depth_format)?;
+        // Pool compartido por los dos sets de UI (D134): el 2D usa atlas
+        // (imagen + sampler); el 3D usa el mismo atlas y un UBO con view_proj.
         let ui_pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1),
+                .descriptor_count(2),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(2),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1),
         ];
         let ui_pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(2)
             .pool_sizes(&ui_pool_sizes)
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
         // SAFETY: estructura válida; el pool se destruye antes que el device.
         let ui_pool = unsafe { ctx.device.create_descriptor_pool(&ui_pool_info, None)? };
-        let ui_layouts = [ui_pipeline.set_layout];
+        let ui_layouts = [ui_pipeline.set_layout, ui3d_pipeline.set_layout];
         let ui_allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(ui_pool)
             .set_layouts(&ui_layouts);
-        // SAFETY: pool y layout vivos; se pide un set.
-        let ui_set = unsafe { ctx.device.allocate_descriptor_sets(&ui_allocate)?[0] };
+        // SAFETY: pool y layouts vivos; se piden dos sets.
+        let ui_sets = unsafe { ctx.device.allocate_descriptor_sets(&ui_allocate)? };
+        let (ui_set, ui3d_set) = (ui_sets[0], ui_sets[1]);
         let ui_sampler = create_sampler(&ctx, false, 1)?;
+        // UBO `view_proj` de la UI diegética (D134): Mat4 de 64 B mapeado y
+        // reescrito cada frame. Los bindings 0/1 (atlas) se escriben en
+        // `ensure_ui_atlas` cuando existe la textura.
+        let ui3d_ubo = allocator.create_buffer(
+            std::mem::size_of::<Mat4>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let ui3d_ubo_info = vk::DescriptorBufferInfo::default()
+            .buffer(ui3d_ubo.buffer)
+            .offset(0)
+            .range(std::mem::size_of::<Mat4>() as u64);
+        let ui3d_ubo_write = vk::WriteDescriptorSet::default()
+            .dst_set(ui3d_set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(slice::from_ref(&ui3d_ubo_info));
+        // SAFETY: set y buffer vivos; actualización síncrona.
+        unsafe {
+            ctx.device
+                .update_descriptor_sets(slice::from_ref(&ui3d_ubo_write), &[]);
+        }
 
         let vertex_buffer = upload_vertices(&ctx, &mut allocator, &cube_vertices())?;
         let cube_indices_u32: Vec<u32> = cube_indices().iter().map(|&i| i as u32).collect();
@@ -1038,12 +1076,17 @@ impl Renderer {
             ui3d_pipeline,
             ui_pool,
             ui_set,
+            ui3d_set,
+            ui3d_ubo: Some(ui3d_ubo),
             ui_sampler,
             ui_atlas: UiAtlas::new(),
             ui_texture: None,
             ui_items: Vec::new(),
             ui_vertex_buffers: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
             ui_vertex_count: 0,
+            ui3d_vertices: Vec::new(),
+            ui3d_vertex_buffers: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
+            ui3d_vertex_count: 0,
             depths,
             shadow_images,
             shadow_pipeline,
@@ -1824,6 +1867,7 @@ impl Renderer {
 
         let frame = self.frame_index;
         self.prepare_ui(frame, self.extent.width, self.extent.height)?;
+        self.prepare_ui3d(frame)?;
 
         let aspect = self.extent.width as f32 / self.extent.height as f32;
         // Convención ÚNICA (D47): proyección Y-up RH (directx) + viewport
@@ -1857,6 +1901,7 @@ impl Renderer {
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
         )?;
+        self.write_ui3d_view_proj(&uniform.view_proj)?;
 
         let device = &self.ctx.device;
         let row_pitch = align_up(self.extent.width * 4, 256);
@@ -2135,6 +2180,7 @@ impl Renderer {
         let valid_items = self.resolve_items(draw_items);
         let frame = self.frame_index;
         self.prepare_ui(frame, width, height)?;
+        self.prepare_ui3d(frame)?;
 
         let (uniform, shadow_plans, shadows_on) =
             self.frame_uniform(view, proj, eye, draw_items, &valid_items, frame);
@@ -2153,6 +2199,7 @@ impl Renderer {
             &mut self.uniform_buffers[frame],
             bytemuck::bytes_of(&uniform),
         )?;
+        self.write_ui3d_view_proj(&uniform.view_proj)?;
 
         let device = &self.ctx.device;
         let row_pitch = align_up(width * 4, 256);
@@ -3431,7 +3478,10 @@ impl Renderer {
                 }
                 self.draw_lines(command_buffer, self.descriptor_sets[frame]);
             }
-            // La UI va la última, encima del 3D y de los helpers.
+            // UI diegética 3D (D134, 5c.4b): dentro del pase 3D, con test de
+            // profundidad contra la geometría ya dibujada (los muros la ocluyen).
+            self.draw_ui3d(command_buffer, frame);
+            // La UI incidental va la última, encima del 3D y de los helpers.
             self.draw_ui(command_buffer, frame);
 
             device.cmd_end_rendering(command_buffer);
@@ -3843,6 +3893,13 @@ impl Renderer {
         self.ui_items.extend_from_slice(items);
     }
 
+    /// Fija los vértices de UI diegética 3D del siguiente render (D134). Se
+    /// suben a un buffer por frame en vuelo y se dibujan dentro del pase 3D
+    /// con test de profundidad activo.
+    pub fn set_ui3d_vertices(&mut self, vertices: Vec<Ui3dVertex>) {
+        self.ui3d_vertices = vertices;
+    }
+
     /// Copia una imagen RGBA al atlas de UI (una vez por clave). El anfitrión
     /// la decodifica del proyecto; el renderer la cachea sin recargarla por
     /// frame. Devuelve si la imagen entró (o ya estaba).
@@ -3885,6 +3942,46 @@ impl Renderer {
         Ok(())
     }
 
+    /// Sube los vértices de UI diegética 3D al buffer del frame en vuelo y
+    /// asegura el atlas (bindings 0/1 del set 3D) antes de grabar el pase.
+    fn prepare_ui3d(&mut self, frame: usize) -> Result<()> {
+        self.ui3d_vertex_count = self.ui3d_vertices.len() as u32;
+        if self.ui3d_vertices.is_empty() {
+            return Ok(());
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.ui3d_vertices);
+        let needed = bytes.len() as u64;
+        let recreate = self.ui3d_vertex_buffers[frame]
+            .as_ref()
+            .is_none_or(|buffer| buffer.size < needed);
+        if recreate {
+            if let Some(buffer) = self.ui3d_vertex_buffers[frame].take() {
+                self.allocator.destroy_buffer(buffer)?;
+            }
+            let capacity = needed.next_power_of_two().max(64 * 1024);
+            self.ui3d_vertex_buffers[frame] = Some(self.allocator.create_buffer(
+                capacity,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?);
+        }
+        if let Some(buffer) = &mut self.ui3d_vertex_buffers[frame] {
+            self.allocator.write_bytes(buffer, bytes)?;
+        }
+        self.ensure_ui_atlas()?;
+        Ok(())
+    }
+
+    /// Escribe el `view_proj` de la cámara en el UBO de la UI diegética 3D.
+    fn write_ui3d_view_proj(&mut self, view_proj: &[f32; 16]) -> Result<()> {
+        let ubo = self
+            .ui3d_ubo
+            .as_mut()
+            .expect("UBO de la UI diegética creado en Renderer::new_inner");
+        self.allocator
+            .write_bytes(ubo, bytemuck::bytes_of(view_proj))
+    }
+
     /// Recrea la textura del atlas en VRAM si hay glifos o imágenes nuevos.
     /// La textura anterior puede estar en vuelo: se espera a la GPU antes de
     /// destruirla (el atlas solo cambia al rasterizar contenido nuevo).
@@ -3921,8 +4018,20 @@ impl Renderer {
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
+            // El set de la UI diegética comparte el atlas (bindings 0/1); su
+            // binding 2 (UBO view_proj) se escribe al crear el renderer.
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ui3d_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.ui3d_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
         ];
-        // SAFETY: set y textura vivos; sin trabajo en vuelo (esperado arriba).
+        // SAFETY: sets y textura vivos; sin trabajo en vuelo (esperado arriba).
         unsafe {
             self.ctx.device.update_descriptor_sets(&writes, &[]);
         }
@@ -3961,6 +4070,41 @@ impl Renderer {
                 &[0],
             );
             device.cmd_draw(command_buffer, self.ui_vertex_count, 1, 0, 0);
+        }
+    }
+
+    /// Dibuja la UI diegética 3D con `Ui3dPipeline` (D134): mismo atlas y
+    /// vértices ya en mundo; dentro del pase 3D, con test de profundidad.
+    fn draw_ui3d(&self, command_buffer: vk::CommandBuffer, frame: usize) {
+        if self.ui3d_vertex_count == 0 {
+            return;
+        }
+        let Some(buffer) = &self.ui3d_vertex_buffers[frame] else {
+            return;
+        };
+        let device = &self.ctx.device;
+        // SAFETY: pipeline, set y buffer vivos; grabado en el pase 3D actual.
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.ui3d_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.ui3d_pipeline.layout,
+                0,
+                slice::from_ref(&self.ui3d_set),
+                &[],
+            );
+            device.cmd_bind_vertex_buffers(
+                command_buffer,
+                0,
+                slice::from_ref(&buffer.buffer),
+                &[0],
+            );
+            device.cmd_draw(command_buffer, self.ui3d_vertex_count, 1, 0, 0);
         }
     }
 
@@ -4127,6 +4271,16 @@ impl Drop for Renderer {
                 self.allocator
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el vertex buffer de UI");
+            }
+            for buffer in self.ui3d_vertex_buffers.iter_mut().filter_map(Option::take) {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el vertex buffer de UI 3D");
+            }
+            if let Some(buffer) = self.ui3d_ubo.take() {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el UBO de UI 3D");
             }
             device.destroy_sampler(self.ui_sampler, None);
             device.destroy_descriptor_pool(self.ui_pool, None);
@@ -4635,6 +4789,87 @@ mod offscreen_tests {
             .expect("render sin UI");
         assert_ne!(pixel(&image.rgba, 64, 32, 32), [255, 0, 0, 255]);
         gn_log::assert_clean("test ui_pass_draws_quads_over_the_scene");
+    }
+
+    /// D134 (5c.4b): la UI diegética se dibuja en el pase 3D con su UBO
+    /// `view_proj` y test de profundidad activo: un quad delante del cubo se
+    /// ve; uno detrás queda oculto donde el cubo escribe profundidad.
+    #[test]
+    fn ui3d_pass_draws_depth_tested_quads() {
+        use crate::Ui3dVertex;
+
+        fn quad(center: [f32; 3], half: [f32; 2], color: [f32; 4]) -> Vec<Ui3dVertex> {
+            let vertex = |sx: f32, sy: f32| Ui3dVertex {
+                position: [
+                    center[0] + sx * half[0],
+                    center[1] + sy * half[1],
+                    center[2],
+                ],
+                uv: [0.0, 0.0],
+                color,
+                border_color: [0.0; 4],
+                local: [sx * half[0], sy * half[1]],
+                half_size: half,
+                corner_radius: 0.0,
+                border_width: 0.0,
+                mode: 0.0,
+            };
+            let (bl, br, tr, tl) = (
+                vertex(-1.0, -1.0),
+                vertex(1.0, -1.0),
+                vertex(1.0, 1.0),
+                vertex(-1.0, 1.0),
+            );
+            vec![bl, br, tr, bl, tr, tl]
+        }
+
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, false, false)
+            .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let items = vec![DrawItem {
+            mesh: renderer.cube_mesh(),
+            material: renderer.default_material(),
+            model: Mat4::IDENTITY,
+        }];
+        let red = [1.0, 0.0, 0.0, 1.0];
+
+        // Quad delante del cubo (z=1): tapa al cubo en el centro.
+        renderer.set_ui3d_vertices(quad([0.0, 0.45, 1.0], [1.0, 1.0], red));
+        let front = renderer
+            .render_offscreen(64, 64, &camera, &items)
+            .expect("render con UI diegética delante");
+        assert_eq!(
+            pixel(&front.rgba, 64, 32, 32),
+            [255, 0, 0, 255],
+            "el quad diegético delante del cubo se ve en el centro"
+        );
+
+        // Referencia sin UI: el centro es el cubo y fuera de él queda el fondo.
+        renderer.set_ui3d_vertices(Vec::new());
+        let reference = renderer
+            .render_offscreen(64, 64, &camera, &items)
+            .expect("render sin UI diegética");
+
+        // Quad detrás del cubo (z=-1): el depth del cubo lo ocluye donde tapa,
+        // pero fuera de la silueta del cubo sí se dibuja.
+        renderer.set_ui3d_vertices(quad([0.0, -0.16, -1.0], [2.0, 2.0], red));
+        let behind = renderer
+            .render_offscreen(64, 64, &camera, &items)
+            .expect("render con UI diegética detrás");
+        assert_eq!(
+            pixel(&behind.rgba, 64, 32, 32),
+            pixel(&reference.rgba, 64, 32, 32),
+            "el cubo ocluye el quad diegético que está detrás"
+        );
+        assert_eq!(
+            pixel(&behind.rgba, 64, 23, 32),
+            [255, 0, 0, 255],
+            "fuera del cubo el quad de detrás sí se dibuja"
+        );
+        gn_log::assert_clean("test ui3d_pass_draws_depth_tested_quads");
     }
 
     /// Tamaño 0 y swapchain sobre un renderer sin superficie: errores claros.
