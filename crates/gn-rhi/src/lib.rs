@@ -45,7 +45,7 @@ pub use renderer::{
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline,
-    ShadowPush, clip_per_world, create_shadow_sampler, texel_world_size,
+    ShadowPush, clip_per_world, clip_per_world_depth, create_shadow_sampler, texel_world_size,
 };
 pub use texture::{
     Texture, create_sampler, create_texture, destroy_texture, mip_dimensions, mip_level_count,

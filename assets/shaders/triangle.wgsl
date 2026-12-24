@@ -104,7 +104,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 // Factor de sombra de UN mapa (D75-D78, igual para cada luz con
 // sombra en 4e revisión): PCF promediando comparaciones vecinas
 // sobre `map` con la matriz y los parámetros de su slot. Fuera del
-// mapa o más allá del far: iluminado (1.0).
+// mapa, detrás del ojo (z < 0, p. ej. puntos con el ojo en la luz) o
+// más allá del far: iluminado (1.0).
 fn shadow_factor(
     map: texture_depth_2d,
     view_proj: mat4x4f,
@@ -118,7 +119,7 @@ fn shadow_factor(
     // Misma convención de filas que el pase de sombras (viewport positivo,
     // verificado con el volcado de 4c.1): u = (x+1)/2, v = (1-y)/2.
     let uv = vec2f(light_ndc.x * 0.5 + 0.5, 0.5 - light_ndc.y * 0.5);
-    if (light_ndc.z > 1.0 || !all(uv >= vec2f(0.0)) || !all(uv <= vec2f(1.0))) {
+    if (light_ndc.z > 1.0 || light_ndc.z < 0.0 || !all(uv >= vec2f(0.0)) || !all(uv <= vec2f(1.0))) {
         return 1.0;
     }
     let tan_theta = min(
