@@ -4675,12 +4675,18 @@ fn vec3_field(
             // fila mide siempre lo que decidió la disposición, con
             // cualquier valor.
             let start = ui.cursor().min;
-            let clip =
+            // La caja se interseca con el clip del padre: dentro de un
+            // ScrollArea (el Inspector) el cuerpo se pinta en coordenadas
+            // desplazadas y fijar el clip solo a la caja sacaba las filas
+            // del viewport (encima de la cabecera fija del panel al
+            // desplazarse, o sobre el borde inferior).
+            let bounds =
                 egui::Rect::from_min_size(start, egui::vec2(field_width, ui.available_height()));
+            let clip = bounds.intersect(ui.clip_rect());
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(clip)
-                    // Arriba: el clip ocupa todo el alto restante del panel
+                    .max_rect(bounds)
+                    // Arriba: el hijo ocupa todo el alto restante del panel
                     // y centrar el contenido lo dibujaba al fondo, lejos
                     // de su fila.
                     .layout(egui::Layout::left_to_right(egui::Align::Min)),
@@ -24080,6 +24086,148 @@ end
             );
         }
         gn_log::assert_clean("test inspector_fields_fit_inside_the_panel_at_any_window_size");
+    }
+
+    /// Regresión (captura del director): al desplazar el panel Componentes
+    /// hacia abajo, el cuerpo del Inspector debe quedar recortado a su
+    /// viewport. El hijo de cada `DragValue` (`vec3_field`) fijaba su clip
+    /// propio en vez de intersecarlo con el del ScrollArea, así que las
+    /// filas del Transform se dibujaban encima de la cabecera fija
+    /// («Componentes», botón + y nombre de la entidad).
+    #[test]
+    fn inspector_scrolled_fields_are_clipped_to_the_scroll_viewport() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let cube = find_cube(&app);
+        let name = app.world.name_of(cube).expect("nombre del Cubo");
+        app.selection.select(Some(cube));
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0f64;
+        let mut frame = |app: &mut EditorApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.016;
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 520.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_panels(ui));
+            output.textures_delta.clear();
+            output
+        };
+        for _ in 0..4 {
+            frame(&mut app, Vec::new());
+        }
+        let panel = app.shown_panels.expect("paneles mostrados").components;
+        let output = frame(&mut app, Vec::new());
+        let mut viewport = None;
+        let mut name_bottom = None;
+        for clipped in &output.shapes {
+            let egui::epaint::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            if !panel.contains(rect.center()) {
+                continue;
+            }
+            let label = text.galley.text().trim();
+            if label == "Transform" {
+                // El clip de un texto del cuerpo es el viewport del ScrollArea.
+                viewport = Some(clipped.clip_rect);
+            }
+            if label == name.trim() {
+                // Nombre de la entidad en la cabecera fija del Inspector (no
+                // el de la Jerarquía, fuera del panel Componentes).
+                name_bottom = Some(rect.bottom());
+            }
+        }
+        let viewport = viewport.expect("viewport visible del ScrollArea (texto «Transform»)");
+        let name_bottom = name_bottom.expect("nombre de la entidad en la cabecera del Inspector");
+        assert!(
+            viewport.top() >= name_bottom,
+            "el cuerpo debe empezar bajo la cabecera fija: viewport {viewport:?}, cabecera hasta y={name_bottom}"
+        );
+        let pointer = panel.center();
+        frame(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+        let mut last_top = None;
+        let mut settled = 0;
+        let mut moved_into_header = false;
+        let mut min_top = f32::INFINITY;
+        for _ in 0..160 {
+            let output = frame(
+                &mut app,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -20.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+            let Some(first_field) = app.inspector_field_rects.first().copied() else {
+                panic!("el Inspector debe conservar los campos del Transform al desplazarse");
+            };
+            min_top = min_top.min(first_field.top());
+            if first_field.top() < name_bottom {
+                // La primera fila ya está en la banda de la cabecera: es
+                // justo el momento en que antes se pintaba encima.
+                moved_into_header = true;
+            }
+            if last_top == Some(first_field.top()) {
+                settled += 1;
+                if settled >= 4 {
+                    break;
+                }
+            } else {
+                settled = 0;
+                last_top = Some(first_field.top());
+            }
+            for clipped in &output.shapes {
+                let egui::epaint::Shape::Text(text) = &clipped.shape else {
+                    continue;
+                };
+                let label = text.galley.text().trim();
+                if label.is_empty()
+                    || label == "Componentes"
+                    || label == "+"
+                    || label == name.trim()
+                    || label.starts_with("Zenith Engine")
+                {
+                    continue;
+                }
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                if !panel.x_range().contains(rect.center().x) {
+                    continue;
+                }
+                let visible = rect.intersect(clipped.clip_rect);
+                if !visible.is_positive() {
+                    continue;
+                }
+                assert!(
+                    visible.top() >= viewport.top() - 0.5
+                        && visible.bottom() <= viewport.bottom() + 0.5,
+                    "texto del cuerpo «{label}» pintado fuera del viewport {viewport:?}: \
+                     visible {visible:?}, clip {:?}, rect {rect:?}, fila {first_field:?}",
+                    clipped.clip_rect
+                );
+            }
+        }
+        assert!(
+            moved_into_header,
+            "el scroll no llevó ninguna fila a la banda de la cabecera: mínimo top {min_top}, \
+             cabecera hasta y={name_bottom}, viewport {viewport:?}"
+        );
+        assert!(
+            settled >= 4,
+            "el scroll no llegó al final del Inspector: fila en {last_top:?}, viewport {viewport:?}"
+        );
+        gn_log::assert_clean("test inspector_scrolled_fields_are_clipped_to_the_scroll_viewport");
     }
 
     /// 4e revisión punto 2: las palabras de las cabeceras de sección
