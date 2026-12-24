@@ -17,9 +17,9 @@ use crate::{
     PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
     SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem, Ui3dPipeline,
     Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
-    composite_pipeline::CompositePush, create_depth, create_depth_with_usage, create_sampler,
-    create_shadow_sampler, create_texture, cube_indices, cube_vertices, destroy_depth,
-    destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
+    clip_per_world_depth, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
+    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
     procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
 
@@ -468,9 +468,9 @@ pub struct LightData {
     pub outer_angle: f32,
     /// Lado del cuadrado de la luz de área.
     pub size: f32,
-    /// Candidata a proyectar su propia sombra: solo las direccionales
-    /// reciben slot (máximo `MAX_SHADOW_LIGHTS`); el resto ilumina sin
-    /// sombra.
+    /// Candidata a proyectar su propia sombra: direccionales, focos
+    /// (spot) y puntos reciben slot (máximo `MAX_SHADOW_LIGHTS`);
+    /// el resto ilumina sin sombra.
     pub casts_shadow: bool,
 }
 
@@ -484,18 +484,22 @@ fn prepare_lights(lights: &[LightData]) -> (Vec<LightData>, bool) {
 }
 
 /// Regla de los slots de sombra (4e revisión, D105, determinista):
-/// cada luz DIRECCIONAL marcada recibe el siguiente slot libre (0..4) en
-/// el orden de la lista ya recortada a 8; las no marcadas, las de otros
-/// tipos (punto/foco/área, sin mapa de sombras por ahora) y las que
-/// exceden el tope de 4 reciben -1 (iluminan sin sombra). El segundo
-/// valor dice si hubo exceso sobre el tope. Función pura para fijar
-/// la regla con tests sin GPU.
+/// cada luz DIRECCIONAL, FOCAL (spot) o PUNTO marcada recibe el
+/// siguiente slot libre (0..4) en el orden de la lista ya recortada
+/// a 8; las no marcadas, las de área y las que exceden el tope de 4
+/// reciben -1 (iluminan sin sombra). El segundo valor dice si hubo
+/// exceso sobre el tope. Función pura para fijar la regla con tests
+/// sin GPU.
 fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
     let mut slots = Vec::with_capacity(lights.len());
     let mut next_slot = 0i32;
     let mut overflow = false;
     for light in lights {
-        if light.casts_shadow && (light.kind == LightKind::Directional || light.kind == LightKind::Spot) {
+        let shadow_slot_kind = matches!(
+            light.kind,
+            LightKind::Directional | LightKind::Spot | LightKind::Point
+        );
+        if light.casts_shadow && shadow_slot_kind {
             if (next_slot as usize) < MAX_SHADOW_LIGHTS {
                 slots.push(next_slot);
                 next_slot += 1;
@@ -511,21 +515,23 @@ fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
 }
 
 /// Huella de todo lo que cambia el CONTENIDO de un mapa de sombras
-/// (4e revisión, caché 4c.6): dirección de la luz de ese slot,
-/// caja envolvente de la escena e ítems que proyectan (malla,
-/// validez y matriz de modelo). No incluye cámara (el mapa no
-/// depende de ella: mover solo la cámara reutiliza), ni color,
-/// intensidad o ambiente (no afectan a la profundidad grabada), ni
-/// el radio/spread del PCF (solo afectan al muestreo posterior).
+/// (4e revisión, caché 4c.6): la matriz de la luz de ese slot
+/// (captura la dirección de las direccionales o la posición de
+/// puntos/focos), caja envolvente de la escena e ítems que
+/// proyectan (malla, validez y matriz de modelo). No incluye cámara
+/// (el mapa no depende de ella: mover solo la cámara reutiliza),
+/// ni color, intensidad o ambiente (no afectan a la profundidad
+/// grabada), ni radio/spread del PCF (solo afectan al muestreo
+/// posterior).
 fn shadow_fingerprint(
     draw_items: &[DrawItem],
     valid_items: &[(bool, bool)],
     bounds: Option<&Aabb>,
-    light_dir: Vec3,
+    light_matrix: Mat4,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for value in [light_dir.x, light_dir.y, light_dir.z] {
+    for value in light_matrix.to_cols_array() {
         value.to_bits().hash(&mut hasher);
     }
     match bounds {
@@ -1797,7 +1803,15 @@ impl Renderer {
                 } else {
                     Vec3::NEG_Y
                 };
-                let matrix = gn_math::light_view_proj(dir, (bounds.min, bounds.max));
+                // Direccionales: proyección infinita (ojo lejos del
+                // centro). Puntos y focos: ojo en su posición real.
+                let matrix = match light.kind {
+                    LightKind::Point | LightKind::Spot => gn_math::light_view_proj_at(
+                        Vec3::from_array(light.position),
+                        (bounds.min, bounds.max),
+                    ),
+                    _ => gn_math::light_view_proj(dir, (bounds.min, bounds.max)),
+                };
                 let slot = slot as usize;
                 light_view_projs[slot] = matrix.to_cols_array();
                 let texel_world = texel_world_size(matrix);
@@ -1805,7 +1819,14 @@ impl Renderer {
                     texel_world_slot0 = texel_world;
                 }
                 shadow_params[slot] = [
-                    clip_per_world(matrix, dir),
+                    // El bias en mundo se convierte a clip a lo largo del eje
+                    // de profundidad del mapa: para direccionales coincide con
+                    // su dirección; para punto/foco el eje va al centro de la
+                    // caja y no es `light.direction`.
+                    match light.kind {
+                        LightKind::Point | LightKind::Spot => clip_per_world_depth(matrix),
+                        _ => clip_per_world(matrix, dir),
+                    },
                     SHADOW_BIAS_BASE,
                     SHADOW_BIAS_SLOPE,
                     texel_world,
@@ -1813,7 +1834,8 @@ impl Renderer {
                 // Caché (4c.6 parcial): este slot/frame solo regraba
                 // si la huella (dirección + escena) cambió desde que
                 // se grabó su imagen actual.
-                let fingerprint = shadow_fingerprint(draw_items, valid_items, Some(&bounds), dir);
+                let fingerprint =
+                    shadow_fingerprint(draw_items, valid_items, Some(&bounds), matrix);
                 let needs_record = self.shadow_cache[slot][frame] != Some(fingerprint);
                 shadow_plans.push(ShadowSlotPlan {
                     slot,
@@ -4772,7 +4794,8 @@ mod offscreen_tests {
     /// D80: el viewport del editor dibuja sin ventana ni swapchain y lee la
     /// imagen de vuelta: esquina = color de clear, centro = cubo tapándolo.
     #[test]
-    fn offscreen_render_shows_cube_over_clear_color() {        gn_log::init();
+    fn offscreen_render_shows_cube_over_clear_color() {
+        gn_log::init();
         gn_log::reset_validation_errors();
         // El `Arc` externo mantiene vivo el contexto hasta que el renderer
         // (declarado después, destruido antes) libera el allocator, igual
@@ -4878,6 +4901,114 @@ mod offscreen_tests {
             );
         }
         gn_log::assert_clean("test every_light_kind_lights_the_cube");
+    }
+
+    /// Punto y foco junto a una pared no iluminan el otro lado: su mapa de
+    /// sombra se construye con el ojo en la posición de la luz. El punto del
+    /// suelo al otro lado de la pared queda a oscuras con sombras, se enciende
+    /// al apagarlas o al quitar la pared; el lado de la luz no se oscurece.
+    #[test]
+    fn point_and_spot_lights_are_blocked_by_a_wall() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let width = 128;
+        let height = 128;
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        let mut renderer =
+            Renderer::new_headless(context.clone(), width, height, false, false, false)
+                .expect("renderer sin swapchain");
+        let camera = Camera::new(Vec3::new(0.0, 9.0, 3.0), 0.0, -1.2);
+        let view_proj = gn_core::reverse_z_perspective(super::FOV_Y, 1.0, 0.1) * camera.view();
+        let project = |point: Vec3| -> (u32, u32) {
+            let clip = view_proj * point.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            (
+                ((ndc.x * 0.5 + 0.5) * width as f32).round() as u32,
+                ((0.5 - ndc.y * 0.5) * height as f32).round() as u32,
+            )
+        };
+        let left_point = Vec3::new(-2.0, 0.0, -0.5);
+        let right_point = Vec3::new(2.0, 0.0, -0.5);
+        let left_px = project(left_point);
+        let right_px = project(right_point);
+        let mesh = renderer.cube_mesh();
+        let material = renderer.default_material();
+        let floor = DrawItem {
+            mesh: mesh.clone(),
+            material: material.clone(),
+            model: Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0))
+                * Mat4::from_scale(Vec3::new(10.0, 1.0, 10.0)),
+        };
+        let wall = DrawItem {
+            mesh: mesh.clone(),
+            material: material.clone(),
+            model: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0))
+                * Mat4::from_scale(Vec3::new(0.2, 2.0, 6.0)),
+        };
+        let point_light = LightData {
+            kind: LightKind::Point,
+            position: [-2.5, 1.5, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 200.0,
+            range: 12.0,
+            casts_shadow: true,
+            ..LightData::default()
+        };
+        let spot_dir = (right_point - Vec3::from_array(point_light.position)).normalize();
+        let spot_light = LightData {
+            kind: LightKind::Spot,
+            direction: spot_dir.to_array(),
+            inner_angle: 35.0,
+            outer_angle: 60.0,
+            ..point_light
+        };
+        let brightness = |rgba: &[u8], (x, y): (u32, u32)| -> u32 {
+            let p = pixel(rgba, width, x, y);
+            u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+        };
+        for light in [point_light, spot_light] {
+            renderer.set_lights(&[light], 0.0);
+            renderer.set_shadows_enabled(true);
+            let with_wall = renderer
+                .render_offscreen(width, height, &camera, &[floor.clone(), wall.clone()])
+                .expect("render con pared y sombras");
+            renderer.set_shadows_enabled(false);
+            let without_shadows = renderer
+                .render_offscreen(width, height, &camera, &[floor.clone(), wall.clone()])
+                .expect("render con pared sin sombras");
+            renderer.set_shadows_enabled(true);
+            let no_wall = renderer
+                .render_offscreen(width, height, &camera, &[floor.clone()])
+                .expect("render sin pared");
+
+            let lit = brightness(&without_shadows.rgba, right_px);
+            let shadowed = brightness(&with_wall.rgba, right_px);
+            let clear = brightness(&no_wall.rgba, right_px);
+            assert!(
+                lit > 60,
+                "{:?}: sin sombras el lado iluminado debe verse (brillo {lit})",
+                light.kind
+            );
+            assert!(
+                shadowed * 4 < lit,
+                "{:?}: la pared debe bloquear la luz al otro lado (con sombra {shadowed}, sin sombra {lit})",
+                light.kind
+            );
+            assert!(
+                clear * 2 > lit,
+                "{:?}: sin pared el punto debe iluminarse (sin pared {clear}, sin sombras {lit})",
+                light.kind
+            );
+            if light.kind == LightKind::Point {
+                let left_lit = brightness(&without_shadows.rgba, left_px);
+                let left_shadowed = brightness(&with_wall.rgba, left_px);
+                assert!(
+                    left_lit > 60 && left_shadowed * 2 > left_lit,
+                    "el lado de la luz no debe oscurecerse (con sombra {left_shadowed}, sin sombra {left_lit})"
+                );
+            }
+        }
+        gn_log::assert_clean("test point_and_spot_lights_are_blocked_by_a_wall");
     }
 
     /// D129: el pase 2D dibuja el quad de UI encima de la escena (blending
@@ -5234,10 +5365,10 @@ mod multi_light_tests {
         assert_eq!(shadow_slots(&four), (vec![0, 1, 2, 3], false));
     }
 
-    /// Solo la direccional y el foco (spot) usan el mapa ortográfico del
-    /// pase de sombras: una luz de punto o área marcada no consume slot.
+    /// Las direccionales, focos (spot) y puntos con casts_shadow
+    /// reciben slot en orden; el área marcada no consume slot.
     #[test]
-    fn shadow_slots_only_for_directional_and_spot_lights() {
+    fn shadow_slots_for_directional_spot_and_point_lights() {
         let punctual = LightData {
             kind: LightKind::Point,
             casts_shadow: true,
@@ -5250,8 +5381,8 @@ mod multi_light_tests {
         };
         assert_eq!(
             shadow_slots(&[punctual, light(0.5, true), spot]),
-            (vec![-1, 0, 1], false),
-            "solo la direccional y el foco marcados reciben slot"
+            (vec![0, 1, 2], false),
+            "punto, direccional y foco marcados reciben slots en orden"
         );
         let area = LightData {
             kind: LightKind::Area,
@@ -5331,7 +5462,7 @@ mod multi_light_tests {
     }
 
     /// La huella de la caché solo cambia con lo que cambia el
-    /// contenido del mapa: dirección de la luz, caja de la escena e
+    /// contenido del mapa: matriz de la luz, caja de la escena e
     /// ítems que proyectan (malla, validez, matriz de modelo).
     #[test]
     fn shadow_fingerprint_changes_only_with_map_inputs() {
@@ -5340,6 +5471,9 @@ mod multi_light_tests {
             max: Vec3::ONE,
         };
         let dir = Vec3::new(0.4, -1.0, 0.3);
+        let matrix = gn_math::light_view_proj(dir, (bounds.min, bounds.max));
+        let other_matrix =
+            gn_math::light_view_proj(Vec3::new(-0.4, -1.0, 0.3), (bounds.min, bounds.max));
         let item = |mesh_index: u32, x: f32| DrawItem {
             mesh: Handle::<MeshTag>::stale(mesh_index, 0),
             material: Handle::<MaterialTag>::stale(0, 0),
@@ -5347,34 +5481,34 @@ mod multi_light_tests {
         };
         let items = vec![item(1, 0.0)];
         let valid = [(true, false)];
-        let base = shadow_fingerprint(&items, &valid, Some(&bounds), dir);
+        let base = shadow_fingerprint(&items, &valid, Some(&bounds), matrix);
         assert_eq!(
-            shadow_fingerprint(&items, &valid, Some(&bounds), dir),
+            shadow_fingerprint(&items, &valid, Some(&bounds), matrix),
             base,
             "mismos insumos, misma huella (reutilizar)"
         );
         assert_ne!(
-            shadow_fingerprint(&[item(1, 0.5)], &valid, Some(&bounds), dir),
+            shadow_fingerprint(&[item(1, 0.5)], &valid, Some(&bounds), matrix),
             base,
             "mover un objeto que proyecta cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &valid, Some(&bounds), Vec3::new(-0.4, -1.0, 0.3)),
+            shadow_fingerprint(&items, &valid, Some(&bounds), other_matrix),
             base,
             "cambiar la dirección de la luz cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&[item(2, 0.0)], &valid, Some(&bounds), dir),
+            shadow_fingerprint(&[item(2, 0.0)], &valid, Some(&bounds), matrix),
             base,
             "cambiar la malla proyectada cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &[(false, false)], Some(&bounds), dir),
+            shadow_fingerprint(&items, &[(false, false)], Some(&bounds), matrix),
             base,
             "perder la validez de la malla cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &valid, None, dir),
+            shadow_fingerprint(&items, &valid, None, matrix),
             base,
             "quitar la caja de la escena cambia la huella"
         );

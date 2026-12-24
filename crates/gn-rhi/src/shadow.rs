@@ -173,6 +173,15 @@ pub fn clip_per_world(light_view_proj: Mat4, dir: Vec3) -> f32 {
     (b - a).abs()
 }
 
+/// Unidades de clip de profundidad por unidad de mundo a lo largo del eje
+/// de profundidad de la luz (la fila Z de la matriz). = `clip_per_world`
+/// para las direccionales, y la escala correcta para punto/foco, cuyo eje
+/// de vista no coincide con `LightData::direction`.
+pub fn clip_per_world_depth(light_view_proj: Mat4) -> f32 {
+    let z_row = light_view_proj.row(2);
+    Vec3::new(z_row.x, z_row.y, z_row.z).length()
+}
+
 /// Lado del texel del mapa en unidades de mundo (el mayor de los dos ejes del
 /// espacio de la luz). Se desproyecta un texel de NDC con la inversa de la
 /// matriz de la luz.
@@ -406,6 +415,28 @@ mod tests {
         let c_big = clip_per_world(big, dir);
         assert!(c_small.is_finite() && c_small > 0.0, "{c_small}");
         assert!(c_big > 0.0 && c_big < c_small, "{c_big} vs {c_small}");
+        assert!(
+            (clip_per_world_depth(small) - c_small).abs() <= 1e-5,
+            "para una direccional el eje de profundidad es su dirección"
+        );
+    }
+
+    /// Para punto/foco el eje de profundidad es hacia el centro de la caja,
+    /// no `LightData::direction`; la escala no puede depender de una
+    /// dirección arbitraria.
+    #[test]
+    fn clip_per_world_depth_uses_the_light_view_axis() {
+        let bounds = (Vec3::splat(-5.0), Vec3::splat(5.0));
+        let point = gn_math::light_view_proj_at(Vec3::new(3.0, 2.0, 1.0), bounds);
+        let c = clip_per_world_depth(point);
+        assert!(c.is_finite() && c > 0.0, "{c}");
+        let wrong_dir = Vec3::NEG_Y;
+        assert!(
+            (clip_per_world(point, wrong_dir) - c).abs() > 1e-6,
+            "el eje de vista del punto no es -Y: la dirección del campo no sirve"
+        );
+        let moved = gn_math::light_view_proj_at(Vec3::new(-3.0, 2.0, 1.0), bounds);
+        assert!((clip_per_world_depth(moved) - c).abs() <= 1e-4);
     }
 
     /// El texel en mundo es positivo, pequeño y crece con la caja.
