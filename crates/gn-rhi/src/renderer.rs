@@ -5234,10 +5234,10 @@ mod multi_light_tests {
         assert_eq!(shadow_slots(&four), (vec![0, 1, 2, 3], false));
     }
 
-    /// Solo la direccional usa el mapa ortográfico del pase de sombras: una
-    /// luz de punto, foco o área marcada no consume slot.
+    /// Solo la direccional y el foco (spot) usan el mapa ortográfico del
+    /// pase de sombras: una luz de punto o área marcada no consume slot.
     #[test]
-    fn shadow_slots_only_for_directional_lights() {
+    fn shadow_slots_only_for_directional_and_spot_lights() {
         let punctual = LightData {
             kind: LightKind::Point,
             casts_shadow: true,
@@ -5250,8 +5250,8 @@ mod multi_light_tests {
         };
         assert_eq!(
             shadow_slots(&[punctual, light(0.5, true), spot]),
-            (vec![-1, 0, -1], false),
-            "solo la direccional marcada recibe slot"
+            (vec![-1, 0, 1], false),
+            "solo la direccional y el foco marcados reciben slot"
         );
         let area = LightData {
             kind: LightKind::Area,
