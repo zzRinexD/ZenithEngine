@@ -15815,6 +15815,20 @@ impl EditorApp {
 
     /// Pestaña Terminal: salida guardada y entrada de comandos.
     fn console_terminal_ui(&mut self, ui: &mut egui::Ui) {
+        // Drena salida pendiente del hilo de subproceso.
+        {
+            let mut pending = self.console.terminal_pending.lock().unwrap();
+            for line in pending.drain(..) {
+                if line == "__CLEAR__" {
+                    self.console.terminal_output.clear();
+                } else {
+                    self.console.terminal_output.push_back(line);
+                    if self.console.terminal_output.len() > 2000 {
+                        self.console.terminal_output.pop_front();
+                    }
+                }
+            }
+        }
         let footer_h = 22.0;
         let available_height = (ui.available_height() - footer_h).max(40.0);
         egui::ScrollArea::vertical()
@@ -15824,29 +15838,47 @@ impl EditorApp {
             .show(ui, |ui| {
                 if self.console.terminal_output.is_empty() {
                     ui.label(
-                        egui::RichText::new(
-                            "«Terminal»: escribe `zenith help` para las órdenes internas",
-                        )
+                        egui::RichText::new(self.i18n.t(TextKey::TerminalWelcome))
                         .monospace()
                         .size(12.0)
                         .color(crate::theme::TEXT_MUTED),
                     );
                 }
                 for line in &self.console.terminal_output {
+                    let color = if line.starts_with("ERR:") {
+                        egui::Color32::from_rgb(248, 113, 113)
+                    } else {
+                        crate::theme::TEXT_NORMAL
+                    };
                     ui.label(
                         egui::RichText::new(line)
                             .monospace()
                             .size(12.0)
-                            .color(crate::theme::TEXT_NORMAL),
+                            .color(color),
                     );
                 }
             });
         ui.add_space(6.0);
-        ui.add(
+        let response = ui.add(
             egui::TextEdit::singleline(&mut self.console.input)
-                .hint_text("zenith help")
+                .hint_text(self.i18n.t(TextKey::TerminalPlaceholder))
                 .desired_width(f32::INFINITY),
         );
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let cmd = self.console.input.clone();
+            if !cmd.trim().is_empty() {
+                self.console.history.push(cmd.clone());
+                self.console.terminal_output.push_back(format!("> {}", cmd));
+                let zenith_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                crate::console::run_terminal_command(
+                    self.console.terminal_cwd.clone(),
+                    zenith_dir,
+                    cmd,
+                    self.console.terminal_pending.clone(),
+                );
+            }
+            self.console.input.clear();
+        }
     }
 
     /// Pie de consola: errores, advertencias y runtime, con el color de cada

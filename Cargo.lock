@@ -1164,6 +1164,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gn-cli"
+version = "0.9.0-beta"
+dependencies = [
+ "gn-i18n",
+ "gn-project",
+ "gn-scene",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gn-core"
 version = "0.9.0-beta"
 dependencies = [

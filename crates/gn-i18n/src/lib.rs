@@ -460,11 +460,27 @@ pub enum TextKey {
     ConsoleWarningPlural,
     /// Etiqueta del pie de la consola: runtime de Lua.
     ConsoleLuaRuntime,
+    /// Terminal del SO: título de la pestaña.
+    TerminalTitle,
+    /// Terminal del SO: mensaje de bienvenida.
+    TerminalWelcome,
+    /// Terminal del SO: placeholder de la entrada.
+    TerminalPlaceholder,
+    /// Terminal del SO: prefijo del prompt.
+    TerminalPromptPrefix,
+    /// Terminal del SO: comando ayudante resaltado en el bienvenida.
+    TerminalHelpHint,
+    /// Terminal del SO: botón limpiar salida.
+    TerminalClearOutput,
+    /// Terminal del SO: botón copiar salida al portapapeles.
+    TerminalCopyOutput,
+    /// Terminal del SO: botón opciones/ruta actual.
+    TerminalOptions,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 188] = [
+    pub const ALL: [TextKey; 196] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -653,6 +669,14 @@ impl TextKey {
         TextKey::ConsoleWarningSingular,
         TextKey::ConsoleWarningPlural,
         TextKey::ConsoleLuaRuntime,
+        TextKey::TerminalTitle,
+        TextKey::TerminalWelcome,
+        TextKey::TerminalPlaceholder,
+        TextKey::TerminalPromptPrefix,
+        TextKey::TerminalHelpHint,
+        TextKey::TerminalClearOutput,
+        TextKey::TerminalCopyOutput,
+        TextKey::TerminalOptions,
     ];
 }
 
@@ -949,6 +973,14 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ConsoleWarningSingular => "advertencia",
         TextKey::ConsoleWarningPlural => "advertencias",
         TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
+        TextKey::TerminalTitle => "Terminal",
+        TextKey::TerminalWelcome => "Bienvenido a la terminal del SO. Escribe `zenith help` para ver las órdenes disponibles.",
+        TextKey::TerminalPlaceholder => "Escribe una orden...",
+        TextKey::TerminalPromptPrefix => ">",
+        TextKey::TerminalHelpHint => "zenith help",
+        TextKey::TerminalClearOutput => "Limpiar salida",
+        TextKey::TerminalCopyOutput => "Copiar salida",
+        TextKey::TerminalOptions => "Opciones / ruta actual",
     }
 }
 
@@ -1173,6 +1205,14 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ConsoleWarningSingular => "warning",
         TextKey::ConsoleWarningPlural => "warnings",
         TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
+        TextKey::TerminalTitle => "Terminal",
+        TextKey::TerminalWelcome => "Welcome to the OS terminal. Type `zenith help` to see available commands.",
+        TextKey::TerminalPlaceholder => "Type a command...",
+        TextKey::TerminalPromptPrefix => ">",
+        TextKey::TerminalHelpHint => "zenith help",
+        TextKey::TerminalClearOutput => "Clear output",
+        TextKey::TerminalCopyOutput => "Copy output",
+        TextKey::TerminalOptions => "Options / current path",
     }
 }
 

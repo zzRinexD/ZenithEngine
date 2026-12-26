@@ -304,6 +304,12 @@ pub struct ConsoleState {
     pub input: String,
     pub history_cursor: Option<usize>,
     pub show_lua_banner: bool,
+    /// Directorio de trabajo actual de la terminal del SO.
+    pub terminal_cwd: std::path::PathBuf,
+    /// Salida pendiente del hilo de subproceso.
+    pub terminal_pending: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Hay un subproceso en ejecucion.
+    pub terminal_running: bool,
     /// Búsqueda en vivo (texto o ruta) de la pestaña Errores / Logs.
     pub search_query: String,
     /// Filtro de severidad activo.
@@ -322,6 +328,9 @@ impl Default for ConsoleState {
             history_cursor: None,
             show_lua_banner: false,
             search_query: String::new(),
+            terminal_cwd: std::path::PathBuf::from("."),
+            terminal_pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            terminal_running: false,
             level_filter: LevelFilter::All,
         }
     }
@@ -545,6 +554,88 @@ impl ConsoleState {
             other => Err(format!("subcomando desconocido: {}", other)),
         }
     }
+}
+
+/// Ejecuta un comando del SO en un hilo secundario, capturando
+/// stdout/stderr en `pending`. Soporta `cd` persistente y `clear`/`cls`.
+pub fn run_terminal_command(
+    cwd: std::path::PathBuf,
+    zenith_dir: Option<std::path::PathBuf>,
+    command: String,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    std::thread::spawn(move || {
+        let trimmed = command.trim();
+        if trimmed.is_empty() { return; }
+        if trimmed == "clear" || trimmed == "cls" {
+            let mut g = pending.lock().unwrap();
+            g.push("__CLEAR__".to_string());
+            return;
+        }
+        let workdir = cwd.clone();
+        if let Some(rest) = trimmed.strip_prefix("cd ") {
+            let target = rest.trim();
+            let new = if std::path::Path::new(target).is_absolute() {
+                std::path::PathBuf::from(target)
+            } else {
+                workdir.join(target)
+            };
+            let mut g = pending.lock().unwrap();
+            if new.exists() {
+                g.push(format!("(cd -> {})", new.display()));
+            } else {
+                g.push(format!("cd: no such directory: {target}"));
+            }
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-Command", trimmed]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", trimmed]);
+            c
+        };
+        cmd.current_dir(&workdir);
+        if let Some(zd) = &zenith_dir {
+            if let Ok(path) = std::env::var("PATH") {
+                let mut new_path = zd.to_string_lossy().to_string();
+                new_path.push(';');
+                new_path.push_str(&path);
+                cmd.env("PATH", new_path);
+            }
+        }
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                use std::io::{BufRead, BufReader};
+                if let Some(out) = child.stdout.take() {
+                    let reader = BufReader::new(out);
+                    for line in reader.lines().flatten() {
+                        let mut g = pending.lock().unwrap();
+                        g.push(line);
+                    }
+                }
+                if let Some(err) = child.stderr.take() {
+                    let reader = BufReader::new(err);
+                    for line in reader.lines().flatten() {
+                        let mut g = pending.lock().unwrap();
+                        g.push(format!("ERR:{}", line));
+                    }
+                }
+                let _ = child.wait();
+            }
+            Err(e) => {
+                let mut g = pending.lock().unwrap();
+                g.push(format!("failed to spawn: {e}"));
+            }
+        }
+    });
 }
 
 #[cfg(test)]
