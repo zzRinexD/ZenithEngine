@@ -1348,6 +1348,12 @@ impl Renderer {
         self.shadows_enabled = enabled;
     }
 
+    /// Activa o desactiva la rejilla del mundo (D140: toggle
+    /// `show_grid`). La rejilla se dibuja en el render si es `false`.
+    pub fn set_no_grid(&mut self, no_grid: bool) {
+        self.no_grid = no_grid;
+    }
+
     /// Radio del kernel PCF (0 = sombra dura de 4c.2, hasta 3).
     pub fn set_shadow_pcf(&mut self, radius: u32) {
         self.shadow_pcf_radius = radius.min(3);

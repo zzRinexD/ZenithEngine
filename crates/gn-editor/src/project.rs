@@ -303,14 +303,8 @@ impl Project {
         })
     }
 
-    /// Guarda en el manifiesto del proyecto la opción de mostrar la
-    /// previsualización de UI (igual que las colisiones: la elección vive
-    /// con el proyecto, no con el editor). Solo escribe si cambió.
-    pub fn set_show_ui(&mut self, show: bool) -> Result<(), ProjectError> {
-        if self.manifest.show_ui == show {
-            return Ok(());
-        }
-        self.manifest.show_ui = show;
+    /// Escribe el manifiesto en disco (solo para persistir opciones).
+    fn persist_manifest(&mut self) -> Result<(), ProjectError> {
         let manifest_path = self.root.join(PROJECT_MANIFEST);
         std::fs::write(
             &manifest_path,
@@ -322,6 +316,47 @@ impl Project {
                 manifest_path.display()
             ))
         })
+    }
+
+    /// Guarda en el manifiesto del proyecto la opción de mostrar la
+    /// previsualización de UI (igual que las colisiones: la elección vive
+    /// con el proyecto, no con el editor). Solo escribe si cambió.
+    pub fn set_show_ui(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_ui == show {
+            return Ok(());
+        }
+        self.manifest.show_ui = show;
+        self.persist_manifest()
+    }
+
+    /// Guarda en el manifiesto del proyecto la opción de mostrar las
+    /// entidades lógicas (cámaras, luces) en el Viewport (D140).
+    pub fn set_show_logical_entities(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_logical_entities == show {
+            return Ok(());
+        }
+        self.manifest.show_logical_entities = show;
+        self.persist_manifest()
+    }
+
+    /// Guarda en el manifiesto del proyecto la opción de mostrar la
+    /// iluminación completa del mundo (D140).
+    pub fn set_show_lighting(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_lighting == show {
+            return Ok(());
+        }
+        self.manifest.show_lighting = show;
+        self.persist_manifest()
+    }
+
+    /// Guarda en el manifiesto del proyecto la opción de mostrar la
+    /// rejilla del mundo (D140).
+    pub fn set_show_grid(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_grid == show {
+            return Ok(());
+        }
+        self.manifest.show_grid = show;
+        self.persist_manifest()
     }
 
     /// Nombre visible del proyecto (el del manifiesto).

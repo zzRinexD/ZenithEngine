@@ -826,6 +826,59 @@ pub fn normal_matrix(model: Mat4) -> Mat4 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Name(pub String);
 
+/// Parte «sufijo numérico» de un nombre ya tomado: para «Plano 2» es
+/// («Plano», 2, forma « espacio ») y para «Jugador (2)» es
+/// («Jugador», 2, forma « paréntesis »). `None` si el nombre no termina
+/// en un número.
+fn numbered_suffix(base: &str) -> Option<(String, u32, bool)> {
+    let trimmed = base.trim_end();
+    if let Some(open) = trimmed.rfind(" (") {
+        let number = trimmed[open + 2..].trim_end_matches(')').trim();
+        if let Ok(n) = number.parse::<u32>() {
+            return Some((trimmed[..open].trim_end().to_string(), n, true));
+        }
+    }
+    if let Some(space) = trimmed.rfind(' ') {
+        if let Ok(n) = trimmed[space + 1..].parse::<u32>() {
+            return Some((trimmed[..space].trim_end().to_string(), n, false));
+        }
+    }
+    None
+}
+
+/// Genera el siguiente nombre único para una copia a partir de `base`
+/// (D140), consultando `is_taken` (el mundo y las copias ya generadas
+/// cuentan). Si `base` está libre se devuelve tal cual; si no:
+/// - base con sufijo numérico («Plano 2») → «Plano 3», «Plano 4»…;
+/// - base nominal sin número («Jugador») → «Jugador (2)», «Jugador (3)»….
+pub fn unique_name(base: &str, is_taken: impl for<'a> Fn(&'a str) -> bool) -> String {
+    if !is_taken(base) {
+        return base.to_string();
+    }
+    if let Some((stem, number, paren)) = numbered_suffix(base) {
+        let mut next = number + 1;
+        loop {
+            let candidate = if paren {
+                format!("{stem} ({next})")
+            } else {
+                format!("{stem} {next}")
+            };
+            if !is_taken(&candidate) {
+                return candidate;
+            }
+            next += 1;
+        }
+    }
+    let mut next = 2u32;
+    loop {
+        let candidate = format!("{base} ({next})");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        next += 1;
+    }
+}
+
 /// Rectángulo 2D que participa en el hit-test de UI, con su orden de dibujo.
 ///
 /// `position` es el centro del rectángulo (pivote de la rotación) en el
@@ -1807,6 +1860,41 @@ impl World {
         let handle = self.he(entity).ok()?;
         let name = self.inner.get::<&Name>(handle).ok()?;
         Some(name.0.clone())
+    }
+
+    /// ¿Alguna entidad del mundo tiene este nombre exacto?
+    pub fn name_exists(&self, name: &str) -> bool {
+        self.entities()
+            .iter()
+            .any(|entity| self.name_of(*entity).as_deref() == Some(name))
+    }
+
+    /// Nombre único para una entidad nueva a partir de `base` (D140):
+    /// si `base` está libre se usa tal cual; si no, la siguiente variante
+    /// disponible: para bases con sufijo numérico («Plano 2» →
+    /// «Plano 3») y para nombres nominales sin número («Jugador» →
+    /// «Jugador (2)»).
+    pub fn unique_name(&self, base: &str) -> String {
+        let is_taken = |name: &str| self.name_exists(name);
+        unique_name(base, is_taken)
+    }
+
+    /// Garantiza nombres únicos: los duplicados se rellenan con el
+    /// siguiente nombre libre (ver [`World::unique_name`]).
+    pub fn ensure_unique_names(&mut self) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entity in self.entities() {
+            let Some(name) = self.name_of(entity) else {
+                continue;
+            };
+            if !name.trim().is_empty() && seen.contains(&name) {
+                let unique = self.unique_name(&name);
+                let _ = self.insert(entity, Name(unique.clone()));
+                seen.insert(unique);
+                continue;
+            }
+            seen.insert(name);
+        }
     }
 
     /// `MeshRenderer` de la entidad (malla + material), si existe.

@@ -975,6 +975,9 @@ impl World {
             })?;
             world.set_parent(child, parent)?;
         }
+        // Nombres únicos (D140): un archivo puede repetir nombres; se
+        // rellenan con el siguiente libre.
+        world.ensure_unique_names();
         world.propagate();
         Ok(world)
     }

@@ -95,6 +95,21 @@ pub struct ProjectManifest {
     /// los manifiestos anteriores cargan con true).
     #[serde(default = "default_true")]
     pub show_ui: bool,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar las
+    /// entidades lógicas (cámaras, luces) en el Viewport? (activado por
+    /// defecto; los manifiestos anteriores cargan con true).
+    #[serde(default = "default_true")]
+    pub show_logical_entities: bool,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar la
+    /// iluminación completa del mundo (luces direccionales y sombras)?
+    /// (activado por defecto; los manifiestos anteriores cargan con
+    /// true).
+    #[serde(default = "default_true")]
+    pub show_lighting: bool,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar la
+    /// rejilla del mundo?
+    #[serde(default = "default_true")]
+    pub show_grid: bool,
     /// Configuración del juego exportado (opcional: proyectos anteriores no
     /// la tienen y el runtime usa los valores por defecto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +123,9 @@ impl ProjectManifest {
             version: PROJECT_VERSION,
             show_colliders: false,
             show_ui: true,
+            show_logical_entities: true,
+            show_lighting: true,
+            show_grid: true,
             game: None,
         }
     }

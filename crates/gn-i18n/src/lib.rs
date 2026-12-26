@@ -418,11 +418,19 @@ pub enum TextKey {
     LightOuterAngle,
     /// Lado del cuadrado de la luz de área.
     LightAreaSize,
+    /// Opción: mostrar las entidades lógicas (cámaras, luces) en el
+    /// Viewport (D140).
+    ShowLogicalEntities,
+    /// Opción: mostrar la iluminación completa del mundo (luces
+    /// direccionales y sombras) en el Viewport (D140).
+    ShowLighting,
+    /// Ítem «Cambiar nombre» del menú contextual de la Jerarquía (D140).
+    ChangeName,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 168] = [
+    pub const ALL: [TextKey; 171] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -591,6 +599,9 @@ impl TextKey {
         TextKey::LightInnerAngle,
         TextKey::LightOuterAngle,
         TextKey::LightAreaSize,
+        TextKey::ShowLogicalEntities,
+        TextKey::ShowLighting,
+        TextKey::ChangeName,
     ];
 }
 
@@ -867,6 +878,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::LightInnerAngle => "Ángulo interior",
         TextKey::LightOuterAngle => "Ángulo exterior",
         TextKey::LightAreaSize => "Tamaño",
+        TextKey::ShowLogicalEntities => "Mostrar entidades lógicas",
+        TextKey::ShowLighting => "Mostrar iluminación",
+        TextKey::ChangeName => "Cambiar nombre",
     }
 }
 
@@ -1071,6 +1085,9 @@ fn english(key: TextKey) -> &'static str {
         TextKey::LightInnerAngle => "Inner angle",
         TextKey::LightOuterAngle => "Outer angle",
         TextKey::LightAreaSize => "Size",
+        TextKey::ShowLogicalEntities => "Show logical entities",
+        TextKey::ShowLighting => "Show lighting",
+        TextKey::ChangeName => "Change name",
     }
 }
 

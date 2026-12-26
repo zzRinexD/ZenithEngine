@@ -1010,3 +1010,11 @@ ay_intersect_ui_plane y la entidad capturada dispara los mismos eventos Lua y co
   - **Tests**: `gn-project` (`roundtrips_name_version_and_game_config` con `show_ui=false` y `old_manifests_load_with_defaults` con true), `gn-editor::project` (`show_ui_setting_lives_in_the_project_manifest`), `gn-editor::app` (`show_ui_is_restored_from_the_project_manifest`: restaurar al abrir con false y valor por defecto al crear).
 
 - **Validación**: `cargo fmt --all`, `cargo check --workspace` limpio en debug y release; `cargo test -p gn-physics --lib` (36), `-p gn-project --lib` (4), `-p gn-editor --lib` (351) y los tests `ui2d` de `gn-rhi` en verde.
+
+## D140 — Ergonomía de jerarquía, Ctrl+D inteligente, nombres únicos y toggles de viewport (Phase 2)
+
+- Nombres únicos: World::unique_name (smart: sufijo numérico «Plano 2 → Plano 3» o paréntesis «Jugador → Jugador (2)»), World::name_exists, World::ensure_unique_names (carga de escena). Aplicado en creación, modelo/prefab, renombrado manual y duplicado.
+- Menú contextual de la Jerarquía: «Cambiar nombre» (renombrado inline con foco inmediato) y creación de entidades/prefabs como hijo del folder/entidad seleccionada.
+- Ctrl+D (sin foco de texto) duplica la entidad y su subárbol con nombres únicos, mismo padre, integrado con Undo/Redo.
+- La selección desde el Viewport no fuerza foco/desplazamiento/expansión en la Jerarquía; se preserva el estado visual del árbol.
+- Tres toggles nuevos en la barra superior del Viewport, persistidos en project.zenproj con #[serde(default = "default_true")]: show_logical_entities, show_lighting, show_grid.

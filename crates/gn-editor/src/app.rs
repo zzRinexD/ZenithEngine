@@ -1651,15 +1651,16 @@ fn hierarchy_create_menu(
     i18n: I18n,
     can_add_light: bool,
     target: Option<gn_scene::Entity>,
-    pending_create: &mut Option<CreateKind>,
+    pending_create: &mut Option<(CreateKind, Option<gn_scene::Entity>)>,
     pending_delete: &mut Option<gn_scene::Entity>,
     pending_duplicate: &mut Option<gn_scene::Entity>,
     folder_color: Option<&str>,
     pending_folder_color: &mut Option<gn_scene::Entity>,
+    pending_rename: &mut Option<gn_scene::Entity>,
 ) {
     let mut item = |ui: &mut egui::Ui, kind: CreateKind, text_key: TextKey| {
         if ui.button(i18n.t(text_key)).clicked() {
-            *pending_create = Some(kind);
+            *pending_create = Some((kind, target));
         }
     };
     item(ui, CreateKind::Empty, TextKey::DemoEmpty);
@@ -1678,12 +1679,15 @@ fn hierarchy_create_menu(
             (gn_scene::LightKind::Area, TextKey::AreaLight),
         ] {
             if ui.button(i18n.t(text)).clicked() {
-                *pending_create = Some(CreateKind::Light(kind));
+                *pending_create = Some((CreateKind::Light(kind), target));
             }
         }
     });
     if let Some(entity) = target {
         ui.separator();
+        if ui.button(i18n.t(TextKey::ChangeName)).clicked() {
+            *pending_rename = Some(entity);
+        }
         if ui.button(i18n.t(TextKey::DuplicateEntity)).clicked() {
             *pending_duplicate = Some(entity);
         }
@@ -5194,6 +5198,13 @@ pub struct EditorApp {
     /// Interruptor global «Mostrar UI» del Viewport (D131): apaga la
     /// previsualización y los gizmos 2D sin tocar la escena ni el Play.
     show_ui: bool,
+    /// Mostrar las entidades lógicas (cámaras, luces) en el Viewport (D140).
+    show_logical_entities: bool,
+    /// Mostrar la iluminación completa del mundo (luces direccionales y
+    /// sombras) en el Viewport (D140).
+    show_lighting: bool,
+    /// Mostrar la rejilla del mundo (D140).
+    show_grid: bool,
     /// Aristas locales por fuente de malla, para el contorno de los
     /// colliders de forma Malla (no se recargan en cada frame).
     collision_edges_cache: std::collections::HashMap<String, Vec<(gn_math::Vec3, gn_math::Vec3)>>,
@@ -5270,6 +5281,8 @@ impl EditorApp {
         if name.is_empty() || name == renaming.before {
             return;
         }
+        // D140: el nombre de destino debe ser único en el mundo.
+        let name = self.unique_target_name(&name);
         let entity = renaming.entity;
         let entity_id = self.registry.id_for(entity);
         let Some(command) =
@@ -5320,10 +5333,11 @@ impl EditorApp {
         // fila). La luz se deshabilita al llegar a las 8 del renderer.
         let i18n = self.i18n;
         let can_add_light = self.world.lights().len() < gn_rhi::MAX_LIGHTS;
-        let mut pending_create: Option<CreateKind> = None;
+        let mut pending_create: Option<(CreateKind, Option<gn_scene::Entity>)> = None;
         let mut pending_delete: Option<gn_scene::Entity> = None;
         let mut pending_duplicate: Option<gn_scene::Entity> = None;
         let mut pending_folder_color: Option<gn_scene::Entity> = None;
+        let mut pending_rename: Option<gn_scene::Entity> = None;
         // 5i: arrastre/soltado resuelto tras la pasada (muta el mundo).
         let mut pending_reparent: Option<(gn_scene::Entity, Option<gn_scene::Entity>, usize)> =
             None;
@@ -5607,6 +5621,7 @@ impl EditorApp {
                             &mut pending_duplicate,
                             folder_color.as_deref(),
                             &mut pending_folder_color,
+                            &mut pending_rename,
                         );
                     });
                     self.hierarchy_layout.push(HierarchyLayoutRow {
@@ -5695,6 +5710,7 @@ impl EditorApp {
                         &mut pending_duplicate,
                         None,
                         &mut pending_folder_color,
+                        &mut pending_rename,
                     );
                 });
             });
@@ -5707,8 +5723,11 @@ impl EditorApp {
                 egui::StrokeKind::Inside,
             );
         }
-        if let Some(kind) = pending_create {
-            self.execute_create_kind(kind);
+        if let Some((kind, parent)) = pending_create {
+            self.execute_create_kind(kind, parent);
+        }
+        if let Some(entity) = pending_rename {
+            self.start_rename(entity);
         }
         if let Some(entity) = pending_duplicate {
             self.duplicate_entity(entity);
@@ -5830,6 +5849,8 @@ impl EditorApp {
                 let after = buffer.trim().to_string();
                 self.inspector_folder_name = None;
                 if !after.is_empty() && after != before {
+                    // D140: el nombre de destino debe ser único en el mundo.
+                    let after = self.unique_target_name(&after);
                     let id = self.registry.id_for(entity);
                     if let Some(command) =
                         crate::history::Command::rename(id, before, after.clone())
@@ -7551,6 +7572,9 @@ impl EditorApp {
             last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
             show_ui: true,
+            show_logical_entities: true,
+            show_lighting: true,
+            show_grid: true,
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
             collision_edges_cache: std::collections::HashMap::new(),
@@ -8615,6 +8639,9 @@ impl EditorApp {
                 // Proyecto nuevo: arranca con los valores por defecto del manifiesto.
                 self.show_colliders = project.manifest().show_colliders;
                 self.show_ui = project.manifest().show_ui;
+                self.show_logical_entities = project.manifest().show_logical_entities;
+                self.show_lighting = project.manifest().show_lighting;
+                self.show_grid = project.manifest().show_grid;
                 self.project = Some(project);
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.reset_lua_tabs();
@@ -8719,6 +8746,9 @@ impl EditorApp {
         // Las elecciones de mostrar colisiones y UI viven con el proyecto.
         self.show_colliders = project.manifest().show_colliders;
         self.show_ui = project.manifest().show_ui;
+        self.show_logical_entities = project.manifest().show_logical_entities;
+        self.show_lighting = project.manifest().show_lighting;
+        self.show_grid = project.manifest().show_grid;
         info!(
             "proyecto: abierto «{}» en {}",
             project.name(),
@@ -10166,29 +10196,32 @@ impl EditorApp {
         }
     }
 
-    /// Nombre libre para una entidad nueva (5h): el base tal cual si
-    /// nadie lo usa en el mundo; si no, «base 2», «base 3», …
+    /// Nombre libre para una entidad nueva (5h/D140): el base tal cual si
+    /// nadie lo usa en el mundo; si no, la siguiente variante única
+    /// (números para bases con sufijo, paréntesis para nominales).
     fn unique_entity_name(&self, base: &str) -> String {
-        let taken = |name: &str| {
-            self.world
-                .entities()
-                .iter()
-                .any(|entity| self.world.name_of(*entity).as_deref() == Some(name))
-        };
-        if !taken(base) {
-            return base.to_string();
+        self.world.unique_name(base)
+    }
+
+    /// Nombre de destino único para un cambio de nombre (D140): si el
+    /// texto ya está tomado por otra entidad, se resuelve al siguiente
+    /// nombre libre.
+    fn unique_target_name(&self, name: &str) -> String {
+        if self.world.name_exists(name) {
+            self.world.unique_name(name)
+        } else {
+            name.to_string()
         }
-        let mut suffix = 2u32;
-        while taken(&format!("{base} {suffix}")) {
-            suffix += 1;
-        }
-        format!("{base} {suffix}")
     }
 
     /// Crea una entidad en la raíz (5h), la selecciona con Mover y
     /// registra la creación: todo nace en (0, 0.5, 0) con rotación
     /// nula y escala 1, sea el tipo que sea.
-    fn execute_create_kind(&mut self, kind: CreateKind) -> Option<gn_scene::Entity> {
+    fn execute_create_kind(
+        &mut self,
+        kind: CreateKind,
+        parent: Option<gn_scene::Entity>,
+    ) -> Option<gn_scene::Entity> {
         let (mesh, light, base_key) = match kind {
             CreateKind::Cube => {
                 let handle = match self.mesh_handle_for_kind(kind) {
@@ -10279,7 +10312,7 @@ impl EditorApp {
             scripts: Vec::new(),
             is_folder: kind == CreateKind::Folder,
             folder_color: String::new(),
-            parent: None,
+            parent: parent.map(|e| self.stable_id_for(e)),
             children: Vec::new(),
             siblings: Vec::new(),
         };
@@ -10289,10 +10322,13 @@ impl EditorApp {
             crate::history::Command::create_entity(snapshot),
         ) {
             Ok(Some(crate::history::Applied::Created { entity })) => {
+                if let Some(p) = parent {
+                    self.hierarchy_state.expand(p);
+                }
                 self.refresh_after_transform_edit(true);
                 self.selection.select(Some(entity));
                 self.tool = crate::gizmo::GizmoTool::Move;
-                info!("jerarquía: creada {name} en la raíz y seleccionada");
+                info!("jerarquía: creada {name} y seleccionada");
                 Some(entity)
             }
             Ok(_) => None,
@@ -10372,10 +10408,20 @@ impl EditorApp {
             remap.insert(snapshot.id, self.registry.next_id());
         }
         let mut copies = Vec::with_capacity(original.len());
+        // Nombres de las copias únicas entre sí (D140): las copias ya
+        // nombradas cuentan como tomadas, igual que el mundo.
+        let mut taken_names: Vec<String> = self
+            .world
+            .entities()
+            .into_iter()
+            .filter_map(|entity| self.world.name_of(entity))
+            .collect();
         for snapshot in &original {
             let mut copy = snapshot.clone();
             copy.id = remap[&snapshot.id];
-            copy.name = self.unique_entity_name(&snapshot.name);
+            let is_taken = |name: &str| taken_names.iter().any(|taken| *taken == name);
+            copy.name = gn_scene::unique_name(&snapshot.name, is_taken);
+            taken_names.push(copy.name.clone());
             // La raíz conserva el padre original; los hijos, su copia.
             copy.parent = snapshot.parent.map(|id| *remap.get(&id).unwrap_or(&id));
             copy.children = snapshot
@@ -13237,7 +13283,11 @@ impl EditorApp {
         // efímera desde la cámara libre (solo lectura): nunca el mundo del
         // editor, que está congelado.
         let playing = self.play.is_some();
-        let lights = lights_for_renderer(self.inspected_world());
+        let lights = if self.show_lighting {
+            lights_for_renderer(self.inspected_world())
+        } else {
+            Vec::new()
+        };
         // La UI se recalcula también en esta pestaña: si no, el pase 2D seguiría
         // dibujando la última lista fijada (p. ej. al editar Transform2D).
         // En edición se previsualiza la UI de la escena con sus valores
@@ -13323,7 +13373,9 @@ impl EditorApp {
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, if self.show_lighting { 0.15 } else { 0.0 });
+        renderer.set_shadows_enabled(self.show_lighting);
+        renderer.set_no_grid(!self.show_grid);
         match renderer.render_offscreen_with_outline(
             width,
             height,
@@ -13354,6 +13406,9 @@ impl EditorApp {
         // engranaje con los ajustes del área (popover modular).
         let mut persist_colliders = false;
         let mut persist_ui = false;
+        let mut persist_logical = false;
+        let mut persist_lighting = false;
+        let mut persist_grid = false;
         ui.horizontal(|ui| {
             // Barra de pestañas con desplazamiento horizontal (D136): el
             // ScrollArea horizontal limita el ancho al asignado entre
@@ -13451,8 +13506,14 @@ impl EditorApp {
                     .inner_margin(egui::Margin::same(10));
                 let mut show = self.show_colliders;
                 let mut show_ui = self.show_ui;
+                let mut show_logical = self.show_logical_entities;
+                let mut show_lighting = self.show_lighting;
+                let mut show_grid = self.show_grid;
                 let mut toggled = false;
                 let mut ui_toggled = false;
+                let mut logical_toggled = false;
+                let mut lighting_toggled = false;
+                let mut grid_toggled = false;
                 egui::Popup::menu(&gear).frame(frame).show(|ui| {
                     ui.set_width(200.0);
                     ui.label(
@@ -13461,11 +13522,24 @@ impl EditorApp {
                             .color(crate::theme::TEXT_MUTED),
                     );
                     ui.add_space(6.0);
-                    // Opciones del área: contorno de colisiones y UI.
+                    // Opciones del área: contorno de colisiones, UI, entidades
+                    // lógicas, iluminación y rejilla (D140).
                     toggled = settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
                         .clicked();
                     ui_toggled =
                         settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowUi)).clicked();
+                    logical_toggled = settings_toggle_row(
+                        ui,
+                        &mut show_logical,
+                        i18n.t(TextKey::ShowLogicalEntities),
+                    )
+                    .clicked();
+                    lighting_toggled =
+                        settings_toggle_row(ui, &mut show_lighting, i18n.t(TextKey::ShowLighting))
+                            .clicked();
+                    grid_toggled =
+                        settings_toggle_row(ui, &mut show_grid, i18n.t(TextKey::ViewGrid))
+                            .clicked();
                 });
                 if toggled {
                     self.show_colliders = show;
@@ -13475,6 +13549,21 @@ impl EditorApp {
                     self.show_ui = show_ui;
                     self.viewport_dirty = true;
                     persist_ui = true;
+                }
+                if logical_toggled {
+                    self.show_logical_entities = show_logical;
+                    self.viewport_dirty = true;
+                    persist_logical = true;
+                }
+                if lighting_toggled {
+                    self.show_lighting = show_lighting;
+                    self.viewport_dirty = true;
+                    persist_lighting = true;
+                }
+                if grid_toggled {
+                    self.show_grid = show_grid;
+                    self.viewport_dirty = true;
+                    persist_grid = true;
                 }
             });
         });
@@ -13539,6 +13628,39 @@ impl EditorApp {
                     }
                 }
                 None => debug!("opción de UI sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_logical {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_logical_entities(self.show_logical_entities)
+                    {
+                        error!(
+                            "proyecto: no se pudo guardar la opción de entidades lógicas: {err}"
+                        );
+                    }
+                }
+                None => debug!("opción de entidades lógicas sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_lighting {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_lighting(self.show_lighting) {
+                        error!("proyecto: no se pudo guardar la opción de iluminación: {err}");
+                    }
+                }
+                None => debug!("opción de iluminación sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_grid {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_grid(self.show_grid) {
+                        error!("proyecto: no se pudo guardar la opción de rejilla: {err}");
+                    }
+                }
+                None => debug!("opción de rejilla sin proyecto: solo en memoria"),
             }
         }
         if self.central_tab == CentralTab::Camera {
@@ -13766,6 +13888,21 @@ impl EditorApp {
             && let Some(entity) = self.selection.selected()
         {
             self.execute_delete_entity(entity);
+            ctx.request_repaint();
+        }
+        // Ctrl+D duplica la entidad seleccionada y su subárbol (D140).
+        if self.gizmo_drag.is_none()
+            && self.inspector_before.is_none()
+            && self.inspector_light_before.is_none()
+            && !self.nav.is_captured()
+            && !self.color_picker.open
+            && !ctx.egui_wants_keyboard_input()
+            && pressed_history_keys.iter().any(|(key, modifiers)| {
+                *key == egui::Key::D && (modifiers.ctrl || modifiers.command)
+            })
+            && let Some(entity) = self.selection.selected()
+        {
+            self.duplicate_entity(entity);
             ctx.request_repaint();
         }
         // Sin foco de ventana no se mantiene ninguna captura: al PERDERLO
@@ -14245,14 +14382,22 @@ impl EditorApp {
         let draw_segments = self.gizmo_segments(&view);
         let rings_to_draw = self.gizmo_rings(&view);
         let scale_to_draw = self.gizmo_scale_segments(&view);
-        let markers_to_draw = self.light_markers(&view);
+        let markers_to_draw = if self.show_logical_entities {
+            self.light_markers(&view)
+        } else {
+            Vec::new()
+        };
         // Frustum wireframe de las cámaras: la seleccionada con su
         // volumen real (near→far); las demás, corto para no saturar.
         let aspect = rect.width() / rect.height().max(1.0);
         let editor_view = self.camera.view();
         let mut frustum_segments: Vec<(egui::Pos2, egui::Pos2, bool)> = Vec::new();
         let inspected = self.inspected_world();
-        for entity in inspected.entities() {
+        for entity in if self.show_logical_entities {
+            inspected.entities()
+        } else {
+            Vec::new()
+        } {
             let (Some(camera), Some(global)) = (
                 inspected.camera_of(entity),
                 inspected.global_transform_of(entity),
@@ -14313,7 +14458,11 @@ impl EditorApp {
         // posición, para que se vean en el mundo (como el frustum de la
         // cámara). Color por tipo.
         let mut light_gizmo_segments: Vec<(egui::Pos2, egui::Pos2, egui::Color32)> = Vec::new();
-        for entity in inspected.entities() {
+        for entity in if self.show_logical_entities {
+            inspected.entities()
+        } else {
+            Vec::new()
+        } {
             let Some(light) = inspected.light_of(entity) else {
                 continue;
             };
@@ -16002,7 +16151,7 @@ mod tests {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let before = app.world.entities().len();
         let entity = app
-            .execute_create_kind(CreateKind::Empty)
+            .execute_create_kind(CreateKind::Empty, None)
             .expect("crear entidad vacía");
         assert_eq!(app.world.entities().len(), before + 1);
         assert_eq!(app.world.transform_of(entity), None, "sin Transform");
@@ -16047,7 +16196,7 @@ mod tests {
         use crate::inspector::ComponentKind;
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let empty = app
-            .execute_create_kind(CreateKind::Empty)
+            .execute_create_kind(CreateKind::Empty, None)
             .expect("crear vacía");
         assert_eq!(app.world.transform_of(empty), None);
 
@@ -16214,7 +16363,7 @@ mod tests {
         use crate::inspector::ComponentKind;
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let empty = app
-            .execute_create_kind(CreateKind::Empty)
+            .execute_create_kind(CreateKind::Empty, None)
             .expect("crear vacía");
         app.apply_component_change(empty, ComponentKind::Mesh, true)
             .expect("añadir Mesh");
@@ -16246,7 +16395,9 @@ mod tests {
         std::fs::write(dir.join("assets/models/tri.gltf"), TRIANGLE_GLTF).expect("modelo");
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         app.open_project_from(&dir).expect("abrir proyecto");
-        let entity = app.execute_create_kind(CreateKind::Empty).expect("entidad");
+        let entity = app
+            .execute_create_kind(CreateKind::Empty, None)
+            .expect("entidad");
         app.apply_component_change(entity, crate::inspector::ComponentKind::Mesh, true)
             .expect("añadir Mesh");
         assert_eq!(
@@ -16264,7 +16415,9 @@ mod tests {
         assert_eq!(app.world.mesh_source_of(entity), Some(model.clone()));
 
         // Otra entidad con el mismo modelo reutiliza la caché.
-        let other = app.execute_create_kind(CreateKind::Empty).expect("otra");
+        let other = app
+            .execute_create_kind(CreateKind::Empty, None)
+            .expect("otra");
         assert!(
             app.apply_mesh_source_change(other, model)
                 .expect("asignar a otra")
@@ -16290,7 +16443,9 @@ mod tests {
     #[test]
     fn assigning_a_primitive_in_the_mesh_component_is_undoable() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        let entity = app.execute_create_kind(CreateKind::Empty).expect("entidad");
+        let entity = app
+            .execute_create_kind(CreateKind::Empty, None)
+            .expect("entidad");
         assert!(
             app.apply_mesh_source_change(entity, gn_scene::MeshSource::Cube)
                 .expect("asignar cubo")
@@ -19349,7 +19504,7 @@ end
         app.world.propagate();
         let dark = render_with_world_light(&mut app, 160, 120);
         let area = app
-            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Area))
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Area), None)
             .expect("luz de área");
         let mut transform = app.world.transform_of(area).expect("transform");
         transform.translation = gn_math::Vec3::new(0.0, 2.0, 0.0);
@@ -23530,10 +23685,10 @@ end
         // Una carpeta con hijos tampoco: no tiene Transform que editar en
         // un espacio u otro.
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         let inner = app
-            .execute_create_kind(CreateKind::Cube)
+            .execute_create_kind(CreateKind::Cube, None)
             .expect("cubo interno");
         app.execute_reparent(inner, Some(folder), 0);
         app.selection.select(Some(folder));
@@ -24825,7 +24980,7 @@ end
         let mut app =
             EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
         let entity = app
-            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point))
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point), None)
             .expect("luz de punto");
         let light = app.world.light_of(entity).expect("componente luz");
         assert_eq!(light.kind, gn_scene::LightKind::Point);
@@ -24844,7 +24999,7 @@ end
         let mut app =
             EditorApp::new(I18n::default(), None).expect("no se pudo crear el editor sin ventana");
         let point = app
-            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point))
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Point), None)
             .expect("luz de punto");
         app.viewport_dirty = false;
         assert!(app.apply_position_edit(point, 0, 3.0).expect("mover"));
@@ -25121,7 +25276,7 @@ end
         // Calentamiento: sube la esfera una vez (la línea base ya la
         // incluye, igual que las recargas de gn-app miden tras cargar).
         let warmup = app
-            .execute_create_kind(CreateKind::Sphere)
+            .execute_create_kind(CreateKind::Sphere, None)
             .expect("esfera de calentamiento");
         app.execute_delete_entity(warmup);
         let sphere_key = app.sphere_mesh_handle.as_ref().map(|handle| handle.key());
@@ -25137,7 +25292,7 @@ end
         );
         for _ in 0..100 {
             let entity = app
-                .execute_create_kind(CreateKind::Sphere)
+                .execute_create_kind(CreateKind::Sphere, None)
                 .expect("cada ciclo crea");
             app.execute_delete_entity(entity);
         }
@@ -25610,7 +25765,9 @@ end
         );
 
         // Otra entidad con la misma imagen comparte el material de VRAM.
-        let sphere = app.execute_create_kind(CreateKind::Sphere).expect("esfera");
+        let sphere = app
+            .execute_create_kind(CreateKind::Sphere, None)
+            .expect("esfera");
         app.apply_component_change(sphere, crate::inspector::ComponentKind::Texture, true)
             .expect("añadir Texture a la esfera");
         assert!(
@@ -25705,7 +25862,7 @@ end
     fn creating_a_camera_adds_transform_and_camera_component() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let entity = app
-            .execute_create_kind(CreateKind::Camera)
+            .execute_create_kind(CreateKind::Camera, None)
             .expect("crear cámara");
         assert!(app.world.transform_of(entity).is_some(), "con Transform");
         assert!(app.world.camera_of(entity).is_some(), "con Camera");
@@ -25726,7 +25883,9 @@ end
     fn camera_component_add_and_remove_are_undoable() {
         use crate::inspector::ComponentKind;
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        let empty = app.execute_create_kind(CreateKind::Empty).expect("vacía");
+        let empty = app
+            .execute_create_kind(CreateKind::Empty, None)
+            .expect("vacía");
         assert!(
             app.apply_component_change(empty, ComponentKind::Camera, true)
                 .expect("añadir cámara")
@@ -25751,7 +25910,9 @@ end
     #[test]
     fn camera_property_edits_go_through_history() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        let entity = app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let entity = app
+            .execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         let before = app.world.camera_of(entity).expect("cámara");
         let after = gn_scene::CameraComponent {
             projection: gn_scene::CameraProjection::Orthographic { size: 25.0 },
@@ -26323,7 +26484,9 @@ end
     #[test]
     fn camera_entity_has_a_move_gizmo_but_no_scale_handles() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        let camera = app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        let camera = app
+            .execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         app.selection.select(Some(camera));
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let view = app.gizmo_view(rect);
@@ -26364,7 +26527,8 @@ end
     #[test]
     fn play_snapshot_is_isolated_from_the_editor_world() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         let cube = find_demo(&app, app.i18n.t(TextKey::DemoCube));
         let before = app.world.transform_of(cube).expect("transform del cubo");
         assert!(app.start_play(), "arranca con cámara");
@@ -26425,7 +26589,8 @@ end
     #[test]
     fn f5_starts_and_stops_play_mode() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         let ctx = egui::Context::default();
         let press_f5 = |app: &mut EditorApp, time: f64| {
             let input = egui::RawInput {
@@ -26457,7 +26622,8 @@ end
     fn play_keeps_the_panels_and_switches_to_the_camera_tab() {
         gn_log::init();
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         app.central_tab = CentralTab::Viewport;
         assert!(app.start_play());
         assert_eq!(
@@ -26493,7 +26659,8 @@ end
     fn stopping_play_brings_the_editor_back() {
         gn_log::init();
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        app.execute_create_kind(CreateKind::Camera).expect("cámara");
+        app.execute_create_kind(CreateKind::Camera, None)
+            .expect("cámara");
         assert!(app.start_play());
         let ctx = egui::Context::default();
         let frame = |app: &mut EditorApp, time: f64| {
@@ -26611,7 +26778,7 @@ end
     fn creating_a_folder_makes_a_component_free_entity_undoable() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         assert!(app.world.is_folder(folder));
         assert!(app.world.transform_of(folder).is_none(), "sin Transform");
@@ -26655,10 +26822,12 @@ end
     fn duplicating_a_folder_copies_its_subtree_as_one_command() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.execute_folder_color_change(folder, "#3777DF".into());
-        let cube = app.execute_create_kind(CreateKind::Cube).expect("cubo");
+        let cube = app
+            .execute_create_kind(CreateKind::Cube, None)
+            .expect("cubo");
         app.execute_reparent(cube, Some(folder), 0);
         let before = app.world.entities().len();
 
@@ -26713,7 +26882,7 @@ end
     fn folder_color_change_is_undoable_and_tints_the_row() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.execute_folder_color_change(folder, "blue".into());
         assert_eq!(app.world.folder_color_of(folder).as_deref(), Some("blue"));
@@ -26768,7 +26937,7 @@ end
     fn folder_color_popup_paints_all_controls() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.open_folder_color_editor(folder, egui::Pos2::ZERO);
         let ctx = egui::Context::default();
@@ -26840,7 +27009,7 @@ end
     fn folder_color_popup_previews_live_and_commits_one_command() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         let undo_before = app.history.undo_len();
         app.open_folder_color_editor(folder, egui::Pos2::ZERO);
@@ -26872,7 +27041,7 @@ end
     fn dragging_sv_to_gray_keeps_the_hue() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.execute_folder_color_change(folder, "blue".into());
         app.open_folder_color_editor(folder, egui::Pos2::ZERO);
@@ -26943,7 +27112,7 @@ end
     fn folder_inspector_has_no_components() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.selection.select(Some(folder));
         let ctx = egui::Context::default();
@@ -26976,7 +27145,7 @@ end
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         let pick_items_before = crate::selection::pick_items(&app.world).len();
         let folder = app
-            .execute_create_kind(CreateKind::Folder)
+            .execute_create_kind(CreateKind::Folder, None)
             .expect("carpeta");
         app.selection.select(Some(folder));
         assert_eq!(
@@ -27004,7 +27173,9 @@ end
     #[test]
     fn script_component_add_edit_and_remove_are_undoable() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
-        let entity = app.execute_create_kind(CreateKind::Empty).expect("vacía");
+        let entity = app
+            .execute_create_kind(CreateKind::Empty, None)
+            .expect("vacía");
         assert!(
             app.apply_component_change(entity, crate::inspector::ComponentKind::Script, true)
                 .expect("añadir Script")
