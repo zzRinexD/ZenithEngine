@@ -272,6 +272,8 @@ struct PlayMode {
     elapsed: f64,
     /// Último error de script, que el editor enseña en la barra de estado.
     last_script_error: Option<String>,
+    /// Logs pendientes de drenar hacia ConsoleState (D141).
+    pub pending_logs: Vec<crate::console::LogEntry>,
     /// Pestaña abierta al pulsar Play (se restaura al parar).
     previous_tab: CentralTab,
     /// Acumulador del bucle de paso fijo.
@@ -316,6 +318,7 @@ impl PlayMode {
             ui_input: gn_scene::UiInputState::default(),
             elapsed: 0.0,
             last_script_error: None,
+            pending_logs: Vec::new(),
             previous_tab: CentralTab::Viewport,
             accumulator: 0.0,
             paused: false,
@@ -971,6 +974,17 @@ impl PlayMode {
         let mut commands = Vec::new();
         for report in reports {
             for log in report.logs {
+                let level = match log.level {
+                    gn_script::LogLevel::Info => crate::console::LogLevel::Info,
+                    gn_script::LogLevel::Warn => crate::console::LogLevel::Warn,
+                    gn_script::LogLevel::Error => crate::console::LogLevel::Error,
+                };
+                self.pending_logs.push(crate::console::LogEntry {
+                    level,
+                    timestamp_ms: 0,
+                    message: log.message.clone(),
+                    source: Some("lua".into()),
+                });
                 match log.level {
                     gn_script::LogLevel::Info => info!("[script] {}", log.message),
                     gn_script::LogLevel::Warn => warn!("[script] {}", log.message),
@@ -979,7 +993,13 @@ impl PlayMode {
             }
             if let Some(error) = report.error {
                 error!("script: {}", error);
-                self.last_script_error = Some(error);
+                self.last_script_error = Some(error.clone());
+                self.pending_logs.push(crate::console::LogEntry {
+                    level: crate::console::LogLevel::Error,
+                    timestamp_ms: 0,
+                    message: error,
+                    source: Some("lua".into()),
+                });
             }
             commands.extend(report.commands);
         }
@@ -15223,6 +15243,14 @@ impl EditorApp {
         let quit_play = if let Some(play) = &mut self.play {
             let dt = ui.ctx().input(|input| input.stable_dt).min(0.1);
             play.update(dt);
+            // Drenar logs de Lua hacia la consola.
+            let logs = std::mem::take(&mut play.pending_logs);
+            for entry in logs {
+                if entry.level == crate::console::LogLevel::Error {
+                    self.console.active_tab = crate::console::ConsoleTab::Logs;
+                }
+                self.console.push_log(entry);
+            }
             play.quit_requested
         } else {
             false
