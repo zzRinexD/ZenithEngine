@@ -9006,10 +9006,8 @@ impl EditorApp {
     /// zoom), árbol de carpetas a la izquierda y contenido (cuadrícula o
     /// lista) a la derecha. Sin proyecto muestra el marcador de siempre.
     fn explorer_panel(&mut self, ui: &mut egui::Ui) {
-        // En Modo Play la edición está congelada: el panel se ve pero no
-        // responde.
+        // En Modo Play la consola sigue habilitada.
         if self.play.is_some() {
-            ui.disable();
             self.console.enter_play_mode();
         }
         // Barra de pestañas Explorador / Consola (Edit Mode).
