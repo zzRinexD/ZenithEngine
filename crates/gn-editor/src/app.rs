@@ -679,7 +679,7 @@ impl PlayMode {
             }
             if let Some(error) = report.error {
                 error!("script: {}", error);
-                self.last_script_error = Some(error);
+                self.last_script_error = Some(error.clone());
             }
             commands.extend(report.commands);
         }
