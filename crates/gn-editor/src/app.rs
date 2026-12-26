@@ -15487,7 +15487,7 @@ impl EditorApp {
             crate::console::ConsoleTab::Logs => self.console_logs_ui(ui),
             crate::console::ConsoleTab::Terminal => self.console_terminal_ui(ui),
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         self.console_footer(ui);
     }
 
@@ -15584,7 +15584,7 @@ impl EditorApp {
 
         ui.add_space(8.0);
         let mut jump: Option<(String, usize)> = None;
-        let available_height = (ui.available_height() - 28.0).max(100.0);
+        let available_height = (ui.available_height() - 36.0).max(100.0);
         egui::ScrollArea::vertical()
             .id_salt("console_logs_scroll")
             .auto_shrink([false, false])
@@ -15618,7 +15618,7 @@ impl EditorApp {
 
     /// Pestaña Terminal: salida guardada y entrada de comandos.
     fn console_terminal_ui(&mut self, ui: &mut egui::Ui) {
-        let available_height = (ui.available_height() - 32.0).max(80.0);
+        let available_height = (ui.available_height() - 36.0).max(80.0);
         egui::ScrollArea::vertical()
             .id_salt("console_terminal_scroll")
             .auto_shrink([false, false])
