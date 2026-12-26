@@ -8372,6 +8372,7 @@ impl EditorApp {
         play.start_scripts();
         self.play = Some(play);
         self.play_notice = None;
+        self.console.enter_play_mode();
         true
     }
 
@@ -8510,6 +8511,7 @@ impl EditorApp {
             // repintarla desde la cámara del editor ya mismo (si no, se
             // queda la última imagen de la cámara de juego hasta mover).
             self.viewport_dirty = true;
+            self.console.exit_play_mode();
             info!("play: modo detenido");
         }
     }
@@ -8990,6 +8992,57 @@ impl EditorApp {
         // responde.
         if self.play.is_some() {
             ui.disable();
+            self.console.enter_play_mode();
+        }
+        // Barra de pestañas Explorador / Consola (Edit Mode).
+        if self.play.is_none() {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.console.bottom_panel == crate::console::BottomPanel::Explorer, "Explorador")
+                    .clicked()
+                {
+                    self.console.bottom_panel = crate::console::BottomPanel::Explorer;
+                }
+                if ui
+                    .selectable_label(self.console.bottom_panel == crate::console::BottomPanel::Console, "Consola")
+                    .clicked()
+                {
+                    self.console.bottom_panel = crate::console::BottomPanel::Console;
+                }
+            });
+            ui.separator();
+        }
+        if self.console.bottom_panel == crate::console::BottomPanel::Console {
+            // Sub-pestanas Errores/Logs y Terminal.
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.console.active_tab == crate::console::ConsoleTab::Logs, "Errores / Logs")
+                    .clicked()
+                {
+                    self.console.active_tab = crate::console::ConsoleTab::Logs;
+                }
+                if ui
+                    .selectable_label(self.console.active_tab == crate::console::ConsoleTab::Terminal, "Terminal")
+                    .clicked()
+                {
+                    self.console.active_tab = crate::console::ConsoleTab::Terminal;
+                }
+            });
+            ui.separator();
+            match self.console.active_tab {
+                crate::console::ConsoleTab::Logs => {
+                    for entry in &self.console.logs {
+                        ui.label(&entry.message);
+                    }
+                }
+                crate::console::ConsoleTab::Terminal => {
+                    for line in &self.console.terminal_output {
+                        ui.label(line);
+                    }
+                    ui.text_edit_singleline(&mut self.console.input);
+                }
+            }
+            return;
         }
         panel_title(ui, self.i18n.t(TextKey::Explorer), PanelIcon::Explorer);
         let Some(root_name) = self.explorer_tree.as_ref().map(|tree| tree.name.clone()) else {
