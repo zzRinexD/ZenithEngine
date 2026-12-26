@@ -9018,7 +9018,7 @@ impl EditorApp {
                 if ui
                     .selectable_label(
                         self.console.bottom_panel == crate::console::BottomPanel::Explorer,
-                        "Explorador",
+                        self.i18n.t(TextKey::Explorer),
                     )
                     .clicked()
                 {
@@ -9027,7 +9027,7 @@ impl EditorApp {
                 if ui
                     .selectable_label(
                         self.console.bottom_panel == crate::console::BottomPanel::Console,
-                        "Consola",
+                        self.i18n.t(TextKey::Console),
                     )
                     .clicked()
                 {
@@ -15498,7 +15498,7 @@ impl EditorApp {
             ui.spacing_mut().item_spacing.x = 6.0;
             if console_tab_button(
                 ui,
-                "Errores / Logs",
+                self.i18n.t(TextKey::ConsoleLogs),
                 self.console.active_tab == crate::console::ConsoleTab::Logs,
                 (error_count > 0).then_some(error_count),
             ) {
@@ -15506,7 +15506,7 @@ impl EditorApp {
             }
             if console_tab_button(
                 ui,
-                "Terminal",
+                self.i18n.t(TextKey::ConsoleTerminal),
                 self.console.active_tab == crate::console::ConsoleTab::Terminal,
                 None,
             ) {
@@ -15527,7 +15527,7 @@ impl EditorApp {
             ui.spacing_mut().item_spacing.x = 6.0;
             if console_filter_pill(
                 ui,
-                "Todos",
+                self.i18n.t(TextKey::ConsoleFilterAll),
                 level_filter == crate::console::LevelFilter::All,
                 None,
                 crate::theme::ACCENT_TEXT,
@@ -15536,7 +15536,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Avisos",
+                self.i18n.t(TextKey::ConsoleFilterWarnings),
                 level_filter == crate::console::LevelFilter::Warn,
                 Some(crate::theme::CONSOLE_WARN_TEXT),
                 crate::theme::CONSOLE_WARN_TEXT,
@@ -15545,7 +15545,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Errores",
+                self.i18n.t(TextKey::ConsoleFilterErrors),
                 level_filter == crate::console::LevelFilter::Error,
                 Some(crate::theme::CONSOLE_ERROR_TEXT),
                 crate::theme::CONSOLE_ERROR_TEXT,
@@ -15554,7 +15554,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Información",
+                self.i18n.t(TextKey::ConsoleFilterInfo),
                 level_filter == crate::console::LevelFilter::Info,
                 None,
                 crate::theme::ACCENT_TEXT,
@@ -15563,15 +15563,23 @@ impl EditorApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if console_action_button(ui, "Copiar todo", ConsoleActionIcon::Clipboard) {
+                if console_action_button(
+                    ui,
+                    self.i18n.t(TextKey::ConsoleCopyAll),
+                    ConsoleActionIcon::Clipboard,
+                ) {
                     ui.ctx().copy_text(self.console.copy_all_text());
                 }
-                if console_action_button(ui, "Limpiar", ConsoleActionIcon::Trash) {
+                if console_action_button(
+                    ui,
+                    self.i18n.t(TextKey::ConsoleClear),
+                    ConsoleActionIcon::Trash,
+                ) {
                     self.console.clear_logs();
                 }
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut search)
-                        .hint_text("Filtrar logs...")
+                        .hint_text(self.i18n.t(TextKey::ConsoleSearchPlaceholder))
                         .desired_width(180.0),
                 );
                 if field.changed() {
@@ -15595,7 +15603,7 @@ impl EditorApp {
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("Sin registros para mostrar")
+                            egui::RichText::new(self.i18n.t(TextKey::ConsoleNoLogs))
                                 .size(12.0)
                                 .color(crate::theme::TEXT_MUTED),
                         );
@@ -15604,7 +15612,7 @@ impl EditorApp {
                 }
                 for index in indices {
                     if let Some(entry) = self.console.logs.get_mut(index) {
-                        if let Some(request) = render_log_card(ui, entry) {
+                        if let Some(request) = render_log_card(ui, entry, self.i18n) {
                             jump = Some(request);
                         }
                         ui.add_space(6.0);
@@ -15657,8 +15665,16 @@ impl EditorApp {
         ui.separator();
         let errors = self.console.error_count();
         let warnings = self.console.warning_count();
-        let error_word = crate::console::count_word(errors, "error", "errores");
-        let warning_word = crate::console::count_word(warnings, "advertencia", "advertencias");
+        let error_word = crate::console::count_word(
+            errors,
+            self.i18n.t(TextKey::ConsoleErrorSingular),
+            self.i18n.t(TextKey::ConsoleErrorPlural),
+        );
+        let warning_word = crate::console::count_word(
+            warnings,
+            self.i18n.t(TextKey::ConsoleWarningSingular),
+            self.i18n.t(TextKey::ConsoleWarningPlural),
+        );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
@@ -15690,7 +15706,7 @@ impl EditorApp {
                     .color(crate::theme::TEXT_MUTED),
             );
             ui.label(
-                egui::RichText::new("Lua 5.4 runtime")
+                egui::RichText::new(self.i18n.t(TextKey::ConsoleLuaRuntime))
                     .size(11.0)
                     .color(crate::theme::TEXT_MUTED),
             );
@@ -16041,6 +16057,7 @@ fn draw_clipboard_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color
 fn render_log_card(
     ui: &mut egui::Ui,
     entry: &mut crate::console::LogEntry,
+    i18n: I18n,
 ) -> Option<(String, usize)> {
     let style = console_level_style(entry.level);
     let mut open_request = None;
@@ -16080,7 +16097,7 @@ fn render_log_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if entry.source_path.is_some() {
                         let link = ui.link(
-                            egui::RichText::new("Abrir en el editor")
+                            egui::RichText::new(i18n.t(TextKey::ConsoleOpenInEditor))
                                 .size(11.0)
                                 .color(crate::theme::ACCENT_TEXT),
                         );

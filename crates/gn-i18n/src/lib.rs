@@ -426,11 +426,45 @@ pub enum TextKey {
     ShowLighting,
     /// Ítem «Cambiar nombre» del menú contextual de la Jerarquía (D140).
     ChangeName,
+    /// Pestaña del panel inferior: Consola.
+    Console,
+    /// Pestaña de la consola: Errores / Logs.
+    ConsoleLogs,
+    /// Pestaña de la consola: Terminal.
+    ConsoleTerminal,
+    /// Filtro de la consola: todos los niveles.
+    ConsoleFilterAll,
+    /// Filtro de la consola: avisos.
+    ConsoleFilterWarnings,
+    /// Filtro de la consola: errores.
+    ConsoleFilterErrors,
+    /// Filtro de la consola: información.
+    ConsoleFilterInfo,
+    /// Placeholder del campo de búsqueda de la consola.
+    ConsoleSearchPlaceholder,
+    /// Botón de la consola: limpiar registros.
+    ConsoleClear,
+    /// Botón de la consola: copiar todo al portapapeles.
+    ConsoleCopyAll,
+    /// Estado vacío de la lista de registros.
+    ConsoleNoLogs,
+    /// Enlace de una tarjeta de consola: abrir en el editor.
+    ConsoleOpenInEditor,
+    /// Palabra "error" en singular.
+    ConsoleErrorSingular,
+    /// Palabra "errores" en plural.
+    ConsoleErrorPlural,
+    /// Palabra "advertencia" en singular.
+    ConsoleWarningSingular,
+    /// Palabra "advertencias" en plural.
+    ConsoleWarningPlural,
+    /// Etiqueta del pie de la consola: runtime de Lua.
+    ConsoleLuaRuntime,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 171] = [
+    pub const ALL: [TextKey; 188] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -602,6 +636,23 @@ impl TextKey {
         TextKey::ShowLogicalEntities,
         TextKey::ShowLighting,
         TextKey::ChangeName,
+        TextKey::Console,
+        TextKey::ConsoleLogs,
+        TextKey::ConsoleTerminal,
+        TextKey::ConsoleFilterAll,
+        TextKey::ConsoleFilterWarnings,
+        TextKey::ConsoleFilterErrors,
+        TextKey::ConsoleFilterInfo,
+        TextKey::ConsoleSearchPlaceholder,
+        TextKey::ConsoleClear,
+        TextKey::ConsoleCopyAll,
+        TextKey::ConsoleNoLogs,
+        TextKey::ConsoleOpenInEditor,
+        TextKey::ConsoleErrorSingular,
+        TextKey::ConsoleErrorPlural,
+        TextKey::ConsoleWarningSingular,
+        TextKey::ConsoleWarningPlural,
+        TextKey::ConsoleLuaRuntime,
     ];
 }
 
@@ -881,6 +932,23 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ShowLogicalEntities => "Mostrar entidades lógicas",
         TextKey::ShowLighting => "Mostrar iluminación",
         TextKey::ChangeName => "Cambiar nombre",
+        TextKey::Console => "Consola",
+        TextKey::ConsoleLogs => "Errores / Logs",
+        TextKey::ConsoleTerminal => "Terminal",
+        TextKey::ConsoleFilterAll => "Todos",
+        TextKey::ConsoleFilterWarnings => "Avisos",
+        TextKey::ConsoleFilterErrors => "Errores",
+        TextKey::ConsoleFilterInfo => "Información",
+        TextKey::ConsoleSearchPlaceholder => "Filtrar logs...",
+        TextKey::ConsoleClear => "Limpiar",
+        TextKey::ConsoleCopyAll => "Copiar todo",
+        TextKey::ConsoleNoLogs => "Sin registros para mostrar",
+        TextKey::ConsoleOpenInEditor => "Abrir en el editor",
+        TextKey::ConsoleErrorSingular => "error",
+        TextKey::ConsoleErrorPlural => "errores",
+        TextKey::ConsoleWarningSingular => "advertencia",
+        TextKey::ConsoleWarningPlural => "advertencias",
+        TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
     }
 }
 
@@ -1088,6 +1156,23 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ShowLogicalEntities => "Show logical entities",
         TextKey::ShowLighting => "Show lighting",
         TextKey::ChangeName => "Change name",
+        TextKey::Console => "Console",
+        TextKey::ConsoleLogs => "Errors / Logs",
+        TextKey::ConsoleTerminal => "Terminal",
+        TextKey::ConsoleFilterAll => "All",
+        TextKey::ConsoleFilterWarnings => "Warnings",
+        TextKey::ConsoleFilterErrors => "Errors",
+        TextKey::ConsoleFilterInfo => "Info",
+        TextKey::ConsoleSearchPlaceholder => "Filter logs...",
+        TextKey::ConsoleClear => "Clear",
+        TextKey::ConsoleCopyAll => "Copy all",
+        TextKey::ConsoleNoLogs => "No logs to show",
+        TextKey::ConsoleOpenInEditor => "Open in editor",
+        TextKey::ConsoleErrorSingular => "error",
+        TextKey::ConsoleErrorPlural => "errors",
+        TextKey::ConsoleWarningSingular => "warning",
+        TextKey::ConsoleWarningPlural => "warnings",
+        TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
     }
 }
 
