@@ -1,0 +1,18 @@
+[package]
+name = "gn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zenith"
+path = "src/main.rs"
+
+[dependencies]
+gn-i18n = { path = "../gn-i18n" }
+gn-scene = { path = "../gn-scene" }
+gn-project = { path = "../gn-project" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

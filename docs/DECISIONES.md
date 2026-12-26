@@ -1018,3 +1018,7 @@ ay_intersect_ui_plane y la entidad capturada dispara los mismos eventos Lua y co
 - Ctrl+D (sin foco de texto) duplica la entidad y su subárbol con nombres únicos, mismo padre, integrado con Undo/Redo.
 - La selección desde el Viewport no fuerza foco/desplazamiento/expansión en la Jerarquía; se preserva el estado visual del árbol.
 - Tres toggles nuevos en la barra superior del Viewport, persistidos en project.zenproj con #[serde(default = "default_true")]: show_logical_entities, show_lighting, show_grid.
+
+## D142 (fase 1) - CLI zenith
+
+Crate gn-cli creado con binario zenith (--help y búsqueda de .zenith/ipc.port). Puente IPC y terminal real del SO pendientes en subhitos posteriores.
