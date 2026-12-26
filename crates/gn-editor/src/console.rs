@@ -58,6 +58,11 @@ impl LevelFilter {
     }
 }
 
+/// Palabra en singular cuando el conteo es 1, plural en cualquier otro caso.
+pub fn count_word<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
+}
+
 /// Resultado del parseo de un mensaje de error de Lua: mensaje principal,
 /// origen y línea, y bloque `stack traceback:` separado.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -631,6 +636,15 @@ mod tests {
     fn non_error_does_not_expand_traceback_by_default() {
         let entry = LogEntry::new(LogLevel::Warn, REAL_LUA_ERROR, None);
         assert!(!entry.traceback_expanded);
+    }
+
+    #[test]
+    fn count_word_returns_singular_only_for_one() {
+        assert_eq!(count_word(1, "error", "errores"), "error");
+        assert_eq!(count_word(0, "error", "errores"), "errores");
+        assert_eq!(count_word(2, "error", "errores"), "errores");
+        assert_eq!(count_word(1, "advertencia", "advertencias"), "advertencia");
+        assert_eq!(count_word(5, "advertencia", "advertencias"), "advertencias");
     }
 
     #[test]

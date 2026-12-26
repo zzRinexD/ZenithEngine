@@ -15527,7 +15527,7 @@ impl EditorApp {
             ui.spacing_mut().item_spacing.x = 6.0;
             if console_filter_pill(
                 ui,
-                "All",
+                "Todos",
                 level_filter == crate::console::LevelFilter::All,
                 None,
                 crate::theme::ACCENT_TEXT,
@@ -15536,7 +15536,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Warning",
+                "Avisos",
                 level_filter == crate::console::LevelFilter::Warn,
                 Some(crate::theme::CONSOLE_WARN_TEXT),
                 crate::theme::CONSOLE_WARN_TEXT,
@@ -15545,7 +15545,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Error",
+                "Errores",
                 level_filter == crate::console::LevelFilter::Error,
                 Some(crate::theme::CONSOLE_ERROR_TEXT),
                 crate::theme::CONSOLE_ERROR_TEXT,
@@ -15554,7 +15554,7 @@ impl EditorApp {
             }
             if console_filter_pill(
                 ui,
-                "Info",
+                "Información",
                 level_filter == crate::console::LevelFilter::Info,
                 None,
                 crate::theme::ACCENT_TEXT,
@@ -15563,10 +15563,10 @@ impl EditorApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if console_action_button(ui, "📋 Copiar todo") {
+                if console_action_button(ui, "Copiar todo", ConsoleActionIcon::Clipboard) {
                     ui.ctx().copy_text(self.console.copy_all_text());
                 }
-                if console_action_button(ui, "🗑 Limpiar") {
+                if console_action_button(ui, "Limpiar", ConsoleActionIcon::Trash) {
                     self.console.clear_logs();
                 }
                 let field = ui.add(
@@ -15657,10 +15657,12 @@ impl EditorApp {
         ui.separator();
         let errors = self.console.error_count();
         let warnings = self.console.warning_count();
+        let error_word = crate::console::count_word(errors, "error", "errores");
+        let warning_word = crate::console::count_word(warnings, "advertencia", "advertencias");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
-                egui::RichText::new(format!("{errors} errores"))
+                egui::RichText::new(format!("{errors} {error_word}"))
                     .size(11.0)
                     .color(if errors > 0 {
                         crate::theme::CONSOLE_ERROR_TEXT
@@ -15674,7 +15676,7 @@ impl EditorApp {
                     .color(crate::theme::TEXT_MUTED),
             );
             ui.label(
-                egui::RichText::new(format!("{warnings} advertencias"))
+                egui::RichText::new(format!("{warnings} {warning_word}"))
                     .size(11.0)
                     .color(if warnings > 0 {
                         crate::theme::CONSOLE_WARN_TEXT
@@ -15895,15 +15897,142 @@ fn console_filter_pill(
     response.clicked()
 }
 
-/// Botón de acción compacto de la barra (Limpiar, Copiar todo).
-fn console_action_button(ui: &mut egui::Ui, label: &str) -> bool {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).size(11.0))
-            .fill(crate::theme::SURFACE_BG)
-            .stroke(egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER))
-            .corner_radius(egui::CornerRadius::same(5)),
-    )
-    .clicked()
+/// Icono opcional de los botones de acción de la barra de consola.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsoleActionIcon {
+    None,
+    Trash,
+    Clipboard,
+}
+
+/// Botón de acción compacto de la barra (Limpiar, Copiar todo), con un
+/// glifo vectorial propio (la fuente no tiene emoji).
+fn console_action_button(ui: &mut egui::Ui, label: &str, icon: ConsoleActionIcon) -> bool {
+    let text_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(11.5),
+        crate::theme::TEXT_NORMAL,
+    );
+    let icon_size = 12.0;
+    let gap = 6.0;
+    let has_icon = icon != ConsoleActionIcon::None;
+    let width = text_galley.size().x + if has_icon { icon_size + gap } else { 0.0 } + 20.0;
+    let height = 24.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let background = if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        crate::theme::SURFACE_BG
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(5),
+        background,
+        egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let icon_color = crate::theme::TEXT_MUTED;
+    let icon_x = rect.left() + 9.0;
+    let icon_y = rect.center().y - icon_size * 0.5;
+    match icon {
+        ConsoleActionIcon::Trash => {
+            draw_trash_icon(ui.painter(), icon_x, icon_y, icon_size, icon_color)
+        }
+        ConsoleActionIcon::Clipboard => {
+            draw_clipboard_icon(ui.painter(), icon_x, icon_y, icon_size, icon_color)
+        }
+        ConsoleActionIcon::None => {}
+    }
+    let text_x = if has_icon {
+        icon_x + icon_size + gap
+    } else {
+        rect.left() + 10.0
+    };
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - text_galley.size().y * 0.5),
+        text_galley,
+        crate::theme::TEXT_NORMAL,
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+/// Icono de papelera (rectángulo con tapa y asa).
+fn draw_trash_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
+    // Asa.
+    painter.line_segment(
+        [
+            egui::pos2(x + size * 0.5 - 2.5, y + 1.0),
+            egui::pos2(x + size * 0.5 + 2.5, y + 1.0),
+        ],
+        stroke,
+    );
+    // Tapa.
+    painter.line_segment(
+        [
+            egui::pos2(x + 1.5, y + 3.0),
+            egui::pos2(x + size - 1.5, y + 3.0),
+        ],
+        egui::Stroke::new(1.2, color),
+    );
+    // Cuerpo.
+    let body = egui::Rect::from_min_max(
+        egui::pos2(x + 2.5, y + 4.0),
+        egui::pos2(x + size - 2.5, y + size - 1.0),
+    );
+    painter.rect(
+        body,
+        1.0,
+        egui::Color32::TRANSPARENT,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Icono de portapapeles (rectángulo con remache y líneas).
+fn draw_clipboard_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
+    let board = egui::Rect::from_min_max(
+        egui::pos2(x + 1.5, y + 2.5),
+        egui::pos2(x + size - 1.5, y + size - 1.5),
+    );
+    painter.rect(
+        board,
+        1.0,
+        egui::Color32::TRANSPARENT,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    // Remache superior.
+    let clip = egui::Rect::from_min_size(
+        egui::pos2(x + size * 0.35, y + 0.5),
+        egui::vec2(size * 0.3, 3.0),
+    );
+    painter.rect(
+        clip,
+        1.0,
+        egui::Color32::TRANSPARENT,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    // Líneas de "papel".
+    painter.line_segment(
+        [
+            egui::pos2(x + 4.0, y + size * 0.42),
+            egui::pos2(x + size - 4.0, y + size * 0.42),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(x + 4.0, y + size * 0.58),
+            egui::pos2(x + size - 6.0, y + size * 0.58),
+        ],
+        stroke,
+    );
 }
 
 /// Tarjeta de un log/error: tinte por severidad, badge, timestamp, ruta:y,
@@ -15951,7 +16080,7 @@ fn render_log_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if entry.source_path.is_some() {
                         let link = ui.link(
-                            egui::RichText::new("Click to open in editor")
+                            egui::RichText::new("Abrir en el editor")
                                 .size(11.0)
                                 .color(crate::theme::ACCENT_TEXT),
                         );
