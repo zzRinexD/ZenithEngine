@@ -476,11 +476,39 @@ pub enum TextKey {
     TerminalCopyOutput,
     /// Terminal del SO: botón opciones/ruta actual.
     TerminalOptions,
+    /// Título del panel flotante de configuración del juego.
+    SettingsTitle,
+    /// Campo «Nombre del juego / .exe».
+    SettingsGameName,
+    /// Campo «Título de la ventana».
+    SettingsWindowTitle,
+    /// Campo «Ruta del icono .ico».
+    SettingsIconPath,
+    /// Selector «Modo de ventana».
+    SettingsWindowMode,
+    /// Opción ventana normal.
+    SettingsWindowModeWindowed,
+    /// Opción ventana maximizada.
+    SettingsWindowModeMaximized,
+    /// Opción pantalla completa sin bordes.
+    SettingsWindowModeBorderlessFullscreen,
+    /// Opción pantalla completa.
+    SettingsWindowModeFullscreen,
+    /// Campo «Resolución inicial».
+    SettingsResolution,
+    /// Campo «Ancho».
+    SettingsResolutionWidth,
+    /// Campo «Alto».
+    SettingsResolutionHeight,
+    /// Selector «Escena de arranque».
+    SettingsStartScene,
+    /// Botón «Examinar…» del icono .ico.
+    SettingsBrowseIcon,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 196] = [
+    pub const ALL: [TextKey; 210] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -677,6 +705,20 @@ impl TextKey {
         TextKey::TerminalClearOutput,
         TextKey::TerminalCopyOutput,
         TextKey::TerminalOptions,
+        TextKey::SettingsTitle,
+        TextKey::SettingsGameName,
+        TextKey::SettingsWindowTitle,
+        TextKey::SettingsIconPath,
+        TextKey::SettingsWindowMode,
+        TextKey::SettingsWindowModeWindowed,
+        TextKey::SettingsWindowModeMaximized,
+        TextKey::SettingsWindowModeBorderlessFullscreen,
+        TextKey::SettingsWindowModeFullscreen,
+        TextKey::SettingsResolution,
+        TextKey::SettingsResolutionWidth,
+        TextKey::SettingsResolutionHeight,
+        TextKey::SettingsStartScene,
+        TextKey::SettingsBrowseIcon,
     ];
 }
 
@@ -983,6 +1025,20 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::TerminalClearOutput => "Limpiar salida",
         TextKey::TerminalCopyOutput => "Copiar salida",
         TextKey::TerminalOptions => "Opciones / ruta actual",
+        TextKey::SettingsTitle => "Configuración del juego",
+        TextKey::SettingsGameName => "Nombre del juego / .exe",
+        TextKey::SettingsWindowTitle => "Título de la ventana",
+        TextKey::SettingsIconPath => "Ruta del icono .ico",
+        TextKey::SettingsWindowMode => "Modo de ventana",
+        TextKey::SettingsWindowModeWindowed => "Ventana",
+        TextKey::SettingsWindowModeMaximized => "Maximizada",
+        TextKey::SettingsWindowModeBorderlessFullscreen => "Pantalla completa sin bordes",
+        TextKey::SettingsWindowModeFullscreen => "Pantalla completa",
+        TextKey::SettingsResolution => "Resolución inicial",
+        TextKey::SettingsResolutionWidth => "Ancho",
+        TextKey::SettingsResolutionHeight => "Alto",
+        TextKey::SettingsStartScene => "Escena de arranque",
+        TextKey::SettingsBrowseIcon => "Examinar…",
     }
 }
 
@@ -1217,6 +1273,20 @@ fn english(key: TextKey) -> &'static str {
         TextKey::TerminalClearOutput => "Clear output",
         TextKey::TerminalCopyOutput => "Copy output",
         TextKey::TerminalOptions => "Options / current path",
+        TextKey::SettingsTitle => "Game settings",
+        TextKey::SettingsGameName => "Game name / .exe",
+        TextKey::SettingsWindowTitle => "Window title",
+        TextKey::SettingsIconPath => "Icon path (.ico)",
+        TextKey::SettingsWindowMode => "Window mode",
+        TextKey::SettingsWindowModeWindowed => "Windowed",
+        TextKey::SettingsWindowModeMaximized => "Maximized",
+        TextKey::SettingsWindowModeBorderlessFullscreen => "Borderless fullscreen",
+        TextKey::SettingsWindowModeFullscreen => "Fullscreen",
+        TextKey::SettingsResolution => "Initial resolution",
+        TextKey::SettingsResolutionWidth => "Width",
+        TextKey::SettingsResolutionHeight => "Height",
+        TextKey::SettingsStartScene => "Start scene",
+        TextKey::SettingsBrowseIcon => "Browse…",
     }
 }
 

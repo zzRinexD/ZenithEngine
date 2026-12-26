@@ -23,7 +23,7 @@ use crate::{
     hierarchy,
     history::EntityRegistry as _,
     nav::ViewportNav,
-    project::ProjectFileKind,
+    project::{ProjectFileKind, WindowMode},
     scene,
     selection::{Selection, click_pixel, entity_at_color, pick_items},
 };
@@ -1825,7 +1825,7 @@ fn script_var_default(var: &gn_script::PublicVar) -> gn_scene::ScriptVarValue {
 
 /// Texto localizado del modo de ventana del juego exportado.
 fn window_mode_text(i18n: I18n, mode: crate::project::GameWindowMode) -> &'static str {
-    use crate::project::GameWindowMode;
+    use crate::project::{GameWindowMode, WindowMode};
     let key = match mode {
         GameWindowMode::Window1280x720 => TextKey::WindowMode1280,
         GameWindowMode::Window1920x1080 => TextKey::WindowMode1920,
@@ -1946,6 +1946,31 @@ enum ExportMessage {
     Done(std::path::PathBuf),
     /// Falló (motivo técnico o de empaquetado).
     Failed(String),
+}
+
+/// Estado del panel flotante de configuración del juego (zen.config).
+#[derive(Debug, Clone, Default)]
+struct GameSettingsDialog {
+    /// ¿Está abierto el panel?
+    open: bool,
+    /// Nombre del juego / .exe.
+    game_name: String,
+    /// Título de la ventana.
+    window_title: String,
+    /// Ruta del icono .ico.
+    icon_path: String,
+    /// Modo de ventana seleccionado.
+    window_mode: WindowMode,
+    /// Resolución: ancho.
+    resolution_width: String,
+    /// Resolución: alto.
+    resolution_height: String,
+    /// Escena de arranque seleccionada.
+    start_scene: String,
+    /// Todas las escenas .zen del proyecto (rutas relativas).
+    scenes: Vec<String>,
+    /// ¿Hay cambios pendientes de guardar en zen.config?
+    dirty: bool,
 }
 
 /// Estado del modal «Exportar juego» (Archivo → Exportar…).
@@ -5203,6 +5228,8 @@ pub struct EditorApp {
     status_notice: Option<(String, f64)>,
     /// Modal de exportación del juego y su hilo de compilación.
     export: ExportDialog,
+    /// Panel flotante de configuración del juego (zen.config).
+    game_settings: Option<GameSettingsDialog>,
     /// Último chequeo automático del árbol del Explorador (D120): cada
     /// ~250 ms con la ventana enfocada se compara el disco con el árbol.
     last_explorer_poll: std::time::Instant,
@@ -7873,6 +7900,7 @@ impl EditorApp {
             pending_log_jump: None,
             status_notice: None,
             export: ExportDialog::default(),
+            game_settings: None,
             last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
             show_ui: true,
@@ -8023,6 +8051,47 @@ impl EditorApp {
         self.export.output = output.to_string_lossy().to_string();
         self.export.status.clear();
         self.export.open = true;
+    }
+
+    /// Rutas relativas (con barras) de todas las escenas `.zen` del árbol
+    /// del proyecto, ordenadas alfabéticamente.
+    fn collect_project_scenes(root: crate::project::ProjectEntry) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(entry) = stack.pop() {
+            if entry.kind == crate::project::ProjectFileKind::Scene {
+                if let Some(rel) = entry.path.to_str() {
+                    out.push(rel.replace('\\', "/"));
+                }
+            }
+            stack.extend(entry.children.into_iter());
+        }
+        out.sort();
+        out
+    }
+
+    /// Abre el panel flotante de configuración del juego (zen.config) con
+    /// los valores actuales del proyecto.
+    fn open_game_settings(&mut self) {
+        let Some(project) = &self.project else { return };
+        let project_root = project.root().to_path_buf();
+        let config = crate::project::ZenConfig::load(&project_root)
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let scenes = Self::collect_project_scenes(project.scan());
+        let start_scene = config.start_scene.as_deref().unwrap_or("").to_string();
+        self.game_settings = Some(GameSettingsDialog {
+            open: true,
+            game_name: config.game_name,
+            window_title: config.window_title,
+            icon_path: config.icon_path.unwrap_or_default(),
+            window_mode: config.window_mode,
+            resolution_width: config.resolution[0].to_string(),
+            resolution_height: config.resolution[1].to_string(),
+            start_scene,
+            scenes,
+            dirty: false,
+        });
     }
 
     /// Lanza la exportación en un hilo: guarda antes escena y manifiesto y
@@ -8299,6 +8368,173 @@ impl EditorApp {
         self.show_preferences = open;
         if let Some(locale) = chosen {
             self.set_locale(locale);
+        }
+    }
+
+    /// Panel flotante de configuración del juego (zen.config). Edita los
+    /// valores en vivo y los guarda al cerrar o al confirmar.
+    fn game_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.game_settings.as_mut() else { return };
+        if !dlg.open {
+            return;
+        }
+        let i18n = self.i18n;
+        let mut open = dlg.open;
+        let mut save = false;
+        let project_root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        egui::Window::new(i18n.t(TextKey::SettingsTitle))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                // Nombre del juego / .exe.
+                ui.label(i18n.t(TextKey::SettingsGameName));
+                if ui
+                    .text_edit_singleline(&mut dlg.game_name)
+                    .changed()
+                {
+                    dlg.dirty = true;
+                }
+                ui.add_space(6.0);
+                // Título de la ventana.
+                ui.label(i18n.t(TextKey::SettingsWindowTitle));
+                if ui.text_edit_singleline(&mut dlg.window_title).changed() {
+                    dlg.dirty = true;
+                }
+                ui.add_space(6.0);
+                // Ruta del icono .ico.
+                ui.horizontal(|ui| {
+                    ui.label(i18n.t(TextKey::SettingsIconPath));
+                    if ui
+                        .text_edit_singleline(&mut dlg.icon_path)
+                        .changed()
+                    {
+                        dlg.dirty = true;
+                    }
+                    if ui.button(i18n.t(TextKey::SettingsBrowseIcon)).clicked() {
+                        // TODO: diálogo nativo para elegir .ico.
+                    }
+                });
+                ui.add_space(6.0);
+                // Modo de ventana.
+                ui.label(i18n.t(TextKey::SettingsWindowMode));
+                egui::ComboBox::new("settings_window_mode", "")
+                    .selected_text(
+                        match dlg.window_mode {
+                            WindowMode::Windowed => i18n.t(TextKey::SettingsWindowModeWindowed),
+                            WindowMode::Maximized => i18n.t(TextKey::SettingsWindowModeMaximized),
+                            WindowMode::BorderlessFullscreen => {
+                                i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
+                            }
+                            WindowMode::Fullscreen => i18n.t(TextKey::SettingsWindowModeFullscreen),
+                        },
+                    )
+                    .show_ui(ui, |ui| {
+                        for (mode, label) in [
+                            (
+                                WindowMode::Windowed,
+                                i18n.t(TextKey::SettingsWindowModeWindowed),
+                            ),
+                            (
+                                WindowMode::Maximized,
+                                i18n.t(TextKey::SettingsWindowModeMaximized),
+                            ),
+                            (
+                                WindowMode::BorderlessFullscreen,
+                                i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen),
+                            ),
+                            (
+                                WindowMode::Fullscreen,
+                                i18n.t(TextKey::SettingsWindowModeFullscreen),
+                            ),
+                        ] {
+                            if ui
+                                .selectable_value(&mut dlg.window_mode, mode, label)
+                                .changed()
+                            {
+                                dlg.dirty = true;
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                // Resolución.
+                ui.horizontal(|ui| {
+                    ui.label(i18n.t(TextKey::SettingsResolution));
+                    if ui.text_edit_singleline(&mut dlg.resolution_width).changed() {
+                        dlg.dirty = true;
+                    }
+                    ui.label(i18n.t(TextKey::SettingsResolutionWidth));
+                    if ui.text_edit_singleline(&mut dlg.resolution_height).changed() {
+                        dlg.dirty = true;
+                    }
+                    ui.label(i18n.t(TextKey::SettingsResolutionHeight));
+                });
+                ui.add_space(6.0);
+                // Escena de arranque.
+                ui.label(i18n.t(TextKey::SettingsStartScene));
+                egui::ComboBox::new("settings_start_scene", "")
+                    .selected_text(if dlg.start_scene.is_empty() {
+                        "(primera escena)".into()
+                    } else {
+                        dlg.start_scene.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(dlg.start_scene.is_empty(), "(primera escena)").changed() {
+                            dlg.start_scene.clear();
+                            dlg.dirty = true;
+                        }
+                        for scene in &dlg.scenes {
+                            if ui.selectable_label(dlg.start_scene == *scene, scene).changed() {
+                                dlg.start_scene = scene.clone();
+                                dlg.dirty = true;
+                            }
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.separator();
+                if ui.button("Guardar").clicked() {
+                    save = true;
+                }
+            });
+        dlg.open = open;
+        if save || !open {
+            // Guardar en zen.config al cerrar o al guardar explícitamente.
+            if let Some(root) = &project_root {
+                let mut config = crate::project::ZenConfig {
+                    game_name: dlg.game_name.trim().to_string(),
+                    window_title: dlg.window_title.trim().to_string(),
+                    icon_path: if dlg.icon_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(dlg.icon_path.trim().to_string())
+                    },
+                    window_mode: dlg.window_mode,
+                    resolution: [
+                        dlg.resolution_width
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(crate::project::DEFAULT_GAME_WIDTH),
+                        dlg.resolution_height
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(crate::project::DEFAULT_GAME_HEIGHT),
+                    ],
+                    start_scene: if dlg.start_scene.is_empty() {
+                        None
+                    } else {
+                        Some(dlg.start_scene.clone())
+                    },
+                };
+                if let Err(error) = config.save(root) {
+                    error!("zen.config: {error}");
+                }
+            }
+            if !open {
+                dlg.open = false;
+                self.game_settings = None;
+            }
         }
     }
 
@@ -15445,6 +15681,11 @@ impl EditorApp {
                 if menu_text_button(&mut menu_ui, preferences_text).clicked() {
                     open_preferences = true;
                 }
+                // Botón de engranaje (configuración del juego) al final de
+                // la barra de menú, a la derecha.
+                if gear_button(&mut menu_ui).clicked() {
+                    self.open_game_settings();
+                }
             },
         );
         if open_preferences {
@@ -15498,6 +15739,8 @@ impl EditorApp {
         self.export_dialog(ui.ctx());
         // Panel flotante de preferencias (idioma).
         self.preferences_dialog(ui.ctx());
+        // Panel flotante de configuración del juego (zen.config).
+        self.game_settings_dialog(ui.ctx());
         if toggle_play {
             self.toggle_play(ui.ctx());
         }
