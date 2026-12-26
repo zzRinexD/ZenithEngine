@@ -25,6 +25,9 @@ pub struct LuaDocument {
     /// cuando el texto se recargó por fuera (D132): conserva el cursor sin
     /// marcar el documento como modificado.
     pub pending_cursor: Option<usize>,
+    /// Línea (1-based) que la próxima pasada debe llevar a la vista del
+    /// ScrollArea (salto desde la consola).
+    pub pending_scroll_line: Option<usize>,
 }
 
 impl Default for LuaDocument {
@@ -35,6 +38,7 @@ impl Default for LuaDocument {
             saved_text: String::new(),
             cursor: (1, 1),
             pending_cursor: None,
+            pending_scroll_line: None,
         }
     }
 }
@@ -70,6 +74,8 @@ pub fn lua_editor(ui: &mut egui::Ui, document: &mut LuaDocument, i18n: I18n) -> 
     }
     let id = ui.make_persistent_id(("lua_code_editor", document.path.as_str()));
     let mut cursor = document.cursor;
+    // Salto pendiente desde la consola: se aplica al layout del TextEdit.
+    let scroll_to_line = document.pending_scroll_line.take();
     // Si el documento se recargó por fuera (p. ej. al actualizar los
     // literales de Transform2D desde el gizmo o el Inspector, D132), se
     // recoloca el cursor de egui en el índice mapeado antes de pintar.
@@ -148,6 +154,22 @@ pub fn lua_editor(ui: &mut egui::Ui, document: &mut LuaDocument, i18n: I18n) -> 
                             .desired_rows(rows)
                             .layouter(&mut layouter)
                             .show(ui);
+                        if let Some(line) = scroll_to_line {
+                            // Salto desde la consola: mantiene la línea en
+                            // el centro del scroll y pide foco al editor.
+                            let char_index = char_index_for_line_column(&document.text, line, 1)
+                                .min(document.text.chars().count());
+                            let cursor = egui::text::CCursor::new(char_index);
+                            let rect = output
+                                .galley
+                                .pos_from_cursor(cursor)
+                                .translate(output.galley_pos.to_vec2());
+                            ui.scroll_to_rect(
+                                rect.expand2(egui::vec2(0.0, 18.0)),
+                                Some(egui::Align::Center),
+                            );
+                            output.response.request_focus();
+                        }
                         if let Some(range) = output.cursor_range {
                             cursor = line_column(&document.text, range.primary.index.0);
                         }

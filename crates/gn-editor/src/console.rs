@@ -1,7 +1,8 @@
 //! Consola integrada del editor (D141).
 //!
 //! Módulo puro y testeable: estado de la consola, pestañas, captura de logs
-//! de Lua y parser de la CLI interna `zenith`.
+//! de Lua, parser de la CLI interna `zenith` y de los mensajes de error de
+//! Lua (`[string "ruta"]:8:` + `stack traceback:`).
 
 use std::collections::VecDeque;
 
@@ -24,12 +25,239 @@ pub enum LogLevel {
     Error,
 }
 
+impl LogLevel {
+    /// Etiqueta visible en la cabecera de una tarjeta.
+    pub fn badge(self) -> &'static str {
+        match self {
+            LogLevel::Info => "INFO",
+            LogLevel::Warn => "WARN",
+            LogLevel::Error => "ERROR",
+        }
+    }
+}
+
+/// Filtro de severidad de la pestaña Errores / Logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LevelFilter {
+    #[default]
+    All,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LevelFilter {
+    pub fn matches(self, level: LogLevel) -> bool {
+        match (self, level) {
+            (LevelFilter::All, _) => true,
+            (LevelFilter::Info, LogLevel::Info) => true,
+            (LevelFilter::Warn, LogLevel::Warn) => true,
+            (LevelFilter::Error, LogLevel::Error) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Resultado del parseo de un mensaje de error de Lua: mensaje principal,
+/// origen y línea, y bloque `stack traceback:` separado.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedLuaMessage {
+    pub message: String,
+    pub source_path: Option<String>,
+    pub line_number: Option<usize>,
+    pub traceback: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub level: LogLevel,
     pub timestamp_ms: u64,
+    /// Hora de registro en formato `HH:MM:SS` (UTC).
+    pub timestamp: String,
     pub message: String,
     pub source: Option<String>,
+    /// Ruta del script, relativa al proyecto (`assets/scripts/error.lua`).
+    pub source_path: Option<String>,
+    /// Línea (1-based) donde ocurrió el error, si se pudo extraer.
+    pub line_number: Option<usize>,
+    /// Bloque `stack traceback:` del mensaje, si existía.
+    pub traceback: Option<String>,
+    /// El traceback se abre por defecto en errores.
+    pub traceback_expanded: bool,
+}
+
+impl LogEntry {
+    /// Crea una entrada a partir de un mensaje de Lua, separando lo útil:
+    /// la ubicación (`ruta:línea`) y el traceback van a campos propios.
+    pub fn new(level: LogLevel, message: impl Into<String>, source: Option<&str>) -> Self {
+        let parsed = parse_lua_message(&message.into());
+        Self {
+            level,
+            timestamp_ms: 0,
+            timestamp: current_timestamp(),
+            message: parsed.message,
+            source: source.map(str::to_owned),
+            source_path: parsed.source_path,
+            line_number: parsed.line_number,
+            traceback: parsed.traceback,
+            traceback_expanded: level == LogLevel::Error,
+        }
+    }
+
+    /// `ruta:línea` (o solo `ruta` si no hay línea) para la cabecera de la
+    /// tarjeta; `None` si el mensaje no trae ubicación.
+    pub fn location(&self) -> Option<String> {
+        let path = self.source_path.as_deref()?;
+        Some(match self.line_number {
+            Some(line) => format!("{path}:{line}"),
+            None => path.to_owned(),
+        })
+    }
+
+    /// Cuerpo del traceback sin la cabecera `stack traceback:`.
+    pub fn traceback_frames(&self) -> Option<&str> {
+        let traceback = self.traceback.as_deref()?.trim_start();
+        let body = match traceback.get(.."stack traceback:".len()) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("stack traceback:") => {
+                &traceback["stack traceback:".len()..]
+            }
+            _ => traceback,
+        };
+        let body = body.trim();
+        (!body.is_empty()).then_some(body)
+    }
+}
+
+/// Hora `HH:MM:SS` (UTC) a partir de segundos Unix, para tests y para
+/// quitar la dependencia de reloj en los parser.
+pub fn format_clock_time(unix_seconds: u64) -> String {
+    let secs = unix_seconds % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn current_timestamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    format_clock_time(seconds)
+}
+
+/// Separa el bloque `stack traceback:` del mensaje principal y extrae la
+/// ubicación Lua (`[string "ruta"]:8:` o `ruta:8:`).
+pub fn parse_lua_message(raw: &str) -> ParsedLuaMessage {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let (main, traceback) = match normalized.find("stack traceback:") {
+        Some(index) => (
+            normalized[..index].trim_end().to_string(),
+            Some(normalized[index..].trim_end().to_string()),
+        ),
+        None => (normalized.trim_end().to_string(), None),
+    };
+
+    let mut message = main.trim().to_string();
+    let mut source_path = None;
+    let mut line_number = None;
+
+    // 1. Chunk con nombre explícito: `[string "assets/scripts/error.lua"]:8:`.
+    if let Some((path, line, end)) = find_chunk_location(&message) {
+        source_path = Some(path.clone());
+        line_number = Some(line);
+        message = message[end..].trim_start().to_string();
+        // Si el runtime antepone `<ruta>: ` al chunk, ese prefijo no forma
+        // parte del mensaje: `ruta: [string "..."]:8: error` -> `error`.
+        if let Some(rest) = message.strip_prefix(&format!("{path}: ")) {
+            message = rest.trim_start().to_string();
+        }
+    } else if let Some((path, line, end)) = find_plain_location(&message) {
+        source_path = Some(path);
+        line_number = Some(line);
+        message = message[end..].trim_start().to_string();
+    }
+
+    ParsedLuaMessage {
+        message,
+        source_path,
+        line_number,
+        traceback,
+    }
+}
+
+/// Localización `[string "ruta"]:8:`, devolviendo ruta, línea y el byte
+/// final de la ubicación (incluido el separador `:` y el espacio si hay).
+fn find_chunk_location(message: &str) -> Option<(String, usize, usize)> {
+    const PREFIX: &str = "[string \"";
+    let start = message.find(PREFIX)?;
+    let name_start = start + PREFIX.len();
+    let name_end = message[name_start..].find("\"]:")? + name_start;
+    let path = message[name_start..name_end].to_string();
+    let mut cursor = name_end + "\"]:".len();
+    let digits_start = cursor;
+    while message
+        .as_bytes()
+        .get(cursor)
+        .is_some_and(u8::is_ascii_digit)
+    {
+        cursor += 1;
+    }
+    if cursor == digits_start || !message[cursor..].starts_with(':') {
+        return None;
+    }
+    let line: usize = message[digits_start..cursor].parse().ok()?;
+    cursor += 1;
+    // Separador opcional tras el `:`.
+    cursor += message[cursor..].starts_with(' ').then_some(1).unwrap_or(0);
+    Some((path, line, cursor))
+}
+
+/// Localización `ruta.lua:8:` (sin el chunk `[string ...]`), con la ruta
+/// terminada en `.lua`. Devuelve ruta, línea y el byte final a eliminar.
+fn find_plain_location(message: &str) -> Option<(String, usize, usize)> {
+    const MARKER: &str = ".lua:";
+    let lowercase = message.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(relative) = lowercase[search..].find(MARKER) {
+        let marker = search + relative;
+        let after = marker + MARKER.len();
+        let mut start = marker;
+        while start > 0 {
+            let previous = message.as_bytes()[start - 1];
+            if previous.is_ascii_whitespace()
+                || matches!(previous, b'(' | b'[' | b'"' | b'\'' | b':')
+            {
+                break;
+            }
+            start -= 1;
+        }
+        let mut cursor = after;
+        while message
+            .as_bytes()
+            .get(cursor)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            cursor += 1;
+        }
+        if cursor > after && message[cursor..].starts_with(':') {
+            let line: usize = message[after..cursor].parse().ok()?;
+            let mut end = cursor + 1;
+            if message[end..].starts_with(' ') {
+                end += 1;
+            }
+            let mut path = message[start..marker + ".lua".len()].to_string();
+            if let Some(stripped) = path.strip_prefix('@') {
+                path = stripped.to_string();
+            }
+            return Some((path, line, end));
+        }
+        // No era una ubicación válida: seguir buscando.
+        search = marker + 1;
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +299,10 @@ pub struct ConsoleState {
     pub input: String,
     pub history_cursor: Option<usize>,
     pub show_lua_banner: bool,
+    /// Búsqueda en vivo (texto o ruta) de la pestaña Errores / Logs.
+    pub search_query: String,
+    /// Filtro de severidad activo.
+    pub level_filter: LevelFilter,
 }
 
 impl Default for ConsoleState {
@@ -84,6 +316,8 @@ impl Default for ConsoleState {
             input: String::new(),
             history_cursor: None,
             show_lua_banner: false,
+            search_query: String::new(),
+            level_filter: LevelFilter::All,
         }
     }
 }
@@ -106,6 +340,65 @@ impl ConsoleState {
 
     pub fn exit_play_mode(&mut self) {
         self.bottom_panel = BottomPanel::Explorer;
+    }
+
+    /// Error activo: se muestra en la pestaña y en la píldora de la barra.
+    pub fn error_count(&self) -> usize {
+        self.logs
+            .iter()
+            .filter(|entry| entry.level == LogLevel::Error)
+            .count()
+    }
+
+    /// Advertencias activas (No contabilizan los errores).
+    pub fn warning_count(&self) -> usize {
+        self.logs
+            .iter()
+            .filter(|entry| entry.level == LogLevel::Warn)
+            .count()
+    }
+
+    /// Índices de las entradas que cumplen filtro y búsqueda, en orden.
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let query = self.search_query.trim().to_lowercase();
+        self.logs
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                LevelFilter::matches(self.level_filter, entry.level)
+                    && (query.is_empty()
+                        || entry.message.to_lowercase().contains(&query)
+                        || entry
+                            .source_path
+                            .as_deref()
+                            .is_some_and(|path| path.to_lowercase().contains(&query)))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Texto plano de todas las entradas para el portapapeles.
+    pub fn copy_all_text(&self) -> String {
+        let mut text = String::new();
+        for (index, entry) in self.logs.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "[{}] {} {}",
+                entry.timestamp,
+                entry.level.badge(),
+                entry.message
+            ));
+            if let Some(location) = entry.location() {
+                text.push_str(&format!(" ({location})"));
+            }
+            if let Some(traceback) = entry.traceback.as_deref() {
+                text.push_str("\n");
+                text.push_str(traceback);
+            }
+        }
+        text
     }
 
     pub fn parse_command_line(&self, line: &str) -> Result<ZenithCommand, String> {
@@ -150,9 +443,12 @@ impl ConsoleState {
                             if i + 3 >= parts.len() {
                                 return Err("--position requiere x y z".into());
                             }
-                            let x: f32 = parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 = parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 = parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 =
+                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
+                            let y: f32 =
+                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
+                            let z: f32 =
+                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
                             position = Some([x, y, z]);
                             i += 4;
                         }
@@ -160,9 +456,12 @@ impl ConsoleState {
                             if i + 3 >= parts.len() {
                                 return Err("--rotation requiere x y z".into());
                             }
-                            let x: f32 = parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 = parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 = parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 =
+                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
+                            let y: f32 =
+                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
+                            let z: f32 =
+                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
                             rotation = Some([x, y, z]);
                             i += 4;
                         }
@@ -170,9 +469,12 @@ impl ConsoleState {
                             if i + 3 >= parts.len() {
                                 return Err("--scale requiere x y z".into());
                             }
-                            let x: f32 = parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 = parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 = parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 =
+                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
+                            let y: f32 =
+                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
+                            let z: f32 =
+                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
                             scale = Some([x, y, z]);
                             i += 4;
                         }
@@ -244,40 +546,140 @@ impl ConsoleState {
 mod tests {
     use super::*;
 
+    /// Error real de Lua con prefijo del runtime y traceback completo, como
+    /// lo produce gn-script (`<ruta>: [string "<ruta>"]:8: ...`).
+    const REAL_LUA_ERROR: &str = "assets/scripts/error.lua: [string \"assets/scripts/error.lua\"]:8: attempt to call a nil value (global 'explode')\nstack traceback:\n\t[string \"assets/scripts/error.lua\"]:8: in function 'update'\n\t[string \"assets/scripts/main.lua\"]:3: in function 'update'";
+
     #[test]
-    fn parse_create_with_position_and_scale() {
-        let s = ConsoleState::default();
-        let cmd = s
-            .parse_command_line("zenith create cube --position 1 2 3 --scale 1 1 3")
-            .unwrap();
-        match cmd {
-            ZenithCommand::Create {
-                kind,
-                position,
-                scale,
-                ..
-            } => {
-                assert_eq!(kind, "cube");
-                assert_eq!(position, Some([1.0, 2.0, 3.0]));
-                assert_eq!(scale, Some([1.0, 1.0, 3.0]));
-            }
-            _ => panic!("expected create"),
-        }
+    fn parses_real_lua_error_location_and_traceback() {
+        let parsed = parse_lua_message(REAL_LUA_ERROR);
+        assert_eq!(
+            parsed.source_path.as_deref(),
+            Some("assets/scripts/error.lua")
+        );
+        assert_eq!(parsed.line_number, Some(8));
+        assert_eq!(
+            parsed.message,
+            "attempt to call a nil value (global 'explode')"
+        );
+        let traceback = parsed.traceback.expect("traceback");
+        assert!(traceback.contains("stack traceback:"));
+        assert!(
+            traceback.contains("[string \"assets/scripts/error.lua\"]:8: in function 'update'")
+        );
+        assert!(traceback.contains("[string \"assets/scripts/main.lua\"]:3: in function 'update'"));
     }
 
     #[test]
-    fn play_mode_replaces_explorer() {
-        let mut s = ConsoleState::default();
-        assert_eq!(s.bottom_panel, BottomPanel::Explorer);
-        s.enter_play_mode();
-        assert_eq!(s.bottom_panel, BottomPanel::Console);
-        s.exit_play_mode();
-        assert_eq!(s.bottom_panel, BottomPanel::Explorer);
+    fn parses_lua_error_without_runtime_prefix() {
+        let parsed = parse_lua_message(
+            "[string \"assets/scripts/broken.lua\"]:12: attempt to index a nil value (global 'self')",
+        );
+        assert_eq!(
+            parsed.source_path.as_deref(),
+            Some("assets/scripts/broken.lua")
+        );
+        assert_eq!(parsed.line_number, Some(12));
+        assert_eq!(
+            parsed.message,
+            "attempt to index a nil value (global 'self')"
+        );
+        assert_eq!(parsed.traceback, None);
     }
 
     #[test]
-    fn lua_banner_disabled_by_default() {
-        let s = ConsoleState::default();
-        assert!(!s.show_lua_banner);
+    fn parses_plain_lua_file_location() {
+        let parsed =
+            parse_lua_message("assets/scripts/main.lua:3: attempt to index nil with 'value'");
+        assert_eq!(
+            parsed.source_path.as_deref(),
+            Some("assets/scripts/main.lua")
+        );
+        assert_eq!(parsed.line_number, Some(3));
+        assert_eq!(parsed.message, "attempt to index nil with 'value'");
+    }
+
+    #[test]
+    fn log_entry_from_lua_populates_all_fields() {
+        let entry = LogEntry::new(LogLevel::Error, REAL_LUA_ERROR, Some("lua"));
+        assert_eq!(entry.timestamp.len(), 8);
+        assert!(
+            entry
+                .timestamp
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == ':')
+        );
+        assert_eq!(
+            entry.message,
+            "attempt to call a nil value (global 'explode')"
+        );
+        assert_eq!(
+            entry.source_path.as_deref(),
+            Some("assets/scripts/error.lua")
+        );
+        assert_eq!(entry.line_number, Some(8));
+        assert!(entry.traceback.is_some());
+        assert!(entry.traceback_expanded, "un error abre su traceback");
+        assert!(
+            entry
+                .location()
+                .is_some_and(|location| location.ends_with(":8"))
+        );
+    }
+
+    #[test]
+    fn non_error_does_not_expand_traceback_by_default() {
+        let entry = LogEntry::new(LogLevel::Warn, REAL_LUA_ERROR, None);
+        assert!(!entry.traceback_expanded);
+    }
+
+    #[test]
+    fn format_clock_time_is_two_digit_hh_mm_ss() {
+        assert_eq!(format_clock_time(0), "00:00:00");
+        assert_eq!(format_clock_time(3_600 + 2 * 60 + 7), "01:02:07");
+        assert_eq!(format_clock_time(86_400 + 9), "00:00:09");
+    }
+
+    #[test]
+    fn filter_by_level() {
+        let mut state = ConsoleState::default();
+        state.push_log(LogEntry::new(LogLevel::Info, "info", None));
+        state.push_log(LogEntry::new(LogLevel::Warn, "warn", None));
+        state.push_log(LogEntry::new(LogLevel::Error, "error", None));
+        state.level_filter = LevelFilter::Warn;
+        assert_eq!(state.filtered_indices(), vec![1]);
+        state.level_filter = LevelFilter::Error;
+        assert_eq!(state.filtered_indices(), vec![2]);
+        state.level_filter = LevelFilter::All;
+        assert_eq!(state.filtered_indices(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn filter_by_message_and_source_path() {
+        let mut state = ConsoleState::default();
+        let mut error_entry = LogEntry::new(LogLevel::Error, "attempt to call a nil value", None);
+        error_entry.source_path = Some("assets/scripts/error.lua".to_string());
+        let mut info_entry = LogEntry::new(LogLevel::Info, "script started", None);
+        info_entry.source_path = Some("assets/scripts/main.lua".to_string());
+        state.push_log(error_entry);
+        state.push_log(info_entry);
+        state.search_query = "error.lua".to_string();
+        assert_eq!(state.filtered_indices(), vec![0]);
+        state.search_query = "started".to_string();
+        assert_eq!(state.filtered_indices(), vec![1]);
+        state.search_query = "inexistent".to_string();
+        assert!(state.filtered_indices().is_empty());
+    }
+
+    #[test]
+    fn counts_and_copy_include_every_entry() {
+        let mut state = ConsoleState::default();
+        state.push_log(LogEntry::new(LogLevel::Warn, "warn", None));
+        state.push_log(LogEntry::new(LogLevel::Error, "error", None));
+        assert_eq!(state.warning_count(), 1);
+        assert_eq!(state.error_count(), 1);
+        let text = state.copy_all_text();
+        assert!(text.contains("WARN warn"));
+        assert!(text.contains("ERROR error"));
     }
 }

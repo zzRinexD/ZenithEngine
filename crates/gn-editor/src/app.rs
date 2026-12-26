@@ -979,12 +979,11 @@ impl PlayMode {
                     gn_script::LogLevel::Warn => crate::console::LogLevel::Warn,
                     gn_script::LogLevel::Error => crate::console::LogLevel::Error,
                 };
-                self.pending_logs.push(crate::console::LogEntry {
+                self.pending_logs.push(crate::console::LogEntry::new(
                     level,
-                    timestamp_ms: 0,
-                    message: log.message.clone(),
-                    source: Some("lua".into()),
-                });
+                    log.message.clone(),
+                    Some("lua"),
+                ));
                 match log.level {
                     gn_script::LogLevel::Info => info!("[script] {}", log.message),
                     gn_script::LogLevel::Warn => warn!("[script] {}", log.message),
@@ -994,12 +993,11 @@ impl PlayMode {
             if let Some(error) = report.error {
                 error!("script: {}", error);
                 self.last_script_error = Some(error.clone());
-                self.pending_logs.push(crate::console::LogEntry {
-                    level: crate::console::LogLevel::Error,
-                    timestamp_ms: 0,
-                    message: error,
-                    source: Some("lua".into()),
-                });
+                self.pending_logs.push(crate::console::LogEntry::new(
+                    crate::console::LogLevel::Error,
+                    error,
+                    Some("lua"),
+                ));
             }
             commands.extend(report.commands);
         }
@@ -5196,6 +5194,9 @@ pub struct EditorApp {
     /// Archivo Lua que una tarjeta Script pidió abrir: se abre tras la
     /// pasada de UI del Inspector.
     pending_open_script: Option<String>,
+    /// (ruta, línea) que una tarjeta de consola pidió abrir en el editor de
+    /// código: se aplica tras la pasada de UI, como `pending_open_script`.
+    pending_log_jump: Option<(String, usize)>,
     /// Aviso efímero de la barra de estado (p. ej. «Guardado: x.lua») y el
     /// instante de egui en que expira.
     status_notice: Option<(String, f64)>,
@@ -7587,6 +7588,7 @@ impl EditorApp {
             lua_tabs: Vec::new(),
             pending_lua_close: None,
             pending_open_script: None,
+            pending_log_jump: None,
             status_notice: None,
             export: ExportDialog::default(),
             last_explorer_poll: std::time::Instant::now(),
@@ -9014,13 +9016,19 @@ impl EditorApp {
         if self.play.is_none() {
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(self.console.bottom_panel == crate::console::BottomPanel::Explorer, "Explorador")
+                    .selectable_label(
+                        self.console.bottom_panel == crate::console::BottomPanel::Explorer,
+                        "Explorador",
+                    )
                     .clicked()
                 {
                     self.console.bottom_panel = crate::console::BottomPanel::Explorer;
                 }
                 if ui
-                    .selectable_label(self.console.bottom_panel == crate::console::BottomPanel::Console, "Consola")
+                    .selectable_label(
+                        self.console.bottom_panel == crate::console::BottomPanel::Console,
+                        "Consola",
+                    )
                     .clicked()
                 {
                     self.console.bottom_panel = crate::console::BottomPanel::Console;
@@ -9029,35 +9037,9 @@ impl EditorApp {
             ui.separator();
         }
         if self.console.bottom_panel == crate::console::BottomPanel::Console {
-            // Sub-pestanas Errores/Logs y Terminal.
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(self.console.active_tab == crate::console::ConsoleTab::Logs, "Errores / Logs")
-                    .clicked()
-                {
-                    self.console.active_tab = crate::console::ConsoleTab::Logs;
-                }
-                if ui
-                    .selectable_label(self.console.active_tab == crate::console::ConsoleTab::Terminal, "Terminal")
-                    .clicked()
-                {
-                    self.console.active_tab = crate::console::ConsoleTab::Terminal;
-                }
-            });
-            ui.separator();
-            match self.console.active_tab {
-                crate::console::ConsoleTab::Logs => {
-                    for entry in &self.console.logs {
-                        ui.label(&entry.message);
-                    }
-                }
-                crate::console::ConsoleTab::Terminal => {
-                    for line in &self.console.terminal_output {
-                        ui.label(line);
-                    }
-                    ui.text_edit_singleline(&mut self.console.input);
-                }
-            }
+            // Barra de pestañas, filtros, tarjetas con traceback plegable
+            // y pie con el resumen (consola.rs para el estado puro).
+            self.console_panel(ui);
             return;
         }
         panel_title(ui, self.i18n.t(TextKey::Explorer), PanelIcon::Explorer);
@@ -15332,6 +15314,11 @@ impl EditorApp {
         if let Some(path) = self.pending_open_script.take() {
             self.open_lua_tab(&path);
         }
+        // Salto desde una tarjeta de la consola: abre el `.lua` y lleva el
+        // cursor y el scroll a la línea del error.
+        if let Some((path, line)) = self.pending_log_jump.take() {
+            self.open_lua_tab_at_line(&path, line.max(1));
+        }
         // 5g: si la interacción con el campo terminó en esta pasada,
         // se cierra ahora que la edición del frame ya está aplicada.
         if self.inspector_end_pending {
@@ -15487,6 +15474,549 @@ pub fn run(flags: EditorFlags) -> Result<(), eframe::Error> {
             }
         }),
     )
+}
+
+/// Consola integrada (D141): pestañas con contador, filtros de severidad,
+/// búsqueda en vivo, tarjetas con traceback plegable y enlace al editor, y
+/// pie con el resumen. El estado puro vive en `console.rs`.
+impl EditorApp {
+    fn console_panel(&mut self, ui: &mut egui::Ui) {
+        self.console_tabs_bar(ui);
+        ui.add_space(8.0);
+        match self.console.active_tab {
+            crate::console::ConsoleTab::Logs => self.console_logs_ui(ui),
+            crate::console::ConsoleTab::Terminal => self.console_terminal_ui(ui),
+        }
+        ui.add_space(6.0);
+        self.console_footer(ui);
+    }
+
+    /// Pestañas Errores/Logs (con píldora roja del conteo) y Terminal.
+    fn console_tabs_bar(&mut self, ui: &mut egui::Ui) {
+        let error_count = self.console.error_count();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if console_tab_button(
+                ui,
+                "Errores / Logs",
+                self.console.active_tab == crate::console::ConsoleTab::Logs,
+                (error_count > 0).then_some(error_count),
+            ) {
+                self.console.active_tab = crate::console::ConsoleTab::Logs;
+            }
+            if console_tab_button(
+                ui,
+                "Terminal",
+                self.console.active_tab == crate::console::ConsoleTab::Terminal,
+                None,
+            ) {
+                self.console.active_tab = crate::console::ConsoleTab::Terminal;
+            }
+        });
+    }
+
+    /// Pestaña Logs: filtros pill y acciones a la derecha, luego la lista
+    /// desplazable de tarjetas con filtro y búsqueda en vivo.
+    fn console_logs_ui(&mut self, ui: &mut egui::Ui) {
+        // Los valores se recogen en locales y se vuelcan al estado al
+        // terminar la barra: así la búsqueda afecta a la lista del mismo
+        // frame y los pills cambian sin acumular renders extra.
+        let mut search = self.console.search_query.clone();
+        let mut level_filter = self.console.level_filter;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if console_filter_pill(
+                ui,
+                "All",
+                level_filter == crate::console::LevelFilter::All,
+                None,
+                crate::theme::ACCENT_TEXT,
+            ) {
+                level_filter = crate::console::LevelFilter::All;
+            }
+            if console_filter_pill(
+                ui,
+                "Warning",
+                level_filter == crate::console::LevelFilter::Warn,
+                Some(crate::theme::CONSOLE_WARN_TEXT),
+                crate::theme::CONSOLE_WARN_TEXT,
+            ) {
+                level_filter = crate::console::LevelFilter::Warn;
+            }
+            if console_filter_pill(
+                ui,
+                "Error",
+                level_filter == crate::console::LevelFilter::Error,
+                Some(crate::theme::CONSOLE_ERROR_TEXT),
+                crate::theme::CONSOLE_ERROR_TEXT,
+            ) {
+                level_filter = crate::console::LevelFilter::Error;
+            }
+            if console_filter_pill(
+                ui,
+                "Info",
+                level_filter == crate::console::LevelFilter::Info,
+                None,
+                crate::theme::ACCENT_TEXT,
+            ) {
+                level_filter = crate::console::LevelFilter::Info;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if console_action_button(ui, "📋 Copiar todo") {
+                    ui.ctx().copy_text(self.console.copy_all_text());
+                }
+                if console_action_button(ui, "🗑 Limpiar") {
+                    self.console.clear_logs();
+                }
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut search)
+                        .hint_text("Filtrar logs...")
+                        .desired_width(180.0),
+                );
+                if field.changed() {
+                    // `search` se aplica al salir del horizontal.
+                }
+            });
+        });
+        self.console.search_query = search;
+        self.console.level_filter = level_filter;
+
+        ui.add_space(8.0);
+        let mut jump: Option<(String, usize)> = None;
+        let available_height = (ui.available_height() - 28.0).max(100.0);
+        egui::ScrollArea::vertical()
+            .id_salt("console_logs_scroll")
+            .auto_shrink([false, false])
+            .max_height(available_height)
+            .show(ui, |ui| {
+                let indices = self.console.filtered_indices();
+                if indices.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Sin registros para mostrar")
+                                .size(12.0)
+                                .color(crate::theme::TEXT_MUTED),
+                        );
+                    });
+                    return;
+                }
+                for index in indices {
+                    if let Some(entry) = self.console.logs.get_mut(index) {
+                        if let Some(request) = render_log_card(ui, entry) {
+                            jump = Some(request);
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+        if let Some(request) = jump {
+            self.pending_log_jump = Some(request);
+        }
+    }
+
+    /// Pestaña Terminal: salida guardada y entrada de comandos.
+    fn console_terminal_ui(&mut self, ui: &mut egui::Ui) {
+        let available_height = (ui.available_height() - 32.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("console_terminal_scroll")
+            .auto_shrink([false, false])
+            .max_height(available_height)
+            .show(ui, |ui| {
+                if self.console.terminal_output.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "«Terminal»: escribe `zenith help` para las órdenes internas",
+                        )
+                        .monospace()
+                        .size(12.0)
+                        .color(crate::theme::TEXT_MUTED),
+                    );
+                }
+                for line in &self.console.terminal_output {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .monospace()
+                            .size(12.0)
+                            .color(crate::theme::TEXT_NORMAL),
+                    );
+                }
+            });
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.console.input)
+                .hint_text("zenith help")
+                .desired_width(f32::INFINITY),
+        );
+    }
+
+    /// Pie de consola: errores, advertencias y runtime, con el color de cada
+    /// conteo cuando es mayor que cero.
+    fn console_footer(&self, ui: &mut egui::Ui) {
+        ui.separator();
+        let errors = self.console.error_count();
+        let warnings = self.console.warning_count();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(format!("{errors} errores"))
+                    .size(11.0)
+                    .color(if errors > 0 {
+                        crate::theme::CONSOLE_ERROR_TEXT
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    }),
+            );
+            ui.label(
+                egui::RichText::new("·")
+                    .size(11.0)
+                    .color(crate::theme::TEXT_MUTED),
+            );
+            ui.label(
+                egui::RichText::new(format!("{warnings} advertencias"))
+                    .size(11.0)
+                    .color(if warnings > 0 {
+                        crate::theme::CONSOLE_WARN_TEXT
+                    } else {
+                        crate::theme::TEXT_MUTED
+                    }),
+            );
+            ui.label(
+                egui::RichText::new("·")
+                    .size(11.0)
+                    .color(crate::theme::TEXT_MUTED),
+            );
+            ui.label(
+                egui::RichText::new("Lua 5.4 runtime")
+                    .size(11.0)
+                    .color(crate::theme::TEXT_MUTED),
+            );
+        });
+    }
+
+    /// Abre el `.lua` de una tarjeta de consola y deja el cursor y el scroll
+    /// en la línea del error. Se aplica fuera de la pasada de UI (en `update`).
+    fn open_lua_tab_at_line(&mut self, path: &str, line: usize) {
+        let relative = crate::scripting::script_path_display(
+            std::path::Path::new(path),
+            self.project.as_ref().map(|project| project.root()),
+        );
+        self.open_lua_tab(path);
+        let Some(index) = self.lua_tabs.iter().position(|tab| tab.path == relative) else {
+            return;
+        };
+        let text = self.lua_tabs[index].text.clone();
+        let char_index = crate::code_editor::char_index_for_line_column(&text, line.max(1), 1)
+            .min(text.chars().count());
+        self.lua_tabs[index].cursor = crate::code_editor::line_column(&text, char_index);
+        self.lua_tabs[index].pending_cursor = Some(char_index);
+        self.lua_tabs[index].pending_scroll_line = Some(line.max(1));
+        debug!("consola: abriendo {relative}:{} en el editor", line.max(1));
+    }
+}
+/// del texto, alineados con la especificación visual de la consola.
+struct ConsoleLevelStyle {
+    card_bg: egui::Color32,
+    card_border: egui::Color32,
+    badge_bg: egui::Color32,
+    badge_fg: egui::Color32,
+    message: egui::Color32,
+    location: egui::Color32,
+}
+
+fn console_level_style(level: crate::console::LogLevel) -> ConsoleLevelStyle {
+    use crate::console::LogLevel;
+    match level {
+        LogLevel::Error => ConsoleLevelStyle {
+            card_bg: crate::theme::CONSOLE_ERROR_BG,
+            card_border: crate::theme::CONSOLE_ERROR_BORDER,
+            badge_bg: crate::theme::CONSOLE_BADGE_ERROR_BG,
+            badge_fg: crate::theme::CONSOLE_ERROR_TEXT,
+            message: crate::theme::CONSOLE_ERROR_TEXT,
+            location: crate::theme::CONSOLE_LOCATION,
+        },
+        LogLevel::Warn => ConsoleLevelStyle {
+            card_bg: crate::theme::CONSOLE_WARN_BG,
+            card_border: crate::theme::CONSOLE_WARN_BORDER,
+            badge_bg: crate::theme::CONSOLE_BADGE_WARN_BG,
+            badge_fg: crate::theme::CONSOLE_WARN_TEXT,
+            message: crate::theme::CONSOLE_WARN_TEXT,
+            location: crate::theme::CONSOLE_LOCATION,
+        },
+        LogLevel::Info => ConsoleLevelStyle {
+            card_bg: crate::theme::CONSOLE_INFO_BG,
+            card_border: crate::theme::CONSOLE_INFO_BORDER,
+            badge_bg: crate::theme::CONSOLE_BADGE_INFO_BG,
+            badge_fg: crate::theme::CONSOLE_INFO_TEXT,
+            message: crate::theme::CONSOLE_INFO_TEXT,
+            location: crate::theme::CONSOLE_LOCATION,
+        },
+    }
+}
+
+/// Botón-pestaña con contador rojo opcional.
+fn console_tab_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    badge: Option<usize>,
+) -> bool {
+    let font = egui::FontId::proportional(12.5);
+    let text_color = if selected {
+        crate::theme::TEXT_NORMAL
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, text_color);
+    let badge_text = badge
+        .filter(|count| *count > 0)
+        .map(|count| count.min(999).to_string());
+    let badge_galley = badge_text.as_deref().map(|text| {
+        ui.painter().layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(10.0),
+            egui::Color32::WHITE,
+        )
+    });
+    let gap = 6.0;
+    let badge_width = badge_galley
+        .as_ref()
+        .map(|galley| (galley.size().x + 10.0).max(18.0))
+        .unwrap_or(0.0);
+    let width = text_galley.size().x + if badge_galley.is_some() { gap } else { 0.0 } + badge_width;
+    let height = 26.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let background = if selected {
+        crate::theme::SURFACE_BG
+    } else if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let border = if selected {
+        crate::theme::SURFACE_BORDER
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(5),
+        background,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + 10.0,
+            rect.center().y - text_galley.size().y * 0.5,
+        ),
+        text_galley.clone(),
+        text_color,
+    );
+    if let (Some(galley), Some(_)) = (badge_galley, badge_text) {
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                rect.left() + 10.0 + text_galley.size().x + gap + badge_width * 0.5,
+                rect.center().y,
+            ),
+            egui::vec2(badge_width, (galley.size().y + 8.0).max(18.0)),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            egui::CornerRadius::same(8),
+            crate::theme::CONSOLE_BADGE_RED,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                badge_rect.left() + (badge_rect.width() - galley.size().x) * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            egui::Color32::WHITE,
+        );
+    }
+    response.clicked()
+}
+
+/// Botón pill de filtro, con punto de color opcional al inicio.
+fn console_filter_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    dot: Option<egui::Color32>,
+    accent: egui::Color32,
+) -> bool {
+    let font = egui::FontId::proportional(11.5);
+    let text_color = if selected {
+        accent
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, text_color);
+    let dot_space = if dot.is_some() { 12.0 } else { 0.0 };
+    let width = text_galley.size().x + dot_space + 20.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click());
+    let background = if selected {
+        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42)
+    } else if response.hovered() {
+        crate::theme::HOVER_BG
+    } else {
+        crate::theme::SURFACE_BG
+    };
+    let border = if selected {
+        accent
+    } else {
+        crate::theme::SURFACE_BORDER
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(11),
+        background,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(color) = dot {
+        ui.painter()
+            .circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.5, color);
+    }
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + 9.0 + dot_space,
+            rect.center().y - text_galley.size().y * 0.5,
+        ),
+        text_galley,
+        text_color,
+    );
+    response.clicked()
+}
+
+/// Botón de acción compacto de la barra (Limpiar, Copiar todo).
+fn console_action_button(ui: &mut egui::Ui, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(11.0))
+            .fill(crate::theme::SURFACE_BG)
+            .stroke(egui::Stroke::new(1.0, crate::theme::SURFACE_BORDER))
+            .corner_radius(egui::CornerRadius::same(5)),
+    )
+    .clicked()
+}
+
+/// Tarjeta de un log/error: tinte por severidad, badge, timestamp, ruta:y,
+/// enlace al editor, mensaje mono y traceback plegable en caja interior.
+/// Devuelve `(ruta, línea)` si se pidió abrirla en el editor.
+fn render_log_card(
+    ui: &mut egui::Ui,
+    entry: &mut crate::console::LogEntry,
+) -> Option<(String, usize)> {
+    let style = console_level_style(entry.level);
+    let mut open_request = None;
+    egui::Frame::new()
+        .fill(style.card_bg)
+        .stroke(egui::Stroke::new(1.0, style.card_border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                egui::Frame::new()
+                    .fill(style.badge_bg)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(entry.level.badge())
+                                .size(10.0)
+                                .strong()
+                                .color(style.badge_fg),
+                        );
+                    });
+                ui.label(
+                    egui::RichText::new(format!("[{}]", entry.timestamp))
+                        .monospace()
+                        .size(11.0)
+                        .color(crate::theme::TEXT_MUTED),
+                );
+                if let Some(location) = entry.location() {
+                    ui.label(
+                        egui::RichText::new(location)
+                            .monospace()
+                            .size(11.0)
+                            .color(style.location),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if entry.source_path.is_some() {
+                        let link = ui.link(
+                            egui::RichText::new("Click to open in editor")
+                                .size(11.0)
+                                .color(crate::theme::ACCENT_TEXT),
+                        );
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() {
+                            let path = entry.source_path.clone().unwrap_or_default();
+                            let line = entry.line_number.unwrap_or(1);
+                            open_request = Some((path, line));
+                        }
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            ui.label(
+                egui::RichText::new(&entry.message)
+                    .monospace()
+                    .size(12.5)
+                    .color(style.message),
+            );
+            if entry.traceback.is_some() {
+                ui.add_space(4.0);
+                let arrow = if entry.traceback_expanded {
+                    "▼"
+                } else {
+                    "▶"
+                };
+                let toggle = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{arrow} stack traceback:"))
+                            .monospace()
+                            .size(11.0)
+                            .color(crate::theme::TEXT_MUTED),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+                if toggle
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    entry.traceback_expanded = !entry.traceback_expanded;
+                }
+                if entry.traceback_expanded {
+                    let frames = entry.traceback_frames().unwrap_or("").to_string();
+                    egui::Frame::new()
+                        .fill(crate::theme::CONSOLE_TRACEBACK_BG)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            crate::theme::CONSOLE_TRACEBACK_BORDER,
+                        ))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(frames)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(crate::theme::CONSOLE_TRACEBACK_TEXT),
+                            );
+                        });
+                }
+            }
+        });
+    open_request
 }
 
 #[cfg(test)]

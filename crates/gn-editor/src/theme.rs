@@ -55,6 +55,25 @@ pub const EXPLORER_CARD_BG: egui::Color32 = SURFACE_BG;
 
 /// Fondo de las cabeceras de componentes del Inspector.
 pub const COMPONENT_HEADER_BG: egui::Color32 = SURFACE_BG;
+
+// --- Consola Errores / Logs (120): tintes de tarjetas y tracebacks ---
+pub const CONSOLE_ERROR_BG: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x16, 0x19);
+pub const CONSOLE_ERROR_BORDER: egui::Color32 = egui::Color32::from_rgb(0x7F, 0x2D, 0x34);
+pub const CONSOLE_WARN_BG: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x21, 0x16);
+pub const CONSOLE_WARN_BORDER: egui::Color32 = egui::Color32::from_rgb(0x7A, 0x5A, 0x24);
+pub const CONSOLE_INFO_BG: egui::Color32 = egui::Color32::from_rgb(0x18, 0x19, 0x1E);
+pub const CONSOLE_INFO_BORDER: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x30, 0x38);
+pub const CONSOLE_BADGE_ERROR_BG: egui::Color32 = egui::Color32::from_rgb(0x4A, 0x1D, 0x22);
+pub const CONSOLE_BADGE_WARN_BG: egui::Color32 = egui::Color32::from_rgb(0x3A, 0x2C, 0x16);
+pub const CONSOLE_BADGE_INFO_BG: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x2A, 0x3D);
+pub const CONSOLE_ERROR_TEXT: egui::Color32 = egui::Color32::from_rgb(0xF0, 0x80, 0x80);
+pub const CONSOLE_WARN_TEXT: egui::Color32 = egui::Color32::from_rgb(0xE8, 0xB4, 0x5A);
+pub const CONSOLE_INFO_TEXT: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xCE, 0xD8);
+pub const CONSOLE_BADGE_RED: egui::Color32 = egui::Color32::from_rgb(0xE5, 0x48, 0x4D);
+pub const CONSOLE_LOCATION: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xA9, 0x7B);
+pub const CONSOLE_TRACEBACK_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x17, 0x1F);
+pub const CONSOLE_TRACEBACK_BORDER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x2B, 0x36);
+pub const CONSOLE_TRACEBACK_TEXT: egui::Color32 = egui::Color32::from_rgb(0xB8, 0xC0, 0xCC);
 /// Fondo al pasar el cursor sobre un widget/fila no seleccionada.
 pub const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x20, 0x24);
 /// Único color de acento (#3B82F6): selección, activo y hover marcado.
