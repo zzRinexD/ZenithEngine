@@ -8197,12 +8197,16 @@ impl EditorApp {
                 }
             };
             let _ = sender.send(ExportMessage::Packaging);
+            let config = crate::project::ZenConfig::load(&project_root)
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             match crate::export::package_game(
                 &project_root,
-                &game_name,
+                &config,
                 &output_dir,
-                window,
-                scene,
+                vec![],
+                crate::export::ExportPlatform::Windows,
+                crate::export::ExportMode::Packed,
                 &runtime_exe,
             ) {
                 Ok(report) => {

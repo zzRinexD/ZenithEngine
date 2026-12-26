@@ -344,6 +344,30 @@ pub enum TextKey {
     ElementMany,
     /// Tipo de archivo de escena en el diálogo nativo.
     SceneFileType,
+    /// Etiqueta del resumen de configuración del juego en el asistente.
+    ExportSummary,
+    /// Botón rápido para abrir la configuración del juego (zen.config).
+    ExportOpenSettings,
+    /// Etiqueta: escenas a incluir en la build.
+    ExportScenes,
+    /// Etiqueta: plataforma de destino.
+    ExportPlatform,
+    /// Plataforma: Windows x64 (activa).
+    ExportPlatformWindows,
+    /// Plataforma: Linux (preparación).
+    ExportPlatformLinux,
+    /// Plataforma: Android (preparación).
+    ExportPlatformAndroid,
+    /// Etiqueta para opciones no disponibles aún.
+    ExportComingSoon,
+    /// Modo de distribución: empaquetado binario (game.zpak).
+    ExportModePacked,
+    /// Modo de distribución: carpeta abierta (depuración/mods).
+    ExportModeOpenFolder,
+    /// Etiqueta del archivo empaquetado.
+    ExportZpakFile,
+    /// Incrustar icono .ico en el ejecutable Windows.
+    ExportEmbedIcon,
     /// Raíz de la escena en la Jerarquía (contenedor de todo).
     WorldRoot,
     /// Espacio local del Transform en el Inspector.
@@ -508,7 +532,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 210] = [
+    pub const ALL: [TextKey; 222] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -640,6 +664,18 @@ impl TextKey {
         TextKey::ElementOne,
         TextKey::ElementMany,
         TextKey::SceneFileType,
+        TextKey::ExportSummary,
+        TextKey::ExportOpenSettings,
+        TextKey::ExportScenes,
+        TextKey::ExportPlatform,
+        TextKey::ExportPlatformWindows,
+        TextKey::ExportPlatformLinux,
+        TextKey::ExportPlatformAndroid,
+        TextKey::ExportComingSoon,
+        TextKey::ExportModePacked,
+        TextKey::ExportModeOpenFolder,
+        TextKey::ExportZpakFile,
+        TextKey::ExportEmbedIcon,
         TextKey::WorldRoot,
         TextKey::TransformSpaceLocal,
         TextKey::TransformSpaceGlobal,
@@ -958,6 +994,18 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ElementOne => "elemento",
         TextKey::ElementMany => "elementos",
         TextKey::SceneFileType => "Escena GameNgine",
+        TextKey::ExportSummary => "Resumen de configuración (zen.config)",
+        TextKey::ExportOpenSettings => "Abrir configuración del juego",
+        TextKey::ExportScenes => "Escenas a incluir en la build",
+        TextKey::ExportPlatform => "Plataforma de destino",
+        TextKey::ExportPlatformWindows => "Windows x64",
+        TextKey::ExportPlatformLinux => "Linux",
+        TextKey::ExportPlatformAndroid => "Android",
+        TextKey::ExportComingSoon => "Próximamente",
+        TextKey::ExportModePacked => "Empaquetado binario (game.zpak)",
+        TextKey::ExportModeOpenFolder => "Carpeta abierta (depuración/mods)",
+        TextKey::ExportZpakFile => "Archivo empaquetado",
+        TextKey::ExportEmbedIcon => "Incrustar icono .ico en el ejecutable",
         TextKey::WorldRoot => "Mundo",
         TextKey::TransformSpaceLocal => "Local",
         TextKey::TransformSpaceGlobal => "Global",
@@ -1206,6 +1254,18 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ElementOne => "element",
         TextKey::ElementMany => "elements",
         TextKey::SceneFileType => "GameNgine scene",
+        TextKey::ExportSummary => "Configuration summary (zen.config)",
+        TextKey::ExportOpenSettings => "Open game settings",
+        TextKey::ExportScenes => "Scenes to include in build",
+        TextKey::ExportPlatform => "Target platform",
+        TextKey::ExportPlatformWindows => "Windows x64",
+        TextKey::ExportPlatformLinux => "Linux",
+        TextKey::ExportPlatformAndroid => "Android",
+        TextKey::ExportComingSoon => "Coming soon",
+        TextKey::ExportModePacked => "Binary package (game.zpak)",
+        TextKey::ExportModeOpenFolder => "Open folder (debug/mods)",
+        TextKey::ExportZpakFile => "Package file",
+        TextKey::ExportEmbedIcon => "Embed .ico in the executable",
         TextKey::WorldRoot => "World",
         TextKey::TransformSpaceLocal => "Local",
         TextKey::TransformSpaceGlobal => "Global",
