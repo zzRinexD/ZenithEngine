@@ -5205,6 +5205,8 @@ pub struct EditorApp {
     show_lighting: bool,
     /// Mostrar la rejilla del mundo (D140).
     show_grid: bool,
+    /// Consola integrada (D141).
+    console: crate::console::ConsoleState,
     /// Aristas locales por fuente de malla, para el contorno de los
     /// colliders de forma Malla (no se recargan en cada frame).
     collision_edges_cache: std::collections::HashMap<String, Vec<(gn_math::Vec3, gn_math::Vec3)>>,
@@ -7575,6 +7577,7 @@ impl EditorApp {
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,
+            console: crate::console::ConsoleState::default(),
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
             collision_edges_cache: std::collections::HashMap::new(),
