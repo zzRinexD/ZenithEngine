@@ -8,6 +8,7 @@
 pub mod app;
 pub mod code_editor;
 pub mod color_picker;
+pub mod console;
 pub mod explorer;
 pub mod export;
 pub mod gizmo;
