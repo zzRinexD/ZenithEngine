@@ -5332,9 +5332,8 @@ impl EditorApp {
     /// queda oculta, su fila ancestro plegada lo marca
     /// (`selected_hidden`) y la selección se conserva.
     fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
-        // En Modo Play la edición está congelada: solo el Explorador se
-        // deshabilita; la Consola queda habilitada.
-        if self.play.is_some() && self.console.bottom_panel == crate::console::BottomPanel::Explorer {
+        // En Modo Play la edición está congelada.
+        if self.play.is_some() {
             ui.disable();
         }
         panel_title(ui, self.i18n.t(TextKey::Hierarchy), PanelIcon::Hierarchy);
@@ -5779,9 +5778,8 @@ impl EditorApp {
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
     /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
     fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
-        // En Modo Play la edición está congelada: solo el Explorador se
-        // deshabilita; la Consola queda habilitada.
-        if self.play.is_some() && self.console.bottom_panel == crate::console::BottomPanel::Explorer {
+        // En Modo Play la edición está congelada.
+        if self.play.is_some() {
             ui.disable();
         }
         // 5g: red de cierre de la interacción anterior si el
