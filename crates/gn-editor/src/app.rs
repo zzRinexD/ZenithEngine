@@ -174,6 +174,12 @@ pub(crate) fn cursor_effective(
     result
 }
 
+/// ¿Pide el Modo Play repintado continuo? Solo mientras está activo y sin
+/// pausa (F6): en edición o en pausa la ventana en reposo no gasta frames.
+pub(crate) fn play_repaint_active(play_paused: Option<bool>) -> bool {
+    matches!(play_paused, Some(false))
+}
+
 /// Objeto creable desde el menú de la Jerarquía (5h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateKind {
@@ -8606,8 +8612,9 @@ impl EditorApp {
         match crate::project::Project::create(dir, name) {
             Ok(project) => {
                 info!("proyecto: creado «{}» en {}", project.name(), dir.display());
-                // Proyecto nuevo: arranca con el valor por defecto del manifiesto.
+                // Proyecto nuevo: arranca con los valores por defecto del manifiesto.
                 self.show_colliders = project.manifest().show_colliders;
+                self.show_ui = project.manifest().show_ui;
                 self.project = Some(project);
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.reset_lua_tabs();
@@ -8709,8 +8716,9 @@ impl EditorApp {
         // Las pestañas de código del proyecto anterior ya no valen: sus
         // rutas relativas apuntarían a otro sitio.
         self.reset_lua_tabs();
-        // La elección de mostrar colisiones vive con el proyecto.
+        // Las elecciones de mostrar colisiones y UI viven con el proyecto.
         self.show_colliders = project.manifest().show_colliders;
+        self.show_ui = project.manifest().show_ui;
         info!(
             "proyecto: abierto «{}» en {}",
             project.name(),
@@ -13345,6 +13353,7 @@ impl EditorApp {
         // vista previa de la cámara de la escena. A la derecha, el
         // engranaje con los ajustes del área (popover modular).
         let mut persist_colliders = false;
+        let mut persist_ui = false;
         ui.horizontal(|ui| {
             // Barra de pestañas con desplazamiento horizontal (D136): el
             // ScrollArea horizontal limita el ancho al asignado entre
@@ -13465,6 +13474,7 @@ impl EditorApp {
                 if ui_toggled {
                     self.show_ui = show_ui;
                     self.viewport_dirty = true;
+                    persist_ui = true;
                 }
             });
         });
@@ -13519,6 +13529,16 @@ impl EditorApp {
                     }
                 }
                 None => debug!("opción de colisiones sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_ui {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_ui(self.show_ui) {
+                        error!("proyecto: no se pudo guardar la opción de UI: {err}");
+                    }
+                }
+                None => debug!("opción de UI sin proyecto: solo en memoria"),
             }
         }
         if self.central_tab == CentralTab::Camera {
@@ -15159,8 +15179,9 @@ impl EditorApp {
             crate::theme::TEXT_MUTED,
         );
 
-        // El Modo Play pide 60 FPS con foco y 15 en segundo plano.
-        if self.play.is_some() {
+        // El Modo Play en marcha pide 60 FPS con foco y 15 en segundo plano;
+        // en pausa (F6) o en edición la ventana queda en reposo.
+        if play_repaint_active(self.play.as_ref().map(|play| play.paused)) {
             let focused = ui
                 .ctx()
                 .input(|input| input.viewport().focused.unwrap_or(input.focused));
@@ -16475,6 +16496,35 @@ mod tests {
             "la escena principal se cargó"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// «Mostrar UI» guardada en el manifiesto vuelve al abrir un proyecto;
+    /// al crear uno nuevo se aplica el valor por defecto del manifiesto.
+    #[test]
+    fn show_ui_is_restored_from_the_project_manifest() {
+        let dir = temp_project_dir("show_ui_restore");
+        let mut project = crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        project.set_show_ui(false).expect("guardar opción");
+        std::fs::write(
+            dir.join("scenes/principal.zen"),
+            r#"{"version":1,"entities":[]}"#,
+        )
+        .expect("escena principal");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.show_ui, "por defecto, activado");
+        app.apply_switch(PendingFileAction::OpenProject(dir.clone()));
+        assert!(
+            !app.show_ui,
+            "la opción guardada en el proyecto se aplica al abrirlo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let created_dir = temp_project_dir("show_ui_create");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.show_ui = false;
+        app.apply_switch(PendingFileAction::NewProject(created_dir.clone()));
+        assert!(app.show_ui, "un proyecto nuevo arranca con la UI visible");
+        let _ = std::fs::remove_dir_all(&created_dir);
     }
 
     /// Crear un proyecto deja manifiesto, `scenes/principal.zen` y lo abre.
@@ -28266,6 +28316,21 @@ end
 #[cfg(test)]
 mod play_light_tests {
     use super::*;
+
+    /// Solo el Modo Play activo y sin pausa pide repintado continuo; en
+    /// edición o en pausa (F6) la ventana queda en reposo.
+    #[test]
+    fn play_repaint_is_continuous_only_while_running() {
+        assert!(!play_repaint_active(None), "edición: sin repintado forzado");
+        assert!(
+            !play_repaint_active(Some(true)),
+            "Play en pausa: sin repintado forzado"
+        );
+        assert!(
+            play_repaint_active(Some(false)),
+            "Play en marcha: repintado continuo"
+        );
+    }
 
     /// D135: la pausa F6 libera y muestra el cursor; el lock de Lua lo mantiene
     /// capturado/oculto (respetando visible); en edición manda la

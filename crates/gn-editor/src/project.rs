@@ -303,6 +303,27 @@ impl Project {
         })
     }
 
+    /// Guarda en el manifiesto del proyecto la opción de mostrar la
+    /// previsualización de UI (igual que las colisiones: la elección vive
+    /// con el proyecto, no con el editor). Solo escribe si cambió.
+    pub fn set_show_ui(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_ui == show {
+            return Ok(());
+        }
+        self.manifest.show_ui = show;
+        let manifest_path = self.root.join(PROJECT_MANIFEST);
+        std::fs::write(
+            &manifest_path,
+            self.manifest.to_json().map_err(ProjectError::Malformed)?,
+        )
+        .map_err(|error| {
+            ProjectError::Io(format!(
+                "no se pudo escribir {}: {error}",
+                manifest_path.display()
+            ))
+        })
+    }
+
     /// Nombre visible del proyecto (el del manifiesto).
     pub fn name(&self) -> &str {
         &self.manifest.name
@@ -640,6 +661,31 @@ mod tests {
         .expect("manifiesto viejo");
         let old = Project::open(&dir).expect("abrir viejo");
         assert!(!old.manifest().show_colliders);
+        assert!(old.manifest().show_ui, "la UI nace visible por defecto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// «Mostrar UI» se guarda en el manifiesto y vuelve al abrir; un
+    /// manifiesto viejo sin el campo carga con true.
+    #[test]
+    fn show_ui_setting_lives_in_the_project_manifest() {
+        let dir = temp_project_dir("show_ui");
+        let mut project = Project::create(&dir, "Opciones").expect("crear");
+        assert!(project.manifest().show_ui, "por defecto, activado");
+        project.set_show_ui(false).expect("guardar");
+        let reopened = Project::open(&dir).expect("abrir");
+        assert!(!reopened.manifest().show_ui, "la elección se conserva");
+        let mut reopened = reopened;
+        reopened.set_show_ui(true).expect("guardar");
+        assert!(Project::open(&dir).expect("abrir").manifest().show_ui);
+
+        std::fs::write(
+            dir.join(PROJECT_MANIFEST),
+            r#"{"name": "Viejo", "version": 1}"#,
+        )
+        .expect("manifiesto viejo");
+        let old = Project::open(&dir).expect("abrir viejo");
+        assert!(old.manifest().show_ui);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

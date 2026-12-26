@@ -108,6 +108,17 @@ pub fn text_start_x(alignment: UiTextAlignment, half_width: f32, total_width: f3
     }
 }
 
+/// Desplazamiento vertical (Y hacia abajo) del origen de la línea para que su
+/// caja de fuente quede centrada en el rectángulo. `ascent` es la altura por
+/// encima de la línea de base (positiva) y `descent` la profundidad por
+/// debajo (negativa en ab_glyph): la caja mide `ascent - descent` y su centro
+/// queda en `offset + (ascent - descent) / 2 = 0`. Los glifos se rasterizan
+/// con origen en `(0, ascent)` desde el origen de la línea, así que `offset`
+/// es directamente el desplazamiento de la parte superior de la línea.
+pub fn text_vertical_offset(ascent: f32, descent: f32) -> f32 {
+    -(ascent - descent) * 0.5
+}
+
 /// Posición inicial del cursor para cada carácter de una línea: siempre se
 /// suma el avance métrico, también en glifos sin bitmap como el espacio ' '
 /// (su caja mide 0 pero su avance es positivo).
@@ -440,7 +451,7 @@ impl UiAtlas {
         let Some((total, advances, ascent, descent)) = self.text_metrics(&item.text, px) else {
             return;
         };
-        let baseline = (ascent + descent) * 0.5;
+        let baseline = text_vertical_offset(ascent, descent);
         let start = text_start_x(
             match item.alignment {
                 UiTextAlignment::Left => UiTextAlignment::Left,
@@ -560,9 +571,10 @@ impl UiAtlas {
         let Some((total, advances, ascent, descent)) = self.text_metrics(&item.text, px) else {
             return;
         };
-        // Línea centrada verticalmente: la base queda a media altura de la
-        // caja de la fuente respecto al centro del rectángulo (Y hacia abajo).
-        let baseline = (ascent + descent) * 0.5;
+        // Línea centrada geométricamente: la caja de la fuente (ascent hasta
+        // descent, con descent negativa) queda simétrica respecto al centro
+        // del rectángulo (Y hacia abajo).
+        let baseline = text_vertical_offset(ascent, descent);
         let start = text_start_x(item.alignment, half.x, total);
         // El cursor suma siempre el avance métrico: el espacio ' ' no tiene
         // bitmap pero sí avance, y debe separar palabras.
@@ -919,6 +931,132 @@ mod tests {
         assert_eq!(text_start_x(UiTextAlignment::Left, 50.0, 20.0), -50.0);
         assert_eq!(text_start_x(UiTextAlignment::Center, 50.0, 20.0), -10.0);
         assert_eq!(text_start_x(UiTextAlignment::Right, 50.0, 20.0), 30.0);
+    }
+
+    #[test]
+    fn text_vertical_offset_centers_the_font_line_box() {
+        let (ascent, descent) = (17.4_f32, -4.4_f32);
+        let offset = text_vertical_offset(ascent, descent);
+        let line_height = ascent - descent;
+        assert!(
+            (offset + line_height * 0.5).abs() < 1e-5,
+            "la caja de la fuente queda centrada: {offset} vs {}",
+            -line_height * 0.5
+        );
+        assert!(offset < 0.0, "la línea sube respecto al centro, no baja");
+        assert_eq!(text_vertical_offset(0.0, 0.0), 0.0);
+    }
+
+    /// Con la fuente real embebida, un texto `alignment = center` pinta sus
+    /// glifos con la caja de la fuente centrada en el centro geométrico del
+    /// elemento (antes la fórmula vieja lo bajaba respecto al centro).
+    #[test]
+    fn centered_text_line_box_is_centered_on_the_item() {
+        let mut atlas = UiAtlas::without_font();
+        atlas.font = Some(
+            FontVec::try_from_vec(
+                include_bytes!("../../gn-editor/assets/fonts/Inter-Regular.ttf").to_vec(),
+            )
+            .expect("la fuente Inter embebida es un TTF válido"),
+        );
+        let px = 64u32;
+        let center_y = 200.0_f32;
+        let (ascent, descent) = {
+            let font = atlas.font.as_ref().expect("fuente Inter");
+            let scaled = font.as_scaled(PxScale::from(px as f32));
+            (scaled.ascent(), scaled.descent())
+        };
+        assert!(
+            ascent > 0.0 && descent < 0.0,
+            "métricas normales: {ascent}, {descent}"
+        );
+        let line_top = center_y + text_vertical_offset(ascent, descent);
+        let line_bottom = line_top + (ascent - descent);
+        assert!(
+            ((line_top + line_bottom) * 0.5 - center_y).abs() < 1e-4,
+            "la caja de la fuente [{line_top}, {line_bottom}] está centrada en {center_y}"
+        );
+
+        let glyph = atlas.glyph('H', px).expect("glifo H de Inter");
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                position: [200.0, center_y],
+                size: [300.0, 120.0],
+                text: "H".into(),
+                font_size: px as f32,
+                alignment: UiTextAlignment::Center,
+                ..Default::default()
+            }],
+            400,
+            400,
+        );
+        // Fondo (6 vértices) + glifo (6 vértices).
+        assert_eq!(vertices.len(), UI_VERTICES_PER_QUAD * 2);
+        let glyph_vertices = &vertices[UI_VERTICES_PER_QUAD..];
+        let ys: Vec<f32> = glyph_vertices
+            .iter()
+            .map(|vertex| (1.0 - vertex.position[1]) * 0.5 * 400.0)
+            .collect();
+        let top = ys.iter().copied().fold(f32::MAX, f32::min);
+        let bottom = ys.iter().copied().fold(f32::MIN, f32::max);
+        // El quad cubre el bitmap con 0.5 px de margen por lado.
+        let expected_top = line_top + glyph.bearing[1] - 0.5;
+        let expected_bottom = line_top + glyph.bearing[1] + glyph.rect.height as f32 + 0.5;
+        assert!(
+            (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
+            "glifo en su caja de línea: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
+        );
+        // La fórmula anterior (media aritmética de ascent+descent) dejaba el
+        // glifo claramente por debajo de la posición centrada.
+        let old_top = center_y + (ascent + descent) * 0.5 + glyph.bearing[1] - 0.5;
+        assert!(
+            old_top > top + 5.0,
+            "el glifo centrado sube respecto a la fórmula anterior: {top} vs {old_top}"
+        );
+    }
+
+    /// El pase 3D diegético comparte el mismo centrado vertical del texto.
+    #[test]
+    fn centered_text_in_3d_uses_the_same_vertical_center() {
+        let mut atlas = UiAtlas::without_font();
+        atlas.font = Some(
+            FontVec::try_from_vec(
+                include_bytes!("../../gn-editor/assets/fonts/Inter-Regular.ttf").to_vec(),
+            )
+            .expect("la fuente Inter embebida es un TTF válido"),
+        );
+        let px = 48u32;
+        let center_y = 100.0_f32;
+        let item = Ui3dItem {
+            position: [0.0, 40.0],
+            size: [200.0, 120.0],
+            text: "H".into(),
+            font_size: px as f32,
+            alignment: UiTextAlignment::Center,
+            ..Default::default()
+        };
+        let glyph = atlas.glyph('H', px).expect("glifo H de Inter");
+        let vertices = atlas.build_3d_vertices(&[item]);
+        // Fondo (6) + glifo (6) en el plano XY con ancla cero.
+        assert_eq!(vertices.len(), 6 * 2);
+        let ys: Vec<f32> = vertices[6..]
+            .iter()
+            .map(|vertex| vertex.position[1])
+            .collect();
+        let top = ys.iter().copied().fold(f32::MAX, f32::min);
+        let bottom = ys.iter().copied().fold(f32::MIN, f32::max);
+        let (ascent, descent) = {
+            let font = atlas.font.as_ref().expect("fuente Inter");
+            let scaled = font.as_scaled(PxScale::from(px as f32));
+            (scaled.ascent(), scaled.descent())
+        };
+        let expected_top =
+            center_y + text_vertical_offset(ascent, descent) + glyph.bearing[1] - 0.5;
+        let expected_bottom = expected_top + glyph.rect.height as f32 + 1.0;
+        assert!(
+            (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
+            "glifo 3D centrado: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
+        );
     }
 
     /// Un quad sólido son 6 vértices (2 triángulos) con sus posiciones en NDC

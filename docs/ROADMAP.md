@@ -20,7 +20,7 @@ Viewport:
 
 Decouple mandatory selection: selecting an object in the Viewport should not force focus/selection in the Hierarchy.
 
-Force real-time Viewport updates during Play Mode (disable the editor's idle resource-saving mode while the game is running).
+Force real-time Viewport updates during Play Mode (disable the editor's idle resource-saving mode while the game is running) — fixed (D139).
 
 New Viewport Display Toggles:
 
@@ -92,11 +92,11 @@ Security & Packaging:
 Implement a binary asset packaging/compilation system for commercial distribution (enabled by default), keeping raw file export as a secondary option for debugging.
 
 5. Bugfixes
-Physics: Fix the collision penetration bug that causes the player to get stuck in the floor and prevents jumping despite allowing horizontal movement.
+Physics: Fix the collision penetration bug that causes the player to get stuck in the floor and prevents jumping despite allowing horizontal movement — fixed (D139).
 
-UI: Fix the alignment calculation (alignment = "center"): it currently positions the element at the bottom-center instead of the absolute geometric center.
+UI: Fix the alignment calculation (alignment = "center"): it currently positions the element at the bottom-center instead of the absolute geometric center — fixed (D139).
 
-Persistence: Properly save the state of the show_ui variable in the project file, aligned with show_colliders.
+Persistence: Properly save the state of the show_ui variable in the project file, aligned with show_colliders — fixed (D139).
 
 6. Long-Term Milestones
 Engine Systems:

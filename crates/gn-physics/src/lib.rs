@@ -17,9 +17,9 @@ use std::sync::Mutex;
 use gn_math::{Mat4, Quat, Vec3};
 use gn_scene::{BodyType, Collider, ColliderShape, Entity, World};
 use rapier3d::prelude::{
-    ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet, ContactPair, EventHandler,
-    LockedAxes, PhysicsWorld, Pose, Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
-    RigidBodyType, SharedShape, SoftBodySet, SoftBodyTearEvent,
+    ActiveCollisionTypes, ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet, ContactPair,
+    EventHandler, LockedAxes, PhysicsWorld, Pose, Real, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodySet, RigidBodyType, SharedShape, SoftBodySet, SoftBodyTearEvent,
 };
 
 /// Gravedad del mundo físico (m/s²), hacia abajo.
@@ -398,6 +398,15 @@ impl PhysicsSimulation {
                     else {
                         continue;
                     };
+                    // Un no empujable es un cuerpo Fixed: para que el aterrizaje
+                    // y los contactos con el suelo (también Fixed) sigan
+                    // generando eventos `on_collision`/`on_trigger`, su
+                    // collider habilita explícitamente los pares Fixed-Fixed.
+                    if non_pushable_dynamic {
+                        collider_builder = collider_builder.active_collision_types(
+                            ActiveCollisionTypes::default() | ActiveCollisionTypes::FIXED_FIXED,
+                        );
+                    }
                     // Pose local dentro del cuerpo rígido: el offset va en
                     // metros tal cual (el cuerpo ya lleva la rotación de la
                     // entidad, así que en el mundo se orienta con ella) y la
@@ -433,6 +442,28 @@ impl PhysicsSimulation {
                 }
             };
             bodies.insert(entity, handle);
+        }
+        // La fase amplia debe conocer los colliders antes del primer paso:
+        // la gravedad manual de los no empujables consulta el mundo con un
+        // rayo antes de que Rapier avance, y sin esta inicialización el
+        // primer rayo no ve el suelo y el cuerpo nace incrustado en él. Se
+        // siembran las hojas del BVH sin consumir las banderas de cambios de
+        // cuerpos/colliders (el primer paso debe seguir viéndolos nuevos).
+        let leaves: Vec<(ColliderHandle, rapier3d::prelude::Aabb)> = physics
+            .colliders
+            .iter()
+            .map(|(handle, collider)| {
+                (
+                    handle,
+                    collider
+                        .compute_broad_phase_aabb(&physics.integration_parameters, &physics.bodies),
+                )
+            })
+            .collect();
+        for (handle, aabb) in leaves {
+            physics
+                .broad_phase
+                .set_aabb(&physics.integration_parameters, handle, aabb);
         }
         Self {
             world: physics,
@@ -537,6 +568,7 @@ impl PhysicsSimulation {
         collider_mut.set_sensor(collider.is_trigger);
         collider_mut.set_friction(collider.friction.max(0.0));
         collider_mut.set_restitution(collider.restitution.clamp(0.0, 1.0));
+        collider_mut.set_contact_skin(collider.contact_offset.max(0.0));
         let local_center = match collider.shape {
             ColliderShape::Plane => {
                 collider.local_rotation() * Vec3::new(0.0, -PLANE_THICKNESS * 0.5, 0.0)
@@ -644,6 +676,19 @@ impl PhysicsSimulation {
                 true,
             );
         }
+        if let Some(collider_handle) = self.colliders.get(&entity).copied()
+            && let Some(collider) = self.world.colliders.get_mut(collider_handle)
+        {
+            // Si el cuerpo pasa a no empujable (Fixed) o deja de serlo, su
+            // collider habilita o retira los pares Fixed-Fixed para que los
+            // contactos con el suelo sigan reportándose.
+            let types = if non_pushable {
+                ActiveCollisionTypes::default() | ActiveCollisionTypes::FIXED_FIXED
+            } else {
+                ActiveCollisionTypes::default()
+            };
+            collider.set_active_collision_types(types);
+        }
         if !has_collider {
             body.set_additional_mass(component.mass.max(0.01), true);
         }
@@ -726,9 +771,45 @@ impl PhysicsSimulation {
             .map(|(_, toi)| toi)
     }
 
+    /// Penetración vertical de `entity` dentro de un sólido que tiene encima
+    /// (su cara superior mira hacia arriba): rayo no sólido hacia arriba
+    /// desde la cara inferior del AABB. Solo se considera una corrección
+    /// pequeña (hasta 0.5 m) para no confundirla con un techo lejano.
+    fn penetration_depth_up(&self, entity: Entity) -> f32 {
+        let Some(collider_handle) = self.colliders.get(&entity).copied() else {
+            return 0.0;
+        };
+        let Some(collider) = self.world.colliders.get(collider_handle) else {
+            return 0.0;
+        };
+        let aabb = collider.compute_aabb();
+        let center = (aabb.mins + aabb.maxs) * 0.5;
+        let origin = rapier3d::prelude::Vector::new(center.x, aabb.mins.y, center.z);
+        let filter = rapier3d::prelude::QueryFilter::new()
+            .exclude_collider(collider_handle)
+            .exclude_sensors();
+        // Solo si el borde inferior está DENTRO de un sólido: un rayo hacia
+        // arriba desde fuera tocaría la cara inferior de un techo cercano y
+        // no es penetración del suelo.
+        if self.world.intersect_point(origin, filter).next().is_none() {
+            return 0.0;
+        }
+        let ray =
+            rapier3d::prelude::Ray::new(origin, rapier3d::prelude::Vector::new(0.0, 1.0, 0.0));
+        match self.world.cast_ray_and_get_normal(&ray, 0.5, false, filter) {
+            // Desde dentro de una forma no sólida la normal apunta hacia
+            // dentro: salir por la cara superior da normal -Y.
+            Some((_, hit)) if hit.normal.y < -0.5 && hit.time_of_impact > 1e-5 => {
+                hit.time_of_impact
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Gravedad manual de los no empujables: son cuerpos `Fixed`, así que
     /// ningún contacto puede moverlos; aquí se les integra la caída en Y y se
-    /// paran al tocar algo por debajo.
+    /// paran al tocar algo por debajo. Si nacieron ligeramente incrustados
+    /// en el suelo, se elevan hasta la superficie.
     fn integrate_falling_non_pushables(&mut self, dt: f32) {
         let entities: Vec<Entity> = self
             .non_pushable
@@ -748,16 +829,21 @@ impl PhysicsSimulation {
             }
             let fall = speed * dt;
             let mut delta = fall;
+            let mut lift = 0.0;
             if fall < 0.0
                 && let Some(distance) = self.support_distance(entity, -fall + 0.05)
             {
                 if -delta >= distance {
                     delta = -distance.max(0.0);
                     speed = 0.0;
+                    if distance <= 1e-5 {
+                        lift = self.penetration_depth_up(entity);
+                    }
                 }
             }
             self.fall_speed.insert(entity, speed);
-            if delta.abs() <= 1e-6 {
+            let movement = delta + lift;
+            if movement.abs() <= 1e-6 {
                 continue;
             }
             let Some(body) = self.world.bodies.get_mut(handle) else {
@@ -766,7 +852,7 @@ impl PhysicsSimulation {
             let pose = *body.position();
             body.set_position(
                 Pose::from_parts(
-                    pose.translation + rapier3d::prelude::Vector::new(0.0, delta, 0.0),
+                    pose.translation + rapier3d::prelude::Vector::new(0.0, movement, 0.0),
                     pose.rotation,
                 ),
                 true,
@@ -1247,9 +1333,9 @@ mod tests {
     #[test]
     fn a_falling_cube_reports_a_contact_with_the_floor() {
         let (mut world, cube) = world_with_floor_and_falling_cube();
-        // El cubo que cae es empujable: un no empujable queda inerte (Fixed)
-        // y dos cuerpos inertes no generan contactos de solver ni eventos;
-        // lo que este test mide es el camino de eventos de un cuerpo que cae.
+        // El cubo que cae es empujable: aquí se mide el camino de contactos
+        // del solver; el no empujable tiene su propia regresión en
+        // `floor_contact_tests` (Fixed-Fixed con pares habilitados).
         world
             .insert(
                 cube,
@@ -1286,7 +1372,7 @@ mod tests {
     fn a_trigger_reports_a_trigger_event_instead_of_a_contact() {
         let (mut world, cube) = world_with_floor_and_falling_cube();
         // Como en el test de contacto: el cuerpo que cae es empujable para
-        // que haya eventos de solver (un no empujable queda inerte).
+        // recorrer el camino de eventos de un cuerpo dinámico del solver.
         world
             .insert(
                 cube,
@@ -2610,5 +2696,205 @@ mod pushable_tests {
             x_after_impulse > x_after_velocity + 0.05,
             "apply_impulse también lo mueve: {x_after_velocity} -> {x_after_impulse}"
         );
+    }
+}
+
+#[cfg(test)]
+mod floor_contact_tests {
+    use super::*;
+    use gn_scene::{Collider, ColliderShape, Physics, Transform};
+
+    /// Suelo estático de 10x10 con la cara superior en Y=0 (Plano o caja de
+    /// 0.4 m de grosor) y un cuerpo Dynamic por defecto (no empujable) con
+    /// la forma pedida, colocado en `spawn`.
+    fn floor_and_body(
+        floor_shape: ColliderShape,
+        body_shape: ColliderShape,
+        spawn: Vec3,
+    ) -> (World, Entity, Entity) {
+        let mut world = World::new();
+        let floor = world.spawn();
+        let (floor_translation, floor_scale) = match floor_shape {
+            ColliderShape::Box => (Vec3::new(0.0, -0.2, 0.0), Vec3::new(10.0, 0.4, 10.0)),
+            _ => (Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0)),
+        };
+        world
+            .insert(
+                floor,
+                Transform {
+                    translation: floor_translation,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape: floor_shape,
+                    scale: floor_scale,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let body = world.spawn();
+        world
+            .insert(
+                body,
+                Transform {
+                    translation: spawn,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                body,
+                Collider {
+                    shape: body_shape,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert(body, Physics::default()).unwrap();
+        world.propagate();
+        (world, floor, body)
+    }
+
+    fn involves(event: &CollisionEvent, a: Entity, b: Entity) -> bool {
+        (event.a == a && event.b == b) || (event.a == b && event.b == a)
+    }
+
+    /// Un cuerpo Dynamic no empujable (el valor por defecto de `Physics`)
+    /// aterriza en un Plano y en una caja, y `on_collision` recibe el
+    /// contacto en ambos casos (antes los pares Fixed-Fixed se filtraban).
+    #[test]
+    fn a_dynamic_body_reports_contact_when_landing_on_plane_and_box() {
+        for floor_shape in [ColliderShape::Plane, ColliderShape::Box] {
+            for body_shape in [ColliderShape::Capsule, ColliderShape::Box] {
+                let (mut world, floor, body) =
+                    floor_and_body(floor_shape, body_shape, Vec3::new(0.0, 1.0, 0.0));
+                let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+                let mut contacted = false;
+                for _ in 0..120 {
+                    simulation.step(&mut world, FIXED_STEP);
+                    for event in simulation.drain_collision_events() {
+                        if event.kind == CollisionKind::Contact && involves(&event, body, floor) {
+                            contacted = true;
+                        }
+                    }
+                }
+                assert!(
+                    contacted,
+                    "contacto cuerpo-suelo reportado ({floor_shape:?}, {body_shape:?})"
+                );
+                let rest_y = world.transform_of(body).unwrap().translation.y;
+                assert!(
+                    (rest_y - 0.5).abs() < 2e-3,
+                    "descansa sobre Y=0 sin incrustarse ({floor_shape:?}, {body_shape:?}): {rest_y}"
+                );
+                let (min, _) = simulation.collider_aabb(body).expect("collider del cuerpo");
+                assert!(
+                    min.y >= -1e-3,
+                    "el AABB no penetra el suelo ({floor_shape:?}, {body_shape:?}): {}",
+                    min.y
+                );
+            }
+        }
+    }
+
+    /// Regresión: el jugador Dynamic (cápsula, Physics por defecto) aterriza
+    /// y puede saltar con `apply_impulse(0, 10, 0)` mientras se mueve en X
+    /// cada paso; no se queda pegado ni clavado en el suelo, en Plano y caja.
+    #[test]
+    fn a_landed_player_jumps_with_an_impulse_while_moving_horizontally() {
+        for floor_shape in [ColliderShape::Plane, ColliderShape::Box] {
+            let (mut world, _floor, player) = floor_and_body(
+                floor_shape,
+                ColliderShape::Capsule,
+                Vec3::new(0.0, 1.0, 0.0),
+            );
+            let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+            for _ in 0..90 {
+                simulation.step(&mut world, FIXED_STEP);
+            }
+            let rest = world.transform_of(player).unwrap().translation;
+            assert!(
+                (rest.y - 0.5).abs() < 2e-3,
+                "aterrizó en el suelo ({floor_shape:?}): {rest:?}"
+            );
+            simulation.apply_impulse(player, Vec3::new(0.0, 10.0, 0.0));
+            assert!(
+                simulation.body_velocity(player).is_some_and(|v| v.y > 0.5),
+                "el impulso da velocidad vertical positiva al instante ({floor_shape:?}): {:?}",
+                simulation.body_velocity(player)
+            );
+            let mut max_y = rest.y;
+            for step in 0..30 {
+                let vy = simulation
+                    .body_velocity(player)
+                    .map(|velocity| velocity.y)
+                    .unwrap_or(0.0);
+                simulation.set_body_velocity(player, Vec3::new(3.0, vy, 0.0));
+                simulation.step(&mut world, FIXED_STEP);
+                let position = world.transform_of(player).unwrap().translation;
+                assert!(
+                    position.y >= 0.0,
+                    "paso {step}: no atraviesa el suelo ({floor_shape:?}): {}",
+                    position.y
+                );
+                max_y = max_y.max(position.y);
+            }
+            let after = world.transform_of(player).unwrap().translation;
+            assert!(
+                max_y > rest.y + 0.5,
+                "el salto despega del suelo ({floor_shape:?}): {max_y} vs {}",
+                rest.y
+            );
+            assert!(
+                after.x > 0.5,
+                "el movimiento horizontal continúa durante el salto ({floor_shape:?}): {}",
+                after.x
+            );
+        }
+    }
+
+    /// Un jugador que nace ligeramente incrustado en el suelo (cara inferior
+    /// por debajo de Y=0) se despenetra hasta apoyarse y también puede saltar.
+    #[test]
+    fn a_player_spawned_inside_the_floor_recovers_and_can_jump() {
+        for floor_shape in [ColliderShape::Plane, ColliderShape::Box] {
+            for spawn_y in [0.499, 0.49, 0.4] {
+                let (mut world, _floor, player) = floor_and_body(
+                    floor_shape,
+                    ColliderShape::Capsule,
+                    Vec3::new(0.0, spawn_y, 0.0),
+                );
+                let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+                for _ in 0..30 {
+                    simulation.step(&mut world, FIXED_STEP);
+                }
+                let rest_y = world.transform_of(player).unwrap().translation.y;
+                assert!(
+                    (rest_y - 0.5).abs() < 2e-3,
+                    "se despenetra hasta apoyarse ({floor_shape:?}, spawn {spawn_y}): {rest_y}"
+                );
+                simulation.apply_impulse(player, Vec3::new(0.0, 10.0, 0.0));
+                assert!(
+                    simulation.body_velocity(player).is_some_and(|v| v.y > 0.5),
+                    "puede saltar tras recuperarse ({floor_shape:?}, spawn {spawn_y}): {:?}",
+                    simulation.body_velocity(player)
+                );
+                let mut max_y = rest_y;
+                for _ in 0..15 {
+                    simulation.step(&mut world, FIXED_STEP);
+                    max_y = max_y.max(world.transform_of(player).unwrap().translation.y);
+                }
+                assert!(
+                    max_y > rest_y + 0.5,
+                    "el salto gana altura ({floor_shape:?}, spawn {spawn_y}): {max_y} vs {rest_y}"
+                );
+            }
+        }
     }
 }

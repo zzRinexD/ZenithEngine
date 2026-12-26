@@ -73,6 +73,11 @@ pub struct GameConfig {
     pub scene: Option<String>,
 }
 
+/// Valor por defecto de las opciones que nacen activadas.
+fn default_true() -> bool {
+    true
+}
+
 /// Contenido del manifiesto `project.zenproj`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -85,6 +90,11 @@ pub struct ProjectManifest {
     /// anteriores cargan con el valor por defecto).
     #[serde(default)]
     pub show_colliders: bool,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar la
+    /// previsualización de UI en el Viewport? (activado por defecto;
+    /// los manifiestos anteriores cargan con true).
+    #[serde(default = "default_true")]
+    pub show_ui: bool,
     /// Configuración del juego exportado (opcional: proyectos anteriores no
     /// la tienen y el runtime usa los valores por defecto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +107,7 @@ impl ProjectManifest {
             name: name.into(),
             version: PROJECT_VERSION,
             show_colliders: false,
+            show_ui: true,
             game: None,
         }
     }
@@ -135,6 +146,7 @@ mod tests {
     #[test]
     fn roundtrips_name_version_and_game_config() {
         let mut manifest = ProjectManifest::new("Demo");
+        manifest.show_ui = false;
         manifest.game = Some(GameConfig {
             window: GameWindowMode::Fullscreen,
             scene: Some("scenes/inicio.zen".into()),
@@ -142,6 +154,7 @@ mod tests {
         let json = manifest.to_json().expect("serializa");
         let loaded = ProjectManifest::from_json(&json).expect("carga");
         assert_eq!(loaded, manifest);
+        assert!(!loaded.show_ui);
     }
 
     #[test]
@@ -149,7 +162,12 @@ mod tests {
         let manifest = ProjectManifest::from_json(r#"{"name": "x", "version": 1}"#)
             .expect("manifiesto anterior");
         assert!(!manifest.show_colliders);
+        assert!(
+            manifest.show_ui,
+            "la UI visible por defecto en manifiestos viejos"
+        );
         assert!(manifest.game.is_none());
+        assert!(ProjectManifest::new("x").show_ui);
     }
 
     #[test]
