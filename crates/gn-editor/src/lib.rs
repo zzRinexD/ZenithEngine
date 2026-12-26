@@ -13,6 +13,7 @@ pub mod explorer;
 pub mod export;
 pub mod gizmo;
 pub mod hierarchy;
+pub mod ipc;
 pub mod history;
 pub mod inspector;
 pub mod layout;

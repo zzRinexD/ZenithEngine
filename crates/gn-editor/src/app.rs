@@ -5150,6 +5150,7 @@ pub struct EditorApp {
     /// Proyecto abierto (una carpeta con manifiesto), si lo hay: el
     /// Explorador navega su árbol y las escenas se crean dentro.
     project: Option<crate::project::Project>,
+    ipc: Option<crate::ipc::IpcServer>,
     /// Árbol escaneado del proyecto para el Explorador (se rescaniza
     /// tras cada operación de archivos).
     explorer_tree: Option<crate::project::ProjectEntry>,
@@ -7331,6 +7332,21 @@ impl EditorApp {
     }
 
     #[allow(dead_code)] // los tests construyen el editor por aquí
+    fn poll_ipc(&mut self) {
+        let Some(ipc) = self.ipc.as_ref() else { return; };
+        let mut pending = Vec::new();
+        while let Some(req) = ipc.try_recv() {
+            pending.push(req);
+        }
+        for req in pending {
+            let resp = match req.command.as_str() {
+                "list" => crate::ipc::ok_response("ok".into()),
+                _ => crate::ipc::err_response(format!("command not yet implemented: {}", req.command)),
+            };
+            let _ = req.responder.send(resp);
+        }
+    }
+
     fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
         Self::new_with_options(i18n, exit_after_frames, false)
     }
@@ -7573,6 +7589,7 @@ impl EditorApp {
             viewport_dirty: true,
             viewport_renders: 0,
             project: None,
+            ipc: None,
             explorer_tree: None,
             explorer: crate::explorer::ExplorerState::new(),
             pending_delete: None,
@@ -8668,6 +8685,11 @@ impl EditorApp {
                 self.show_lighting = project.manifest().show_lighting;
                 self.show_grid = project.manifest().show_grid;
                 self.project = Some(project);
+                if let Some(p) = self.project.as_ref() {
+                    if let Ok(srv) = crate::ipc::IpcServer::start(p.root().to_path_buf()) {
+                        self.ipc = Some(srv);
+                    }
+                }
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.reset_lua_tabs();
                 self.rescan_explorer();
@@ -15404,6 +15426,7 @@ impl EditorApp {
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
+        self.poll_ipc();
         let ctx = ui.ctx().clone();
         self.editor_panels(ui);
 
