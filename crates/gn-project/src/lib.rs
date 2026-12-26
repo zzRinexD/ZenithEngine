@@ -424,3 +424,56 @@ mod tests {
         let _ = fs::remove_dir_all(&dir2);
     }
 }
+
+/// Lector de archivos `.zpak` empaquetados por el editor.
+#[derive(Debug, Clone)]
+pub struct ZpakEntry {
+    pub path: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ZpakReader {
+    pub entries: Vec<ZpakEntry>,
+}
+
+impl ZpakReader {
+    /// Abre un archivo `.zpak` y lee todas las entradas en memoria.
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        let data = std::fs::read(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        if data.len() < 8 || &data[0..4] != b"ZPAK" {
+            return Err("archivo .zpak inválido (magia incorrecta)".into());
+        }
+        let mut cursor = 8usize;
+        let count = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            if cursor + 4 > data.len() { return Err("archivo .zpak truncado".into()); }
+            let path_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            if cursor + path_len > data.len() { return Err("archivo .zpak truncado".into()); }
+            let path = String::from_utf8(data[cursor..cursor + path_len].to_vec())
+                .map_err(|_| "ruta no UTF-8 en .zpak".to_string())?;
+            cursor += path_len;
+            if cursor + 4 > data.len() { return Err("archivo .zpak truncado".into()); }
+            let content_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            if cursor + content_len > data.len() { return Err("archivo .zpak truncado".into()); }
+            let content = data[cursor..cursor + content_len].to_vec();
+            cursor += content_len;
+            entries.push(ZpakEntry { path, content });
+        }
+        Ok(ZpakReader { entries })
+    }
+
+    /// Busca una entrada por ruta (con barras).
+    pub fn get(&self, path: &str) -> Option<&ZpakEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    /// Contenido de texto de una entrada.
+    pub fn read_text(&self, path: &str) -> Option<String> {
+        self.get(path).and_then(|e| String::from_utf8(e.content.clone()).ok())
+    }
+}

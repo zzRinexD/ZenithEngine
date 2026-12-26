@@ -1283,6 +1283,7 @@ dependencies = [
  "gn-rhi",
  "gn-scene",
  "gn-script",
+ "serde_json",
  "winit",
 ]
 

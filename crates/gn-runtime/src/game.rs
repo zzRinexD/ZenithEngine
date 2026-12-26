@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use gn_log::{debug, info, warn};
 use gn_math::{EulerRot, Quat, Vec3};
-use gn_project::{GameConfig, PROJECT_MANIFEST, ProjectManifest};
+use gn_project::{GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest};
 
 /// Proyecto de juego localizado: raíz, manifiesto y escena inicial.
 #[derive(Debug, Clone)]
@@ -20,11 +20,21 @@ pub struct GameProject {
     pub root: PathBuf,
     pub manifest: ProjectManifest,
     pub scene: PathBuf,
+    /// Configuración del juego (zen.config) si está disponible.
+    pub zen_config: Option<gn_project::ZenConfig>,
 }
 
 impl GameProject {
-    /// Configuración de ventana (la del manifiesto o la de por defecto).
+    /// Configuración de ventana: prioriza zen.config si existe.
     pub fn window_config(&self) -> GameConfig {
+        if let Some(cfg) = &self.zen_config {
+            let window = match cfg.window_mode {
+                gn_project::WindowMode::Maximized => GameWindowMode::Maximized,
+                gn_project::WindowMode::Fullscreen | gn_project::WindowMode::BorderlessFullscreen => GameWindowMode::Fullscreen,
+                _ => GameWindowMode::Window1280x720,
+            };
+            return GameConfig { window, scene: cfg.start_scene.clone() };
+        }
         self.manifest.game.clone().unwrap_or_default()
     }
 }
@@ -74,37 +84,53 @@ pub fn find_project_file(dir: &Path) -> Option<PathBuf> {
 
 /// Carga un proyecto de juego desde una carpeta o desde su `.zenproj`.
 pub fn load_project(path: &Path) -> Result<GameProject, String> {
+    let root = if path.is_dir() { path.to_path_buf() } else {
+        path.parent().ok_or_else(|| format!("{} no tiene carpeta padre", path.display()))?.to_path_buf()
+    };
+
+    // ¿Hay un game.zpak junto al ejecutable/carpeta?
+    let zpak_path = root.join("game.zpak");
+    let zpak = if zpak_path.is_file() {
+        gn_project::ZpakReader::open(&zpak_path).ok()
+    } else {
+        None
+    };
+
+    // zen.config: primero del .zpak, luego del disco.
+    let zen_config = if let Some(z) = &zpak {
+        z.read_text("zen.config")
+            .and_then(|t| serde_json::from_str::<gn_project::ZenConfig>(&t).ok())
+    } else {
+        gn_project::ZenConfig::load(&root)
+            .and_then(|result| result.ok())
+    };
+
     let manifest_path = if path.is_dir() {
         find_project_file(path).ok_or_else(|| {
-            format!(
-                "no hay ningún .zenproj en {} (¿exportaste el juego?)",
-                path.display()
-            )
+            format!("no hay ningún .zenproj en {} (¿exportaste el juego?)", path.display())
         })?
     } else {
         path.to_path_buf()
     };
-    let root = manifest_path
-        .parent()
-        .ok_or_else(|| format!("{} no tiene carpeta padre", manifest_path.display()))?
-        .to_path_buf();
     let text = std::fs::read_to_string(&manifest_path)
         .map_err(|error| format!("no se pudo leer {}: {error}", manifest_path.display()))?;
     let manifest = ProjectManifest::from_json(&text)?;
-    let scene = match manifest.game.as_ref().and_then(|game| game.scene.clone()) {
+
+    // Escena inicial: zen.config.start_scene tiene prioridad.
+    let scene_rel = zen_config.as_ref().and_then(|c| c.start_scene.clone())
+        .or_else(|| manifest.game.as_ref().and_then(|g| g.scene.clone()));
+    let scene = match scene_rel {
         Some(relative) => root.join(relative),
         None => first_scene(&root.join("scenes"))?,
     };
-    if !scene.is_file() {
-        return Err(format!(
-            "la escena inicial {} no existe (¿se copió scenes/?)",
-            scene.display()
-        ));
+    if !scene.is_file() && zpak.is_none() {
+        return Err(format!("la escena inicial {} no existe", scene.display()));
     }
     Ok(GameProject {
         root,
         manifest,
         scene,
+        zen_config,
     })
 }
 
@@ -2364,5 +2390,58 @@ mod tests {
         assert_eq!(pointer.cursor(), Some([12.0, -4.0]));
         pointer.accumulate((1.5, 2.0));
         assert_eq!(pointer.cursor(), Some([13.5, -2.0]));
+    }
+
+    /// Escribe un archivo `.zpak` mínimo en `path` con las entradas dadas.
+    fn write_zpak(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let mut out = Vec::new();
+        out.write_all(b"ZPAK").unwrap();
+        out.write_all(&1u32.to_le_bytes()).unwrap();
+        out.write_all(&(entries.len() as u32).to_le_bytes()).unwrap();
+        for (rel, content) in entries {
+            let p = rel.as_bytes();
+            out.write_all(&(p.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(p).unwrap();
+            out.write_all(&(content.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(content).unwrap();
+        }
+        std::fs::write(path, &out).unwrap();
+    }
+
+    #[test]
+    fn zen_config_from_zpak_applies_window_and_scene() {
+        let root = temp_project("runtime_zpak");
+        std::fs::write(root.join("scenes/inicio.zen"), r#"{"name":"Inicio"}"#).unwrap();
+
+        let config = gn_project::ZenConfig {
+            game_name: "Mi Juego".into(),
+            window_title: "Mi Título".into(),
+            icon_path: None,
+            window_mode: gn_project::WindowMode::Maximized,
+            resolution: [1920, 1080],
+            start_scene: Some("scenes/inicio.zen".into()),
+        };
+        write_zpak(
+            &root.join("game.zpak"),
+            &[
+                ("zen.config", serde_json::to_string(&config).unwrap().as_bytes()),
+                ("scenes/inicio.zen", r#"{"name":"Inicio"}"#.as_bytes()),
+            ],
+        );
+
+        let project = load_project(&root).expect("carga");
+        eprintln!("DBG zpak_exists={} zen_config={:?}", root.join("game.zpak").is_file(), project.zen_config);
+        assert_eq!(project.zen_config.as_ref().unwrap().window_title, "Mi Título");
+        assert_eq!(project.window_config().scene, Some("scenes/inicio.zen".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zen_config_from_folder_falls_back_to_zenproj() {
+        let root = temp_project("runtime_folder");
+        let project = load_project(&root).expect("carga");
+        assert!(project.zen_config.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
