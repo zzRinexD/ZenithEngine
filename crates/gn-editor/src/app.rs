@@ -5332,9 +5332,9 @@ impl EditorApp {
     /// queda oculta, su fila ancestro plegada lo marca
     /// (`selected_hidden`) y la selección se conserva.
     fn hierarchy_panel(&mut self, ui: &mut egui::Ui) {
-        // En Modo Play la edición está congelada: el panel se ve pero no
-        // responde.
-        if self.play.is_some() {
+        // En Modo Play la edición está congelada: solo el Explorador se
+        // deshabilita; la Consola queda habilitada.
+        if self.play.is_some() && self.console.bottom_panel == crate::console::BottomPanel::Explorer {
             ui.disable();
         }
         panel_title(ui, self.i18n.t(TextKey::Hierarchy), PanelIcon::Hierarchy);
@@ -5779,9 +5779,9 @@ impl EditorApp {
     /// edicion pedida para aplicarla tras el panel. Extraido de ui() para
     /// poder probarlo headless con eventos sinteticos (arreglo 5b-bis).
     fn inspector_panel(&mut self, ui: &mut egui::Ui) -> Option<(gn_scene::Entity, InspectorEdit)> {
-        // En Modo Play la edición está congelada: el panel se ve pero no
-        // responde.
-        if self.play.is_some() {
+        // En Modo Play la edición está congelada: solo el Explorador se
+        // deshabilita; la Consola queda habilitada.
+        if self.play.is_some() && self.console.bottom_panel == crate::console::BottomPanel::Explorer {
             ui.disable();
         }
         // 5g: red de cierre de la interacción anterior si el
@@ -15367,10 +15367,6 @@ impl EditorApp {
         let status = layout.status;
         let font = egui::FontId::proportional(11.0);
         // Izquierda: último error de script (o el aviso del Modo Play).
-        let script_error = self
-            .play
-            .as_ref()
-            .and_then(|play| play.last_script_error.clone());
         // Aviso efímero (guardado de código, etc.): caduca solo y pide un
         // repintado justo al vencer para que desaparezca.
         let now = ui.ctx().input(|input| input.time);
@@ -15383,21 +15379,14 @@ impl EditorApp {
             }
         }
         let notice = self.status_notice.as_ref().map(|(text, _)| text.clone());
-        let left = script_error
-            .clone()
-            .or_else(|| self.play_notice.clone())
-            .or(notice);
+        let left = self.play_notice.clone().or(notice);
         if let Some(text) = left {
             ui.painter().text(
                 egui::pos2(status.left() + 8.0, status.center().y),
                 egui::Align2::LEFT_CENTER,
                 text,
                 font.clone(),
-                if script_error.is_some() {
-                    crate::theme::ERROR_TEXT
-                } else {
-                    crate::theme::TEXT_MUTED
-                },
+                crate::theme::TEXT_MUTED,
             );
         }
         let right = format!(
