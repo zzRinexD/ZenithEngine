@@ -7,9 +7,14 @@
 //! de forma distinta.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
-/// Nombre del manifiesto que identifica la carpeta como proyecto.
+/// Nombre del manifiesto del proyecto del editor (`project.zenproj`).
 pub const PROJECT_MANIFEST: &str = "project.zenproj";
+
+/// Nombre del manifiesto del juego compilado (`zen.config`), desacoplado del
+/// proyecto del editor. Almacena la configuración del juego final.
+pub const ZEN_CONFIG: &str = "zen.config";
 
 /// Versión del formato del manifiesto.
 pub const PROJECT_VERSION: u32 = 1;
@@ -71,6 +76,141 @@ pub struct GameConfig {
     /// usa la primera escena encontrada en `scenes/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+}
+
+/// Modo de arranque de la ventana del juego compilado (zen.config).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowMode {
+    /// Ventana normal con resolución configurable.
+    #[default]
+    #[serde(rename = "windowed")]
+    Windowed,
+    /// Ventana maximizada al arrancar.
+    #[serde(rename = "maximized")]
+    Maximized,
+    /// Pantalla completa sin bordes del monitor actual.
+    #[serde(rename = "borderless_fullscreen")]
+    BorderlessFullscreen,
+    /// Pantalla completa exclusiva.
+    #[serde(rename = "fullscreen")]
+    Fullscreen,
+}
+
+impl WindowMode {
+    /// ¿Arranca maximizada?
+    pub fn maximized(self) -> bool {
+        matches!(self, WindowMode::Maximized)
+    }
+
+    /// ¿Arranca a pantalla completa (borderless o exclusiva)?
+    pub fn fullscreen(self) -> bool {
+        matches!(self, WindowMode::Fullscreen | WindowMode::BorderlessFullscreen)
+    }
+}
+
+/// Configuración del juego compilado almacenada en `zen.config`.
+///
+/// Desacoplada de `project.zenproj` (que solo guarda preferencias del
+/// editor). El runtime la lee para saber cómo arrancar la ventana y qué
+/// escena cargar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZenConfig {
+    /// Nombre del juego y nombre base del ejecutable `.exe` generado.
+    pub game_name: String,
+    /// Título de la ventana del juego.
+    pub window_title: String,
+    /// Ruta relativa al archivo `.ico` del juego (opcional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
+    /// Modo de arranque de la ventana.
+    #[serde(default)]
+    pub window_mode: WindowMode,
+    /// Resolución inicial en modo ventana (ancho x alto).
+    #[serde(default = "default_zen_resolution")]
+    pub resolution: [u32; 2],
+    /// Escena principal con la que arranca el juego (relativa al proyecto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_scene: Option<String>,
+}
+
+fn default_zen_resolution() -> [u32; 2] {
+    [DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT]
+}
+
+impl Default for ZenConfig {
+    fn default() -> Self {
+        Self {
+            game_name: "Juego".into(),
+            window_title: "Juego".into(),
+            icon_path: None,
+            window_mode: WindowMode::default(),
+            resolution: [DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT],
+            start_scene: None,
+        }
+    }
+}
+
+impl ZenConfig {
+    /// Ruta de `zen.config` dentro de la raíz del proyecto.
+    pub fn path(project_root: &Path) -> PathBuf {
+        project_root.join(ZEN_CONFIG)
+    }
+
+    /// Lee `zen.config` si existe; si no, devuelve `None`.
+    pub fn load(project_root: &Path) -> Option<Result<Self, String>> {
+        let path = Self::path(project_root);
+        let text = std::fs::read_to_string(&path).ok()?;
+        Some(
+            serde_json::from_str(&text)
+                .map_err(|error| format!("{} no es JSON válido: {error}", path.display())),
+        )
+    }
+
+    /// Guarda `zen.config` en la raíz del proyecto (JSON legible).
+    pub fn save(&self, project_root: &Path) -> Result<(), String> {
+        let path = Self::path(project_root);
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("no se pudo serializar zen.config: {error}"))?;
+        std::fs::write(&path, json)
+            .map_err(|error| format!("no se pudo escribir {}: {error}", path.display()))
+    }
+
+    /// Migración automática: si existe `game.zenproj` con el bloque `game`
+    /// y no existe `zen.config`, crea `zen.config` a partir de esos valores
+    /// sin tocar el manifiesto del editor.
+    pub fn migrate_from_project_manifest(project_root: &Path) -> Result<Option<Self>, String> {
+        let manifest_path = project_root.join(PROJECT_MANIFEST);
+        let text = match std::fs::read_to_string(&manifest_path) {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        let manifest: ProjectManifest = match serde_json::from_str(&text) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        };
+        let Some(game) = manifest.game else {
+            return Ok(None);
+        };
+        // Si ya existe zen.config, no sobrescribir.
+        if Self::path(project_root).is_file() {
+            return Ok(None);
+        }
+        let (width, height) = game.window.resolution();
+        let config = Self {
+            game_name: manifest.name.clone(),
+            window_title: manifest.name.clone(),
+            icon_path: None,
+            window_mode: match game.window {
+                GameWindowMode::Maximized => WindowMode::Maximized,
+                GameWindowMode::Fullscreen => WindowMode::Fullscreen,
+                _ => WindowMode::Windowed,
+            },
+            resolution: [width, height],
+            start_scene: game.scene,
+        };
+        config.save(project_root)?;
+        Ok(Some(config))
+    }
 }
 
 /// Valor por defecto de las opciones que nacen activadas.
@@ -202,5 +342,85 @@ mod tests {
         assert!(GameWindowMode::Maximized.maximized());
         assert!(GameWindowMode::Fullscreen.fullscreen());
         assert!(!GameWindowMode::Window1280x720.maximized());
+    }
+
+    #[test]
+    fn zen_config_roundtrips_json() {
+        let mut config = ZenConfig::default();
+        config.game_name = "Mi Juego".into();
+        config.window_title = "Mi Juego - Demo".into();
+        config.icon_path = Some("assets/icono.ico".into());
+        config.window_mode = WindowMode::BorderlessFullscreen;
+        config.resolution = [1920, 1080];
+        config.start_scene = Some("scenes/nivel1.zen".into());
+
+        let json = serde_json::to_string_pretty(&config).expect("serializa");
+        let loaded: ZenConfig = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.resolution, [1920, 1080]);
+        assert!(loaded.window_mode.fullscreen());
+    }
+
+    #[test]
+    fn zen_config_defaults_are_sensible() {
+        let config = ZenConfig::default();
+        assert_eq!(config.game_name, "Juego");
+        assert_eq!(config.window_title, "Juego");
+        assert_eq!(config.window_mode, WindowMode::Windowed);
+        assert_eq!(config.resolution, [DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT]);
+        assert!(!config.window_mode.maximized());
+        assert!(!config.window_mode.fullscreen());
+        assert_eq!(WindowMode::Maximized.maximized(), true);
+        assert_eq!(WindowMode::Fullscreen.fullscreen(), true);
+        assert_eq!(WindowMode::BorderlessFullscreen.fullscreen(), true);
+    }
+
+    #[test]
+    fn zen_config_migrates_from_project_manifest_game_block() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("gng_zen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("carpeta temporal");
+
+        // project.zenproj con bloque game antiguo y SIN zen.config.
+        let manifest = ProjectManifest {
+            name: "Proyecto Antiguo".into(),
+            version: PROJECT_VERSION,
+            show_colliders: false,
+            show_ui: true,
+            show_logical_entities: true,
+            show_lighting: true,
+            show_grid: true,
+            game: Some(GameConfig {
+                window: GameWindowMode::Window1920x1080,
+                scene: Some("scenes/main.zen".into()),
+            }),
+        };
+        fs::write(dir.join(PROJECT_MANIFEST), manifest.to_json().unwrap()).unwrap();
+
+        let migrated = ZenConfig::migrate_from_project_manifest(&dir).expect("migra");
+        assert!(migrated.is_some());
+        let config = migrated.unwrap();
+        assert_eq!(config.game_name, "Proyecto Antiguo");
+        assert_eq!(config.window_title, "Proyecto Antiguo");
+        assert_eq!(config.window_mode, WindowMode::Windowed);
+        assert_eq!(config.resolution, [1920, 1080]);
+        assert_eq!(config.start_scene.as_deref(), Some("scenes/main.zen"));
+        assert!(dir.join(ZEN_CONFIG).is_file());
+
+        // Segundo llamado: ya existe zen.config, no sobrescribe.
+        let again = ZenConfig::migrate_from_project_manifest(&dir).expect("no migra dos veces");
+        assert!(again.is_none());
+
+        // project.zenproj sin bloque game: no migra nada.
+        let dir2 = std::env::temp_dir().join(format!("gng_zen2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let empty = ProjectManifest::new("Vacio");
+        fs::write(dir2.join(PROJECT_MANIFEST), empty.to_json().unwrap()).unwrap();
+        assert!(ZenConfig::migrate_from_project_manifest(&dir2).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
