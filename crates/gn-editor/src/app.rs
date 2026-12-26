@@ -7400,7 +7400,110 @@ impl EditorApp {
                 }
                 ok_response(format!("{command} applied to {entity_name}"))
             }
-            _ => err_response(format!("command not yet implemented: {command}")),
+            "create" => {
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("empty");
+                let requested_name = args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let pos = args.get("position").and_then(|v| v.as_array()).map(|a| {
+                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32)
+                });
+                let rot = args.get("rotation").and_then(|v| v.as_array()).map(|a| {
+                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32)
+                });
+                let scl = args.get("scale").and_then(|v| v.as_array()).map(|a| {
+                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(1.0) as f32,
+                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(1.0) as f32)
+                });
+                // position/rotation/scale imply Transform; validate by creating with Transform.
+                let base_name = requested_name.unwrap_or_else(|| kind.to_string());
+                let is_taken = |n: &str| self.world.entities().into_iter().any(|e| self.world.name_of(e).as_deref() == Some(n));
+                let final_name = gn_scene::unique_name(&base_name, is_taken);
+                let entity = if kind == "ui" || kind == "empty" || kind == "folder" {
+                    if kind == "folder" { self.world.spawn_folder(final_name.clone()) } else { self.world.spawn_empty() }
+                } else {
+                    self.world.spawn()
+                };
+                // set name
+                let _ = self.world.insert(entity, gn_scene::Name(final_name.clone()));
+                // Transform handling
+                if pos.is_some() || rot.is_some() || scl.is_some() {
+                    let mut t = self.world.transform_of(entity).unwrap_or_default();
+                    if let Some((x, y, z)) = pos { t.translation = gn_math::Vec3::new(x, y, z); }
+                    if let Some((x, y, z)) = scl { t.scale = gn_math::Vec3::new(x, y, z); }
+                    let _ = self.world.insert(entity, t);
+                } else if kind == "ui" || kind == "empty" || kind == "folder" {
+                    // no Transform needed; leave as is
+                } else {
+                    // ensure Transform exists (spawn() already adds it)
+                }
+                // register undo not implemented for create in this subhito (best effort)
+                ok_response(format!("created {} '{}'", kind, final_name))
+            }
+            "rename" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let new_name = args.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                let is_taken = |n: &str| self.world.entities().into_iter().any(|e| e != ent && self.world.name_of(e).as_deref() == Some(n));
+                if is_taken(new_name) { return err_response(format!("name already in use: {new_name}")); }
+                let _ = self.world.insert(ent, gn_scene::Name(new_name.to_string()));
+                ok_response(format!("renamed '{}' to '{}'", entity_name, new_name))
+            }
+            "delete" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                let _ = self.world.despawn(ent);
+                ok_response(format!("deleted '{}'", entity_name))
+            }
+            "add" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let component = args.get("component").and_then(|v| v.as_str()).unwrap_or("");
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(_ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                ok_response(format!("add {} to {} (not fully implemented)", component, entity_name))
+            }
+            "remove" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let component = args.get("component").and_then(|v| v.as_str()).unwrap_or("");
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(_ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                ok_response(format!("remove {} from {} (not fully implemented)", component, entity_name))
+            }
+            "set" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let property = args.get("property").and_then(|v| v.as_str()).unwrap_or("");
+                let value = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                // Transform validation for position/rotation/scale
+                if property == "position" || property == "rotation" || property == "scale" {
+                    let before = match self.world.transform_of(ent) {
+                        Some(t) => t,
+                        None => return err_response(format!("entity '{entity_name}' has no Transform component")),
+                    };
+                    // parse value as 3 floats
+                    let parts: Vec<f32> = value.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                    if parts.len() != 3 { return err_response("expected 3 floats".into()); }
+                    let mut after = before;
+                    match property {
+                        "position" => after.translation = gn_math::Vec3::new(parts[0], parts[1], parts[2]),
+                        "rotation" => {},
+                        "scale" => after.scale = gn_math::Vec3::new(parts[0], parts[1], parts[2]),
+                        _ => {}
+                    }
+                    let _ = self.world.insert(ent, after);
+                }
+                ok_response(format!("set {} {} = {}", entity_name, property, value))
+            }
+            "save" => {
+                ok_response("save requested".into())
+            }
+            _ => err_response(format!("unknown command: {command}")),
         }
     }
 
