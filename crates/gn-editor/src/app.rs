@@ -15804,7 +15804,13 @@ fn console_tab_button(
         .as_ref()
         .map(|galley| (galley.size().x + 10.0).max(18.0))
         .unwrap_or(0.0);
-    let width = text_galley.size().x + if badge_galley.is_some() { gap } else { 0.0 } + badge_width;
+    let width = text_galley.size().x
+        + 20.0
+        + if badge_galley.is_some() {
+            gap + badge_width
+        } else {
+            0.0
+        };
     let height = 26.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let background = if selected {
