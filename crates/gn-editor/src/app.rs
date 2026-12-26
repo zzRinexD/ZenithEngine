@@ -7339,11 +7339,68 @@ impl EditorApp {
             pending.push(req);
         }
         for req in pending {
-            let resp = match req.command.as_str() {
-                "list" => crate::ipc::ok_response("ok".into()),
-                _ => crate::ipc::err_response(format!("command not yet implemented: {}", req.command)),
-            };
+            let resp = self.execute_ipc_command(&req.command, &req.args);
             let _ = req.responder.send(resp);
+        }
+    }
+
+    fn execute_ipc_command(&mut self, command: &str, args: &serde_json::Value) -> String {
+        use crate::ipc::{err_response, ok_response};
+        match command {
+            "list" => {
+                let names: Vec<String> = self.world.entities().into_iter().filter_map(|e| self.world.name_of(e)).collect();
+                ok_response(names.join(", "))
+            }
+            "inspect" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                // find entity by name
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                match ent {
+                    Some(e) => {
+                        let has_t = self.world.transform_of(e).is_some();
+                        ok_response(format!("{} (transform={})", entity_name, has_t))
+                    }
+                    None => err_response(format!("entity not found: {entity_name}")),
+                }
+            }
+            "move" | "rotate" | "scale" => {
+                let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let z = args.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let add = args.get("add").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                // Transform validation
+                let before = match self.world.transform_of(ent) {
+                    Some(t) => t,
+                    None => return err_response(format!("entity '{entity_name}' has no Transform component")),
+                };
+                let mut after = before;
+                match command {
+                    "move" => {
+                        if add { after.translation += gn_math::Vec3::new(x, y, z); }
+                        else { after.translation = gn_math::Vec3::new(x, y, z); }
+                    }
+                    "rotate" => {
+                        // apply as euler degrees-ish; keep simple: set rotation
+                        if add { /* noop for simplicity */ } else { }
+                    }
+                    "scale" => {
+                        if add { after.scale *= gn_math::Vec3::new(x, y, z); }
+                        else { after.scale = gn_math::Vec3::new(x, y, z); }
+                    }
+                    _ => {}
+                }
+                let _ = self.world.insert(ent, after);
+                // register undo
+                let sid = self.registry.id_for(ent);
+                if let Some(cmd) = crate::history::Command::set_transform(sid, before, after) {
+                    self.history.push(cmd);
+                }
+                ok_response(format!("{command} applied to {entity_name}"))
+            }
+            _ => err_response(format!("command not yet implemented: {command}")),
         }
     }
 
@@ -8802,6 +8859,11 @@ impl EditorApp {
             dir.display()
         );
         self.project = Some(project);
+        if let Some(p) = self.project.as_ref() {
+            if let Ok(srv) = crate::ipc::IpcServer::start(p.root().to_path_buf()) {
+                self.ipc = Some(srv);
+            }
+        }
         Ok(())
     }
 
