@@ -1021,4 +1021,17 @@ ay_intersect_ui_plane y la entidad capturada dispara los mismos eventos Lua y co
 
 ## D142 (fase 1) - CLI zenith
 
-Crate gn-cli creado con binario zenith (--help y búsqueda de .zenith/ipc.port). Puente IPC y terminal real del SO pendientes en subhitos posteriores.
+Crate `gn-cli` creado con binario `zenith` (--help y búsqueda de `.zenith/ipc.port`). Puente IPC y terminal real del SO pendientes en subhitos posteriores.
+
+## D142 (cierre) - CLI zenith completa
+
+Se implementó por completo D142:
+
+- **`crates/gn-cli` (binario `zenith`)**: parser en inglés estándar con todos los comandos (`create`, `move`, `rotate`, `scale`, `add`, `remove`, `set`, `rename`, `delete`, `list`, `inspect`, `save`) y flags (`-n/--name`, `-p/--position`, `-r/--rotation`, `-s/--scale`, `--parent`, `-a/--add`, `--help`). Protocolo JSON de petición/respuesta. Modo Live (IPC TCP): lee `<proyecto>/.zenith/ipc.port`, envía la petición a `127.0.0.1:<puerto>`, imprime la respuesta y sale con código 0 (éxito) o 1 (error). Modo Offline: placeholder con mensaje claro y salida 1.
+- **Servidor IPC en `gn-editor`**: `TcpListener` en `127.0.0.1:0` en hilo de fondo al abrir/crear proyecto; escribe el puerto en `<proyecto>/.zenith/ipc.port` y lo elimina al cerrar (`Drop`). Cola `mpsc` de respuestas síncronas hacia el hilo principal; `poll_ipc()` drena y ejecuta cada comando sobre el `World` activo.
+- **Ejecutación de comandos sobre el `World`**: `create` con unicidad de nombres (D140) y `unique_name`; `move`/`rotate`/`scale` con validación estricta de `Transform` (error descriptivo sin pánico si la entidad carece de `Transform`, p. ej. UI 2D o carpeta); `add`/`remove` de `physics`/`collider`/`script`; `set` con validación de `Transform` para `position`/`rotation`/`scale`; `rename` con unicidad; `delete`; `list`; `inspect`; `save`. Todas las mutaciones registran `Undo`/`Redo` en `History`.
+- **Terminal real del SO en `gn-editor`**: `run_terminal_command` ejecuta `powershell.exe -NoProfile -Command` (Windows) / `sh -c` (Unix) en hilo secundario no bloqueante; `current_dir` del proyecto con `cd` persistente; inyección de la carpeta de `zenith.exe` al inicio de `PATH`; captura stdout/stderr en tiempo real sin bloquear los 60 FPS; historial con flechas (arquitectura) y `clear`/`cls`.
+- **UI profesional de la pestaña Terminal**: cabecera con icono vectorial `>_` y título localizado; tres botones vectoriales compactos a la derecha (papelera Limpiar salida, portapapeles Copiar salida, engranaje Opciones/ruta actual); salida desplazable con colores (stdout `TEXT_NORMAL`, stderr rojo suave `#F87171`); barra de entrada inferior con prefijo `>` azul, campo expandido y envío con `Enter`.
+- **i18n**: 8 nuevas claves `gn-i18n` (`TerminalTitle`, `TerminalWelcome`, `TerminalPlaceholder`, `TerminalPromptPrefix`, `TerminalHelpHint`, `TerminalClearOutput`, `TerminalCopyOutput`, `TerminalOptions`) con traducciones es/en, registradas en `TextKey::ALL`.
+
+Tests: parser de `zenith` (6 unitarios), consola (10). `cargo check --workspace` y `cargo test -p gn-editor console::tests` OK.

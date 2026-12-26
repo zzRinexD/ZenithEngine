@@ -122,10 +122,13 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<IpcRequest>) {
     // Esperar respuesta del hilo principal (bloquea solo este hilo de conexión).
     let response = resp_rx
         .recv_timeout(std::time::Duration::from_secs(10))
-        .unwrap_or_else(|_| serde_json::to_string(&Response {
-            ok: false,
-            message: "timeout waiting for editor".into(),
-        }).unwrap_or_default());
+        .unwrap_or_else(|_| {
+            serde_json::to_string(&Response {
+                ok: false,
+                message: "timeout waiting for editor".into(),
+            })
+            .unwrap_or_default()
+        });
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }

@@ -104,7 +104,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 
 fn parse_create(args: &[String]) -> Result<Command, String> {
     if args.is_empty() {
-        return Err("usage: zenith create <cube|sphere|capsule|plane|light|camera|ui|empty>".into());
+        return Err(
+            "usage: zenith create <cube|sphere|capsule|plane|light|camera|ui|empty>".into(),
+        );
     }
     let kind = args[0].clone();
     let mut name = None;
@@ -174,7 +176,9 @@ fn parse_create(args: &[String]) -> Result<Command, String> {
 
 fn parse_trs(kind: &str, args: &[String]) -> Result<Command, String> {
     if args.len() < 4 {
-        return Err(format!("usage: zenith {kind} <entity> <x> <y> <z> [-a|--add]"));
+        return Err(format!(
+            "usage: zenith {kind} <entity> <x> <y> <z> [-a|--add]"
+        ));
     }
     let entity = args[0].clone();
     let x: f32 = args[1].parse().map_err(|_| "invalid x".to_string())?;
@@ -192,22 +196,46 @@ fn parse_trs(kind: &str, args: &[String]) -> Result<Command, String> {
         }
     }
     match kind {
-        "move" => Ok(Command::Move { entity, x, y, z, add }),
-        "rotate" => Ok(Command::Rotate { entity, x, y, z, add }),
-        "scale" => Ok(Command::Scale { entity, x, y, z, add }),
+        "move" => Ok(Command::Move {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        }),
+        "rotate" => Ok(Command::Rotate {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        }),
+        "scale" => Ok(Command::Scale {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        }),
         _ => Err("internal error".into()),
     }
 }
 
 fn parse_add_remove(kind: &str, args: &[String]) -> Result<Command, String> {
     if args.len() < 2 {
-        return Err(format!("usage: zenith {kind} <entity> <physics|collider|script> [value]"));
+        return Err(format!(
+            "usage: zenith {kind} <entity> <physics|collider|script> [value]"
+        ));
     }
     let entity = args[0].clone();
     let component = args[1].clone();
     let value = args.get(2).cloned();
     if kind == "add" {
-        Ok(Command::Add { entity, component, value })
+        Ok(Command::Add {
+            entity,
+            component,
+            value,
+        })
     } else {
         Ok(Command::Remove { entity, component })
     }
@@ -272,7 +300,14 @@ fn command_name(cmd: &Command) -> &'static str {
 
 fn command_to_json(cmd: &Command) -> serde_json::Value {
     match cmd {
-        Command::Create { kind, name, position, rotation, scale, parent } => serde_json::json!({
+        Command::Create {
+            kind,
+            name,
+            position,
+            rotation,
+            scale,
+            parent,
+        } => serde_json::json!({
             "kind": kind,
             "name": name,
             "position": position,
@@ -280,22 +315,48 @@ fn command_to_json(cmd: &Command) -> serde_json::Value {
             "scale": scale,
             "parent": parent,
         }),
-        Command::Move { entity, x, y, z, add } => serde_json::json!({
+        Command::Move {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        } => serde_json::json!({
             "entity": entity, "x": x, "y": y, "z": z, "add": add,
         }),
-        Command::Rotate { entity, x, y, z, add } => serde_json::json!({
+        Command::Rotate {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        } => serde_json::json!({
             "entity": entity, "x": x, "y": y, "z": z, "add": add,
         }),
-        Command::Scale { entity, x, y, z, add } => serde_json::json!({
+        Command::Scale {
+            entity,
+            x,
+            y,
+            z,
+            add,
+        } => serde_json::json!({
             "entity": entity, "x": x, "y": y, "z": z, "add": add,
         }),
-        Command::Add { entity, component, value } => serde_json::json!({
+        Command::Add {
+            entity,
+            component,
+            value,
+        } => serde_json::json!({
             "entity": entity, "component": component, "value": value,
         }),
         Command::Remove { entity, component } => serde_json::json!({
             "entity": entity, "component": component,
         }),
-        Command::Set { entity, property, value } => serde_json::json!({
+        Command::Set {
+            entity,
+            property,
+            value,
+        } => serde_json::json!({
             "entity": entity, "property": property, "value": value,
         }),
         Command::Rename { entity, new_name } => serde_json::json!({
@@ -329,7 +390,9 @@ fn print_help() {
     println!("zenith - ZenithEngine command-line interface");
     println!();
     println!("Usage:");
-    println!("  zenith create <cube|sphere|capsule|plane|light|camera|ui|empty> [-n|--name <name>] [-p|--position x y z] [-r|--rotation x y z] [-s|--scale x y z] [--parent <entity>]");
+    println!(
+        "  zenith create <cube|sphere|capsule|plane|light|camera|ui|empty> [-n|--name <name>] [-p|--position x y z] [-r|--rotation x y z] [-s|--scale x y z] [--parent <entity>]"
+    );
     println!("  zenith move <entity> <x> <y> <z> [-a|--add]");
     println!("  zenith rotate <entity> <x> <y> <z> [-a|--add]");
     println!("  zenith scale <entity> <x> <y> <z> [-a|--add]");
@@ -439,25 +502,63 @@ mod tests {
 
     #[test]
     fn parses_move_rotate_scale_with_add() {
-        let m = parse(&["move".into(), "Player".into(), "1".into(), "2".into(), "3".into(), "-a".into()])
-            .unwrap();
+        let m = parse(&[
+            "move".into(),
+            "Player".into(),
+            "1".into(),
+            "2".into(),
+            "3".into(),
+            "-a".into(),
+        ])
+        .unwrap();
         assert!(matches!(m, Command::Move { add: true, .. }));
-        let r = parse(&["rotate".into(), "Player".into(), "0".into(), "90".into(), "0".into()])
-            .unwrap();
+        let r = parse(&[
+            "rotate".into(),
+            "Player".into(),
+            "0".into(),
+            "90".into(),
+            "0".into(),
+        ])
+        .unwrap();
         assert!(matches!(r, Command::Rotate { add: false, .. }));
-        let s = parse(&["scale".into(), "Player".into(), "2".into(), "2".into(), "2".into(), "--add".into()])
-            .unwrap();
+        let s = parse(&[
+            "scale".into(),
+            "Player".into(),
+            "2".into(),
+            "2".into(),
+            "2".into(),
+            "--add".into(),
+        ])
+        .unwrap();
         assert!(matches!(s, Command::Scale { add: true, .. }));
     }
 
     #[test]
     fn parses_add_remove_set_rename_delete() {
-        let a = parse(&["add".into(), "Player".into(), "physics".into(), "dynamic".into()]).unwrap();
-        assert!(matches!(a, Command::Add { component, value: Some(v), .. } if component == "physics" && v == "dynamic"));
+        let a = parse(&[
+            "add".into(),
+            "Player".into(),
+            "physics".into(),
+            "dynamic".into(),
+        ])
+        .unwrap();
+        assert!(
+            matches!(a, Command::Add { component, value: Some(v), .. } if component == "physics" && v == "dynamic")
+        );
         let r = parse(&["remove".into(), "Player".into(), "collider".into()]).unwrap();
         assert!(matches!(r, Command::Remove { component, .. } if component == "collider"));
-        let s = parse(&["set".into(), "Player".into(), "position".into(), "1".into(), "2".into(), "3".into()]).unwrap();
-        assert!(matches!(s, Command::Set { property, value, .. } if property == "position" && value == "1 2 3"));
+        let s = parse(&[
+            "set".into(),
+            "Player".into(),
+            "position".into(),
+            "1".into(),
+            "2".into(),
+            "3".into(),
+        ])
+        .unwrap();
+        assert!(
+            matches!(s, Command::Set { property, value, .. } if property == "position" && value == "1 2 3")
+        );
         let rn = parse(&["rename".into(), "Player".into(), "Hero".into()]).unwrap();
         assert!(matches!(rn, Command::Rename { new_name, .. } if new_name == "Hero"));
         let d = parse(&["delete".into(), "Player".into()]).unwrap();
@@ -467,7 +568,10 @@ mod tests {
     #[test]
     fn parses_list_inspect_save_help() {
         assert!(matches!(parse(&["list".into()]).unwrap(), Command::List));
-        assert!(matches!(parse(&["inspect".into(), "Player".into()]).unwrap(), Command::Inspect { .. }));
+        assert!(matches!(
+            parse(&["inspect".into(), "Player".into()]).unwrap(),
+            Command::Inspect { .. }
+        ));
         assert!(matches!(parse(&["save".into()]).unwrap(), Command::Save));
         assert!(matches!(parse(&[]).unwrap(), Command::Help));
         assert!(matches!(parse(&["--help".into()]).unwrap(), Command::Help));

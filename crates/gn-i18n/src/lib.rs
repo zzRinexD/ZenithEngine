@@ -974,7 +974,9 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ConsoleWarningPlural => "advertencias",
         TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
         TextKey::TerminalTitle => "Terminal",
-        TextKey::TerminalWelcome => "Bienvenido a la terminal del SO. Escribe `zenith help` para ver las órdenes disponibles.",
+        TextKey::TerminalWelcome => {
+            "Bienvenido a la terminal del SO. Escribe `zenith help` para ver las órdenes disponibles."
+        }
         TextKey::TerminalPlaceholder => "Escribe una orden...",
         TextKey::TerminalPromptPrefix => ">",
         TextKey::TerminalHelpHint => "zenith help",
@@ -1206,7 +1208,9 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ConsoleWarningPlural => "warnings",
         TextKey::ConsoleLuaRuntime => "Lua 5.4 runtime",
         TextKey::TerminalTitle => "Terminal",
-        TextKey::TerminalWelcome => "Welcome to the OS terminal. Type `zenith help` to see available commands.",
+        TextKey::TerminalWelcome => {
+            "Welcome to the OS terminal. Type `zenith help` to see available commands."
+        }
         TextKey::TerminalPlaceholder => "Type a command...",
         TextKey::TerminalPromptPrefix => ">",
         TextKey::TerminalHelpHint => "zenith help",

@@ -566,7 +566,9 @@ pub fn run_terminal_command(
 ) {
     std::thread::spawn(move || {
         let trimmed = command.trim();
-        if trimmed.is_empty() { return; }
+        if trimmed.is_empty() {
+            return;
+        }
         if trimmed == "clear" || trimmed == "cls" {
             let mut g = pending.lock().unwrap();
             g.push("__CLEAR__".to_string());

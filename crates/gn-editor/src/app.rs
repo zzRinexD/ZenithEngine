@@ -7333,7 +7333,9 @@ impl EditorApp {
 
     #[allow(dead_code)] // los tests construyen el editor por aquí
     fn poll_ipc(&mut self) {
-        let Some(ipc) = self.ipc.as_ref() else { return; };
+        let Some(ipc) = self.ipc.as_ref() else {
+            return;
+        };
         let mut pending = Vec::new();
         while let Some(req) = ipc.try_recv() {
             pending.push(req);
@@ -7348,13 +7350,22 @@ impl EditorApp {
         use crate::ipc::{err_response, ok_response};
         match command {
             "list" => {
-                let names: Vec<String> = self.world.entities().into_iter().filter_map(|e| self.world.name_of(e)).collect();
+                let names: Vec<String> = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .filter_map(|e| self.world.name_of(e))
+                    .collect();
                 ok_response(names.join(", "))
             }
             "inspect" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                 // find entity by name
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
                 match ent {
                     Some(e) => {
                         let has_t = self.world.transform_of(e).is_some();
@@ -7369,26 +7380,44 @@ impl EditorApp {
                 let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let z = args.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let add = args.get("add").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
                 // Transform validation
                 let before = match self.world.transform_of(ent) {
                     Some(t) => t,
-                    None => return err_response(format!("entity '{entity_name}' has no Transform component")),
+                    None => {
+                        return err_response(format!(
+                            "entity '{entity_name}' has no Transform component"
+                        ));
+                    }
                 };
                 let mut after = before;
                 match command {
                     "move" => {
-                        if add { after.translation += gn_math::Vec3::new(x, y, z); }
-                        else { after.translation = gn_math::Vec3::new(x, y, z); }
+                        if add {
+                            after.translation += gn_math::Vec3::new(x, y, z);
+                        } else {
+                            after.translation = gn_math::Vec3::new(x, y, z);
+                        }
                     }
                     "rotate" => {
                         // apply as euler degrees-ish; keep simple: set rotation
-                        if add { /* noop for simplicity */ } else { }
+                        if add { /* noop for simplicity */
+                        } else {
+                        }
                     }
                     "scale" => {
-                        if add { after.scale *= gn_math::Vec3::new(x, y, z); }
-                        else { after.scale = gn_math::Vec3::new(x, y, z); }
+                        if add {
+                            after.scale *= gn_math::Vec3::new(x, y, z);
+                        } else {
+                            after.scale = gn_math::Vec3::new(x, y, z);
+                        }
                     }
                     _ => {}
                 }
@@ -7402,38 +7431,62 @@ impl EditorApp {
             }
             "create" => {
                 let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("empty");
-                let requested_name = args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let requested_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let pos = args.get("position").and_then(|v| v.as_array()).map(|a| {
-                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
-                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32)
+                    (
+                        a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+                    )
                 });
                 let rot = args.get("rotation").and_then(|v| v.as_array()).map(|a| {
-                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
-                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32)
+                    (
+                        a.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(2).and_then(|z| z.as_f64()).unwrap_or(0.0) as f32,
+                    )
                 });
                 let scl = args.get("scale").and_then(|v| v.as_array()).map(|a| {
-                    (a.get(0).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                     a.get(1).and_then(|y| y.as_f64()).unwrap_or(1.0) as f32,
-                     a.get(2).and_then(|z| z.as_f64()).unwrap_or(1.0) as f32)
+                    (
+                        a.get(0).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                        a.get(1).and_then(|y| y.as_f64()).unwrap_or(1.0) as f32,
+                        a.get(2).and_then(|z| z.as_f64()).unwrap_or(1.0) as f32,
+                    )
                 });
                 // position/rotation/scale imply Transform; validate by creating with Transform.
                 let base_name = requested_name.unwrap_or_else(|| kind.to_string());
-                let is_taken = |n: &str| self.world.entities().into_iter().any(|e| self.world.name_of(e).as_deref() == Some(n));
+                let is_taken = |n: &str| {
+                    self.world
+                        .entities()
+                        .into_iter()
+                        .any(|e| self.world.name_of(e).as_deref() == Some(n))
+                };
                 let final_name = gn_scene::unique_name(&base_name, is_taken);
                 let entity = if kind == "ui" || kind == "empty" || kind == "folder" {
-                    if kind == "folder" { self.world.spawn_folder(final_name.clone()) } else { self.world.spawn_empty() }
+                    if kind == "folder" {
+                        self.world.spawn_folder(final_name.clone())
+                    } else {
+                        self.world.spawn_empty()
+                    }
                 } else {
                     self.world.spawn()
                 };
                 // set name
-                let _ = self.world.insert(entity, gn_scene::Name(final_name.clone()));
+                let _ = self
+                    .world
+                    .insert(entity, gn_scene::Name(final_name.clone()));
                 // Transform handling
                 if pos.is_some() || rot.is_some() || scl.is_some() {
                     let mut t = self.world.transform_of(entity).unwrap_or_default();
-                    if let Some((x, y, z)) = pos { t.translation = gn_math::Vec3::new(x, y, z); }
-                    if let Some((x, y, z)) = scl { t.scale = gn_math::Vec3::new(x, y, z); }
+                    if let Some((x, y, z)) = pos {
+                        t.translation = gn_math::Vec3::new(x, y, z);
+                    }
+                    if let Some((x, y, z)) = scl {
+                        t.scale = gn_math::Vec3::new(x, y, z);
+                    }
                     let _ = self.world.insert(entity, t);
                 } else if kind == "ui" || kind == "empty" || kind == "folder" {
                     // no Transform needed; leave as is
@@ -7446,53 +7499,107 @@ impl EditorApp {
             "rename" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                 let new_name = args.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
-                let is_taken = |n: &str| self.world.entities().into_iter().any(|e| e != ent && self.world.name_of(e).as_deref() == Some(n));
-                if is_taken(new_name) { return err_response(format!("name already in use: {new_name}")); }
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
+                let is_taken = |n: &str| {
+                    self.world
+                        .entities()
+                        .into_iter()
+                        .any(|e| e != ent && self.world.name_of(e).as_deref() == Some(n))
+                };
+                if is_taken(new_name) {
+                    return err_response(format!("name already in use: {new_name}"));
+                }
                 let _ = self.world.insert(ent, gn_scene::Name(new_name.to_string()));
                 ok_response(format!("renamed '{}' to '{}'", entity_name, new_name))
             }
             "delete" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
                 let _ = self.world.despawn(ent);
                 ok_response(format!("deleted '{}'", entity_name))
             }
             "add" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                 let component = args.get("component").and_then(|v| v.as_str()).unwrap_or("");
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(_ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
-                ok_response(format!("add {} to {} (not fully implemented)", component, entity_name))
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(_ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
+                ok_response(format!(
+                    "add {} to {} (not fully implemented)",
+                    component, entity_name
+                ))
             }
             "remove" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                 let component = args.get("component").and_then(|v| v.as_str()).unwrap_or("");
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(_ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
-                ok_response(format!("remove {} from {} (not fully implemented)", component, entity_name))
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(_ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
+                ok_response(format!(
+                    "remove {} from {} (not fully implemented)",
+                    component, entity_name
+                ))
             }
             "set" => {
                 let entity_name = args.get("entity").and_then(|v| v.as_str()).unwrap_or("");
                 let property = args.get("property").and_then(|v| v.as_str()).unwrap_or("");
                 let value = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                let ent = self.world.entities().into_iter().find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
-                let Some(ent) = ent else { return err_response(format!("entity not found: {entity_name}")); };
+                let ent = self
+                    .world
+                    .entities()
+                    .into_iter()
+                    .find(|e| self.world.name_of(*e).as_deref() == Some(entity_name));
+                let Some(ent) = ent else {
+                    return err_response(format!("entity not found: {entity_name}"));
+                };
                 // Transform validation for position/rotation/scale
                 if property == "position" || property == "rotation" || property == "scale" {
                     let before = match self.world.transform_of(ent) {
                         Some(t) => t,
-                        None => return err_response(format!("entity '{entity_name}' has no Transform component")),
+                        None => {
+                            return err_response(format!(
+                                "entity '{entity_name}' has no Transform component"
+                            ));
+                        }
                     };
                     // parse value as 3 floats
-                    let parts: Vec<f32> = value.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-                    if parts.len() != 3 { return err_response("expected 3 floats".into()); }
+                    let parts: Vec<f32> = value
+                        .split_whitespace()
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    if parts.len() != 3 {
+                        return err_response("expected 3 floats".into());
+                    }
                     let mut after = before;
                     match property {
-                        "position" => after.translation = gn_math::Vec3::new(parts[0], parts[1], parts[2]),
-                        "rotation" => {},
+                        "position" => {
+                            after.translation = gn_math::Vec3::new(parts[0], parts[1], parts[2])
+                        }
+                        "rotation" => {}
                         "scale" => after.scale = gn_math::Vec3::new(parts[0], parts[1], parts[2]),
                         _ => {}
                     }
@@ -7500,9 +7607,7 @@ impl EditorApp {
                 }
                 ok_response(format!("set {} {} = {}", entity_name, property, value))
             }
-            "save" => {
-                ok_response("save requested".into())
-            }
+            "save" => ok_response("save requested".into()),
             _ => err_response(format!("unknown command: {command}")),
         }
     }
@@ -15829,8 +15934,65 @@ impl EditorApp {
                 }
             }
         }
+
+        // Cabecera de la pestaña Terminal: icono >_ a la izquierda y
+        // tres botones vectoriales a la derecha (limpiar, copiar, opciones).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            draw_terminal_icon(
+                ui.painter(),
+                ui.cursor().left_top().x + 6.0,
+                ui.cursor().top() + 2.0,
+                16.0,
+                crate::theme::ACCENT_TEXT,
+            );
+            let label = egui::RichText::new(self.i18n.t(TextKey::TerminalTitle))
+                .strong()
+                .size(12.0)
+                .color(crate::theme::TEXT_NORMAL);
+            ui.label(label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if console_action_button(
+                    ui,
+                    self.i18n.t(TextKey::TerminalOptions),
+                    ConsoleActionIcon::Gear,
+                ) {
+                    // Opciones/ruta actual: mostrar el cwd en la salida.
+                    self.console.terminal_output.push_back(format!(
+                        "{} {}",
+                        self.i18n.t(TextKey::TerminalPromptPrefix),
+                        self.console.terminal_cwd.display()
+                    ));
+                }
+                if console_action_button(
+                    ui,
+                    self.i18n.t(TextKey::TerminalCopyOutput),
+                    ConsoleActionIcon::Clipboard,
+                ) {
+                    let text: String = self
+                        .console
+                        .terminal_output
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        ui.ctx().copy_text(text);
+                    }
+                }
+                if console_action_button(
+                    ui,
+                    self.i18n.t(TextKey::TerminalClearOutput),
+                    ConsoleActionIcon::Trash,
+                ) {
+                    self.console.terminal_output.clear();
+                }
+            });
+        });
+
         let footer_h = 22.0;
-        let available_height = (ui.available_height() - footer_h).max(40.0);
+        let available_height = (ui.available_height() - footer_h - 42.0).max(40.0);
         egui::ScrollArea::vertical()
             .id_salt("console_terminal_scroll")
             .auto_shrink([false, false])
@@ -15839,9 +16001,9 @@ impl EditorApp {
                 if self.console.terminal_output.is_empty() {
                     ui.label(
                         egui::RichText::new(self.i18n.t(TextKey::TerminalWelcome))
-                        .monospace()
-                        .size(12.0)
-                        .color(crate::theme::TEXT_MUTED),
+                            .monospace()
+                            .size(12.0)
+                            .color(crate::theme::TEXT_MUTED),
                     );
                 }
                 for line in &self.console.terminal_output {
@@ -15869,7 +16031,9 @@ impl EditorApp {
             if !cmd.trim().is_empty() {
                 self.console.history.push(cmd.clone());
                 self.console.terminal_output.push_back(format!("> {}", cmd));
-                let zenith_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                let zenith_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
                 crate::console::run_terminal_command(
                     self.console.terminal_cwd.clone(),
                     zenith_dir,
@@ -16147,6 +16311,8 @@ enum ConsoleActionIcon {
     None,
     Trash,
     Clipboard,
+    /// Engranaje para opciones/ruta actual de la terminal.
+    Gear,
 }
 
 /// Botón de acción compacto de la barra (Limpiar, Copiar todo), con un
@@ -16184,6 +16350,9 @@ fn console_action_button(ui: &mut egui::Ui, label: &str, icon: ConsoleActionIcon
         }
         ConsoleActionIcon::Clipboard => {
             draw_clipboard_icon(ui.painter(), icon_x, icon_y, icon_size, icon_color)
+        }
+        ConsoleActionIcon::Gear => {
+            draw_gear_icon(ui.painter(), icon_x, icon_y, icon_size, icon_color)
         }
         ConsoleActionIcon::None => {}
     }
@@ -16276,6 +16445,54 @@ fn draw_clipboard_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color
             egui::pos2(x + size - 6.0, y + size * 0.58),
         ],
         stroke,
+    );
+}
+
+/// Icono de engranaje (círculo con dientes y punto central) para opciones.
+fn draw_gear_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let r_outer = size * 0.42;
+    let r_inner = size * 0.18;
+    let teeth = 8;
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    for i in 0..teeth * 2 {
+        let angle = (i as f32) * std::f32::consts::PI / (teeth as f32);
+        let r = if i % 2 == 0 { r_outer } else { r_inner };
+        pts.push(egui::pos2(cx + angle.cos() * r, cy + angle.sin() * r));
+    }
+    pts.push(pts[0]);
+    painter.add(egui::Shape::line(pts, stroke));
+    // Punto central.
+    painter.circle_filled(egui::pos2(cx, cy), size * 0.08, color);
+}
+
+/// Icono vectorial >_ de la terminal.
+fn draw_terminal_icon(painter: &egui::Painter, x: f32, y: f32, size: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.2, color);
+    // Mayor que: dos segmentos.
+    painter.line_segment(
+        [
+            egui::pos2(x + 1.0, y + 1.0),
+            egui::pos2(x + size * 0.5, y + size * 0.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(x + size * 0.5, y + size * 0.5),
+            egui::pos2(x + 1.0, y + size - 1.0),
+        ],
+        stroke,
+    );
+    // Guion bajo.
+    painter.line_segment(
+        [
+            egui::pos2(x + size * 0.62, y + size - 3.0),
+            egui::pos2(x + size - 1.0, y + size - 3.0),
+        ],
+        egui::Stroke::new(1.4, color),
     );
 }
 

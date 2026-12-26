@@ -47,9 +47,11 @@ Error Redirection: Route script failures directly to the console's Errors tab, r
 
 Command Console (Built-in CLI):
 
-Implement internal commands (e.g., zenith create cube --position 1 2 3 --scale 1 1 3).
+Implement internal commands (e.g., zenith create cube --position 1 2 3 --scale 1 1 3). — implementado (D142).
 
-Component validation: transform operations must throw an error if the entity lacks a Transform component.
+Component validation: transform operations must throw an error if the entity lacks a Transform component. — implementado (D142).
+
+CLI zenith ejecutable independiente con parser en inglés, puente IPC TCP con el editor, validación estricta de Transform, Undo/Redo, terminal real del SO y UI profesional de terminal con i18n. — completado (D142).
 
 3. Rendering & Graphics
 Lighting & Shadow System:
