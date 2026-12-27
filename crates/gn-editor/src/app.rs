@@ -8921,6 +8921,17 @@ impl EditorApp {
         edges
     }
 
+    /// Avanza un paso fijo en PlayMode pausado y fuerza un frame de
+    /// renderizado del Viewport 3D (aunque esté en reposo o en la pestaña
+    /// Viewport), para ver el resultado del paso.
+    pub(crate) fn step_play_one_frame(&mut self, ctx: &egui::Context) {
+        if let Some(play) = &mut self.play {
+            play.step();
+        }
+        self.viewport_dirty = true;
+        ctx.request_repaint();
+    }
+
     /// Captura la entrada del Modo Play para los scripts: solo con la
     /// pestaña Cámara activa (la vista de juego), la ventana enfocada y sin
     /// pausa. En cualquier otra pestaña se entrega entrada vacía, para que
@@ -16046,7 +16057,7 @@ impl EditorApp {
             play.paused = !play.paused;
         }
         if step_once && let Some(play) = &mut self.play {
-            play.step();
+            self.step_play_one_frame(ui.ctx());
         }
         // Avance de la simulación del Modo Play (una vez por frame): el
         // mundo efímero se actualiza con dt real y pasos fijos.
@@ -29376,6 +29387,24 @@ end
         assert!(
             items_hidden.is_empty() && keys_hidden.is_empty(),
             "con show_play_ui=false la capa UI del juego queda oculta"
+        );
+    }
+
+    /// Avanzar un cuadro en PlayMode pausado marca el Viewport para
+    /// renderizar un frame (aunque esté en reposo).
+    #[test]
+    fn step_in_paused_play_mode_marks_viewport_dirty() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        if let Some(play) = &mut app.play {
+            play.paused = true;
+        }
+        app.viewport_dirty = false;
+        let ctx = egui::Context::default();
+        app.step_play_one_frame(&ctx);
+        assert!(
+            app.viewport_dirty,
+            "step en pausa debe marcar el Viewport sucio"
         );
     }
 
