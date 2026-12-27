@@ -2920,8 +2920,7 @@ impl Renderer {
                         pick.id[2] as f32 / 255.0,
                         1.0,
                     ],
-                    uv_tiling: [1.0, 1.0],
-                    uv_offset: [0.0, 0.0],
+                    uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
                     _padding: [0.0; 3],
                 };
@@ -3198,8 +3197,7 @@ impl Renderer {
                         item.id[2] as f32 / 255.0,
                         1.0,
                     ],
-                    uv_tiling: [1.0, 1.0],
-                    uv_offset: [0.0, 0.0],
+                    uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
                     _padding: [0.0; 3],
                 };
@@ -3584,8 +3582,12 @@ impl Renderer {
                 let push = PushConstants {
                     model: item.model,
                     color: material.color,
-                    uv_tiling: material.uv_tiling,
-                    uv_offset: material.uv_offset,
+                    uv_transform: [
+                        material.uv_tiling[0],
+                        material.uv_tiling[1],
+                        material.uv_offset[0],
+                        material.uv_offset[1],
+                    ],
                     uv_rotation: material.uv_rotation,
                     _padding: [0.0; 3],
                 };

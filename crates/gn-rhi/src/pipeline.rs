@@ -23,8 +23,8 @@ pub struct Vertex {
 pub struct PushConstants {
     pub model: Mat4,
     pub color: [f32; 4],
-    pub uv_tiling: [f32; 2],
-    pub uv_offset: [f32; 2],
+    /// [tiling_x, tiling_y, offset_x, offset_y].
+    pub uv_transform: [f32; 4],
     pub uv_rotation: f32,
     pub _padding: [f32; 3],
 }

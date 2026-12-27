@@ -174,7 +174,7 @@ pub enum TextureWrapMode {
 }
 
 /// Transformación y modo de mapeo UV de la textura de una entidad.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextureMapping {
     #[serde(default)]
     pub wrap_mode: TextureWrapMode,
@@ -188,6 +188,17 @@ pub struct TextureMapping {
 
 fn default_uv_tiling() -> [f32; 2] {
     [1.0, 1.0]
+}
+
+impl Default for TextureMapping {
+    fn default() -> Self {
+        Self {
+            wrap_mode: TextureWrapMode::default(),
+            uv_tiling: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+            uv_rotation: 0.0,
+        }
+    }
 }
 
 /// Pose de cámara guardada con la escena (posición y ángulos de mirada).
