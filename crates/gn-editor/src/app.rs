@@ -13898,9 +13898,10 @@ impl EditorApp {
     /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
     /// listas vacías, para que no quede UI pegada de un frame anterior.
     fn play_ui_frame(&mut self) -> (Vec<gn_rhi::UiItem>, Vec<String>) {
-        // El interruptor «UI Juego» (show_play_ui) apaga la capa UI del juego
-        // durante PlayMode en el Viewport del editor (gn-runtime intacto).
-        if !self.show_play_ui {
+        // El interruptor «UI Juego» (show_play_ui) y el «UI Editor»
+        // (show_ui) apagan la capa UI del juego durante PlayMode en el
+        // Viewport del editor (gn-runtime intacto).
+        if !self.show_ui || !self.show_play_ui {
             return (Vec::new(), Vec::new());
         }
         let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) else {
@@ -14026,7 +14027,7 @@ impl EditorApp {
             .collect();
         let (ui_items, texture_keys) = self.play_ui_frame();
         // Diegético 3D (D134): recolectar y subir texturas.
-        let ui3d_items: Vec<gn_rhi::Ui3dItem> = if self.show_play_ui {
+        let ui3d_items: Vec<gn_rhi::Ui3dItem> = if self.show_ui && self.show_play_ui {
             self.play
                 .as_ref()
                 .map(|play| play.ui3d_items(i18n))
@@ -14110,7 +14111,7 @@ impl EditorApp {
         };
         // Diegético 3D (D134): items y texturas.
         let ui3d_items = if playing {
-            if !self.show_play_ui {
+            if !self.show_ui || !self.show_play_ui {
                 Vec::new()
             } else {
                 self.play
