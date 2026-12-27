@@ -1637,6 +1637,11 @@ impl Renderer {
 
         };
         if let Some(handle) = self.materials.hit(&key) {
+            if let Some(mat) = self.materials.get_mut(&handle) {
+                mat.uv_tiling = uv_tiling;
+                mat.uv_offset = uv_offset;
+                mat.uv_rotation = uv_rotation;
+            }
             self.log_resource_stats("carga", 0, 0, 0);
             return Ok(handle.cast::<Material>());
         }

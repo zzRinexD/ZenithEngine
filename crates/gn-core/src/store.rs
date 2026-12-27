@@ -361,6 +361,11 @@ impl<K: Eq + Hash + Clone, T> Cache<K, T> {
         self.store.get(handle)
     }
 
+    /// Consulta mutable directa por handle.
+    pub fn get_mut(&mut self, handle: &Handle<T>) -> Option<&mut T> {
+        self.store.get_mut(handle)
+    }
+
     /// Consulta por clave de un handle de OTRO marcador (D55).
     pub fn get_by_key<U>(&self, handle: &Handle<U>) -> Option<&T> {
         self.store.get_by_key(handle)
