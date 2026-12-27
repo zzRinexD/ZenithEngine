@@ -30197,6 +30197,11 @@ mod play_light_tests {
             cursor_effective(true, true, true, false, false),
             (false, true)
         );
+        // PlayMode detenido: aunque locked estuviera true, no captura.
+        assert_eq!(
+            cursor_effective(false, false, true, false, false),
+            (false, true)
+        );
         assert_eq!(
             cursor_effective(true, false, true, false, false),
             (true, false)
