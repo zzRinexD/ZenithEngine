@@ -1887,18 +1887,6 @@ fn script_var_default(var: &gn_script::PublicVar) -> gn_scene::ScriptVarValue {
     }
 }
 
-/// Texto localizado del modo de ventana del juego exportado.
-fn window_mode_text(i18n: I18n, mode: crate::project::GameWindowMode) -> &'static str {
-    use crate::project::{GameWindowMode, WindowMode};
-    let key = match mode {
-        GameWindowMode::Window1280x720 => TextKey::WindowMode1280,
-        GameWindowMode::Window1920x1080 => TextKey::WindowMode1920,
-        GameWindowMode::Maximized => TextKey::WindowModeMaximized,
-        GameWindowMode::Fullscreen => TextKey::WindowModeFullscreen,
-    };
-    i18n.t(key)
-}
-
 /// Arrastre en curso del gizmo 2D de UI (D130): un comando de historial por
 /// arrastre completo, como el gizmo 3D.
 #[derive(Debug, Clone)]
@@ -2026,13 +2014,15 @@ struct GameSettingsDialog {
     /// Modo de ventana seleccionado.
     window_mode: WindowMode,
     /// Resolución: ancho.
-    resolution_width: String,
+    resolution_width: u32,
     /// Resolución: alto.
-    resolution_height: String,
+    resolution_height: u32,
     /// Escena de arranque seleccionada.
     start_scene: String,
     /// Todas las escenas .zen del proyecto (rutas relativas).
     scenes: Vec<String>,
+    /// Error al copiar el icono .ico (si lo hay).
+    icon_error: Option<String>,
     /// ¿Hay cambios pendientes de guardar en zen.config?
     dirty: bool,
 }
@@ -2041,12 +2031,18 @@ struct GameSettingsDialog {
 struct ExportDialog {
     /// ¿Está abierto?
     open: bool,
-    /// Nombre del juego/ejecutable.
-    name: String,
     /// Carpeta de salida.
     output: String,
-    /// Modo de ventana del juego exportado.
-    window: crate::project::GameWindowMode,
+    /// Plataforma de destino.
+    platform: crate::export::ExportPlatform,
+    /// Modo de distribución.
+    mode: crate::export::ExportMode,
+    /// Todas las escenas .zen del proyecto (rutas relativas).
+    scenes: Vec<String>,
+    /// ¿Cada escena está seleccionada (paralelo a `scenes`)?
+    scene_selected: Vec<bool>,
+    /// Carpeta de salida de la última exportación exitosa (para abrirla).
+    export_done_dir: Option<std::path::PathBuf>,
     /// Último estado mostrado.
     status: String,
     /// ¿Exportación en marcha en el hilo secundario?
@@ -2059,9 +2055,12 @@ impl Default for ExportDialog {
     fn default() -> Self {
         Self {
             open: false,
-            name: String::new(),
             output: String::new(),
-            window: crate::project::GameWindowMode::default(),
+            platform: crate::export::ExportPlatform::default(),
+            mode: crate::export::ExportMode::default(),
+            scenes: Vec::new(),
+            scene_selected: Vec::new(),
+            export_done_dir: None,
             status: String::new(),
             running: false,
             receiver: None,
@@ -8194,23 +8193,37 @@ impl EditorApp {
     /// Abre el modal de exportación con el nombre y la carpeta por defecto
     /// del proyecto abierto.
     fn open_export_dialog(&mut self) {
-        let name = self
-            .project
-            .as_ref()
-            .map(|project| project.name().to_string())
-            .or_else(|| {
-                self.scene_path
-                    .as_ref()
-                    .and_then(|path| path.file_stem())
-                    .map(|stem| stem.to_string_lossy().to_string())
-            })
-            .unwrap_or_else(|| "Juego".into());
         let output = match &self.project {
-            Some(project) => crate::export::default_output_dir(project.root(), &name),
+            Some(project) => {
+                let config = crate::project::ZenConfig::load(project.root())
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                crate::export::default_output_dir(project.root(), &config.game_name)
+            }
             None => std::path::PathBuf::new(),
         };
-        self.export.name = name;
         self.export.output = output.to_string_lossy().to_string();
+        self.export.platform = crate::export::ExportPlatform::default();
+        self.export.mode = crate::export::ExportMode::default();
+        // Escenas del proyecto: todas seleccionadas por defecto, salvo que
+        // la escena de arranque quede bloqueada seleccionada.
+        if let Some(project) = &self.project {
+            let scenes = Self::collect_project_scenes(project.scan());
+            let config = crate::project::ZenConfig::load(project.root())
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let start = config.start_scene.as_deref().unwrap_or("");
+            let scene_count = scenes.len();
+            self.export.scenes = scenes;
+            self.export.scene_selected = vec![true; scene_count];
+            // La escena de arranque queda bloqueada seleccionada para no
+            // dejar el juego sin escena inicial.
+            if !start.is_empty() {
+                if let Some(pos) = self.export.scenes.iter().position(|scene| scene == start) {
+                    self.export.scene_selected[pos] = true;
+                }
+            }
+        }
         self.export.status.clear();
         self.export.open = true;
     }
@@ -8248,10 +8261,11 @@ impl EditorApp {
             window_title: config.window_title,
             icon_path: config.icon_path.unwrap_or_default(),
             window_mode: config.window_mode,
-            resolution_width: config.resolution[0].to_string(),
-            resolution_height: config.resolution[1].to_string(),
+            resolution_width: config.resolution[0],
+            resolution_height: config.resolution[1],
             start_scene,
             scenes,
+            icon_error: None,
             dirty: false,
         });
     }
@@ -8281,14 +8295,23 @@ impl EditorApp {
             return;
         }
         let project_root = project.root().to_path_buf();
-        let game_name = self.export.name.trim().to_string();
+        let config = crate::project::ZenConfig::load(&project_root)
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
         let output_dir = std::path::PathBuf::from(self.export.output.trim());
-        let window = self.export.window;
-        let scene = self.scene_path.as_ref().and_then(|path| {
-            path.strip_prefix(&project_root)
-                .ok()
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        });
+        let scenes: Vec<String> = self
+            .export
+            .scenes
+            .iter()
+            .zip(self.export.scene_selected.iter())
+            .filter_map(
+                |(scene, selected)| {
+                    if *selected { Some(scene.clone()) } else { None }
+                },
+            )
+            .collect();
+        let platform = self.export.platform;
+        let mode = self.export.mode;
         let workspace = crate::export::workspace_root();
         let precompiled_runtime = crate::export::precompiled_runtime_next_to_editor();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -8366,9 +8389,9 @@ impl EditorApp {
                 &project_root,
                 &config,
                 &output_dir,
-                vec![],
-                crate::export::ExportPlatform::Windows,
-                crate::export::ExportMode::Packed,
+                scenes,
+                platform,
+                mode,
                 &runtime_exe,
             ) {
                 Ok(report) => {
@@ -8402,6 +8425,7 @@ impl EditorApp {
                         self.export.status =
                             format!("{}: {}", self.i18n.t(TextKey::ExportDone), path.display());
                         self.export.running = false;
+                        self.export.export_done_dir = Some(path);
                         keep = false;
                         break;
                     }
@@ -8430,64 +8454,178 @@ impl EditorApp {
         let i18n = self.i18n;
         let mut open = self.export.open;
         let mut start = false;
+        let mut open_settings = false;
         let running = self.export.running;
+        // Configuración actual de zen.config (resumen de solo lectura).
+        let config = self
+            .project
+            .as_ref()
+            .and_then(|p| crate::project::ZenConfig::load(p.root()).and_then(|r| r.ok()));
+        let config_for_summary = config.clone();
         egui::Window::new(i18n.t(TextKey::ExportTitle))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(520.0)
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                egui::Grid::new("export_fields")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(i18n.t(TextKey::GameName));
-                        ui.text_edit_singleline(&mut self.export.name);
-                        ui.end_row();
-                        ui.label(i18n.t(TextKey::OutputFolder));
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.export.output);
-                            if ui.button(i18n.t(TextKey::Browse)).clicked()
-                                && let Some(folder) = rfd::FileDialog::new()
-                                    .set_directory(self.export.output.clone())
-                                    .pick_folder()
-                            {
-                                self.export.output = folder.to_string_lossy().to_string();
+                // Tarjeta resumen de zen.config (solo lectura).
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.heading(i18n.t(TextKey::ExportSummary));
+                    if let Some(config) = config_for_summary.as_ref() {
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::SettingsGameName),
+                            config.game_name
+                        ));
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::SettingsWindowTitle),
+                            config.window_title
+                        ));
+                        let _ = match &config.icon_path {
+                            Some(icon) => ui.label(format!(
+                                "{}: {} ✓",
+                                i18n.t(TextKey::SettingsIconPath),
+                                icon
+                            )),
+                            None => ui
+                                .label(format!("{}: (ninguno)", i18n.t(TextKey::SettingsIconPath))),
+                        };
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::SettingsWindowMode),
+                            match config.window_mode {
+                                crate::project::WindowMode::Windowed => {
+                                    i18n.t(TextKey::SettingsWindowModeWindowed)
+                                }
+                                crate::project::WindowMode::Maximized => {
+                                    i18n.t(TextKey::SettingsWindowModeMaximized)
+                                }
+                                crate::project::WindowMode::BorderlessFullscreen => {
+                                    i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
+                                }
+                                crate::project::WindowMode::Fullscreen => {
+                                    i18n.t(TextKey::SettingsWindowModeFullscreen)
+                                }
                             }
-                        });
-                        ui.end_row();
-                        ui.label(i18n.t(TextKey::WindowMode));
-                        egui::ComboBox::from_id_salt("export_window_mode")
-                            .selected_text(window_mode_text(i18n, self.export.window))
-                            .show_ui(ui, |ui| {
-                                for mode in [
-                                    crate::project::GameWindowMode::Window1280x720,
-                                    crate::project::GameWindowMode::Window1920x1080,
-                                    crate::project::GameWindowMode::Maximized,
-                                    crate::project::GameWindowMode::Fullscreen,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.export.window,
-                                        mode,
-                                        window_mode_text(i18n, mode),
-                                    );
+                        ));
+                        ui.label(format!(
+                            "{}: {} × {}",
+                            i18n.t(TextKey::SettingsResolution),
+                            config.resolution[0],
+                            config.resolution[1]
+                        ));
+                        ui.label(format!(
+                            "{}: {}",
+                            i18n.t(TextKey::SettingsStartScene),
+                            config.start_scene.as_deref().unwrap_or("(primera escena)")
+                        ));
+                    } else {
+                        ui.label(i18n.t(TextKey::ExportComingSoon));
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n.t(TextKey::ExportOpenSettings)).clicked() {
+                            open_settings = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                // Carpeta de salida.
+                ui.label(i18n.t(TextKey::OutputFolder));
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.export.output);
+                    if ui.button(i18n.t(TextKey::Browse)).clicked()
+                        && let Some(folder) = rfd::FileDialog::new()
+                            .set_directory(self.export.output.clone())
+                            .pick_folder()
+                    {
+                        self.export.output = folder.to_string_lossy().to_string();
+                    }
+                });
+                ui.add_space(8.0);
+                // Plataforma de destino.
+                ui.label(i18n.t(TextKey::ExportPlatform));
+                ui.selectable_label(true, i18n.t(TextKey::ExportPlatformWindows));
+                ui.add_enabled_ui(false, |ui| {
+                    ui.selectable_label(
+                        false,
+                        format!(
+                            "{} ({})",
+                            i18n.t(TextKey::ExportPlatformLinux),
+                            i18n.t(TextKey::ExportComingSoon)
+                        ),
+                    );
+                });
+                ui.add_enabled_ui(false, |ui| {
+                    ui.selectable_label(
+                        false,
+                        format!(
+                            "{} ({})",
+                            i18n.t(TextKey::ExportPlatformAndroid),
+                            i18n.t(TextKey::ExportComingSoon)
+                        ),
+                    );
+                });
+                ui.add_space(8.0);
+                // Escenas a incluir.
+                ui.label(i18n.t(TextKey::ExportScenes));
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("export_scenes")
+                            .num_columns(2)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                let start_scene = config
+                                    .as_ref()
+                                    .and_then(|c| c.start_scene.as_deref())
+                                    .unwrap_or("");
+                                for (i, scene) in self.export.scenes.iter().enumerate() {
+                                    let locked = !start_scene.is_empty() && scene == start_scene;
+                                    let mut selected =
+                                        self.export.scene_selected.get(i).copied().unwrap_or(true);
+                                    if locked {
+                                        selected = true;
+                                    }
+                                    if locked {
+                                        ui.label(format!("✓ {scene}"));
+                                        self.export.scene_selected[i] = true;
+                                    } else {
+                                        ui.add_enabled_ui(true, |ui| {
+                                            if ui.checkbox(&mut selected, scene).changed() {
+                                                self.export.scene_selected[i] = selected;
+                                            }
+                                        });
+                                    }
+                                    ui.end_row();
                                 }
                             });
-                        ui.end_row();
                     });
                 ui.add_space(8.0);
-                let can_export = !running
-                    && !self.export.name.trim().is_empty()
-                    && !self.export.output.trim().is_empty();
-                if ui
-                    .add_enabled(can_export, egui::Button::new(i18n.t(TextKey::Export)))
-                    .clicked()
-                {
+                // Modo de distribución.
+                ui.label(i18n.t(TextKey::ExportZpakFile));
+                ui.radio_value(
+                    &mut self.export.mode,
+                    crate::export::ExportMode::Packed,
+                    i18n.t(TextKey::ExportModePacked),
+                );
+                ui.radio_value(
+                    &mut self.export.mode,
+                    crate::export::ExportMode::OpenFolder,
+                    i18n.t(TextKey::ExportModeOpenFolder),
+                );
+                ui.add_space(8.0);
+                let can_export = !running && !self.export.output.trim().is_empty();
+                let export_btn = if running {
+                    egui::Button::new(i18n.t(TextKey::Export))
+                } else {
+                    egui::Button::new(i18n.t(TextKey::Export))
+                };
+                if ui.add_enabled(can_export, export_btn).clicked() {
                     start = true;
                 }
                 if running {
-                    // Barra indeterminada animada mientras compila/copia.
                     let time = ui.input(|input| input.time);
                     let fraction = (time * 0.4).fract() as f32;
                     ui.add(egui::ProgressBar::new(fraction).animate(true));
@@ -8495,9 +8633,19 @@ impl EditorApp {
                 if !self.export.status.is_empty() {
                     ui.separator();
                     ui.label(&self.export.status);
+                    if !self.export.running {
+                        if let Some(dir) = &self.export.export_done_dir {
+                            if ui.button("Abrir carpeta").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                        }
+                    }
                 }
             });
         self.export.open = open;
+        if open_settings {
+            self.open_game_settings();
+        }
         if start {
             self.start_export();
         }
@@ -8549,124 +8697,196 @@ impl EditorApp {
         let i18n = self.i18n;
         let mut open = dlg.open;
         let mut save = false;
+        let mut cancel = false;
         let project_root = self.project.as_ref().map(|p| p.root().to_path_buf());
         egui::Window::new(i18n.t(TextKey::SettingsTitle))
             .open(&mut open)
             .collapsible(false)
-            .resizable(true)
-            .default_width(420.0)
+            .resizable(false)
+            .default_width(460.0)
+            .max_width(480.0)
             .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                // Nombre del juego / .exe.
-                ui.label(i18n.t(TextKey::SettingsGameName));
-                if ui.text_edit_singleline(&mut dlg.game_name).changed() {
-                    dlg.dirty = true;
-                }
-                ui.add_space(6.0);
-                // Título de la ventana.
-                ui.label(i18n.t(TextKey::SettingsWindowTitle));
-                if ui.text_edit_singleline(&mut dlg.window_title).changed() {
-                    dlg.dirty = true;
-                }
-                ui.add_space(6.0);
-                // Ruta del icono .ico.
-                ui.horizontal(|ui| {
-                    ui.label(i18n.t(TextKey::SettingsIconPath));
-                    if ui.text_edit_singleline(&mut dlg.icon_path).changed() {
-                        dlg.dirty = true;
-                    }
-                    if ui.button(i18n.t(TextKey::SettingsBrowseIcon)).clicked() {
-                        // TODO: diálogo nativo para elegir .ico.
-                    }
-                });
-                ui.add_space(6.0);
-                // Modo de ventana.
-                ui.label(i18n.t(TextKey::SettingsWindowMode));
-                egui::ComboBox::new("settings_window_mode", "")
-                    .selected_text(match dlg.window_mode {
-                        WindowMode::Windowed => i18n.t(TextKey::SettingsWindowModeWindowed),
-                        WindowMode::Maximized => i18n.t(TextKey::SettingsWindowModeMaximized),
-                        WindowMode::BorderlessFullscreen => {
-                            i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
-                        }
-                        WindowMode::Fullscreen => i18n.t(TextKey::SettingsWindowModeFullscreen),
-                    })
-                    .show_ui(ui, |ui| {
-                        for (mode, label) in [
-                            (
-                                WindowMode::Windowed,
-                                i18n.t(TextKey::SettingsWindowModeWindowed),
-                            ),
-                            (
-                                WindowMode::Maximized,
-                                i18n.t(TextKey::SettingsWindowModeMaximized),
-                            ),
-                            (
-                                WindowMode::BorderlessFullscreen,
-                                i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen),
-                            ),
-                            (
-                                WindowMode::Fullscreen,
-                                i18n.t(TextKey::SettingsWindowModeFullscreen),
-                            ),
-                        ] {
-                            if ui
-                                .selectable_value(&mut dlg.window_mode, mode, label)
-                                .changed()
-                            {
-                                dlg.dirty = true;
-                            }
-                        }
-                    });
-                ui.add_space(6.0);
-                // Resolución.
-                ui.horizontal(|ui| {
-                    ui.label(i18n.t(TextKey::SettingsResolution));
-                    if ui.text_edit_singleline(&mut dlg.resolution_width).changed() {
-                        dlg.dirty = true;
-                    }
-                    ui.label(i18n.t(TextKey::SettingsResolutionWidth));
-                    if ui
-                        .text_edit_singleline(&mut dlg.resolution_height)
-                        .changed()
-                    {
-                        dlg.dirty = true;
-                    }
-                    ui.label(i18n.t(TextKey::SettingsResolutionHeight));
-                });
-                ui.add_space(6.0);
-                // Escena de arranque.
-                ui.label(i18n.t(TextKey::SettingsStartScene));
-                egui::ComboBox::new("settings_start_scene", "")
-                    .selected_text(if dlg.start_scene.is_empty() {
-                        "(primera escena)".into()
-                    } else {
-                        dlg.start_scene.clone()
-                    })
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(dlg.start_scene.is_empty(), "(primera escena)")
-                            .changed()
-                        {
-                            dlg.start_scene.clear();
+                egui::Grid::new("game_settings")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        // Nombre del juego / .exe.
+                        ui.label(i18n.t(TextKey::SettingsGameName));
+                        if ui.text_edit_singleline(&mut dlg.game_name).changed() {
                             dlg.dirty = true;
                         }
-                        for scene in &dlg.scenes {
-                            if ui
-                                .selectable_label(dlg.start_scene == *scene, scene)
-                                .changed()
-                            {
-                                dlg.start_scene = scene.clone();
+                        ui.end_row();
+                        // Título de la ventana.
+                        ui.label(i18n.t(TextKey::SettingsWindowTitle));
+                        if ui.text_edit_singleline(&mut dlg.window_title).changed() {
+                            dlg.dirty = true;
+                        }
+                        ui.end_row();
+                        // Ruta del icono .ico.
+                        ui.label(i18n.t(TextKey::SettingsIconPath));
+                        ui.horizontal(|ui| {
+                            if ui.text_edit_singleline(&mut dlg.icon_path).changed() {
                                 dlg.dirty = true;
                             }
+                            if ui.button(i18n.t(TextKey::SettingsBrowseIcon)).clicked()
+                                && let Some(project_root) = &project_root
+                            {
+                                if let Some(chosen) = rfd::FileDialog::new()
+                                    .add_filter("Icono Windows", &["ico"])
+                                    .set_directory(project_root.clone())
+                                    .pick_file()
+                                {
+                                    let dst = project_root.join("assets/icon.ico");
+                                    let _ = std::fs::create_dir_all(project_root.join("assets"));
+                                    match std::fs::copy(&chosen, &dst) {
+                                        Ok(_) => {
+                                            dlg.icon_path = "assets/icon.ico".to_string();
+                                            dlg.dirty = true;
+                                            dlg.icon_error = None;
+                                        }
+                                        Err(error) => {
+                                            dlg.icon_error = Some(error.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(error) = &dlg.icon_error {
+                            ui.colored_label(egui::Color32::RED, error);
+                        } else if !dlg.icon_path.is_empty() {
+                            let icon_path = project_root
+                                .as_ref()
+                                .map(|root| root.join(&dlg.icon_path))
+                                .unwrap_or_default();
+                            if icon_path.is_file() {
+                                ui.label("✓ icon.ico listo");
+                            } else {
+                                ui.colored_label(egui::Color32::RED, "icono no encontrado");
+                            }
                         }
+                        ui.end_row();
+                        // Modo de ventana.
+                        ui.label(i18n.t(TextKey::SettingsWindowMode));
+                        egui::ComboBox::new("settings_window_mode", "")
+                            .selected_text(match dlg.window_mode {
+                                WindowMode::Windowed => i18n.t(TextKey::SettingsWindowModeWindowed),
+                                WindowMode::Maximized => {
+                                    i18n.t(TextKey::SettingsWindowModeMaximized)
+                                }
+                                WindowMode::BorderlessFullscreen => {
+                                    i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
+                                }
+                                WindowMode::Fullscreen => {
+                                    i18n.t(TextKey::SettingsWindowModeFullscreen)
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (
+                                        WindowMode::Windowed,
+                                        i18n.t(TextKey::SettingsWindowModeWindowed),
+                                    ),
+                                    (
+                                        WindowMode::Maximized,
+                                        i18n.t(TextKey::SettingsWindowModeMaximized),
+                                    ),
+                                    (
+                                        WindowMode::BorderlessFullscreen,
+                                        i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen),
+                                    ),
+                                    (
+                                        WindowMode::Fullscreen,
+                                        i18n.t(TextKey::SettingsWindowModeFullscreen),
+                                    ),
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut dlg.window_mode, mode, label)
+                                        .changed()
+                                    {
+                                        dlg.dirty = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                        // Resolución inicial (sólo Ventana / Maximizada).
+                        let windowed = matches!(
+                            dlg.window_mode,
+                            WindowMode::Windowed | WindowMode::Maximized
+                        );
+                        ui.label(i18n.t(TextKey::SettingsResolution));
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(windowed, |ui| {
+                                ui.add_sized(
+                                    [75.0, 0.0],
+                                    egui::DragValue::new(&mut dlg.resolution_width)
+                                        .speed(1)
+                                        .fixed_decimals(0),
+                                );
+                            });
+                            ui.label("×");
+                            ui.add_enabled_ui(windowed, |ui| {
+                                ui.add_sized(
+                                    [75.0, 0.0],
+                                    egui::DragValue::new(&mut dlg.resolution_height)
+                                        .speed(1)
+                                        .fixed_decimals(0),
+                                );
+                            });
+                            ui.label("px");
+                        });
+                        ui.end_row();
+                        // Escena de arranque.
+                        ui.label(i18n.t(TextKey::SettingsStartScene));
+                        egui::ComboBox::new("settings_start_scene", "")
+                            .selected_text(if dlg.start_scene.is_empty() {
+                                "(primera escena)".into()
+                            } else {
+                                dlg.start_scene.clone()
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        dlg.start_scene.is_empty(),
+                                        "(primera escena)",
+                                    )
+                                    .changed()
+                                {
+                                    dlg.start_scene.clear();
+                                    dlg.dirty = true;
+                                }
+                                for scene in &dlg.scenes {
+                                    if ui
+                                        .selectable_label(dlg.start_scene == *scene, scene)
+                                        .changed()
+                                    {
+                                        dlg.start_scene = scene.clone();
+                                        dlg.dirty = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
                     });
                 ui.add_space(12.0);
                 ui.separator();
-                if ui.button("Guardar").clicked() {
-                    save = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button(i18n.t(TextKey::Cancel)).clicked() {
+                        cancel = true;
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(i18n.t(TextKey::Save))
+                                .fill(egui::Color32::from_rgb(0x2f, 0x6f, 0xbf)),
+                        )
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                });
             });
+        if cancel {
+            open = false;
+        }
         dlg.open = open;
         if save || !open {
             // Guardar en zen.config al cerrar o al guardar explícitamente.
@@ -8680,16 +8900,7 @@ impl EditorApp {
                         Some(dlg.icon_path.trim().to_string())
                     },
                     window_mode: dlg.window_mode,
-                    resolution: [
-                        dlg.resolution_width
-                            .trim()
-                            .parse::<u32>()
-                            .unwrap_or(crate::project::DEFAULT_GAME_WIDTH),
-                        dlg.resolution_height
-                            .trim()
-                            .parse::<u32>()
-                            .unwrap_or(crate::project::DEFAULT_GAME_HEIGHT),
-                    ],
+                    resolution: [dlg.resolution_width, dlg.resolution_height],
                     start_scene: if dlg.start_scene.is_empty() {
                         None
                     } else {
