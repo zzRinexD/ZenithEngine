@@ -1667,12 +1667,22 @@ impl PlayMode {
     }
 
     /// Avanza exactamente un paso fijo (1/60 s) y queda en pausa: el
-    /// botón de paso inspecciona la simulación fotograma a fotograma.
+    /// botón de paso inspecciona la simulación fotograma a fotograma. Ejecuta
+    /// el mismo ciclo completo que un frame normal de PlayMode con un dt fijo
+    /// determinista (STEP_DT = 1/60 s): update(dt) de los scripts, fixed_update
+    /// (fixed_update(dt) + física) y sincronización de transformadas.
     fn step(&mut self) {
         self.paused = true;
         // Un paso a paso también deja el audio en pausa: lo que arranque un
         // script en este paso no debe sonar hasta reanudar.
         self.audio.set_paused(true);
+        // 1. update(dt) de los scripts activos y aplicación de sus
+        //    HostCommands al World.
+        self.elapsed += f64::from(FIXED_STEP);
+        let context = self.script_context(FIXED_STEP);
+        let reports = self.scripts.update(&context);
+        self.handle_script_reports(reports);
+        // 2. Avance de la física (fixed_update + physics.step).
         self.fixed_update();
     }
 }
