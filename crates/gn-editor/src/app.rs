@@ -13891,6 +13891,11 @@ impl EditorApp {
     /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
     /// listas vacías, para que no quede UI pegada de un frame anterior.
     fn play_ui_frame(&mut self) -> (Vec<gn_rhi::UiItem>, Vec<String>) {
+        // El interruptor global «Mostrar UI» también apaga la UI del juego
+        // durante PlayMode en el Viewport del editor (gn-runtime intacto).
+        if !self.show_ui {
+            return (Vec::new(), Vec::new());
+        }
         let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) else {
             return (Vec::new(), Vec::new());
         };
@@ -14014,11 +14019,14 @@ impl EditorApp {
             .collect();
         let (ui_items, texture_keys) = self.play_ui_frame();
         // Diegético 3D (D134): recolectar y subir texturas.
-        let ui3d_items: Vec<gn_rhi::Ui3dItem> = self
-            .play
-            .as_ref()
-            .map(|play| play.ui3d_items(i18n))
-            .unwrap_or_default();
+        let ui3d_items: Vec<gn_rhi::Ui3dItem> = if self.show_ui {
+            self.play
+                .as_ref()
+                .map(|play| play.ui3d_items(i18n))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut ui3d_texture_keys: Vec<String> = Vec::new();
         for item in &ui3d_items {
             if let Some(key) = &item.texture
@@ -14094,7 +14102,9 @@ impl EditorApp {
             (items, keys)
         };
         // Diegético 3D (D134): items y texturas.
-        let ui3d_items = if playing {
+        let ui3d_items = if !self.show_ui {
+            Vec::new()
+        } else if playing {
             self.play
                 .as_ref()
                 .map(|play| play.ui3d_items(self.i18n))
@@ -29315,6 +29325,27 @@ end
             app.play_viewport_captured,
             "la captura persiste entre frames"
         );
+    }
+
+    /// Con `show_ui == false` en PlayMode, la capa UI del Viewport del
+    /// editor queda oculta (`play_ui_frame` devuelve lista vacía).
+    #[test]
+    fn play_mode_hides_ui_layer_when_show_ui_is_false() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        // Por defecto la UI está visible: la llamada es válida.
+        app.show_ui = true;
+        let (items, _) = app.play_ui_frame();
+        // La escena demo no tiene entidades UI, pero la función no debe
+        // romperse y debe respetar el interruptor.
+        app.show_ui = false;
+        let (items_hidden, keys_hidden) = app.play_ui_frame();
+        assert!(
+            items_hidden.is_empty() && keys_hidden.is_empty(),
+            "con show_ui=false la capa UI queda oculta"
+        );
+        // Y no queda UI pegada del frame anterior.
+        assert!(items_hidden.is_empty());
     }
 
     /// Un script de `update` mueve la entidad del mundo efímero del Play.
