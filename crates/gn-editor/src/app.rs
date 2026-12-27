@@ -908,10 +908,17 @@ impl PlayMode {
                 .map(|entity| {
                     let global = self
                         .world
-                        .global_transform_of(entity)
+                        .world_transform_of(entity)
                         .or_else(|| self.world.transform_of(entity).map(|local| local.matrix()))
                         .unwrap_or(gn_math::Mat4::IDENTITY);
-                    let (_, rotation, translation) = global.to_scale_rotation_translation();
+                    let (world_scale, rotation, translation) =
+                        global.to_scale_rotation_translation();
+                    let world_rotation = crate::inspector::quat_to_degrees(rotation);
+                    let forward = (rotation * gn_math::Vec3::NEG_Z)
+                        .normalize_or_zero()
+                        .to_array();
+                    let right = (rotation * gn_math::Vec3::X).normalize_or_zero().to_array();
+                    let up = (rotation * gn_math::Vec3::Y).normalize_or_zero().to_array();
                     let scale = self
                         .world
                         .transform_of(entity)
@@ -921,8 +928,14 @@ impl PlayMode {
                         id: u64::from(entity.index()),
                         name: self.world.name_of(entity).unwrap_or_default(),
                         position: translation.to_array(),
-                        rotation: crate::inspector::quat_to_degrees(rotation),
+                        rotation: world_rotation,
                         scale: scale.to_array(),
+                        world_position: translation.to_array(),
+                        world_rotation,
+                        world_scale: world_scale.to_array(),
+                        forward,
+                        right,
+                        up,
                         velocity: self
                             .physics
                             .as_ref()
@@ -1055,7 +1068,8 @@ impl PlayMode {
                         let _ = self.world.insert(entity, gn_scene::Name(name));
                     }
                 }
-                gn_script::HostCommand::SetPosition { entity, position } => {
+                gn_script::HostCommand::SetPosition { entity, position }
+                | gn_script::HostCommand::SetWorldPosition { entity, position } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let _ = crate::inspector::set_global_position(
                             &mut self.world,
@@ -1065,7 +1079,8 @@ impl PlayMode {
                         poses_to_sync.insert(entity);
                     }
                 }
-                gn_script::HostCommand::SetRotation { entity, rotation } => {
+                gn_script::HostCommand::SetRotation { entity, rotation }
+                | gn_script::HostCommand::SetWorldRotation { entity, rotation } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let _ = crate::inspector::set_global_rotation(
                             &mut self.world,

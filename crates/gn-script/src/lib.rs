@@ -166,6 +166,18 @@ pub struct EntityState {
     pub rotation: [f32; 3],
     /// Escala local.
     pub scale: [f32; 3],
+    /// Posición en espacio mundo derivada de `World::world_transform_of`.
+    pub world_position: [f32; 3],
+    /// Rotación en espacio mundo en grados Euler `[X, Y, Z]` (orden YXZ).
+    pub world_rotation: [f32; 3],
+    /// Escala en espacio mundo derivada de `World::world_transform_of`.
+    pub world_scale: [f32; 3],
+    /// Dirección `forward` mundial (-Z local rotado).
+    pub forward: [f32; 3],
+    /// Eje `right` mundial (+X local rotado).
+    pub right: [f32; 3],
+    /// Eje `up` mundial (+Y local rotado).
+    pub up: [f32; 3],
     /// Velocidad lineal actual, si la entidad tiene cuerpo físico.
     pub velocity: Option<[f32; 3]>,
     /// Componente Collider, si la entidad lo tiene.
@@ -674,8 +686,12 @@ pub enum HostCommand {
     SetName { entity: u64, name: String },
     /// Fijar la posición global.
     SetPosition { entity: u64, position: [f32; 3] },
+    /// Fijar la posición mundial (se convierte al espacio local del padre).
+    SetWorldPosition { entity: u64, position: [f32; 3] },
     /// Fijar la rotación global en grados Euler.
     SetRotation { entity: u64, rotation: [f32; 3] },
+    /// Fijar la rotación mundial en grados Euler (se convierte al padre).
+    SetWorldRotation { entity: u64, rotation: [f32; 3] },
     /// Fijar la escala local.
     SetScale { entity: u64, scale: [f32; 3] },
     /// Sumar un desplazamiento a la posición global.
@@ -1733,6 +1749,12 @@ mod tests {
                     position: [1.0, 2.0, 3.0],
                     rotation: [0.0, 90.0, 0.0],
                     scale: [1.0, 1.0, 1.0],
+                    world_position: [1.0, 2.0, 3.0],
+                    world_rotation: [0.0, 90.0, 0.0],
+                    world_scale: [1.0, 1.0, 1.0],
+                    forward: [-1.0, 0.0, 0.0],
+                    right: [0.0, 0.0, -1.0],
+                    up: [0.0, 1.0, 0.0],
                     velocity: Some([0.5, 0.0, -0.5]),
                     collider: Some(crate::ColliderState {
                         offset: [0.0; 3],
@@ -2135,6 +2157,94 @@ mod tests {
                 },
             ],
             "asignar un eje lee el vector actual de la foto, lo completa y apila la orden"
+        );
+    }
+
+    /// Entidad hija colgada de un padre desplazado y rotado 90° en Y (con su
+    /// escala 2): posición mundial (5, 1, -2), rotación mundial (0, 90, 0),
+    /// `forward` -X, `right` -Z y `up` +Y. Lua lee estos campos mundiales y
+    /// al escribirlos emite SetWorldPosition/SetWorldRotation; `world_scale`
+    /// y los vectores de dirección son de solo lectura.
+    #[test]
+    fn world_properties_and_direction_vectors_on_rotated_translated_child() {
+        let source = r#"
+            function update(dt)
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.world_position.x, entity.world_position.y, entity.world_position.z))
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.world_rotation.x, entity.world_rotation.y, entity.world_rotation.z))
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.world_scale.x, entity.world_scale.y, entity.world_scale.z))
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.forward.x, entity.forward.y, entity.forward.z))
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.right.x, entity.right.y, entity.right.z))
+                log.info(string.format("%.2f,%.2f,%.2f",
+                    entity.up.x, entity.up.y, entity.up.z))
+                entity.world_position.x = 7
+                entity.world_rotation.y = 30
+                entity.world_position = { y = 4 }
+                entity.world_rotation = { z = 45 }
+                local ok_scale = pcall(function() entity.world_scale.x = 9 end)
+                local ok_forward = pcall(function() entity.forward.x = 9 end)
+                local ok_right = pcall(function() entity.right = { x = 1 } end)
+                log.info(tostring(ok_scale) .. "," .. tostring(ok_forward) .. "," .. tostring(ok_right))
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(10, source));
+        let mut ctx = context();
+        ctx.entities = vec![EntityState {
+            id: 10,
+            name: "Hija".into(),
+            position: [5.0, 1.0, -2.0],
+            rotation: [0.0, 90.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            world_position: [5.0, 1.0, -2.0],
+            world_rotation: [0.0, 90.0, 0.0],
+            world_scale: [2.0, 2.0, 2.0],
+            forward: [-1.0, 0.0, 0.0],
+            right: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+            ..Default::default()
+        }];
+        let reports = manager.update(&ctx);
+        assert!(
+            reports.iter().all(|report| report.error.is_none()),
+            "{reports:?}"
+        );
+        assert_eq!(
+            messages(&reports[0]),
+            vec![
+                "5.00,1.00,-2.00",
+                "0.00,90.00,0.00",
+                "2.00,2.00,2.00",
+                "-1.00,0.00,0.00",
+                "0.00,0.00,-1.00",
+                "0.00,1.00,0.00",
+                "false,false,false",
+            ]
+        );
+        assert_eq!(
+            reports[0].commands,
+            vec![
+                HostCommand::SetWorldPosition {
+                    entity: 10,
+                    position: [7.0, 1.0, -2.0],
+                },
+                HostCommand::SetWorldRotation {
+                    entity: 10,
+                    rotation: [0.0, 30.0, 0.0],
+                },
+                HostCommand::SetWorldPosition {
+                    entity: 10,
+                    position: [7.0, 4.0, -2.0],
+                },
+                HostCommand::SetWorldRotation {
+                    entity: 10,
+                    rotation: [0.0, 30.0, 45.0],
+                },
+            ]
         );
     }
 
@@ -3136,7 +3246,10 @@ mod tests {
         }
         for name in ["math", "string", "table", "utf8"] {
             let v: mlua::Value = globals.get(name).unwrap();
-            assert!(!matches!(v, mlua::Value::Nil), "{name} debe estar disponible");
+            assert!(
+                !matches!(v, mlua::Value::Nil),
+                "{name} debe estar disponible"
+            );
         }
     }
 }

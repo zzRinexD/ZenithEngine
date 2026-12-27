@@ -12,8 +12,8 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
-    MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, Transform2DState,
-    TextureMappingState, UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform,
+    MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, TextureMappingState,
+    Transform2DState, UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform,
     UiVisual,
 };
 
@@ -90,21 +90,64 @@ enum VectorField {
     Position,
     Rotation,
     Scale,
+    WorldPosition,
+    WorldRotation,
+    WorldScale,
+    Forward,
+    Right,
+    Up,
 }
 
 impl VectorField {
+    /// Nombre visible del campo (mensajes de error).
+    fn name(self) -> &'static str {
+        match self {
+            VectorField::Position => "position",
+            VectorField::Rotation => "rotation",
+            VectorField::Scale => "scale",
+            VectorField::WorldPosition => "world_position",
+            VectorField::WorldRotation => "world_rotation",
+            VectorField::WorldScale => "world_scale",
+            VectorField::Forward => "forward",
+            VectorField::Right => "right",
+            VectorField::Up => "up",
+        }
+    }
+
     /// Valor actual del campo en la foto.
     fn read(self, entity: &crate::EntityState) -> [f32; 3] {
         match self {
             VectorField::Position => entity.position,
             VectorField::Rotation => entity.rotation,
             VectorField::Scale => entity.scale,
+            VectorField::WorldPosition => entity.world_position,
+            VectorField::WorldRotation => entity.world_rotation,
+            VectorField::WorldScale => entity.world_scale,
+            VectorField::Forward => entity.forward,
+            VectorField::Right => entity.right,
+            VectorField::Up => entity.up,
         }
     }
 
-    /// Orden que escribe el vector completo.
-    fn command(self, entity: u64, vector: [f32; 3]) -> HostCommand {
+    /// Escribe el vector completo en la foto local de la llamada.
+    fn write(self, entity: &mut crate::EntityState, vector: [f32; 3]) {
         match self {
+            VectorField::Position => entity.position = vector,
+            VectorField::Rotation => entity.rotation = vector,
+            VectorField::Scale => entity.scale = vector,
+            VectorField::WorldPosition => entity.world_position = vector,
+            VectorField::WorldRotation => entity.world_rotation = vector,
+            VectorField::WorldScale
+            | VectorField::Forward
+            | VectorField::Right
+            | VectorField::Up => {}
+        }
+    }
+
+    /// Orden que escribe el vector completo, o `None` si el campo es de
+    /// solo lectura (`world_scale`, `forward`, `right`, `up`).
+    fn command(self, entity: u64, vector: [f32; 3]) -> Option<HostCommand> {
+        Some(match self {
             VectorField::Position => HostCommand::SetPosition {
                 entity,
                 position: vector,
@@ -117,7 +160,19 @@ impl VectorField {
                 entity,
                 scale: vector,
             },
-        }
+            VectorField::WorldPosition => HostCommand::SetWorldPosition {
+                entity,
+                position: vector,
+            },
+            VectorField::WorldRotation => HostCommand::SetWorldRotation {
+                entity,
+                rotation: vector,
+            },
+            VectorField::WorldScale
+            | VectorField::Forward
+            | VectorField::Right
+            | VectorField::Up => return None,
+        })
     }
 }
 
@@ -191,14 +246,15 @@ fn vector_proxy(
                 .map(|entity| field.read(entity))
                 .unwrap_or([0.0; 3]);
             vector[index] = value;
-            let command = field.command(entity, vector);
+            let Some(command) = field.command(entity, vector) else {
+                return Err(mlua::Error::runtime(format!(
+                    "entity.{} es de solo lectura",
+                    field.name()
+                )));
+            };
             let mut state = write_state.borrow_mut();
             if let Some(entry) = state.entity_mut(entity) {
-                match field {
-                    VectorField::Position => entry.position = vector,
-                    VectorField::Rotation => entry.rotation = vector,
-                    VectorField::Scale => entry.scale = vector,
-                }
+                field.write(entry, vector);
             }
             state.commands.push(command);
             Ok(())
@@ -224,6 +280,14 @@ fn entity_table(
     let position_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Position)?;
     let rotation_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Rotation)?;
     let scale_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Scale)?;
+    let world_position_proxy =
+        vector_proxy(lua, state.clone(), entity, VectorField::WorldPosition)?;
+    let world_rotation_proxy =
+        vector_proxy(lua, state.clone(), entity, VectorField::WorldRotation)?;
+    let world_scale_proxy = vector_proxy(lua, state.clone(), entity, VectorField::WorldScale)?;
+    let forward_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Forward)?;
+    let right_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Right)?;
+    let up_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Up)?;
     metatable.set(
         "__index",
         lua.create_function(
@@ -239,6 +303,12 @@ fn entity_table(
                 "position" => Ok(Value::Table(position_proxy.clone())),
                 "rotation" => Ok(Value::Table(rotation_proxy.clone())),
                 "scale" => Ok(Value::Table(scale_proxy.clone())),
+                "world_position" => Ok(Value::Table(world_position_proxy.clone())),
+                "world_rotation" => Ok(Value::Table(world_rotation_proxy.clone())),
+                "world_scale" => Ok(Value::Table(world_scale_proxy.clone())),
+                "forward" => Ok(Value::Table(forward_proxy.clone())),
+                "right" => Ok(Value::Table(right_proxy.clone())),
+                "up" => Ok(Value::Table(up_proxy.clone())),
                 // Sub-tablas de componentes: nil si la entidad no los tiene.
                 "collider" => match index_state.borrow().entity(entity).and_then(|e| e.collider) {
                     Some(_) => Ok(Value::Table(collider_table(
@@ -396,11 +466,13 @@ fn entity_table(
                     }
                     state.commands.push(HostCommand::SetName { entity, name });
                 }
-                "position" | "rotation" | "scale" => {
+                "position" | "rotation" | "scale" | "world_position" | "world_rotation" => {
                     let field = match key.as_str() {
                         "position" => VectorField::Position,
                         "rotation" => VectorField::Rotation,
-                        _ => VectorField::Scale,
+                        "scale" => VectorField::Scale,
+                        "world_position" => VectorField::WorldPosition,
+                        _ => VectorField::WorldRotation,
                     };
                     let partial = read_partial_vector(&value)?;
                     let mut vector = newindex_state
@@ -413,15 +485,19 @@ fn entity_table(
                             vector[axis] = *value;
                         }
                     }
+                    let command = field.command(entity, vector);
                     let mut state = newindex_state.borrow_mut();
                     if let Some(entry) = state.entity_mut(entity) {
-                        match field {
-                            VectorField::Position => entry.position = vector,
-                            VectorField::Rotation => entry.rotation = vector,
-                            VectorField::Scale => entry.scale = vector,
-                        }
+                        field.write(entry, vector);
                     }
-                    state.commands.push(field.command(entity, vector));
+                    if let Some(command) = command {
+                        state.commands.push(command);
+                    }
+                }
+                "world_scale" | "forward" | "right" | "up" => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.{key} es de solo lectura"
+                    )));
                 }
                 other => {
                     return Err(mlua::Error::runtime(format!(
@@ -439,7 +515,7 @@ fn entity_table(
 
 /// Campos escribibles de `entity`, para el mensaje de error.
 fn field_names() -> &'static str {
-    "name, position, rotation, scale"
+    "name, position, rotation, scale, world_position, world_rotation"
 }
 
 /// Tabla `physics` de una entidad. Los métodos existen siempre; sin cuerpo
@@ -1604,14 +1680,20 @@ fn uv_vector_proxy(
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "eje desconocido: {other} (se espera x o y)"
-                    )))
+                    )));
                 }
             };
             let value = read_state
                 .borrow()
                 .entity(entity)
                 .and_then(|e| e.texture.clone())
-                .map(|t| if tiling { t.uv_tiling[index] } else { t.uv_offset[index] })
+                .map(|t| {
+                    if tiling {
+                        t.uv_tiling[index]
+                    } else {
+                        t.uv_offset[index]
+                    }
+                })
                 .unwrap_or(if tiling { 1.0 } else { 0.0 });
             Ok(value as f64)
         })?,
@@ -1626,14 +1708,16 @@ fn uv_vector_proxy(
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "eje desconocido: {other} (se espera x o y)"
-                    )))
+                    )));
                 }
             };
             let mut state = write_state.borrow_mut();
             let entry = state
                 .entity_mut(entity)
                 .ok_or_else(|| mlua::Error::runtime("entidad no encontrada"))?;
-            let texture = entry.texture.get_or_insert_with(TextureMappingState::default);
+            let texture = entry
+                .texture
+                .get_or_insert_with(TextureMappingState::default);
             if tiling {
                 texture.uv_tiling[index] = value;
             } else {
@@ -1655,11 +1739,7 @@ fn uv_vector_proxy(
 }
 
 /// `entity.texture`: mapeo UV de la textura.
-fn texture_table(
-    lua: &Lua,
-    state: Rc<RefCell<CallState>>,
-    entity: u64,
-) -> mlua::Result<Table> {
+fn texture_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let metatable = lua.create_table()?;
     let read_state = state.clone();
@@ -1667,31 +1747,33 @@ fn texture_table(
     let offset_proxy = uv_vector_proxy(lua, state.clone(), entity, false)?;
     metatable.set(
         "__index",
-        lua.create_function(move |lua, (_this, key): (Table, String)| match key.as_str() {
-            "wrap_mode" => {
-                let mode = read_state
-                    .borrow()
-                    .entity(entity)
-                    .and_then(|e| e.texture.clone())
-                    .map(|t| t.wrap_mode)
-                    .unwrap_or_else(|| "repeat".to_string());
-                Ok(Value::String(lua.create_string(&mode)?))
-            }
-            "uv_tiling" => Ok(Value::Table(tiling_proxy.clone())),
-            "uv_offset" => Ok(Value::Table(offset_proxy.clone())),
-            "uv_rotation" => {
-                let value = read_state
-                    .borrow()
-                    .entity(entity)
-                    .and_then(|e| e.texture.clone())
-                    .map(|t| t.uv_rotation)
-                    .unwrap_or(0.0);
-                Ok(Value::Number(value as f64))
-            }
-            other => Err(mlua::Error::runtime(format!(
-                "entity.texture no tiene el campo {other}"
-            ))),
-        })?,
+        lua.create_function(
+            move |lua, (_this, key): (Table, String)| match key.as_str() {
+                "wrap_mode" => {
+                    let mode = read_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.texture.clone())
+                        .map(|t| t.wrap_mode)
+                        .unwrap_or_else(|| "repeat".to_string());
+                    Ok(Value::String(lua.create_string(&mode)?))
+                }
+                "uv_tiling" => Ok(Value::Table(tiling_proxy.clone())),
+                "uv_offset" => Ok(Value::Table(offset_proxy.clone())),
+                "uv_rotation" => {
+                    let value = read_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.texture.clone())
+                        .map(|t| t.uv_rotation)
+                        .unwrap_or(0.0);
+                    Ok(Value::Number(value as f64))
+                }
+                other => Err(mlua::Error::runtime(format!(
+                    "entity.texture no tiene el campo {other}"
+                ))),
+            },
+        )?,
     )?;
     let write_state = state.clone();
     let tiling_proxy_w = uv_vector_proxy(lua, state.clone(), entity, true)?;
@@ -1700,10 +1782,12 @@ fn texture_table(
         "__newindex",
         lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
             let mut state = write_state.borrow_mut();
-            let entry = state.entity_mut(entity).ok_or_else(|| {
-                mlua::Error::runtime("entidad no encontrada")
-            })?;
-            let texture = entry.texture.get_or_insert_with(TextureMappingState::default);
+            let entry = state
+                .entity_mut(entity)
+                .ok_or_else(|| mlua::Error::runtime("entidad no encontrada"))?;
+            let texture = entry
+                .texture
+                .get_or_insert_with(TextureMappingState::default);
             match key.as_str() {
                 "wrap_mode" => {
                     let mode = value_as_string(&value)?;
@@ -1714,13 +1798,21 @@ fn texture_table(
                 }
                 "uv_tiling" => {
                     let partial = read_partial_vector_2d(&value)?;
-                    if let Some(x) = partial[0] { texture.uv_tiling[0] = x; }
-                    if let Some(y) = partial[1] { texture.uv_tiling[1] = y; }
+                    if let Some(x) = partial[0] {
+                        texture.uv_tiling[0] = x;
+                    }
+                    if let Some(y) = partial[1] {
+                        texture.uv_tiling[1] = y;
+                    }
                 }
                 "uv_offset" => {
                     let partial = read_partial_vector_2d(&value)?;
-                    if let Some(x) = partial[0] { texture.uv_offset[0] = x; }
-                    if let Some(y) = partial[1] { texture.uv_offset[1] = y; }
+                    if let Some(x) = partial[0] {
+                        texture.uv_offset[0] = x;
+                    }
+                    if let Some(y) = partial[1] {
+                        texture.uv_offset[1] = y;
+                    }
                 }
                 "uv_rotation" => {
                     texture.uv_rotation = value_as_f32(&value)?;
@@ -1728,7 +1820,7 @@ fn texture_table(
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "entity.texture no tiene el campo {other}"
-                    )))
+                    )));
                 }
             }
             let mapping = texture.clone();
@@ -1753,7 +1845,10 @@ fn read_partial_vector_2d(value: &Value) -> mlua::Result<[Option<f32>; 2]> {
             "se espera una tabla {x = número, y = número}",
         ));
     };
-    Ok([table.get::<Option<f32>>("x")?, table.get::<Option<f32>>("y")?])
+    Ok([
+        table.get::<Option<f32>>("x")?,
+        table.get::<Option<f32>>("y")?,
+    ])
 }
 
 /// `entity.physics`: gravedad, masa y empujable del componente Physics.

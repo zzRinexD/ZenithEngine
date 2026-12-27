@@ -1162,10 +1162,15 @@ impl GameSession {
                 .map(|entity| {
                     let global = self
                         .world
-                        .global_transform_of(entity)
+                        .world_transform_of(entity)
                         .or_else(|| self.world.transform_of(entity).map(|local| local.matrix()))
                         .unwrap_or(gn_math::Mat4::IDENTITY);
-                    let (_, rotation, translation) = global.to_scale_rotation_translation();
+                    let (world_scale, rotation, translation) =
+                        global.to_scale_rotation_translation();
+                    let world_rotation = quat_to_degrees(rotation);
+                    let forward = (rotation * Vec3::NEG_Z).normalize_or_zero().to_array();
+                    let right = (rotation * Vec3::X).normalize_or_zero().to_array();
+                    let up = (rotation * Vec3::Y).normalize_or_zero().to_array();
                     let scale = self
                         .world
                         .transform_of(entity)
@@ -1175,8 +1180,14 @@ impl GameSession {
                         id: u64::from(entity.index()),
                         name: self.world.name_of(entity).unwrap_or_default(),
                         position: translation.to_array(),
-                        rotation: quat_to_degrees(rotation),
+                        rotation: world_rotation,
                         scale: scale.to_array(),
+                        world_position: translation.to_array(),
+                        world_rotation,
+                        world_scale: world_scale.to_array(),
+                        forward,
+                        right,
+                        up,
                         velocity: self
                             .physics
                             .as_ref()
@@ -1286,13 +1297,15 @@ impl GameSession {
                         let _ = self.world.insert(target, gn_scene::Name(name));
                     }
                 }
-                gn_script::HostCommand::SetPosition { entity, position } => {
+                gn_script::HostCommand::SetPosition { entity, position }
+                | gn_script::HostCommand::SetWorldPosition { entity, position } => {
                     if let Some(target) = self.entity_by_id(entity) {
                         set_global_position(&mut self.world, target, Vec3::from_array(position));
                         poses_to_sync.insert(target);
                     }
                 }
-                gn_script::HostCommand::SetRotation { entity, rotation } => {
+                gn_script::HostCommand::SetRotation { entity, rotation }
+                | gn_script::HostCommand::SetWorldRotation { entity, rotation } => {
                     if let Some(target) = self.entity_by_id(entity) {
                         set_global_rotation(&mut self.world, target, quat_from_degrees(rotation));
                         poses_to_sync.insert(target);
@@ -2168,9 +2181,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-
-
-
-
-

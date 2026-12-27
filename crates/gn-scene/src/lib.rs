@@ -1572,6 +1572,54 @@ impl World {
         Ok(())
     }
 
+    /// Como [`World::set_parent`] pero conservando la posición/rotación/escala
+    /// mundiales del hijo: recalcula su `Transform` local con
+    /// [`World::local_transform_for_new_parent`] antes de emparentar y retira
+    /// cualquier `ParentInverse` previo. Así el hijo no salta en la escena.
+    pub fn set_parent_keep_world(
+        &mut self,
+        child: Entity,
+        parent: Entity,
+    ) -> Result<(), SceneError> {
+        // Valida antes de tocar el `Transform`: si el emparentado falla por
+        // ciclo o entidad inexistente, el hijo queda exactamente como estaba.
+        if child == parent || self.is_descendant(parent, child) {
+            return Err(SceneError::Cycle);
+        }
+        self.he(child)?;
+        self.he(parent)?;
+        let new_local = self.local_transform_for_new_parent(child, Some(parent));
+        self.set_parent(child, parent)?;
+        if let Some(transform) = new_local {
+            self.insert_transform(child, transform)?;
+        }
+        self.set_parent_inverse(child, None)?;
+        self.propagate();
+        Ok(())
+    }
+
+    /// Versión con índice de [`World::set_parent_keep_world`].
+    pub fn set_parent_at_keep_world(
+        &mut self,
+        child: Entity,
+        parent: Entity,
+        index: usize,
+    ) -> Result<(), SceneError> {
+        if child == parent || self.is_descendant(parent, child) {
+            return Err(SceneError::Cycle);
+        }
+        self.he(child)?;
+        self.he(parent)?;
+        let new_local = self.local_transform_for_new_parent(child, Some(parent));
+        self.set_parent_at(child, parent, index)?;
+        if let Some(transform) = new_local {
+            self.insert_transform(child, transform)?;
+        }
+        self.set_parent_inverse(child, None)?;
+        self.propagate();
+        Ok(())
+    }
+
     /// `Transform` local que conserva la matriz global actual de
     /// `entity` si pasa a colgar de `new_parent` (`None` = raíz): al
     /// reemparentar, el objeto no salta en la escena. Descompone la
@@ -1918,6 +1966,16 @@ impl World {
     /// renderer; para el picking por entidad del editor (D84).
     pub fn global_transform_of(&self, entity: Entity) -> Option<Mat4> {
         self.global_of(entity)
+    }
+
+    /// Alias explícito de [`World::global_transform_of`] (mundo).
+    pub fn world_transform_of(&self, entity: Entity) -> Option<Mat4> {
+        self.global_of(entity)
+    }
+
+    /// Alias explícito de [`World::transform_of`] (local).
+    pub fn local_transform_of(&self, entity: Entity) -> Option<Transform> {
+        self.transform_of(entity)
     }
 
     /// Propiedades del `Transform` con sentido para la entidad según
@@ -2337,6 +2395,132 @@ mod tests {
             global_after.abs_diff_eq(global_before, 1e-5),
             "la matriz global no cambia al reemparentar: {global_before:?} -> {global_after:?}"
         );
+    }
+
+    #[test]
+    fn world_and_local_transform_aliases_round_trip_with_rotated_scaled_parent() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        let parent_translation = Vec3::new(5.0, 1.0, -3.0);
+        let parent_rotation =
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(0.3);
+        let parent_scale = Vec3::splat(2.0);
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: parent_translation,
+                    rotation: parent_rotation,
+                    scale: parent_scale,
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        let local = Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_z(0.5),
+            scale: Vec3::new(0.5, 1.5, 1.0),
+        };
+        world.insert(child, local).unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        let expected_world = Transform {
+            translation: parent_rotation * (parent_scale * local.translation) + parent_translation,
+            rotation: (parent_rotation * local.rotation).normalize(),
+            scale: parent_scale * local.scale,
+        };
+        let world_matrix = world.world_transform_of(child).unwrap();
+        assert!(
+            world_matrix.abs_diff_eq(expected_world.matrix(), 1e-4),
+            "world_transform_of debe ser padre * local: {world_matrix:?} vs {:?}",
+            expected_world.matrix()
+        );
+        assert_eq!(world.local_transform_of(child), Some(local));
+
+        // Round-trip: local -> mundo (descompuesto) -> local.
+        let decomposed = world.local_transform_for_new_parent(child, None).unwrap();
+        assert!(
+            approx(decomposed.translation, expected_world.translation),
+            "traslación mundial: {decomposed:?}"
+        );
+        assert!(
+            (decomposed.rotation.dot(expected_world.rotation).abs() - 1.0).abs() < 1e-4,
+            "rotación mundial: {decomposed:?}"
+        );
+        assert!(
+            approx(decomposed.scale, expected_world.scale),
+            "escala mundial: {decomposed:?}"
+        );
+    }
+
+    #[test]
+    fn set_parent_keep_world_preserves_the_world_transform_when_reparenting() {
+        let mut world = World::new();
+        let parent_a = world.spawn();
+        world
+            .insert(
+                parent_a,
+                Transform {
+                    translation: Vec3::new(4.0, -2.0, 7.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::splat(2.0),
+                },
+            )
+            .unwrap();
+        let parent_b = world.spawn();
+        world
+            .insert(
+                parent_b,
+                Transform {
+                    translation: Vec3::new(-6.0, 3.0, 1.0),
+                    rotation: Quat::from_rotation_x(-0.8),
+                    scale: Vec3::splat(0.5),
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    rotation: Quat::from_rotation_z(0.5),
+                    scale: Vec3::new(0.5, 1.5, 1.0),
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let before = world.world_transform_of(child).unwrap();
+
+        // Raíz -> padre rotado y escalado.
+        world.set_parent_keep_world(child, parent_a).unwrap();
+        let after_a = world.world_transform_of(child).unwrap();
+        assert!(
+            after_a.abs_diff_eq(before, 1e-4),
+            "el hijo no salta al emparentar: {before:?} -> {after_a:?}"
+        );
+        let local_a = world.local_transform_of(child).unwrap();
+        assert!(
+            world
+                .local_transform_for_new_parent(child, Some(parent_a))
+                .unwrap()
+                .matrix()
+                .abs_diff_eq(local_a.matrix(), 1e-4),
+            "el Transform local aplicado coincide con local_transform_for_new_parent"
+        );
+
+        // Cambio de padre rotado/escalado a otro distinto con índice.
+        let sibling = world.spawn();
+        world.set_parent(sibling, parent_b).unwrap();
+        world.set_parent_at_keep_world(child, parent_b, 0).unwrap();
+        let after_b = world.world_transform_of(child).unwrap();
+        assert!(
+            after_b.abs_diff_eq(before, 1e-4),
+            "el hijo no salta al cambiar de padre: {before:?} -> {after_b:?}"
+        );
+        assert_eq!(world.children(parent_b), vec![child, sibling]);
+        assert!(world.parent_inverse_of(child).is_none());
     }
 
     #[test]

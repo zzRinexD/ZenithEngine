@@ -995,14 +995,20 @@ impl PhysicsSimulation {
             let Some(local) = world.transform_of(*entity) else {
                 continue;
             };
-            let current_global = world.global_transform_of(*entity).unwrap_or(local.matrix());
             let new_global = Mat4::from_rotation_translation(
                 from_rapier_rotation(pose.rotation),
                 from_rapier_vec(pose.translation),
             );
-            // local * global⁻¹ * global_nueva: la misma cuenta para una
-            // raíz (local == global) y para un hijo (conserva el padre).
-            let new_local = local.matrix() * current_global.inverse() * new_global;
+            // La pose de Rapier es mundial: se convierte al espacio local
+            // del padre real (identidad solo si la entidad es raíz), sin
+            // asumir que el padre está en el origen. Si la entidad tiene
+            // `ParentInverse`, se deshace también para conservar la global.
+            let parent_global = world
+                .parent_of(*entity)
+                .and_then(|parent| world.global_transform_of(parent))
+                .unwrap_or(Mat4::IDENTITY);
+            let parent_inverse = world.parent_inverse_of(*entity).unwrap_or(Mat4::IDENTITY);
+            let new_local = parent_inverse.inverse() * parent_global.inverse() * new_global;
             let (_, rotation, translation) = new_local.to_scale_rotation_translation();
             let updated = gn_scene::Transform {
                 translation,
@@ -2857,6 +2863,77 @@ mod floor_contact_tests {
                 after.x
             );
         }
+    }
+
+    /// Un cuerpo dinámico hijo de un padre desplazado y rotado 90° en Y: la
+    /// pose mundial que devuelve Rapier se convierte al espacio local del
+    /// padre real (`parent_global.inverse()`), no asumiendo padre identidad.
+    #[test]
+    fn dynamic_child_body_pose_uses_the_real_parent_global_matrix() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(10.0, 2.0, -3.0),
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    scale: Vec3::ONE,
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.insert(child, Collider::default()).unwrap();
+        world
+            .insert(
+                child,
+                Physics {
+                    use_gravity: false,
+                    pushable: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let initial_world = world
+            .global_transform_of(child)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!(
+            (initial_world - Vec3::new(10.0, 2.0, -4.0)).length() < 1e-4,
+            "hijo (1,0,0) con padre en (10,2,-3) rotado 90°Y debe nacer en (10,2,-4): {initial_world:?}"
+        );
+
+        let mut simulation = PhysicsSimulation::from_world(&world, &HashMap::new());
+        simulation.set_body_velocity(child, Vec3::new(0.0, 0.0, -2.0));
+        simulation.step(&mut world, FIXED_STEP);
+        let (body_translation, body_rotation) = simulation.body_pose(child).expect("cuerpo hijo");
+        assert!(
+            (body_translation - initial_world).length() > 0.01,
+            "el cuerpo dinámico se movió en mundo: {body_translation:?} vs {initial_world:?}"
+        );
+        let expected_world = Mat4::from_rotation_translation(body_rotation, body_translation);
+        let child_global = world.global_transform_of(child).unwrap();
+        assert!(
+            child_global.abs_diff_eq(expected_world, 1e-3),
+            "la global propagada coincide con la pose mundial de Rapier: {child_global:?} vs {expected_world:?}"
+        );
+        let parent_inverse = world.global_transform_of(parent).unwrap().inverse();
+        let local = world.transform_of(child).unwrap();
+        assert!(
+            (parent_inverse * expected_world).abs_diff_eq(local.matrix(), 1e-3),
+            "el Transform local guardado es padre⁻¹ * pose mundial: {local:?}"
+        );
     }
 
     /// Un jugador que nace ligeramente incrustado en el suelo (cara inferior
