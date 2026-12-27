@@ -16,10 +16,9 @@ struct Camera {
 struct Push {
     model: mat4x4f,
     color: vec4f,
-    uv_tiling: vec2f,
-    uv_offset: vec2f,
+    uv_transform: vec4f,
     uv_rotation: f32,
-    _padding: vec3f,
+    _padding: array<f32, 3>,
 }
 
 var<immediate> push: Push;

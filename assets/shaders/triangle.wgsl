@@ -81,10 +81,9 @@ const PCF_DISK_OFFSETS: array<vec2f, 32> = array<vec2f, 32>(
 struct Push {
     model: mat4x4f,
     color: vec4f,
-    uv_tiling: vec2f,
-    uv_offset: vec2f,
+    uv_transform: vec4f,
     uv_rotation: f32,
-    _padding: vec3f,
+    _padding: array<f32, 3>,
 }
 
 var<immediate> push: Push;
@@ -223,7 +222,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     var uv = input.uv - vec2f(0.5, 0.5);
     uv = mat2x2f(c, s, -s, c) * uv;
     uv = uv + vec2f(0.5, 0.5);
-    uv = uv * push.uv_tiling + push.uv_offset;
+    let tiling = max(push.uv_transform.xy, vec2f(1.0, 1.0));
+    uv = uv * tiling + push.uv_transform.zw;
     let base = textureSample(albedo, samp, uv) * push.color;
     let n = normalize(input.normal);
 
