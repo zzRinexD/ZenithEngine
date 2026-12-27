@@ -165,7 +165,13 @@ pub(crate) fn cursor_effective(
     let result = if !playing {
         (nav_captured, !nav_captured)
     } else if paused {
-        (false, true)
+        // En pausa se libera la captura de juego, pero sí se permite la
+        // navegación libre D81 con clic derecho arrastrado.
+        if nav_captured {
+            (true, false)
+        } else {
+            (false, true)
+        }
     } else if locked {
         (true, visible)
     } else if nav_captured {
@@ -30523,6 +30529,11 @@ mod play_light_tests {
         assert_eq!(
             cursor_effective(true, true, true, false, false),
             (false, true)
+        );
+        // En pausa con nav_captured (clic derecho) se captura para D81.
+        assert_eq!(
+            cursor_effective(true, true, false, false, true),
+            (true, false)
         );
         // PlayMode detenido: aunque locked estuviera true, no captura.
         assert_eq!(
