@@ -17872,7 +17872,7 @@ mod tests {
         app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
         assert_eq!(app.model_cache.len(), 1, "una sola entrada en caché");
         let second = *app.world.entities().last().expect("segunda entidad");
-        assert_eq!(app.world.name_of(second).as_deref(), Some("tri 2"));
+        assert_eq!(app.world.name_of(second).as_deref(), Some("tri (2)"));
         assert_eq!(
             app.world.mesh_renderer_of(second).map(|mesh| mesh.mesh),
             app.world.mesh_renderer_of(entity).map(|mesh| mesh.mesh),
@@ -27040,7 +27040,7 @@ end
             ("Cubo", "Cubo"),
             ("Esfera", "Esfera"),
             ("Cápsula", "Cápsula"),
-            ("Plano", "Plano 2"),
+            ("Plano", "Plano (2)"),
         ] {
             let empty_point = hierarchy_empty_point(&app);
             let out = open_context_menu(&ctx, &mut app, &mut time, empty_point);
@@ -28787,7 +28787,7 @@ end
             "los paneles siguen: {texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text == "Explorador"),
+            texts.iter().any(|text| text == "Terminal"),
             "los paneles siguen: {texts:?}"
         );
     }
@@ -28986,7 +28986,7 @@ end
             .into_iter()
             .find(|candidate| *candidate != folder)
             .expect("la copia");
-        assert_eq!(app.world.name_of(copy).as_deref(), Some("Carpeta 2"));
+        assert_eq!(app.world.name_of(copy).as_deref(), Some("Carpeta (2)"));
         assert_eq!(
             app.world.folder_color_of(copy).as_deref(),
             Some("#3777DF"),
