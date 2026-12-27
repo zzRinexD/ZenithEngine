@@ -365,15 +365,30 @@ pub fn sampler_lod_range(mip_levels: u32) -> (f32, f32) {
     (0.0, mip_levels.saturating_sub(1) as f32)
 }
 
-pub fn create_sampler(ctx: &Context, anisotropy: bool, mip_levels: u32) -> Result<vk::Sampler> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureWrapMode {
+    Repeat,
+    Clamp,
+}
+
+pub fn create_sampler(
+    ctx: &Context,
+    anisotropy: bool,
+    mip_levels: u32,
+    wrap: TextureWrapMode,
+) -> Result<vk::Sampler> {
     let (min_lod, max_lod) = sampler_lod_range(mip_levels);
+    let address_mode = match wrap {
+        TextureWrapMode::Repeat => vk::SamplerAddressMode::REPEAT,
+        TextureWrapMode::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    };
     let info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
         .min_filter(vk::Filter::LINEAR)
         .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-        .address_mode_u(vk::SamplerAddressMode::REPEAT)
-        .address_mode_v(vk::SamplerAddressMode::REPEAT)
-        .address_mode_w(vk::SamplerAddressMode::REPEAT)
+        .address_mode_u(address_mode)
+        .address_mode_v(address_mode)
+        .address_mode_w(address_mode)
         .anisotropy_enable(anisotropy)
         .max_anisotropy(if anisotropy { 16.0 } else { 1.0 })
         .mip_lod_bias(0.0)

@@ -164,6 +164,32 @@ impl<'de> Deserialize<'de> for TextureSource {
     }
 }
 
+/// Modo de repetición de una textura en el espacio UV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureWrapMode {
+    #[default]
+    Repeat,
+    Clamp,
+}
+
+/// Transformación y modo de mapeo UV de la textura de una entidad.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct TextureMapping {
+    #[serde(default)]
+    pub wrap_mode: TextureWrapMode,
+    #[serde(default = "default_uv_tiling")]
+    pub uv_tiling: [f32; 2],
+    #[serde(default)]
+    pub uv_offset: [f32; 2],
+    #[serde(default)]
+    pub uv_rotation: f32,
+}
+
+fn default_uv_tiling() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
 /// Pose de cámara guardada con la escena (posición y ángulos de mirada).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraPose {
@@ -721,6 +747,9 @@ pub struct EntityFile {
     /// Textura asignada (componente Texture), si la tiene.
     #[serde(default)]
     pub texture: Option<TextureSource>,
+    /// Mapeo UV de la textura asignada, si lo tiene.
+    #[serde(default)]
+    pub texture_mapping: Option<TextureMapping>,
     #[serde(default)]
     pub light: Option<LightFile>,
     /// Cámara (componente Camera), si la tiene.
@@ -855,6 +884,7 @@ impl World {
             parent_inverse: self.parent_inverse_of(entity).map(|m| m.to_cols_array()),
             mesh: self.mesh_source_of(entity),
             texture: self.texture_source_of(entity),
+            texture_mapping: self.texture_mapping_of(entity),
             light: self.light_of(entity).map(LightFile::from),
             camera: self.camera_of(entity).map(CameraFile::from),
             collider: self.collider_of(entity).map(ColliderFile::from),
@@ -936,6 +966,9 @@ impl World {
             if let Some(texture) = &file.texture {
                 world.insert(entity, texture.clone())?;
             }
+            if let Some(mapping) = &file.texture_mapping {
+                world.insert(entity, mapping.clone())?;
+            }
             if let Some(light) = &file.light {
                 world.insert(entity, Light::from(*light))?;
             }
@@ -999,6 +1032,15 @@ impl World {
             .get::<&TextureSource>(handle)
             .ok()
             .map(|source| (*source).clone())
+    }
+
+    /// Mapeo UV de la textura de la entidad, si se le asignó uno.
+    pub fn texture_mapping_of(&self, entity: Entity) -> Option<TextureMapping> {
+        let handle = self.he(entity).ok()?;
+        self.inner
+            .get::<&TextureMapping>(handle)
+            .ok()
+            .map(|mapping| (*mapping).clone())
     }
 }
 
@@ -1357,6 +1399,7 @@ mod tests {
                     parent_inverse: None,
                     mesh: None,
                     texture: None,
+                    texture_mapping: None,
                     camera: None,
                     light: None,
                     collider: None,
@@ -1377,6 +1420,7 @@ mod tests {
                     parent_inverse: None,
                     mesh: None,
                     texture: None,
+                    texture_mapping: None,
                     camera: None,
                     light: None,
                     collider: None,
@@ -1409,6 +1453,7 @@ mod tests {
                 parent_inverse: None,
                 mesh: None,
                 texture: None,
+                    texture_mapping: None,
                 camera: None,
                 light: None,
                 collider: None,
@@ -1436,6 +1481,7 @@ mod tests {
             parent_inverse: None,
             mesh: None,
             texture: None,
+                    texture_mapping: None,
             camera: None,
             light: None,
             collider: None,

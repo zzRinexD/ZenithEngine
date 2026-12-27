@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 mod scene_file;
 
 pub use scene_file::{
-    CameraPose, EntityFile, LightFile, MeshSource, SCENE_VERSION, SceneFile, TextureSource,
+    CameraPose, EntityFile, LightFile, MeshSource, SCENE_VERSION, SceneFile, TextureMapping,
+    TextureSource, TextureWrapMode,
 };
 
 /// Identificador de entidad propio (no expone `hecs`): índice + generación.

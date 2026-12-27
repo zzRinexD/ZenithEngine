@@ -406,6 +406,10 @@ impl RuntimeApp {
                     None => match renderer.upload_material(
                         [1.0, 1.0, 1.0, 1.0],
                         Some((&material.pixels, material.width, material.height)),
+                        gn_rhi::TextureWrapMode::Repeat,
+                        [1.0, 1.0],
+                        [0.0, 0.0],
+                        0.0,
                     ) {
                         Ok(handle) => {
                             material_cache.insert(key, handle.clone());

@@ -42,7 +42,7 @@ use gn_log::error;
 use gn_math::Mat4;
 use gn_scene::{
     CameraComponent, Children, Collider, Entity, Folder, Light, MeshRenderer, MeshSource, Name,
-    Physics, ScriptEntry, TextureSource, Transform, Transform2D, Ui, World,
+    Physics, ScriptEntry, TextureMapping, TextureSource, Transform, Transform2D, Ui, World,
 };
 
 use crate::inspector::{
@@ -190,6 +190,8 @@ pub struct EntitySnapshot {
     pub mesh_source: Option<MeshSource>,
     /// Descriptor de la textura (componente Texture), si lo tiene.
     pub texture: Option<TextureSource>,
+    /// Mapeo UV de la textura, si lo tiene.
+    pub texture_mapping: Option<TextureMapping>,
     /// Cámara (componente Camera), si la tiene.
     pub camera: Option<CameraComponent>,
     /// Luz direccional, si la tiene.
@@ -225,6 +227,7 @@ pub struct EntityComponents {
     pub mesh: Option<MeshRenderer>,
     pub mesh_source: Option<MeshSource>,
     pub texture: Option<TextureSource>,
+    pub texture_mapping: Option<TextureMapping>,
     pub camera: Option<CameraComponent>,
     pub light: Option<Light>,
     pub collider: Option<Collider>,
@@ -243,6 +246,7 @@ impl EntityComponents {
             mesh: world.mesh_renderer_of(entity),
             mesh_source: world.mesh_source_of(entity),
             texture: world.texture_source_of(entity),
+            texture_mapping: world.texture_mapping_of(entity),
             camera: world.camera_of(entity),
             light: world.light_of(entity),
             collider: world.collider_of(entity),
@@ -286,6 +290,12 @@ impl EntityComponents {
                 let _ = world.insert(entity, texture.clone());
             }
             None => world.remove::<TextureSource>(entity),
+        }
+        match &self.texture_mapping {
+            Some(mapping) => {
+                let _ = world.insert(entity, mapping.clone());
+            }
+            None => world.remove::<TextureMapping>(entity),
         }
         match self.camera {
             Some(camera) => {
@@ -956,6 +966,9 @@ fn restore_snapshots(
         }
         if let Some(texture) = &snapshot.texture {
             let _ = world.insert(entity, texture.clone());
+        }
+        if let Some(mapping) = &snapshot.texture_mapping {
+            let _ = world.insert(entity, mapping.clone());
         }
         if let Some(camera) = snapshot.camera {
             let _ = world.insert(entity, camera);
@@ -1816,6 +1829,7 @@ mod tests {
             mesh,
             mesh_source: None,
             texture: None,
+            texture_mapping: None,
             camera: None,
             light,
             collider: None,

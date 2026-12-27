@@ -191,10 +191,16 @@ struct MeshKey {
     hash: u64,
 }
 
+use crate::TextureWrapMode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MaterialKey {
     texture: TextureKey,
     color: [u32; 4],
+    wrap_mode: TextureWrapMode,
+    uv_tiling_bits: [u32; 2],
+    uv_offset_bits: [u32; 2],
+    uv_rotation_bits: u32,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -275,6 +281,10 @@ pub struct GpuMesh {
 pub struct GpuMaterial {
     set: vk::DescriptorSet,
     color: [f32; 4],
+    wrap_mode: TextureWrapMode,
+    uv_tiling: [f32; 2],
+    uv_offset: [f32; 2],
+    uv_rotation: f32,
     /// Handle fuerte: mantiene viva la textura mientras el material exista.
     #[allow(dead_code)]
     texture: Handle<Texture>,
@@ -332,6 +342,7 @@ pub struct Renderer {
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
     frame_counter: u64,
     sampler: vk::Sampler,
+    sampler_clamp: vk::Sampler,
     line_vertex_buffer: Option<GpuBuffer>,
     line_vertex_count: usize,
     /// Pipeline 2D de UI (encima del 3D, sin profundidad) y su atlas.
@@ -733,7 +744,7 @@ impl Renderer {
         // SAFETY: pool y layouts vivos; se piden dos sets.
         let ui_sets = unsafe { ctx.device.allocate_descriptor_sets(&ui_allocate)? };
         let (ui_set, ui3d_set) = (ui_sets[0], ui_sets[1]);
-        let ui_sampler = create_sampler(&ctx, false, 1)?;
+        let ui_sampler = create_sampler(&ctx, false, 1, TextureWrapMode::Repeat)?;
         // UBO `view_proj` de la UI diegética (D134): Mat4 de 64 B mapeado y
         // reescrito cada frame. Los bindings 0/1 (atlas) se escriben en
         // `ensure_ui_atlas` cuando existe la textura.
@@ -990,7 +1001,8 @@ impl Renderer {
         // máxima que admite el cargador (8192 px/lado -> 14 niveles,
         // gn-assets MAX_TEXTURE_SIDE). Vulkan limita al último nivel existente
         // de cada textura, así que la blanca 1x1 (1 nivel) no se ve afectada.
-        let sampler = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192))?;
+        let sampler = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192), TextureWrapMode::Repeat)?;
+        let sampler_clamp = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192), TextureWrapMode::Clamp)?;
         info!(
             "sampler: linear, mipmap_linear, repeat, anisotropía={}",
             anisotropy
@@ -1065,10 +1077,18 @@ impl Renderer {
                         1.0f32.to_bits(),
                         1.0f32.to_bits(),
                     ],
+                    wrap_mode: TextureWrapMode::Repeat,
+                    uv_tiling_bits: [1.0f32.to_bits(), 1.0f32.to_bits()],
+                    uv_offset_bits: [0.0f32.to_bits(), 0.0f32.to_bits()],
+                    uv_rotation_bits: 0.0f32.to_bits(),
                 },
                 GpuMaterial {
                     set: material_set,
                     color: [1.0, 1.0, 1.0, 1.0],
+                    wrap_mode: TextureWrapMode::Repeat,
+                    uv_tiling: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                    uv_rotation: 0.0,
                     texture: default_texture.clone(),
                 },
                 0,
@@ -1117,6 +1137,7 @@ impl Renderer {
             warned_invalid: HashSet::new(),
             frame_counter: 0,
             sampler,
+            sampler_clamp,
             line_vertex_buffer: Some(line_vertex_buffer),
             line_vertex_count,
             ui_pipeline,
@@ -1598,6 +1619,10 @@ impl Renderer {
         &mut self,
         color: [f32; 4],
         image: Option<(&[u8], u32, u32)>,
+        wrap_mode: TextureWrapMode,
+        uv_tiling: [f32; 2],
+        uv_offset: [f32; 2],
+        uv_rotation: f32,
     ) -> Result<MaterialHandle> {
         let texture_key_value = match image {
             Some((rgba, _, _)) => texture_key(rgba),
@@ -1606,6 +1631,10 @@ impl Renderer {
         let key = MaterialKey {
             texture: texture_key_value,
             color: color.map(f32::to_bits),
+            wrap_mode,
+            uv_tiling_bits: uv_tiling.map(f32::to_bits),
+            uv_offset_bits: uv_offset.map(f32::to_bits),
+            uv_rotation_bits: uv_rotation.to_bits(),
         };
         if let Some(handle) = self.materials.hit(&key) {
             self.log_resource_stats("carga", 0, 0, 0);
@@ -1629,7 +1658,11 @@ impl Renderer {
         let image_info = vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let sampler_info = vk::DescriptorImageInfo::default().sampler(self.sampler);
+        let sampler = match wrap_mode {
+            TextureWrapMode::Repeat => self.sampler,
+            TextureWrapMode::Clamp => self.sampler_clamp,
+        };
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1653,6 +1686,10 @@ impl Renderer {
                 GpuMaterial {
                     set,
                     color,
+                    wrap_mode,
+                    uv_tiling,
+                    uv_offset,
+                    uv_rotation,
                     texture,
                 },
                 self.frame_counter,
@@ -2883,6 +2920,10 @@ impl Renderer {
                         pick.id[2] as f32 / 255.0,
                         1.0,
                     ],
+                    uv_tiling: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                    uv_rotation: 0.0,
+                    _padding: [0.0; 3],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -3157,6 +3198,10 @@ impl Renderer {
                         item.id[2] as f32 / 255.0,
                         1.0,
                     ],
+                    uv_tiling: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                    uv_rotation: 0.0,
+                    _padding: [0.0; 3],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -3539,6 +3584,10 @@ impl Renderer {
                 let push = PushConstants {
                     model: item.model,
                     color: material.color,
+                    uv_tiling: material.uv_tiling,
+                    uv_offset: material.uv_offset,
+                    uv_rotation: material.uv_rotation,
+                    _padding: [0.0; 3],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4298,6 +4347,7 @@ impl Drop for Renderer {
             );
             // Orden: sampler → texturas → depth → buffers → descriptor pool → pipeline → allocator → device.
             device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler(self.sampler_clamp, None);
             let material_sets: Vec<vk::DescriptorSet> = leftover_materials
                 .iter()
                 .map(|material| material.set)

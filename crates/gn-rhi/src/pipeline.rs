@@ -23,6 +23,10 @@ pub struct Vertex {
 pub struct PushConstants {
     pub model: Mat4,
     pub color: [f32; 4],
+    pub uv_tiling: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub uv_rotation: f32,
+    pub _padding: [f32; 3],
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.

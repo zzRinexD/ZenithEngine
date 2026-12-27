@@ -10677,6 +10677,10 @@ impl EditorApp {
             .upload_material(
                 [1.0, 1.0, 1.0, 1.0],
                 Some((&image.pixels, image.width, image.height)),
+                gn_rhi::TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
             )
             .map_err(|error| TextureError::Load(error.to_string()))?;
         self.texture_cache
@@ -10785,6 +10789,7 @@ impl EditorApp {
             mesh: Some(gn_scene::MeshRenderer { mesh, material }),
             mesh_source: Some(gn_scene::MeshSource::Model(display)),
             texture: None,
+            texture_mapping: None,
             camera: None,
             light: None,
             collider: None,
@@ -10924,6 +10929,7 @@ impl EditorApp {
             mesh,
             mesh_source: kind.mesh_source(),
             texture: None,
+            texture_mapping: None,
             camera: (kind == CreateKind::Camera).then(gn_scene::CameraComponent::default),
             light,
             collider: None,
@@ -10981,6 +10987,7 @@ impl EditorApp {
             mesh: self.world.mesh_renderer_of(entity),
             mesh_source: self.world.mesh_source_of(entity),
             texture: self.world.texture_source_of(entity),
+            texture_mapping: self.world.texture_mapping_of(entity),
             camera: self.world.camera_of(entity),
             light: self.world.light_of(entity),
             collider: self.world.collider_of(entity),
