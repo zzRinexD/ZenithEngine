@@ -3124,4 +3124,19 @@ mod tests {
             "60 frames x 100 scripts tardaron {elapsed_ms} ms (umbral 300 ms)"
         );
     }
+
+    #[test]
+    fn sandbox_blocks_dangerous_globals() {
+        let lua = Lua::new();
+        api::sandbox(&lua);
+        let globals = lua.globals();
+        for name in ["os", "io", "package", "loadfile", "dofile"] {
+            let v: mlua::Value = globals.get(name).unwrap();
+            assert!(matches!(v, mlua::Value::Nil), "{name} debe estar bloqueado");
+        }
+        for name in ["math", "string", "table", "utf8"] {
+            let v: mlua::Value = globals.get(name).unwrap();
+            assert!(!matches!(v, mlua::Value::Nil), "{name} debe estar disponible");
+        }
+    }
 }
