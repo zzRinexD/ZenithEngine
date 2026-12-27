@@ -1239,6 +1239,7 @@ impl GameSession {
                                 rotation: transform.rotation,
                             }
                         }),
+                        texture: None,
                     }
                 })
                 .collect(),
@@ -1555,6 +1556,29 @@ impl GameSession {
                                 size: gn_math::Vec2::from(transform.size),
                                 rotation: transform.rotation,
                                 plane,
+                            },
+                        );
+                    }
+                }
+                gn_script::HostCommand::SetTextureMapping {
+                    entity,
+                    wrap_mode,
+                    uv_tiling,
+                    uv_offset,
+                    uv_rotation,
+                } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let wrap = match wrap_mode.as_str() {
+                            "clamp" => gn_scene::TextureWrapMode::Clamp,
+                            _ => gn_scene::TextureWrapMode::Repeat,
+                        };
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::TextureMapping {
+                                wrap_mode: wrap,
+                                uv_tiling,
+                                uv_offset,
+                                uv_rotation,
                             },
                         );
                     }
@@ -2144,3 +2168,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+
+
+
+
+

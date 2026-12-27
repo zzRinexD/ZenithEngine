@@ -948,6 +948,7 @@ impl PlayMode {
                                 gn_scene::UiDock::Fill => gn_script::UiDock::Fill,
                             },
                         }),
+                        texture: None,
                         transform2d: self.world.transform2d_of(entity).map(|transform| {
                             gn_script::Transform2DState {
                                 position: transform.position.to_array(),
@@ -1310,6 +1311,12 @@ impl PlayMode {
                                 plane,
                             },
                         );
+                    }
+                }
+                gn_script::HostCommand::SetTextureMapping { entity, wrap_mode, uv_tiling, uv_offset, uv_rotation } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let wrap = match wrap_mode.as_str() { "clamp" => gn_scene::TextureWrapMode::Clamp, _ => gn_scene::TextureWrapMode::Repeat };
+                        let _ = self.world.insert(entity, gn_scene::TextureMapping { wrap_mode: wrap, uv_tiling, uv_offset, uv_rotation });
                     }
                 }
                 gn_script::HostCommand::SetUiAnchor { entity, anchor } => {
@@ -30767,3 +30774,4 @@ mod play_light_tests {
         assert_eq!(items[1].text, "Viewport");
     }
 }
+
