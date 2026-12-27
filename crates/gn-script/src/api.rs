@@ -13,7 +13,8 @@ use mlua::{Lua, MultiValue, Table, Value};
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
     MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, Transform2DState,
-    UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform, UiVisual,
+    TextureMappingState, UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform,
+    UiVisual,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -293,6 +294,11 @@ fn entity_table(
                         Ok(Value::Nil)
                     }
                 }
+                "texture" => Ok(Value::Table(texture_table(
+                    lua,
+                    index_state.clone(),
+                    entity,
+                )?)),
                 // Identidad de la entidad (la usa, p. ej., `audio.play_on`).
                 "id" => Ok(Value::Integer(entity as i64)),
                 "translate" => {
@@ -1263,6 +1269,13 @@ fn merge_partial(current: [f32; 3], partial: [Option<f32>; 3]) -> [f32; 3] {
 }
 
 /// Número de un valor de Lua (entero, decimal o texto numérico).
+fn value_as_string(value: &Value) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => Ok(text.to_str()?.to_string()),
+        _ => Err(mlua::Error::runtime("se espera un string")),
+    }
+}
+
 fn value_as_f32(value: &Value) -> mlua::Result<f32> {
     match value {
         Value::Integer(integer) => Ok(*integer as f32),
@@ -1570,6 +1583,177 @@ fn light_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> mlua::R
     )?;
     table.set_metatable(Some(metatable))?;
     Ok(table)
+}
+
+/// Proxy `{x, y}` para un campo UV 2D de la textura.
+fn uv_vector_proxy(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    tiling: bool,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_, (_this, axis): (Table, String)| {
+            let index = match axis.to_ascii_lowercase().as_str() {
+                "x" => 0usize,
+                "y" => 1usize,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "eje desconocido: {other} (se espera x o y)"
+                    )))
+                }
+            };
+            let value = read_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.texture.clone())
+                .map(|t| if tiling { t.uv_tiling[index] } else { t.uv_offset[index] })
+                .unwrap_or(if tiling { 1.0 } else { 0.0 });
+            Ok(value as f64)
+        })?,
+    )?;
+    let write_state = state.clone();
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, axis, value): (Table, String, f32)| {
+            let index = match axis.to_ascii_lowercase().as_str() {
+                "x" => 0usize,
+                "y" => 1usize,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "eje desconocido: {other} (se espera x o y)"
+                    )))
+                }
+            };
+            let mut state = write_state.borrow_mut();
+            let entry = state
+                .entity_mut(entity)
+                .ok_or_else(|| mlua::Error::runtime("entidad no encontrada"))?;
+            let texture = entry.texture.get_or_insert_with(TextureMappingState::default);
+            if tiling {
+                texture.uv_tiling[index] = value;
+            } else {
+                texture.uv_offset[index] = value;
+            }
+            let mapping = texture.clone();
+            state.commands.push(HostCommand::SetTextureMapping {
+                entity,
+                wrap_mode: mapping.wrap_mode.clone(),
+                uv_tiling: mapping.uv_tiling,
+                uv_offset: mapping.uv_offset,
+                uv_rotation: mapping.uv_rotation,
+            });
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// `entity.texture`: mapeo UV de la textura.
+fn texture_table(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let read_state = state.clone();
+    let tiling_proxy = uv_vector_proxy(lua, state.clone(), entity, true)?;
+    let offset_proxy = uv_vector_proxy(lua, state.clone(), entity, false)?;
+    metatable.set(
+        "__index",
+        lua.create_function(move |lua, (_this, key): (Table, String)| match key.as_str() {
+            "wrap_mode" => {
+                let mode = read_state
+                    .borrow()
+                    .entity(entity)
+                    .and_then(|e| e.texture.clone())
+                    .map(|t| t.wrap_mode)
+                    .unwrap_or_else(|| "repeat".to_string());
+                Ok(Value::String(lua.create_string(&mode)?))
+            }
+            "uv_tiling" => Ok(Value::Table(tiling_proxy.clone())),
+            "uv_offset" => Ok(Value::Table(offset_proxy.clone())),
+            "uv_rotation" => {
+                let value = read_state
+                    .borrow()
+                    .entity(entity)
+                    .and_then(|e| e.texture.clone())
+                    .map(|t| t.uv_rotation)
+                    .unwrap_or(0.0);
+                Ok(Value::Number(value as f64))
+            }
+            other => Err(mlua::Error::runtime(format!(
+                "entity.texture no tiene el campo {other}"
+            ))),
+        })?,
+    )?;
+    let write_state = state.clone();
+    let tiling_proxy_w = uv_vector_proxy(lua, state.clone(), entity, true)?;
+    let offset_proxy_w = uv_vector_proxy(lua, state.clone(), entity, false)?;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, key, value): (Table, String, Value)| {
+            let mut state = write_state.borrow_mut();
+            let entry = state.entity_mut(entity).ok_or_else(|| {
+                mlua::Error::runtime("entidad no encontrada")
+            })?;
+            let texture = entry.texture.get_or_insert_with(TextureMappingState::default);
+            match key.as_str() {
+                "wrap_mode" => {
+                    let mode = value_as_string(&value)?;
+                    if mode != "repeat" && mode != "clamp" {
+                        return Err(mlua::Error::runtime("wrap_mode debe ser repeat o clamp"));
+                    }
+                    texture.wrap_mode = mode;
+                }
+                "uv_tiling" => {
+                    let partial = read_partial_vector_2d(&value)?;
+                    if let Some(x) = partial[0] { texture.uv_tiling[0] = x; }
+                    if let Some(y) = partial[1] { texture.uv_tiling[1] = y; }
+                }
+                "uv_offset" => {
+                    let partial = read_partial_vector_2d(&value)?;
+                    if let Some(x) = partial[0] { texture.uv_offset[0] = x; }
+                    if let Some(y) = partial[1] { texture.uv_offset[1] = y; }
+                }
+                "uv_rotation" => {
+                    texture.uv_rotation = value_as_f32(&value)?;
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "entity.texture no tiene el campo {other}"
+                    )))
+                }
+            }
+            let mapping = texture.clone();
+            state.commands.push(HostCommand::SetTextureMapping {
+                entity,
+                wrap_mode: mapping.wrap_mode,
+                uv_tiling: mapping.uv_tiling,
+                uv_offset: mapping.uv_offset,
+                uv_rotation: mapping.uv_rotation,
+            });
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
+/// Lee los ejes presentes de una tabla `{x=, y=}`.
+fn read_partial_vector_2d(value: &Value) -> mlua::Result<[Option<f32>; 2]> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::runtime(
+            "se espera una tabla {x = número, y = número}",
+        ));
+    };
+    Ok([table.get::<Option<f32>>("x")?, table.get::<Option<f32>>("y")?])
 }
 
 /// `entity.physics`: gravedad, masa y empujable del componente Physics.

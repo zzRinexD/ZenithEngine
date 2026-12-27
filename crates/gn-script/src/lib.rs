@@ -178,6 +178,17 @@ pub struct EntityState {
     pub ui: Option<UiState>,
     /// Componente Transform2D, si la entidad lo tiene.
     pub transform2d: Option<Transform2DState>,
+    /// Componente de textura (mapeo UV), si la entidad lo tiene.
+    pub texture: Option<TextureMappingState>,
+}
+
+/// Estado de mapeo de textura tal como lo ve Lua.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextureMappingState {
+    pub wrap_mode: String,
+    pub uv_tiling: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub uv_rotation: f32,
 }
 
 /// Presencia de una UI tal como la ve Lua (`"incidental"` o `"diegetic"`).
@@ -744,6 +755,14 @@ pub enum HostCommand {
     SetTransform2D {
         entity: u64,
         transform: Transform2DState,
+    },
+    /// Fijar el mapeo de textura (wrap + UV).
+    SetTextureMapping {
+        entity: u64,
+        wrap_mode: String,
+        uv_tiling: [f32; 2],
+        uv_offset: [f32; 2],
+        uv_rotation: f32,
     },
     /// Fijar el ancla de layout UI (D133).
     SetUiAnchor { entity: u64, anchor: UiAnchor },
@@ -1741,6 +1760,12 @@ mod tests {
                         position: [10.0, 20.0],
                         size: [100.0, 40.0],
                         rotation: 15.0,
+                    }),
+                    texture: Some(crate::TextureMappingState {
+                        wrap_mode: "repeat".into(),
+                        uv_tiling: [1.0, 1.0],
+                        uv_offset: [0.0, 0.0],
+                        uv_rotation: 0.0,
                     }),
                 },
                 EntityState {
