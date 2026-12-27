@@ -1093,6 +1093,7 @@ mod tests {
                     offset: Vec3::new(0.5, 1.0, -0.5),
                     rotation: [10.0, 20.0, 30.0],
                     scale: Vec3::new(1.0, 2.0, 1.0),
+                    contact_offset: 0.0,
                 },
             )
             .unwrap();
@@ -1360,6 +1361,17 @@ mod tests {
                 TextureSource::Image("assets/textures/madera.png".into()),
             )
             .unwrap();
+        world
+            .insert(
+                entity,
+                TextureMapping {
+                    wrap_mode: TextureWrapMode::Clamp,
+                    uv_tiling: [2.0, 3.0],
+                    uv_offset: [0.25, 0.5],
+                    uv_rotation: 45.0,
+                },
+            )
+            .unwrap();
         let scene = world.to_scene(None);
         let parsed = SceneFile::from_json(&scene.to_json().unwrap()).unwrap();
         let loaded = World::from_scene(&parsed).unwrap();
@@ -1367,6 +1379,23 @@ mod tests {
             loaded.texture_source_of(loaded.entities()[0]),
             Some(TextureSource::Image("assets/textures/madera.png".into()))
         );
+        assert_eq!(
+            loaded.texture_mapping_of(loaded.entities()[0]),
+            Some(TextureMapping {
+                wrap_mode: TextureWrapMode::Clamp,
+                uv_tiling: [2.0, 3.0],
+                uv_offset: [0.25, 0.5],
+                uv_rotation: 45.0,
+            })
+        );
+    }
+
+    #[test]
+    fn old_scene_without_texture_mapping_loads_defaults() {
+        let json = r#"{"version":1,"entities":[{"id":0,"translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"texture":"assets/textures/madera.png"}]}"#;
+        let parsed = SceneFile::from_json(json).unwrap();
+        let loaded = World::from_scene(&parsed).unwrap();
+        assert_eq!(loaded.texture_mapping_of(loaded.entities()[0]), None);
     }
 
     #[test]

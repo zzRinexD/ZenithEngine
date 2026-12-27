@@ -131,6 +131,18 @@ pub enum TextKey {
     ComponentLight,
     /// Nombre del componente de textura en el Inspector.
     ComponentTexture,
+    /// Modo de mapeo de la textura (Repeat/Clamp).
+    TextureWrapMode,
+    /// Repetición (tiling) de la textura.
+    TextureTiling,
+    /// Desplazamiento UV de la textura.
+    TextureOffset,
+    /// Rotación UV de la textura (grados).
+    TextureUvRotation,
+    /// Modo Repeat de la textura.
+    TextureWrapRepeat,
+    /// Modo Clamp de la textura.
+    TextureWrapClamp,
     /// Nombre del componente de cámara en el Inspector.
     ComponentCamera,
     /// Nombre del componente Collider en el Inspector.
@@ -883,6 +895,12 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Unassigned => "Ninguno",
         TextKey::ComponentLight => "Luz",
         TextKey::ComponentTexture => "Textura",
+        TextKey::TextureWrapMode => "Modo de mapeo",
+        TextKey::TextureTiling => "Repetición",
+        TextKey::TextureOffset => "Desplazamiento",
+        TextKey::TextureUvRotation => "Rotación UV",
+        TextKey::TextureWrapRepeat => "Repetir",
+        TextKey::TextureWrapClamp => "Fijar",
         TextKey::ComponentCamera => "Cámara",
         TextKey::ComponentCollider => "Collider",
         TextKey::ComponentPhysics => "Physics",
@@ -1143,6 +1161,12 @@ fn english(key: TextKey) -> &'static str {
         TextKey::Unassigned => "None",
         TextKey::ComponentLight => "Light",
         TextKey::ComponentTexture => "Texture",
+        TextKey::TextureWrapMode => "Wrap Mode",
+        TextKey::TextureTiling => "Tiling",
+        TextKey::TextureOffset => "Offset",
+        TextKey::TextureUvRotation => "UV Rotation",
+        TextKey::TextureWrapRepeat => "Repeat",
+        TextKey::TextureWrapClamp => "Clamp",
         TextKey::ComponentCamera => "Camera",
         TextKey::ComponentCollider => "Collider",
         TextKey::ComponentPhysics => "Physics",

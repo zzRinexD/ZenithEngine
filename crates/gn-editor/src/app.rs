@@ -6659,6 +6659,45 @@ impl EditorApp {
                     {
                         chosen = Some(gn_scene::TextureSource::Model(model.clone()));
                     }
+                    // Controles de mapeo UV (D146).
+                    let mut mapping = self.world.texture_mapping_of(entity).unwrap_or_default();
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::TextureWrapMode));
+                        egui::ComboBox::from_id_salt("texture_wrap_mode")
+                            .selected_text(match mapping.wrap_mode {
+                                gn_scene::TextureWrapMode::Repeat => i18n.t(TextKey::TextureWrapRepeat),
+                                gn_scene::TextureWrapMode::Clamp => i18n.t(TextKey::TextureWrapClamp),
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(mapping.wrap_mode == gn_scene::TextureWrapMode::Repeat, i18n.t(TextKey::TextureWrapRepeat)).clicked() {
+                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Repeat; changed = true;
+                                }
+                                if ui.selectable_label(mapping.wrap_mode == gn_scene::TextureWrapMode::Clamp, i18n.t(TextKey::TextureWrapClamp)).clicked() {
+                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Clamp; changed = true;
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::TextureTiling));
+                        if ui.add(egui::DragValue::new(&mut mapping.uv_tiling[0]).speed(0.1)).changed() { changed = true; }
+                        if ui.add(egui::DragValue::new(&mut mapping.uv_tiling[1]).speed(0.1)).changed() { changed = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::TextureOffset));
+                        if ui.add(egui::DragValue::new(&mut mapping.uv_offset[0]).speed(0.01)).changed() { changed = true; }
+                        if ui.add(egui::DragValue::new(&mut mapping.uv_offset[1]).speed(0.01)).changed() { changed = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::TextureUvRotation));
+                        if ui.add(egui::DragValue::new(&mut mapping.uv_rotation).speed(1.0)).changed() { changed = true; }
+                    });
+                    if changed {
+                        let _ = self.world.insert(entity, mapping);
+                        if let Some(src) = self.world.texture_source_of(entity) {
+                            let _ = self.apply_texture_source_change(entity, src);
+                        }
+                    }
                     if let Some(notice) = &notice {
                         ui.label(egui::RichText::new(notice).color(crate::theme::ERROR_TEXT));
                     }
@@ -8659,7 +8698,7 @@ impl EditorApp {
             let Some(mut renderer) = world.mesh_renderer_of(entity) else {
                 continue;
             };
-            match self.texture_material(path) {
+            match self.texture_material(path, self.world.texture_mapping_of(entity)) {
                 Ok(material) => {
                     renderer.material = material;
                     world
@@ -10641,10 +10680,12 @@ impl EditorApp {
     /// Material con la textura de `source` (imagen del proyecto o textura
     /// base embebida en un modelo glTF/GLB), con caché por ruta: la misma
     /// fuente se decodifica y sube a Vulkan una sola vez.
-    fn texture_material(&mut self, source: &str) -> Result<Handle<MaterialTag>, TextureError> {
-        if let Some(handle) = self.texture_cache.get(source) {
+    fn texture_material(&mut self, source: &str, mapping: Option<gn_scene::TextureMapping>) -> Result<Handle<MaterialTag>, TextureError> {
+        let cache_key = format!("{source}|{mapping:?}");
+        if let Some(handle) = self.texture_cache.get(&cache_key) {
             return Ok(handle.clone());
         }
+        let mapping = mapping.unwrap_or_default();
         let path = match &self.project {
             Some(project) => project.absolute(std::path::Path::new(source)),
             None => std::path::PathBuf::from(source),
@@ -10677,14 +10718,14 @@ impl EditorApp {
             .upload_material(
                 [1.0, 1.0, 1.0, 1.0],
                 Some((&image.pixels, image.width, image.height)),
-                gn_rhi::TextureWrapMode::Repeat,
-                [1.0, 1.0],
-                [0.0, 0.0],
-                0.0,
+                match mapping.wrap_mode { gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat, gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp },
+                mapping.uv_tiling,
+                mapping.uv_offset,
+                mapping.uv_rotation,
             )
             .map_err(|error| TextureError::Load(error.to_string()))?;
         self.texture_cache
-            .insert(source.to_string(), handle.clone());
+            .insert(cache_key, handle.clone());
         info!(
             "textura: {source} subida ({}x{})",
             image.width, image.height
@@ -10708,7 +10749,7 @@ impl EditorApp {
                 .as_ref()
                 .map(|renderer| renderer.default_material()),
             gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
-                match self.texture_material(path) {
+                match self.texture_material(path, self.world.texture_mapping_of(entity)) {
                     Ok(material) => Some(material),
                     Err(err) => {
                         error!("inspector: {err}");
@@ -12783,7 +12824,7 @@ impl EditorApp {
         if let Some(texture) = &after.texture
             && let Some(path) = texture.path()
         {
-            match self.texture_material(path) {
+            match self.texture_material(path, self.world.texture_mapping_of(entity)) {
                 Ok(material) => {
                     if let Some(mesh) = &mut after.mesh {
                         mesh.material = material;

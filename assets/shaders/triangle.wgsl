@@ -81,6 +81,10 @@ const PCF_DISK_OFFSETS: array<vec2f, 32> = array<vec2f, 32>(
 struct Push {
     model: mat4x4f,
     color: vec4f,
+    uv_tiling: vec2f,
+    uv_offset: vec2f,
+    uv_rotation: f32,
+    _padding: vec3f,
 }
 
 var<immediate> push: Push;
@@ -213,7 +217,14 @@ fn shadow_factor(
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
-    let base = textureSample(albedo, samp, input.uv) * push.color;
+    let angle = push.uv_rotation * 0.017453292519943295;
+    let c = cos(angle);
+    let s = sin(angle);
+    var uv = input.uv - vec2f(0.5, 0.5);
+    uv = mat2x2f(c, s, -s, c) * uv;
+    uv = uv + vec2f(0.5, 0.5);
+    uv = uv * push.uv_tiling + push.uv_offset;
+    let base = textureSample(albedo, samp, uv) * push.color;
     let n = normalize(input.normal);
 
     // 4e (D105): las luces se suman; el ambiente se suma una sola vez

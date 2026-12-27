@@ -1065,3 +1065,6 @@ Tests: `gn-project` 7 (zen.config, WindowMode, migración), `gn-editor` 3 (empaq
 - **Tests (`gn-rhi`)**: slot para foco y área marcados (y no marcados sin consumir slot); `spot_projection_follows_the_emission_cone` y `area_projection_follows_the_emission_normal_and_range` verifican eje/centro/profundidad/rango/ángulo/tamaño; `perspective_bias_keeps_a_floor_behind_an_occluder_in_shadow` comprueba que el bias no anula la oclusión sobre el suelo y coincide con la derivada de la matriz; el test offscreen de pared y suelo `point_spot_and_area_lights_are_blocked_by_a_wall` incluye ahora el área y mide el oscurecimiento real del píxel del suelo. En `gn-editor`, `area_light_inspector_shows_and_toggles_shadow_casting` prueba la casilla visible y su edición deshacible por la ruta real de UI.
 - **Límites**: el área sigue siendo una sola proyección en perspectiva desde el centro del cuadrado (sin penumbra por muestreo del área, ni cubemap para el hemisferio); el tope de 140° deja fuera de la vista las zonas muy rasantes del suelo cerca de la luz, que el shader ilumina como fuera de mapa. El punto conserva su caja ortográfica.
 
+
+## D146
+Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tiling, uv_offset, uv_rotation). Implementado en gn-scene, gn-rhi, gn-editor y gn-i18n.
