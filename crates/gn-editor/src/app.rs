@@ -5301,6 +5301,10 @@ pub struct EditorApp {
     /// Interruptor global «Mostrar UI» del Viewport (D131): apaga la
     /// previsualización y los gizmos 2D sin tocar la escena ni el Play.
     show_ui: bool,
+    /// Interruptor «Mostrar UI del juego» del Viewport: controla la capa UI
+    /// renderizada sobre la cámara del juego durante PlayMode (no afecta
+    /// al modo edición ni al ejecutable exportado).
+    show_play_ui: bool,
     /// Mostrar las entidades lógicas (cámaras, luces) en el Viewport (D140).
     show_logical_entities: bool,
     /// Mostrar la iluminación completa del mundo (luces direccionales y
@@ -8045,6 +8049,7 @@ impl EditorApp {
             last_explorer_poll: std::time::Instant::now(),
             show_colliders: false,
             show_ui: true,
+            show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,
@@ -9370,6 +9375,7 @@ impl EditorApp {
                 // Proyecto nuevo: arranca con los valores por defecto del manifiesto.
                 self.show_colliders = project.manifest().show_colliders;
                 self.show_ui = project.manifest().show_ui;
+                self.show_play_ui = project.manifest().show_play_ui;
                 self.show_logical_entities = project.manifest().show_logical_entities;
                 self.show_lighting = project.manifest().show_lighting;
                 self.show_grid = project.manifest().show_grid;
@@ -9479,6 +9485,7 @@ impl EditorApp {
         // Las elecciones de mostrar colisiones y UI viven con el proyecto.
         self.show_colliders = project.manifest().show_colliders;
         self.show_ui = project.manifest().show_ui;
+        self.show_play_ui = project.manifest().show_play_ui;
         self.show_logical_entities = project.manifest().show_logical_entities;
         self.show_lighting = project.manifest().show_lighting;
         self.show_grid = project.manifest().show_grid;
@@ -13891,9 +13898,9 @@ impl EditorApp {
     /// falten una sola vez (caché en `ui_texture_cache`). Sin Play devuelve
     /// listas vacías, para que no quede UI pegada de un frame anterior.
     fn play_ui_frame(&mut self) -> (Vec<gn_rhi::UiItem>, Vec<String>) {
-        // El interruptor global «Mostrar UI» también apaga la UI del juego
+        // El interruptor «UI Juego» (show_play_ui) apaga la capa UI del juego
         // durante PlayMode en el Viewport del editor (gn-runtime intacto).
-        if !self.show_ui {
+        if !self.show_play_ui {
             return (Vec::new(), Vec::new());
         }
         let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) else {
@@ -14019,7 +14026,7 @@ impl EditorApp {
             .collect();
         let (ui_items, texture_keys) = self.play_ui_frame();
         // Diegético 3D (D134): recolectar y subir texturas.
-        let ui3d_items: Vec<gn_rhi::Ui3dItem> = if self.show_ui {
+        let ui3d_items: Vec<gn_rhi::Ui3dItem> = if self.show_play_ui {
             self.play
                 .as_ref()
                 .map(|play| play.ui3d_items(i18n))
@@ -14102,13 +14109,17 @@ impl EditorApp {
             (items, keys)
         };
         // Diegético 3D (D134): items y texturas.
-        let ui3d_items = if !self.show_ui {
+        let ui3d_items = if playing {
+            if !self.show_play_ui {
+                Vec::new()
+            } else {
+                self.play
+                    .as_ref()
+                    .map(|play| play.ui3d_items(self.i18n))
+                    .unwrap_or_default()
+            }
+        } else if !self.show_ui {
             Vec::new()
-        } else if playing {
-            self.play
-                .as_ref()
-                .map(|play| play.ui3d_items(self.i18n))
-                .unwrap_or_default()
         } else {
             self.ui_preview_3d_items()
         };
@@ -14194,6 +14205,7 @@ impl EditorApp {
         // engranaje con los ajustes del área (popover modular).
         let mut persist_colliders = false;
         let mut persist_ui = false;
+        let mut persist_play_ui = false;
         let mut persist_logical = false;
         let mut persist_lighting = false;
         let mut persist_grid = false;
@@ -14294,11 +14306,13 @@ impl EditorApp {
                     .inner_margin(egui::Margin::same(10));
                 let mut show = self.show_colliders;
                 let mut show_ui = self.show_ui;
+                let mut show_play_ui = self.show_play_ui;
                 let mut show_logical = self.show_logical_entities;
                 let mut show_lighting = self.show_lighting;
                 let mut show_grid = self.show_grid;
                 let mut toggled = false;
                 let mut ui_toggled = false;
+                let mut play_ui_toggled = false;
                 let mut logical_toggled = false;
                 let mut lighting_toggled = false;
                 let mut grid_toggled = false;
@@ -14315,7 +14329,11 @@ impl EditorApp {
                     toggled = settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
                         .clicked();
                     ui_toggled =
-                        settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowUi)).clicked();
+                        settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowEditorUi))
+                            .clicked();
+                    play_ui_toggled =
+                        settings_toggle_row(ui, &mut show_play_ui, i18n.t(TextKey::ShowGameUi))
+                            .clicked();
                     logical_toggled = settings_toggle_row(
                         ui,
                         &mut show_logical,
@@ -14337,6 +14355,11 @@ impl EditorApp {
                     self.show_ui = show_ui;
                     self.viewport_dirty = true;
                     persist_ui = true;
+                }
+                if play_ui_toggled {
+                    self.show_play_ui = show_play_ui;
+                    self.viewport_dirty = true;
+                    persist_play_ui = true;
                 }
                 if logical_toggled {
                     self.show_logical_entities = show_logical;
@@ -14416,6 +14439,16 @@ impl EditorApp {
                     }
                 }
                 None => debug!("opción de UI sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_play_ui {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_show_play_ui(self.show_play_ui) {
+                        error!("proyecto: no se pudo guardar la opción de UI del juego: {err}");
+                    }
+                }
+                None => debug!("opción de UI del juego sin proyecto: solo en memoria"),
             }
         }
         if persist_logical {
@@ -29327,25 +29360,22 @@ end
         );
     }
 
-    /// Con `show_ui == false` en PlayMode, la capa UI del Viewport del
-    /// editor queda oculta (`play_ui_frame` devuelve lista vacía).
+    /// Con `show_play_ui == false` en PlayMode, la capa UI del Viewport del
+    /// editor queda oculta (`play_ui_frame` devuelve lista vacía), mientras
+    /// que `show_ui` (UI Editor) no afecta al PlayMode.
     #[test]
-    fn play_mode_hides_ui_layer_when_show_ui_is_false() {
+    fn play_mode_hides_ui_layer_when_show_play_ui_is_false() {
         let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
         assert!(app.start_play(), "la escena demo tiene cámara");
-        // Por defecto la UI está visible: la llamada es válida.
-        app.show_ui = true;
+        app.show_ui = false; // UI Editor apagada no oculta la UI del juego.
+        app.show_play_ui = true;
         let (items, _) = app.play_ui_frame();
-        // La escena demo no tiene entidades UI, pero la función no debe
-        // romperse y debe respetar el interruptor.
-        app.show_ui = false;
+        app.show_play_ui = false;
         let (items_hidden, keys_hidden) = app.play_ui_frame();
         assert!(
             items_hidden.is_empty() && keys_hidden.is_empty(),
-            "con show_ui=false la capa UI queda oculta"
+            "con show_play_ui=false la capa UI del juego queda oculta"
         );
-        // Y no queda UI pegada del frame anterior.
-        assert!(items_hidden.is_empty());
     }
 
     /// Un script de `update` mueve la entidad del mundo efímero del Play.

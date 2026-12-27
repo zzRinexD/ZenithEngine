@@ -330,6 +330,16 @@ impl Project {
         self.persist_manifest()
     }
 
+    /// Guarda en el manifiesto del proyecto la opción de mostrar la capa
+    /// UI del juego durante PlayMode en el Viewport (igual que show_ui).
+    pub fn set_show_play_ui(&mut self, show: bool) -> Result<(), ProjectError> {
+        if self.manifest.show_play_ui == show {
+            return Ok(());
+        }
+        self.manifest.show_play_ui = show;
+        self.persist_manifest()
+    }
+
     /// Guarda en el manifiesto del proyecto la opción de mostrar las
     /// entidades lógicas (cámaras, luces) en el Viewport (D140).
     pub fn set_show_logical_entities(&mut self, show: bool) -> Result<(), ProjectError> {

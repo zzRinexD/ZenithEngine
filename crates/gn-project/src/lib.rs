@@ -238,6 +238,11 @@ pub struct ProjectManifest {
     /// los manifiestos anteriores cargan con true).
     #[serde(default = "default_true")]
     pub show_ui: bool,
+    /// Opciones del editor guardadas con el proyecto: ¿mostrar la capa
+    /// UI del juego durante PlayMode en el Viewport? (activado por
+    /// defecto; los manifiestos anteriores cargan con true).
+    #[serde(default = "default_true")]
+    pub show_play_ui: bool,
     /// Opciones del editor guardadas con el proyecto: ¿mostrar las
     /// entidades lógicas (cámaras, luces) en el Viewport? (activado por
     /// defecto; los manifiestos anteriores cargan con true).
@@ -266,6 +271,7 @@ impl ProjectManifest {
             version: PROJECT_VERSION,
             show_colliders: false,
             show_ui: true,
+            show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,
@@ -329,6 +335,23 @@ mod tests {
         );
         assert!(manifest.game.is_none());
         assert!(ProjectManifest::new("x").show_ui);
+        assert!(ProjectManifest::new("x").show_play_ui);
+    }
+
+    #[test]
+    fn show_play_ui_roundtrips_and_defaults() {
+        let mut manifest = ProjectManifest::new("Demo");
+        manifest.show_play_ui = false;
+        let json = manifest.to_json().expect("serializa");
+        let loaded = ProjectManifest::from_json(&json).expect("carga");
+        assert_eq!(loaded, manifest);
+        assert!(!loaded.show_play_ui);
+        // Retrocompatibilidad: manifiestos viejos cargan con true.
+        let old = ProjectManifest::from_json(r#"{"name": "x", "version": 1}"#).expect("viejo");
+        assert!(
+            old.show_play_ui,
+            "show_play_ui por defecto en manifiestos viejos"
+        );
     }
 
     #[test]
@@ -391,6 +414,7 @@ mod tests {
             version: PROJECT_VERSION,
             show_colliders: false,
             show_ui: true,
+            show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,

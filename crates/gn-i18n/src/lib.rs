@@ -157,6 +157,10 @@ pub enum TextKey {
     UiPresence,
     /// Interruptor global: mostrar la previsualización de UI en el Viewport.
     ShowUi,
+    /// Interruptor: mostrar la UI del editor en el Viewport (modo edición).
+    ShowEditorUi,
+    /// Interruptor: mostrar la UI del juego en el Viewport (PlayMode).
+    ShowGameUi,
     /// Casilla por entidad: mostrar esta UI en el Viewport en edición.
     ShowInViewport,
     /// UI de pantalla (HUD), siempre en el plano XY.
@@ -544,7 +548,7 @@ pub enum TextKey {
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 222] = [
+    pub const ALL: [TextKey; 224] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -580,6 +584,8 @@ impl TextKey {
         TextKey::ComponentTransform2D,
         TextKey::UiPresence,
         TextKey::ShowUi,
+        TextKey::ShowEditorUi,
+        TextKey::ShowGameUi,
         TextKey::ShowInViewport,
         TextKey::UiPresenceIncidental,
         TextKey::UiPresenceDiegetic,
@@ -908,6 +914,8 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::ComponentTransform2D => "Transform 2D",
         TextKey::UiPresence => "Presencia",
         TextKey::ShowUi => "Mostrar UI",
+        TextKey::ShowEditorUi => "UI Editor",
+        TextKey::ShowGameUi => "UI Juego",
         TextKey::ShowInViewport => "Mostrar en Viewport",
         TextKey::UiPresenceIncidental => "Incidental",
         TextKey::UiPresenceDiegetic => "Diegética",
@@ -1174,6 +1182,8 @@ fn english(key: TextKey) -> &'static str {
         TextKey::ComponentTransform2D => "Transform 2D",
         TextKey::UiPresence => "Presence",
         TextKey::ShowUi => "Show UI",
+        TextKey::ShowEditorUi => "Editor UI",
+        TextKey::ShowGameUi => "Game UI",
         TextKey::ShowInViewport => "Show in Viewport",
         TextKey::UiPresenceIncidental => "Incidental",
         TextKey::UiPresenceDiegetic => "Diegetic",
