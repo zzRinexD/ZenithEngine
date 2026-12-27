@@ -16190,11 +16190,11 @@ impl EditorApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (icon_rect, _) =
-                ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
             draw_terminal_icon(
                 ui.painter(),
-                icon_rect.left_top().x + 6.0,
-                icon_rect.top() + 2.0,
+                icon_rect.left_top().x,
+                icon_rect.center().y - 8.0,
                 16.0,
                 crate::theme::ACCENT_TEXT,
             );
@@ -16245,7 +16245,7 @@ impl EditorApp {
 
         let footer_h = 22.0;
         let available_height = (ui.available_height() - footer_h - 42.0).max(40.0);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("console_terminal_scroll")
             .auto_shrink([false, false])
