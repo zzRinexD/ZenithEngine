@@ -59,7 +59,7 @@ pub use ui2d::{
     sorted_visible, text_start_x, to_ndc, ui_vertices_bytes,
 };
 pub use ui3d_pipeline::{Ui3dItem, Ui3dPipeline, Ui3dVertex, UiPlaneKind};
-pub use uniform::{CameraUniform, MAX_LIGHTS, MAX_SHADOW_LIGHTS};
+pub use uniform::{CameraUniform, GpuLight, MAX_LIGHTS, MAX_SHADOW_LIGHTS};
 
 /// Resultado de las operaciones del RHI.
 pub type Result<T> = std::result::Result<T, RhiError>;

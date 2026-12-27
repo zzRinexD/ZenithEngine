@@ -12,6 +12,23 @@ pub const MAX_LIGHTS: usize = 8;
 /// proyectan las 4 primeras; el renderer avisa una vez por racha.
 pub const MAX_SHADOW_LIGHTS: usize = 4;
 
+/// Luz empaquetada para el Storage Buffer dinámico (D147, subhito 1:
+/// preparación). Layout std430 (16 bytes por vec4, 64 B por luz).
+/// Misma información que los 4 arrays del UBO, pero en un único
+/// struct para el SSBO. En subhito 2 se usará como `var<storage, read>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuLight {
+    /// Dirección de propagación (mundo); w = slot de sombra o -1.
+    pub dir: [f32; 4],
+    /// Color lineal; w = intensidad.
+    pub color: [f32; 4],
+    /// Posición en mundo; w = tipo (0 dir, 1 punto, 2 foco, 3 área).
+    pub pos: [f32; 4],
+    /// x=alcance, y=cos interno, z=cos externo, w=lado área.
+    pub params: [f32; 4],
+}
+
 /// Cámara + luces + sombras por frame en vuelo. `#[repr(C)]` + `bytemuck::Pod`.
 /// Layout std140: view@0, proj@64, view_proj@128, camera_pos@192,
 /// lights_dir@208 (8 vec4, w=slot de sombra o -1), lights_color@336
