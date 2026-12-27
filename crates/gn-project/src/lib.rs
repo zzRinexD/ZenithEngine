@@ -539,7 +539,7 @@ impl AssetSource {
             .map_err(|error| format!("no se pudo abrir {}: {error}", zpak_path.display()))?;
         Ok(AssetSource {
             zpak: Some(zpak),
-            root: None,
+            root: zpak_path.parent().map(|p| p.to_path_buf()),
         })
     }
 
@@ -560,7 +560,7 @@ impl AssetSource {
                 Ok(zpak) => {
                     return AssetSource {
                         zpak: Some(zpak),
-                        root: None,
+                        root: Some(root.to_path_buf()),
                     };
                 }
                 Err(_) => {} // fallback a disco
@@ -572,16 +572,37 @@ impl AssetSource {
         }
     }
 
+    /// Normaliza una ruta recibida (posiblemente absoluta o con barras
+    /// inversas) a la forma relativa con barras que usan el `.zpak` y el
+    /// disco. Si la ruta es absoluta y empieza por `self.root`, se recorta
+    /// el prefijo y se normalizan las barras. En caso contrario se
+    /// normalizan las barras inversas.
+    pub fn normalize(&self, path: &str) -> String {
+        let mut candidate = path.to_string();
+        if let Some(root) = &self.root {
+            let root_str = root.to_string_lossy().to_string();
+            if candidate.starts_with(&root_str) {
+                candidate = candidate[root_str.len()..].to_string();
+                if candidate.starts_with(['/', '\\']) {
+                    candidate = candidate[1..].to_string();
+                }
+            }
+        }
+        // Normalizar barras inversas a barras.
+        candidate.replace('\\', "/")
+    }
+
     /// Lee un archivo (escena, script, textura, modelo…) desde el `.zpak`
     /// en memoria o desde disco. Devuelve `None` si no existe.
     pub fn read(&self, relative: &str) -> Option<Vec<u8>> {
+        let relative = self.normalize(relative);
         if let Some(zpak) = &self.zpak {
-            if let Some(entry) = zpak.get(relative) {
+            if let Some(entry) = zpak.get(&relative) {
                 return Some(entry.content.clone());
             }
         }
         if let Some(root) = &self.root {
-            let path = root.join(relative);
+            let path = root.join(&relative);
             if path.is_file() {
                 return std::fs::read(&path).ok();
             }
@@ -597,13 +618,14 @@ impl AssetSource {
 
     /// Indica si existe un archivo relativo.
     pub fn exists(&self, relative: &str) -> bool {
+        let relative = self.normalize(relative);
         if let Some(zpak) = &self.zpak {
-            if zpak.get(relative).is_some() {
+            if zpak.get(&relative).is_some() {
                 return true;
             }
         }
         if let Some(root) = &self.root {
-            if root.join(relative).is_file() {
+            if root.join(&relative).is_file() {
                 return true;
             }
         }

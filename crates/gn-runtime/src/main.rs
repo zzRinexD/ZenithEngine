@@ -343,7 +343,12 @@ impl RuntimeApp {
         let collision_meshes = self.upload_game_assets(&asset_source, &mut world);
         sync_camera(&mut self.camera, &world);
         let mut session =
-            game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
+            game::GameSession::with_collision_meshes(
+                project.root.clone(),
+                project.asset_source.clone(),
+                world,
+                collision_meshes,
+            );
         // D133: layout 2D resuelto contra el viewport actual.
         session
             .world

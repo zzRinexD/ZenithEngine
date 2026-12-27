@@ -619,6 +619,7 @@ impl GameSession {
     /// forma Malla (como en el editor).
     pub fn with_collision_meshes(
         root: PathBuf,
+        asset_source: AssetSource,
         world: gn_scene::World,
         collision_meshes: HashMap<gn_scene::Entity, gn_physics::CollisionMesh>,
     ) -> Self {
@@ -632,13 +633,12 @@ impl GameSession {
                 if entry.path.trim().is_empty() {
                     continue;
                 }
-                let absolute = root.join(&entry.path);
-                let source = match std::fs::read_to_string(&absolute) {
-                    Ok(source) => source,
-                    Err(error) => {
+                let source = match asset_source.read_text(&entry.path) {
+                    Some(source) => source,
+                    None => {
                         warn!(
-                            "runtime: no se pudo leer el script {}: {error}",
-                            absolute.display()
+                            "runtime: no se pudo leer el script {}",
+                            entry.path
                         );
                         continue;
                     }
