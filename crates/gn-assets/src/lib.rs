@@ -202,7 +202,9 @@ fn resolve_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>, AssetError> {
 /// Carga manual (sin `gltf::import`): parseo del contenedor GLB/JSON, resolución
 /// propia de buffers y decodificación de imágenes bajo demanda (solo base color).
 pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
-    load_gltf_inner(path, None)
+    let bytes = std::fs::read(path)
+        .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
+    load_gltf_inner(&bytes, None, path.parent())
 }
 
 /// Decodifica un archivo de imagen (PNG/JPEG/WebP/TGA) a RGBA8: el
@@ -213,25 +215,43 @@ pub fn load_image(path: &Path) -> Result<ImageData, AssetError> {
     decode_image(&raw)
 }
 
+/// Igual que `load_image`, pero a partir de bytes ya leídos en memoria
+/// (p. ej. de un `.zpak`), sin tocar el disco.
+pub fn load_image_from_bytes(raw: &[u8]) -> Result<ImageData, AssetError> {
+    decode_image(raw)
+}
+
 /// Igual que `load_gltf`, pero reutiliza imÃ¡genes ya decodificadas por hash
 /// del contenido codificado (PNG/JPEG) + sRGB. Evita decodificar de nuevo.
 pub fn load_gltf_cached(path: &Path, cache: &mut ImageCache) -> Result<ModelData, AssetError> {
-    load_gltf_inner(path, Some(cache))
+    let bytes = std::fs::read(path)
+        .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
+    load_gltf_inner(&bytes, Some(cache), path.parent())
+}
+
+/// Igual que `load_gltf_cached`, pero a partir de bytes ya leídos en memoria
+/// (p. ej. de un `.zpak`), sin tocar el disco. `base_dir` es el directorio
+/// usado para resolver buffers externos (puede ser `None` si no los hay).
+pub fn load_gltf_from_bytes(
+    bytes: &[u8],
+    cache: &mut ImageCache,
+    base_dir: Option<&Path>,
+) -> Result<ModelData, AssetError> {
+    load_gltf_inner(bytes, Some(cache), base_dir)
 }
 
 fn load_gltf_inner(
-    path: &Path,
+    bytes: &[u8],
     mut cache: Option<&mut ImageCache>,
+    base_dir: Option<&Path>,
 ) -> Result<ModelData, AssetError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
     // GLB (magic "glTF") vs JSON.
     let (json, bin): (Vec<u8>, Option<Vec<u8>>) = if bytes.len() >= 4 && &bytes[0..4] == b"glTF" {
-        let glb = gltf::binary::Glb::from_slice(&bytes)
+        let glb = gltf::binary::Glb::from_slice(bytes)
             .map_err(|e| AssetError::Parse(format!("GLB inválido: {e}")))?;
         (glb.json.into_owned(), glb.bin.map(|b| b.into_owned()))
     } else {
-        (bytes, None)
+        (bytes.to_vec(), None)
     };
     // extensiones requeridas no soportadas → error claro (escaneo del JSON antes
     // de parsear, porque `gltf` valida y aborta con un error genérico).
@@ -245,7 +265,7 @@ fn load_gltf_inner(
     let document = gltf::Gltf::from_slice(&json).map_err(|e| AssetError::Parse(e.to_string()))?;
 
     // Resolución propia de buffers (GLB blob, data-URI, archivo externo relativo).
-    let base = path.parent();
+    let base = base_dir;
     let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(document.buffers().len());
     for buffer in document.buffers() {
         let data = match buffer.source() {

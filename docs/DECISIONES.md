@@ -1035,3 +1035,17 @@ Se implementó por completo D142:
 - **i18n**: 8 nuevas claves `gn-i18n` (`TerminalTitle`, `TerminalWelcome`, `TerminalPlaceholder`, `TerminalPromptPrefix`, `TerminalHelpHint`, `TerminalClearOutput`, `TerminalCopyOutput`, `TerminalOptions`) con traducciones es/en, registradas en `TextKey::ALL`.
 
 Tests: parser de `zenith` (6 unitarios), consola (10). `cargo check --workspace` y `cargo test -p gn-editor console::tests` OK.
+
+## D143 (separación zen.config, asistente de exportación .zpak y soporte en runtime, 2026-12-26): implementado por completo
+
+- **Qué**: `game.zenproj` conserva solo datos del editor (`version`, `show_colliders`, `show_ui`, `show_logical_entities`, `show_lighting`, `show_grid`). Nuevo `zen.config` (JSON) con `game_name`, `window_title`, `icon_path`, `window_mode` (`Windowed`/`Maximized`/`BorderlessFullscreen`/`Fullscreen`), `resolution` `[u32;2]`, `start_scene`. Migración automática del bloque `game` de `game.zenproj` a `zen.config` al cargar si no existe `zen.config`.
+
+- **Editor (`gn-editor`)**: botón vectorial de engranaje en la esquina superior derecha de la barra de menú que abre un panel flotante i18n para editar `zen.config` (nombre .exe, título, icono .ico, modo ventana, resolución, desplegable de escenas .zen). Asistente de Exportación (Archivo → Exportar…) mejorado: elimina el campo redundante «Nombre», lee `game_name` de `zen.config`, selector de escenas .zen (todas por defecto, asegurando `start_scene`), selector de plataforma (Windows x64 activo; Linux/Android «Próximamente»), empaquetado binario por defecto (`game.zpak` + `<game_name>.exe`, incrustando .ico si existe) con checkbox opcional de Carpeta abierta para depuración/mods.
+
+- **Empaquetador `.zpak` (`gn-editor/src/export.rs`)**: formato binario con magia `ZPAK`, versión u32, contador de entradas y entradas (ruta + contenido). `package_game` serializa `zen.config`, escenas seleccionadas y todos los assets en `game.zpak` junto al .exe; modo carpeta abierta copia carpetas sueltas. 3 tests unitarios (modo empaquetado, modo carpeta abierta, fallo sin runtime).
+
+- **Runtime (`gn-runtime`)**: `GameProject` lee `zen.config` buscando primero dentro de `game.zpak` (en memoria, sin archivos sueltos), luego en disco, con fallback a `game.zenproj`. Aplica `window_title`, `window_mode` (con resolución) y `start_scene` al arrancar. `AssetSource` (`gn-project`) lee escenas, scripts `.lua`, modelos glTF y texturas de forma transparente desde `.zpak` en memoria o carpetas abiertas. 2 tests unitarios (zen.config desde .zpak, fallback a game.zenproj).
+
+- **gn-project**: `AssetSource` con `from_zpak`, `from_root`, `from_project_root`, `read`, `read_text`, `exists` y `root`. `ZpakReader` con `open`, `get`, `read_text`. `serde_json` añadido a `gn-runtime`.
+
+Tests: `gn-project` 7 (zen.config, WindowMode, migración), `gn-editor` 3 (empaquetador .zpak), `gn-runtime` 13 (incluyendo 2 nuevos de zen.config/.zpak). `cargo check --workspace` OK.

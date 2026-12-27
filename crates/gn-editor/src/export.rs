@@ -3,14 +3,24 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use gn_project::{GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest, WindowMode, ZenConfig, ZEN_CONFIG};
+use gn_project::{
+    GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest, WindowMode, ZEN_CONFIG,
+    ZenConfig,
+};
 
 pub fn runtime_binary_name() -> &'static str {
-    if cfg!(windows) { "gn-runtime.exe" } else { "gn-runtime" }
+    if cfg!(windows) {
+        "gn-runtime.exe"
+    } else {
+        "gn-runtime"
+    }
 }
 
 pub fn runtime_executable(workspace: &Path) -> PathBuf {
-    workspace.join("target").join("release").join(runtime_binary_name())
+    workspace
+        .join("target")
+        .join("release")
+        .join(runtime_binary_name())
 }
 
 pub fn precompiled_runtime(editor_exe: &Path) -> Option<PathBuf> {
@@ -24,20 +34,39 @@ pub fn precompiled_runtime_next_to_editor() -> Option<PathBuf> {
 }
 
 pub fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 pub fn executable_name(game_name: &str) -> String {
     let base = sanitize_name(game_name);
-    if cfg!(windows) { format!("{base}.exe") } else { base }
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base
+    }
 }
 
 pub fn sanitize_name(name: &str) -> String {
-    let clean: String = name.trim().chars().map(|c| {
-        if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }
-    }).collect();
-    if clean.trim().is_empty() { "Juego".into() } else { clean }
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.trim().is_empty() {
+        "Juego".into()
+    } else {
+        clean
+    }
 }
 
 pub fn default_output_dir(project_root: &Path, game_name: &str) -> PathBuf {
@@ -45,10 +74,19 @@ pub fn default_output_dir(project_root: &Path, game_name: &str) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ExportPlatform { #[default] Windows, Linux, Android }
+pub enum ExportPlatform {
+    #[default]
+    Windows,
+    Linux,
+    Android,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ExportMode { #[default] Packed, OpenFolder }
+pub enum ExportMode {
+    #[default]
+    Packed,
+    OpenFolder,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportReport {
@@ -61,12 +99,24 @@ pub struct ExportReport {
 const ZPAK_MAGIC: &[u8; 4] = b"ZPAK";
 const ZPAK_VERSION: u32 = 1;
 
-fn write_zpak_entry<W: Write>(writer: &mut W, relative_path: &str, content: &[u8]) -> Result<(), String> {
+fn write_zpak_entry<W: Write>(
+    writer: &mut W,
+    relative_path: &str,
+    content: &[u8],
+) -> Result<(), String> {
     let path_bytes = relative_path.as_bytes();
-    writer.write_all(&(path_bytes.len() as u32).to_le_bytes()).map_err(|e| format!("error zpak: {e}"))?;
-    writer.write_all(path_bytes).map_err(|e| format!("error zpak: {e}"))?;
-    writer.write_all(&(content.len() as u32).to_le_bytes()).map_err(|e| format!("error zpak: {e}"))?;
-    writer.write_all(content).map_err(|e| format!("error zpak: {e}"))?;
+    writer
+        .write_all(&(path_bytes.len() as u32).to_le_bytes())
+        .map_err(|e| format!("error zpak: {e}"))?;
+    writer
+        .write_all(path_bytes)
+        .map_err(|e| format!("error zpak: {e}"))?;
+    writer
+        .write_all(&(content.len() as u32).to_le_bytes())
+        .map_err(|e| format!("error zpak: {e}"))?;
+    writer
+        .write_all(content)
+        .map_err(|e| format!("error zpak: {e}"))?;
     Ok(())
 }
 
@@ -80,31 +130,42 @@ pub fn package_game(
     runtime_exe: &Path,
 ) -> Result<ExportReport, String> {
     if !runtime_exe.is_file() {
-        return Err(format!("no existe el ejecutable del runtime: {} (compila en release)", runtime_exe.display()));
+        return Err(format!(
+            "no existe el ejecutable del runtime: {} (compila en release)",
+            runtime_exe.display()
+        ));
     }
-    std::fs::create_dir_all(output_dir).map_err(|e| format!("no se pudo crear {}: {e}", output_dir.display()))?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("no se pudo crear {}: {e}", output_dir.display()))?;
 
     let executable = output_dir.join(executable_name(&config.game_name));
-    std::fs::copy(runtime_exe, &executable).map_err(|e| format!("no se pudo copiar runtime: {e}"))?;
+    std::fs::copy(runtime_exe, &executable)
+        .map_err(|e| format!("no se pudo copiar runtime: {e}"))?;
 
     let manifest_path = project_root.join(PROJECT_MANIFEST);
-    let text = std::fs::read_to_string(&manifest_path).map_err(|e| format!("no se pudo leer manifiesto: {e}"))?;
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("no se pudo leer manifiesto: {e}"))?;
     let mut manifest = ProjectManifest::from_json(&text)?;
     let window = match config.window_mode {
         WindowMode::Windowed => GameWindowMode::Window1280x720,
         WindowMode::Maximized => GameWindowMode::Maximized,
         WindowMode::BorderlessFullscreen | WindowMode::Fullscreen => GameWindowMode::Fullscreen,
     };
-    manifest.game = Some(GameConfig { window, scene: config.start_scene.clone() });
+    manifest.game = Some(GameConfig {
+        window,
+        scene: config.start_scene.clone(),
+    });
     let manifest_out = output_dir.join("game.zenproj");
-    std::fs::write(&manifest_out, manifest.to_json()?).map_err(|e| format!("no se pudo escribir manifiesto: {e}"))?;
+    std::fs::write(&manifest_out, manifest.to_json()?)
+        .map_err(|e| format!("no se pudo escribir manifiesto: {e}"))?;
 
     if cfg!(windows) {
         if let Some(icon) = &config.icon_path {
             if !icon.is_empty() {
                 let icon_src = project_root.join(icon);
                 if icon_src.is_file() {
-                    let icon_dst = output_dir.join(format!("{}.ico", sanitize_name(&config.game_name)));
+                    let icon_dst =
+                        output_dir.join(format!("{}.ico", sanitize_name(&config.game_name)));
                     let _ = std::fs::copy(&icon_src, &icon_dst);
                 }
             }
@@ -114,14 +175,18 @@ pub fn package_game(
     let zpak = match mode {
         ExportMode::Packed => {
             let zpak_path = output_dir.join("game.zpak");
-            let mut file = std::fs::File::create(&zpak_path).map_err(|e| format!("no se pudo crear game.zpak: {e}"))?;
-            file.write_all(ZPAK_MAGIC).map_err(|e| format!("error zpak: {e}"))?;
-            file.write_all(&ZPAK_VERSION.to_le_bytes()).map_err(|e| format!("error zpak: {e}"))?;
+            let mut file = std::fs::File::create(&zpak_path)
+                .map_err(|e| format!("no se pudo crear game.zpak: {e}"))?;
+            file.write_all(ZPAK_MAGIC)
+                .map_err(|e| format!("error zpak: {e}"))?;
+            file.write_all(&ZPAK_VERSION.to_le_bytes())
+                .map_err(|e| format!("error zpak: {e}"))?;
 
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
             let zen_config_path = project_root.join(ZEN_CONFIG);
             if zen_config_path.is_file() {
-                let content = std::fs::read(&zen_config_path).map_err(|e| format!("no se pudo leer zen.config: {e}"))?;
+                let content = std::fs::read(&zen_config_path)
+                    .map_err(|e| format!("no se pudo leer zen.config: {e}"))?;
                 entries.push((ZEN_CONFIG.to_string(), content));
             }
             let scenes_dir = project_root.join("scenes");
@@ -134,7 +199,8 @@ pub fn package_game(
             }
 
             let count = entries.len() as u32;
-            file.write_all(&count.to_le_bytes()).map_err(|e| format!("error zpak: {e}"))?;
+            file.write_all(&count.to_le_bytes())
+                .map_err(|e| format!("error zpak: {e}"))?;
             for (path, content) in entries {
                 write_zpak_entry(&mut file, &path, &content)?;
             }
@@ -148,29 +214,53 @@ pub fn package_game(
         }
     };
 
-    Ok(ExportReport { output_dir: output_dir.to_path_buf(), executable, manifest: manifest_out, zpak })
+    Ok(ExportReport {
+        output_dir: output_dir.to_path_buf(),
+        executable,
+        manifest: manifest_out,
+        zpak,
+    })
 }
 
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_dir() { return Err(format!("no existe la carpeta {}", src.display())); }
+    if !src.is_dir() {
+        return Err(format!("no existe la carpeta {}", src.display()));
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("no se pudo crear {}: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src).map_err(|e| format!("no se pudo leer {}: {e}", src.display()))? {
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("no se pudo leer {}: {e}", src.display()))?
+    {
         let entry = entry.map_err(|e| format!("entrada ilegible: {e}"))?;
         let path = entry.path();
         let target = dst.join(entry.file_name());
-        if path.is_dir() { copy_dir(&path, &target)?; }
-        else { std::fs::copy(&path, &target).map_err(|e| format!("no se pudo copiar: {e}"))?; }
+        if path.is_dir() {
+            copy_dir(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|e| format!("no se pudo copiar: {e}"))?;
+        }
     }
     Ok(())
 }
 
-fn collect_dir(dir: &Path, project_root: &Path, entries: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("no se pudo leer {}: {e}", dir.display()))? {
+fn collect_dir(
+    dir: &Path,
+    project_root: &Path,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| format!("no se pudo leer {}: {e}", dir.display()))?
+    {
         let entry = entry.map_err(|e| format!("entrada ilegible: {e}"))?;
         let path = entry.path();
-        if path.is_dir() { collect_dir(&path, project_root, entries)?; }
-        else if let Some(rel) = path.strip_prefix(project_root).ok().and_then(|p| p.to_str()) {
-            let content = std::fs::read(&path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        if path.is_dir() {
+            collect_dir(&path, project_root, entries)?;
+        } else if let Some(rel) = path
+            .strip_prefix(project_root)
+            .ok()
+            .and_then(|p| p.to_str())
+        {
+            let content = std::fs::read(&path)
+                .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
             entries.push((rel.replace('\\', "/"), content));
         }
     }
@@ -191,11 +281,26 @@ mod tests {
         std::fs::create_dir_all(root.join("assets/scripts")).unwrap();
         let manifest = ProjectManifest::new("Demo");
         std::fs::write(root.join(PROJECT_MANIFEST), manifest.to_json().unwrap()).unwrap();
-        let config = ZenConfig { game_name: "Demo".into(), window_title: "Demo".into(), icon_path: None, window_mode: WindowMode::Windowed, resolution: [1280, 720], start_scene: Some("scenes/inicio.zen".into()) };
-        std::fs::write(root.join(ZEN_CONFIG), serde_json::to_string_pretty(&config).unwrap()).unwrap();
+        let config = ZenConfig {
+            game_name: "Demo".into(),
+            window_title: "Demo".into(),
+            icon_path: None,
+            window_mode: WindowMode::Windowed,
+            resolution: [1280, 720],
+            start_scene: Some("scenes/inicio.zen".into()),
+        };
+        std::fs::write(
+            root.join(ZEN_CONFIG),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
         std::fs::write(root.join("scenes/inicio.zen"), "escena").unwrap();
         std::fs::write(root.join("assets/scripts/jugador.lua"), "print(1)").unwrap();
-        let runtime = root.join(if cfg!(windows) { "runtime_falso.exe" } else { "runtime_falso" });
+        let runtime = root.join(if cfg!(windows) {
+            "runtime_falso.exe"
+        } else {
+            "runtime_falso"
+        });
         std::fs::write(&runtime, b"Falso runtime").unwrap();
         runtime
     }
@@ -205,8 +310,24 @@ mod tests {
         let project = dir.join("MiJuego");
         let runtime = fake_project(&project);
         let output = dir.join("salida");
-        let config = ZenConfig { game_name: "Mi Juego".into(), window_title: "Mi Juego".into(), icon_path: None, window_mode: WindowMode::Windowed, resolution: [1280, 720], start_scene: Some("scenes/inicio.zen".into()) };
-        let report = package_game(&project, &config, &output, vec!["scenes/inicio.zen".into()], ExportPlatform::Windows, ExportMode::Packed, &runtime).expect("exporta");
+        let config = ZenConfig {
+            game_name: "Mi Juego".into(),
+            window_title: "Mi Juego".into(),
+            icon_path: None,
+            window_mode: WindowMode::Windowed,
+            resolution: [1280, 720],
+            start_scene: Some("scenes/inicio.zen".into()),
+        };
+        let report = package_game(
+            &project,
+            &config,
+            &output,
+            vec!["scenes/inicio.zen".into()],
+            ExportPlatform::Windows,
+            ExportMode::Packed,
+            &runtime,
+        )
+        .expect("exporta");
         assert!(report.executable.is_file());
         assert!(report.zpak.is_some() && report.zpak.as_ref().unwrap().is_file());
         let zpak_data = std::fs::read(report.zpak.unwrap()).unwrap();
@@ -220,7 +341,16 @@ mod tests {
         let runtime = fake_project(&project);
         let output = dir.join("salida");
         let config = ZenConfig::default();
-        let report = package_game(&project, &config, &output, vec!["scenes/inicio.zen".into()], ExportPlatform::Windows, ExportMode::OpenFolder, &runtime).expect("exporta");
+        let report = package_game(
+            &project,
+            &config,
+            &output,
+            vec!["scenes/inicio.zen".into()],
+            ExportPlatform::Windows,
+            ExportMode::OpenFolder,
+            &runtime,
+        )
+        .expect("exporta");
         assert!(report.executable.is_file());
         assert!(report.zpak.is_none());
         assert!(output.join("scenes/inicio.zen").is_file());
@@ -233,7 +363,16 @@ mod tests {
         let project = dir.join("Proyecto");
         fake_project(&project);
         let config = ZenConfig::default();
-        let err = package_game(&project, &config, &dir.join("salida"), vec![], ExportPlatform::Windows, ExportMode::Packed, &dir.join("no_existe.exe")).expect_err("sin runtime");
+        let err = package_game(
+            &project,
+            &config,
+            &dir.join("salida"),
+            vec![],
+            ExportPlatform::Windows,
+            ExportMode::Packed,
+            &dir.join("no_existe.exe"),
+        )
+        .expect_err("sin runtime");
         assert!(err.contains("runtime"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

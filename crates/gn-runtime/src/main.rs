@@ -17,7 +17,7 @@ mod game;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process,
     sync::Arc,
 };
@@ -30,6 +30,7 @@ use gn_core::{
 use gn_log::{assert_clean, error, info, warn};
 use gn_math::Vec3;
 use gn_platform::{App, InputState, WindowDesc};
+use gn_project::AssetSource;
 use gn_rhi::{Context, DrawItem, MaterialHandle, Renderer};
 use gn_script::{
     UiAnchor as ScriptUiAnchor, UiDock as ScriptUiDock, UiPresence as ScriptUiPresence,
@@ -171,10 +172,7 @@ fn main() {
 /// los scripts `.lua` de las entidades UI sobre su `Transform2D`, igual
 /// que hace el editor en `ui_preview` (D132). Usa el último script de
 /// cada entidad (gana la última instancia).
-pub(crate) fn apply_ui_visual_transforms(
-    world: &mut gn_scene::World,
-    project_root: &std::path::Path,
-) {
+pub(crate) fn apply_ui_visual_transforms(world: &mut gn_scene::World, asset_source: &AssetSource) {
     let entities: Vec<gn_scene::Entity> = world.entities();
     for entity in entities {
         let Some(ui) = world.ui_of(entity) else {
@@ -190,10 +188,10 @@ pub(crate) fn apply_ui_visual_transforms(
         let Some(last_entry) = scripts.last() else {
             continue;
         };
-        let script_path = project_root.join(&last_entry.path);
-        let source = match std::fs::read_to_string(&script_path) {
-            Ok(source) => source,
-            Err(_) => continue,
+        let script_path = &last_entry.path;
+        let source = match asset_source.read_text(script_path) {
+            Some(source) => source,
+            None => continue,
         };
         let presence = match ui.presence {
             gn_scene::UiPresence::Incidental => ScriptUiPresence::Incidental,
@@ -316,13 +314,14 @@ impl RuntimeApp {
     /// Carga la escena inicial y arranca su sesión de juego.
     fn start_game(&mut self) {
         let project = self.project.clone();
-        let text = match std::fs::read_to_string(&project.scene) {
-            Ok(text) => text,
-            Err(err) => {
-                error!(
-                    "runtime: no se pudo leer {}: {err}",
-                    project.scene.display()
-                );
+        let text = match self
+            .project
+            .asset_source
+            .read_text(self.project.scene.to_str().unwrap_or_default())
+        {
+            Some(text) => text,
+            None => {
+                error!("runtime: no se pudo leer {}", self.project.scene.display());
                 process::exit(1);
             }
         };
@@ -340,7 +339,8 @@ impl RuntimeApp {
                 process::exit(1);
             }
         };
-        let collision_meshes = self.upload_game_assets(&project.root, &mut world);
+        let asset_source = self.project.asset_source.clone();
+        let collision_meshes = self.upload_game_assets(&asset_source, &mut world);
         sync_camera(&mut self.camera, &world);
         let mut session =
             game::GameSession::with_collision_meshes(project.root.clone(), world, collision_meshes);
@@ -352,7 +352,7 @@ impl RuntimeApp {
         // de las entidades UI antes del primer frame, igual que el editor en
         // ui_preview, para que un botón no tenga size = (0, 0) ni posición
         // desfasada en runtime.
-        apply_ui_visual_transforms(&mut session.world, &project.root);
+        apply_ui_visual_transforms(&mut session.world, &self.project.asset_source);
         session.start();
         info!("runtime: juego «{}» iniciado", project.manifest.name);
         self.session = Some(session);
@@ -362,11 +362,11 @@ impl RuntimeApp {
     /// por fuente. Devuelve las mallas de colisión por entidad.
     fn upload_game_assets(
         &mut self,
-        root: &Path,
+        asset_source: &AssetSource,
         world: &mut gn_scene::World,
     ) -> HashMap<gn_scene::Entity, gn_physics::CollisionMesh> {
         let mut image_cache = gn_assets::ImageCache::new(2);
-        let prepared = match game::prepare_assets(root, world, &mut image_cache) {
+        let prepared = match game::prepare_assets(asset_source, world, &mut image_cache) {
             Ok(prepared) => prepared,
             Err(err) => {
                 error!("runtime: {err}");

@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use gn_assets::{load_gltf_from_bytes, load_image_from_bytes};
 use gn_log::{debug, info, warn};
 use gn_math::{EulerRot, Quat, Vec3};
-use gn_project::{GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest};
+use gn_project::{AssetSource, GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest};
 
 /// Proyecto de juego localizado: raíz, manifiesto y escena inicial.
 #[derive(Debug, Clone)]
@@ -22,6 +23,8 @@ pub struct GameProject {
     pub scene: PathBuf,
     /// Configuración del juego (zen.config) si está disponible.
     pub zen_config: Option<gn_project::ZenConfig>,
+    /// Fuente de assets: `.zpak` en memoria o carpetas abiertas en disco.
+    pub asset_source: AssetSource,
 }
 
 impl GameProject {
@@ -30,10 +33,14 @@ impl GameProject {
         if let Some(cfg) = &self.zen_config {
             let window = match cfg.window_mode {
                 gn_project::WindowMode::Maximized => GameWindowMode::Maximized,
-                gn_project::WindowMode::Fullscreen | gn_project::WindowMode::BorderlessFullscreen => GameWindowMode::Fullscreen,
+                gn_project::WindowMode::Fullscreen
+                | gn_project::WindowMode::BorderlessFullscreen => GameWindowMode::Fullscreen,
                 _ => GameWindowMode::Window1280x720,
             };
-            return GameConfig { window, scene: cfg.start_scene.clone() };
+            return GameConfig {
+                window,
+                scene: cfg.start_scene.clone(),
+            };
         }
         self.manifest.game.clone().unwrap_or_default()
     }
@@ -58,7 +65,10 @@ pub fn scene_title_from(scene_text: &str, scene_path: &Path) -> String {
 /// (`.zen` con campo `name`, o el nombre del archivo sin extensión si está
 /// vacío) en lugar del nombre interno del proyecto (`.zenproj`).
 pub fn scene_window_title(project: &GameProject) -> String {
-    let text = std::fs::read_to_string(&project.scene).unwrap_or_default();
+    let text = project
+        .asset_source
+        .read_text(project.scene.to_str().unwrap_or_default())
+        .unwrap_or_default();
     scene_title_from(&text, &project.scene)
 }
 
@@ -84,8 +94,12 @@ pub fn find_project_file(dir: &Path) -> Option<PathBuf> {
 
 /// Carga un proyecto de juego desde una carpeta o desde su `.zenproj`.
 pub fn load_project(path: &Path) -> Result<GameProject, String> {
-    let root = if path.is_dir() { path.to_path_buf() } else {
-        path.parent().ok_or_else(|| format!("{} no tiene carpeta padre", path.display()))?.to_path_buf()
+    let root = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .ok_or_else(|| format!("{} no tiene carpeta padre", path.display()))?
+            .to_path_buf()
     };
 
     // ¿Hay un game.zpak junto al ejecutable/carpeta?
@@ -101,13 +115,15 @@ pub fn load_project(path: &Path) -> Result<GameProject, String> {
         z.read_text("zen.config")
             .and_then(|t| serde_json::from_str::<gn_project::ZenConfig>(&t).ok())
     } else {
-        gn_project::ZenConfig::load(&root)
-            .and_then(|result| result.ok())
+        gn_project::ZenConfig::load(&root).and_then(|result| result.ok())
     };
 
     let manifest_path = if path.is_dir() {
         find_project_file(path).ok_or_else(|| {
-            format!("no hay ningún .zenproj en {} (¿exportaste el juego?)", path.display())
+            format!(
+                "no hay ningún .zenproj en {} (¿exportaste el juego?)",
+                path.display()
+            )
         })?
     } else {
         path.to_path_buf()
@@ -117,20 +133,32 @@ pub fn load_project(path: &Path) -> Result<GameProject, String> {
     let manifest = ProjectManifest::from_json(&text)?;
 
     // Escena inicial: zen.config.start_scene tiene prioridad.
-    let scene_rel = zen_config.as_ref().and_then(|c| c.start_scene.clone())
+    let scene_rel = zen_config
+        .as_ref()
+        .and_then(|c| c.start_scene.clone())
         .or_else(|| manifest.game.as_ref().and_then(|g| g.scene.clone()));
-    let scene = match scene_rel {
+    let scene_rel_clone = scene_rel.clone();
+    let scene_path = match scene_rel {
         Some(relative) => root.join(relative),
         None => first_scene(&root.join("scenes"))?,
     };
-    if !scene.is_file() && zpak.is_none() {
-        return Err(format!("la escena inicial {} no existe", scene.display()));
+    // Si la escena no está en disco, puede estar en el .zpak.
+    let scene_exists = scene_path.is_file()
+        || AssetSource::from_project_root(&root)
+            .exists(scene_rel_clone.as_deref().unwrap_or_default());
+    if !scene_exists {
+        return Err(format!(
+            "la escena inicial {} no existe",
+            scene_path.display()
+        ));
     }
+    let asset_source = AssetSource::from_project_root(&root);
     Ok(GameProject {
         root,
         manifest,
-        scene,
+        scene: scene_path,
         zen_config,
+        asset_source,
     })
 }
 
@@ -185,7 +213,7 @@ pub struct PreparedEntity {
 /// mallas visuales completas, texturas y geometría de colliders de malla.
 /// Es lo que sube luego a Vulkan y lo que comprueba `--validate`.
 pub fn prepare_assets(
-    root: &Path,
+    asset_source: &AssetSource,
     world: &gn_scene::World,
     image_cache: &mut gn_assets::ImageCache,
 ) -> Result<HashMap<gn_scene::Entity, PreparedEntity>, String> {
@@ -199,7 +227,7 @@ pub fn prepare_assets(
                     if let Some(cached) = model_cache.get(relative) {
                         cached.clone()
                     } else {
-                        let mesh = model_mesh(relative, root, image_cache)?;
+                        let mesh = model_mesh(relative, asset_source, image_cache)?;
                         model_cache.insert(relative.clone(), mesh.clone());
                         mesh
                     }
@@ -236,9 +264,11 @@ pub fn prepare_assets(
             match texture {
                 gn_scene::TextureSource::Unassigned => {}
                 gn_scene::TextureSource::Image(relative) => {
-                    let path = root.join(&relative);
-                    let image = gn_assets::load_image(&path)
-                        .map_err(|error| format!("textura {}: {error}", path.display()))?;
+                    let Some(raw) = asset_source.read(relative.as_str()) else {
+                        return Err(format!("textura {relative} no encontrada en el paquete"));
+                    };
+                    let image = load_image_from_bytes(&raw)
+                        .map_err(|error| format!("textura {relative}: {error}"))?;
                     entry.material_key = Some(format!("image:{relative}"));
                     entry.material = Some(PreparedMaterial {
                         pixels: image.pixels,
@@ -247,9 +277,18 @@ pub fn prepare_assets(
                     });
                 }
                 gn_scene::TextureSource::Model(relative) => {
-                    let path = root.join(&relative);
-                    let model = gn_assets::load_gltf_cached(&path, image_cache)
-                        .map_err(|error| format!("textura {}: {error}", path.display()))?;
+                    let Some(raw) = asset_source.read(relative.as_str()) else {
+                        return Err(format!("modelo {relative} no encontrado en el paquete"));
+                    };
+                    let base = asset_source.root().map(|root| {
+                        root.join(
+                            Path::new(relative.as_str())
+                                .parent()
+                                .unwrap_or(Path::new("")),
+                        )
+                    });
+                    let model = load_gltf_from_bytes(&raw, image_cache, base.as_deref())
+                        .map_err(|error| format!("textura {relative}: {error}"))?;
                     if let Some(index) = model
                         .materials
                         .iter()
@@ -308,12 +347,17 @@ fn primitive_mesh(source: &gn_scene::MeshSource) -> Option<PreparedMesh> {
 /// sola (los índices se desplazan por primitiva), como hace el editor.
 fn model_mesh(
     relative: &str,
-    root: &Path,
+    asset_source: &AssetSource,
     image_cache: &mut gn_assets::ImageCache,
 ) -> Result<Option<PreparedMesh>, String> {
-    let path = root.join(relative);
-    let model = gn_assets::load_gltf_cached(&path, image_cache)
-        .map_err(|error| format!("modelo {}: {error}", path.display()))?;
+    let Some(raw) = asset_source.read(relative) else {
+        return Err(format!("modelo {relative} no encontrado en el paquete"));
+    };
+    let base = asset_source
+        .root()
+        .map(|root| root.join(Path::new(relative).parent().unwrap_or(Path::new(""))));
+    let model = load_gltf_from_bytes(&raw, image_cache, base.as_deref())
+        .map_err(|error| format!("modelo {relative}: {error}"))?;
     let mut mesh = PreparedMesh::default();
     for primitive in &model.primitives {
         let base = mesh.positions.len() as u32;
@@ -351,8 +395,10 @@ pub struct Validation {
 /// válido, resolviendo en CPU sus mallas, texturas y colliders de malla sin
 /// abrir ventana ni tocar la GPU.
 pub fn validate(project: &GameProject) -> Result<Validation, String> {
-    let text = std::fs::read_to_string(&project.scene)
-        .map_err(|error| format!("no se pudo leer {}: {error}", project.scene.display()))?;
+    let text = project
+        .asset_source
+        .read_text(project.scene.to_str().unwrap_or_default())
+        .ok_or_else(|| format!("no se pudo leer {}", project.scene.display()))?;
     let scene = gn_scene::SceneFile::from_json(&text).map_err(|error| error.to_string())?;
     let world = gn_scene::World::from_scene(&scene).map_err(|error| error.to_string())?;
     let scripts = world
@@ -361,7 +407,7 @@ pub fn validate(project: &GameProject) -> Result<Validation, String> {
         .map(|entity| world.scripts_of(entity).len())
         .sum();
     let mut image_cache = gn_assets::ImageCache::new(2);
-    let prepared = prepare_assets(&project.root, &world, &mut image_cache)?;
+    let prepared = prepare_assets(&project.asset_source, &world, &mut image_cache)?;
     let meshes = prepared
         .values()
         .filter(|entry| entry.mesh.is_some())
@@ -2261,7 +2307,7 @@ mod tests {
         let scene_text = std::fs::read_to_string(&project.scene).unwrap();
         let scene = gn_scene::SceneFile::from_json(&scene_text).unwrap();
         let world = gn_scene::World::from_scene(&scene).unwrap();
-        let prepared = prepare_assets(&project.root, &world, &mut image_cache).unwrap();
+        let prepared = prepare_assets(&project.asset_source, &world, &mut image_cache).unwrap();
         let entry = prepared.values().next().expect("recursos de la entidad");
         assert_eq!(entry.mesh.as_ref().unwrap().indices.len(), 6);
         assert_eq!(entry.collision.as_ref().unwrap().indices.len(), 2);
@@ -2324,7 +2370,7 @@ mod tests {
             .unwrap();
         world.propagate();
 
-        crate::apply_ui_visual_transforms(&mut world, &dir);
+        crate::apply_ui_visual_transforms(&mut world, &AssetSource::from_root(&dir));
 
         let transform = world.transform2d_of(entity).unwrap();
         assert_eq!(
@@ -2398,12 +2444,14 @@ mod tests {
         let mut out = Vec::new();
         out.write_all(b"ZPAK").unwrap();
         out.write_all(&1u32.to_le_bytes()).unwrap();
-        out.write_all(&(entries.len() as u32).to_le_bytes()).unwrap();
+        out.write_all(&(entries.len() as u32).to_le_bytes())
+            .unwrap();
         for (rel, content) in entries {
             let p = rel.as_bytes();
             out.write_all(&(p.len() as u32).to_le_bytes()).unwrap();
             out.write_all(p).unwrap();
-            out.write_all(&(content.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(&(content.len() as u32).to_le_bytes())
+                .unwrap();
             out.write_all(content).unwrap();
         }
         std::fs::write(path, &out).unwrap();
@@ -2425,15 +2473,28 @@ mod tests {
         write_zpak(
             &root.join("game.zpak"),
             &[
-                ("zen.config", serde_json::to_string(&config).unwrap().as_bytes()),
+                (
+                    "zen.config",
+                    serde_json::to_string(&config).unwrap().as_bytes(),
+                ),
                 ("scenes/inicio.zen", r#"{"name":"Inicio"}"#.as_bytes()),
             ],
         );
 
         let project = load_project(&root).expect("carga");
-        eprintln!("DBG zpak_exists={} zen_config={:?}", root.join("game.zpak").is_file(), project.zen_config);
-        assert_eq!(project.zen_config.as_ref().unwrap().window_title, "Mi Título");
-        assert_eq!(project.window_config().scene, Some("scenes/inicio.zen".into()));
+        eprintln!(
+            "DBG zpak_exists={} zen_config={:?}",
+            root.join("game.zpak").is_file(),
+            project.zen_config
+        );
+        assert_eq!(
+            project.zen_config.as_ref().unwrap().window_title,
+            "Mi Título"
+        );
+        assert_eq!(
+            project.window_config().scene,
+            Some("scenes/inicio.zen".into())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

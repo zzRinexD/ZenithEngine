@@ -104,7 +104,10 @@ impl WindowMode {
 
     /// ¿Arranca a pantalla completa (borderless o exclusiva)?
     pub fn fullscreen(self) -> bool {
-        matches!(self, WindowMode::Fullscreen | WindowMode::BorderlessFullscreen)
+        matches!(
+            self,
+            WindowMode::Fullscreen | WindowMode::BorderlessFullscreen
+        )
     }
 }
 
@@ -418,7 +421,11 @@ mod tests {
         fs::create_dir_all(&dir2).unwrap();
         let empty = ProjectManifest::new("Vacio");
         fs::write(dir2.join(PROJECT_MANIFEST), empty.to_json().unwrap()).unwrap();
-        assert!(ZenConfig::migrate_from_project_manifest(&dir2).unwrap().is_none());
+        assert!(
+            ZenConfig::migrate_from_project_manifest(&dir2)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
@@ -440,7 +447,8 @@ pub struct ZpakReader {
 impl ZpakReader {
     /// Abre un archivo `.zpak` y lee todas las entradas en memoria.
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
-        let data = std::fs::read(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+        let data =
+            std::fs::read(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
         if data.len() < 8 || &data[0..4] != b"ZPAK" {
             return Err("archivo .zpak inválido (magia incorrecta)".into());
         }
@@ -449,17 +457,27 @@ impl ZpakReader {
         cursor += 4;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            if cursor + 4 > data.len() { return Err("archivo .zpak truncado".into()); }
-            let path_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+            if cursor + 4 > data.len() {
+                return Err("archivo .zpak truncado".into());
+            }
+            let path_len =
+                u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
             cursor += 4;
-            if cursor + path_len > data.len() { return Err("archivo .zpak truncado".into()); }
+            if cursor + path_len > data.len() {
+                return Err("archivo .zpak truncado".into());
+            }
             let path = String::from_utf8(data[cursor..cursor + path_len].to_vec())
                 .map_err(|_| "ruta no UTF-8 en .zpak".to_string())?;
             cursor += path_len;
-            if cursor + 4 > data.len() { return Err("archivo .zpak truncado".into()); }
-            let content_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+            if cursor + 4 > data.len() {
+                return Err("archivo .zpak truncado".into());
+            }
+            let content_len =
+                u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
             cursor += 4;
-            if cursor + content_len > data.len() { return Err("archivo .zpak truncado".into()); }
+            if cursor + content_len > data.len() {
+                return Err("archivo .zpak truncado".into());
+            }
             let content = data[cursor..cursor + content_len].to_vec();
             cursor += content_len;
             entries.push(ZpakEntry { path, content });
@@ -474,6 +492,103 @@ impl ZpakReader {
 
     /// Contenido de texto de una entrada.
     pub fn read_text(&self, path: &str) -> Option<String> {
-        self.get(path).and_then(|e| String::from_utf8(e.content.clone()).ok())
+        self.get(path)
+            .and_then(|e| String::from_utf8(e.content.clone()).ok())
+    }
+}
+
+/// Fuente de assets para un juego exportado: lee primero de un `game.zpak`
+/// en memoria y, si no está ahí, de las carpetas abiertas en disco.
+/// Permite que un juego empaquetado arranque sin archivos sueltos en disco.
+#[derive(Debug, Clone, Default)]
+pub struct AssetSource {
+    /// `.zpak` cargado en memoria (si existe).
+    zpak: Option<ZpakReader>,
+    /// Carpeta raíz del juego en disco (si hay carpetas abiertas).
+    root: Option<PathBuf>,
+}
+
+impl AssetSource {
+    /// Construye una fuente a partir de un `.zpak` en disco.
+    pub fn from_zpak(zpak_path: &Path) -> Result<Self, String> {
+        let zpak = ZpakReader::open(zpak_path)
+            .map_err(|error| format!("no se pudo abrir {}: {error}", zpak_path.display()))?;
+        Ok(AssetSource {
+            zpak: Some(zpak),
+            root: None,
+        })
+    }
+
+    /// Construye una fuente a partir de una carpeta raíz en disco.
+    pub fn from_root(root: &Path) -> Self {
+        AssetSource {
+            zpak: None,
+            root: Some(root.to_path_buf()),
+        }
+    }
+
+    /// Construye una fuente probando primero `.zpak` y, si no existe, la
+    /// carpeta raíz.
+    pub fn from_project_root(root: &Path) -> Self {
+        let zpak_path = root.join("game.zpak");
+        if zpak_path.is_file() {
+            match ZpakReader::open(&zpak_path) {
+                Ok(zpak) => {
+                    return AssetSource {
+                        zpak: Some(zpak),
+                        root: None,
+                    };
+                }
+                Err(_) => {} // fallback a disco
+            }
+        }
+        AssetSource {
+            zpak: None,
+            root: Some(root.to_path_buf()),
+        }
+    }
+
+    /// Lee un archivo (escena, script, textura, modelo…) desde el `.zpak`
+    /// en memoria o desde disco. Devuelve `None` si no existe.
+    pub fn read(&self, relative: &str) -> Option<Vec<u8>> {
+        if let Some(zpak) = &self.zpak {
+            if let Some(entry) = zpak.get(relative) {
+                return Some(entry.content.clone());
+            }
+        }
+        if let Some(root) = &self.root {
+            let path = root.join(relative);
+            if path.is_file() {
+                return std::fs::read(&path).ok();
+            }
+        }
+        None
+    }
+
+    /// Lee un archivo como texto UTF-8.
+    pub fn read_text(&self, relative: &str) -> Option<String> {
+        self.read(relative)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    }
+
+    /// Indica si existe un archivo relativo.
+    pub fn exists(&self, relative: &str) -> bool {
+        if let Some(zpak) = &self.zpak {
+            if zpak.get(relative).is_some() {
+                return true;
+            }
+        }
+        if let Some(root) = &self.root {
+            if root.join(relative).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Devuelve la ruta raíz en disco, si la hay (útil para rutas absolutas
+    /// que no sean de assets, p. ej. logs).
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 }

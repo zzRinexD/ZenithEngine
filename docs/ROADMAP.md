@@ -93,6 +93,8 @@ Security & Packaging:
 
 Implement a binary asset packaging/compilation system for commercial distribution (enabled by default), keeping raw file export as a secondary option for debugging.
 
+**Estado: IMPLEMENTADO (D143, 2026-12-26)** — `zen.config` separado de `game.zenproj` con migración automática; panel flotante de configuración del juego (botón engranaje) e i18n; asistente de exportación sin campo "Nombre" redundante, selector de escenas .zen y plataforma (Windows activo, Linux/Android "Próximamente"); empaquetado binario `.zpak` por defecto con `.ico` incrustado y carpeta abierta opcional; `gn-runtime` lee `zen.config` y `game.zpak` (escenas, scripts, modelos, texturas en memoria) con fallback a `game.zenproj`.
+
 5. Bugfixes
 Physics: Fix the collision penetration bug that causes the player to get stuck in the floor and prevents jumping despite allowing horizontal movement — fixed (D139).
 

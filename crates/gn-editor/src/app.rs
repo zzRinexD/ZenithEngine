@@ -8378,7 +8378,9 @@ impl EditorApp {
     /// Panel flotante de configuración del juego (zen.config). Edita los
     /// valores en vivo y los guarda al cerrar o al confirmar.
     fn game_settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dlg) = self.game_settings.as_mut() else { return };
+        let Some(dlg) = self.game_settings.as_mut() else {
+            return;
+        };
         if !dlg.open {
             return;
         }
@@ -8395,10 +8397,7 @@ impl EditorApp {
                 ui.set_min_width(360.0);
                 // Nombre del juego / .exe.
                 ui.label(i18n.t(TextKey::SettingsGameName));
-                if ui
-                    .text_edit_singleline(&mut dlg.game_name)
-                    .changed()
-                {
+                if ui.text_edit_singleline(&mut dlg.game_name).changed() {
                     dlg.dirty = true;
                 }
                 ui.add_space(6.0);
@@ -8411,10 +8410,7 @@ impl EditorApp {
                 // Ruta del icono .ico.
                 ui.horizontal(|ui| {
                     ui.label(i18n.t(TextKey::SettingsIconPath));
-                    if ui
-                        .text_edit_singleline(&mut dlg.icon_path)
-                        .changed()
-                    {
+                    if ui.text_edit_singleline(&mut dlg.icon_path).changed() {
                         dlg.dirty = true;
                     }
                     if ui.button(i18n.t(TextKey::SettingsBrowseIcon)).clicked() {
@@ -8425,16 +8421,14 @@ impl EditorApp {
                 // Modo de ventana.
                 ui.label(i18n.t(TextKey::SettingsWindowMode));
                 egui::ComboBox::new("settings_window_mode", "")
-                    .selected_text(
-                        match dlg.window_mode {
-                            WindowMode::Windowed => i18n.t(TextKey::SettingsWindowModeWindowed),
-                            WindowMode::Maximized => i18n.t(TextKey::SettingsWindowModeMaximized),
-                            WindowMode::BorderlessFullscreen => {
-                                i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
-                            }
-                            WindowMode::Fullscreen => i18n.t(TextKey::SettingsWindowModeFullscreen),
-                        },
-                    )
+                    .selected_text(match dlg.window_mode {
+                        WindowMode::Windowed => i18n.t(TextKey::SettingsWindowModeWindowed),
+                        WindowMode::Maximized => i18n.t(TextKey::SettingsWindowModeMaximized),
+                        WindowMode::BorderlessFullscreen => {
+                            i18n.t(TextKey::SettingsWindowModeBorderlessFullscreen)
+                        }
+                        WindowMode::Fullscreen => i18n.t(TextKey::SettingsWindowModeFullscreen),
+                    })
                     .show_ui(ui, |ui| {
                         for (mode, label) in [
                             (
@@ -8470,7 +8464,10 @@ impl EditorApp {
                         dlg.dirty = true;
                     }
                     ui.label(i18n.t(TextKey::SettingsResolutionWidth));
-                    if ui.text_edit_singleline(&mut dlg.resolution_height).changed() {
+                    if ui
+                        .text_edit_singleline(&mut dlg.resolution_height)
+                        .changed()
+                    {
                         dlg.dirty = true;
                     }
                     ui.label(i18n.t(TextKey::SettingsResolutionHeight));
@@ -8485,12 +8482,18 @@ impl EditorApp {
                         dlg.start_scene.clone()
                     })
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(dlg.start_scene.is_empty(), "(primera escena)").changed() {
+                        if ui
+                            .selectable_label(dlg.start_scene.is_empty(), "(primera escena)")
+                            .changed()
+                        {
                             dlg.start_scene.clear();
                             dlg.dirty = true;
                         }
                         for scene in &dlg.scenes {
-                            if ui.selectable_label(dlg.start_scene == *scene, scene).changed() {
+                            if ui
+                                .selectable_label(dlg.start_scene == *scene, scene)
+                                .changed()
+                            {
                                 dlg.start_scene = scene.clone();
                                 dlg.dirty = true;
                             }

@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 
 pub use gn_project::{
-    GameConfig, GameWindowMode, PROJECT_MANIFEST, PROJECT_VERSION, ProjectManifest,
-    WindowMode, ZenConfig, ZEN_CONFIG, DEFAULT_GAME_WIDTH, DEFAULT_GAME_HEIGHT,
+    DEFAULT_GAME_HEIGHT, DEFAULT_GAME_WIDTH, GameConfig, GameWindowMode, PROJECT_MANIFEST,
+    PROJECT_VERSION, ProjectManifest, WindowMode, ZEN_CONFIG, ZenConfig,
 };
 
 /// Profundidad máxima del escaneo del Explorador: un proyecto colgado
