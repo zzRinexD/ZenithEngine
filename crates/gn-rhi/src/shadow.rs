@@ -165,6 +165,68 @@ pub fn create_shadow_sampler(ctx: &Context) -> Result<vk::Sampler> {
     Ok(unsafe { ctx.device.create_sampler(&info, None)? })
 }
 
+/// Distancia mínima (near) de las proyecciones en perspectiva de foco y área.
+pub const SHADOW_PERSPECTIVE_NEAR: f32 = 0.1;
+
+/// Matriz vista-proyección en perspectiva de una luz focal (spot): ojo en la
+/// posición de la luz, mirando en `direction` (propagación, como `-Z` de la
+/// entidad), con el cono completo `outer_angle * 2` y profundidad `range`.
+pub fn light_view_proj_spot(
+    light_pos: Vec3,
+    direction: Vec3,
+    outer_angle_deg: f32,
+    range: f32,
+) -> Mat4 {
+    let forward = normalized_or_down(direction);
+    let up = if forward.dot(Vec3::Y).abs() > 0.999 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let view = gn_math::camera::rh::view::look_at_mat4(light_pos, light_pos + forward, up);
+    let far = range.max(SHADOW_PERSPECTIVE_NEAR + 0.01);
+    let fov = (outer_angle_deg.to_radians() * 2.0).clamp(1e-3, std::f32::consts::PI - 1e-3);
+    gn_math::camera::rh::proj::directx::perspective(fov, 1.0, SHADOW_PERSPECTIVE_NEAR, far) * view
+}
+
+/// Matriz vista-proyección de una luz de área: ojo en su posición, mirando en
+/// la normal de emisión (`direction`), con un frustum en perspectiva cuyo
+/// campo de visión cubre el lado `size` del cuadrado y, a media distancia,
+/// toda la sección de la esfera de alcance `range` (`√3/2 · range`); la
+/// profundidad llega hasta `range`. El tope de 140° evita frustums rasantes
+/// degenerados cuando el área está muy cerca del suelo.
+pub fn light_view_proj_area(light_pos: Vec3, direction: Vec3, size: f32, range: f32) -> Mat4 {
+    let forward = normalized_or_down(direction);
+    let up = if forward.dot(Vec3::Y).abs() > 0.999 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let view = gn_math::camera::rh::view::look_at_mat4(light_pos, light_pos + forward, up);
+    let far = range.max(SHADOW_PERSPECTIVE_NEAR + 0.01);
+    let half_depth = far * 0.5;
+    let half_extent = (size.max(0.0) * 0.5 + half_depth * 3.0f32.sqrt()).max(0.1);
+    let fov = (2.0 * (half_extent / half_depth).atan())
+        .clamp(60.0f32.to_radians(), 140.0f32.to_radians());
+    gn_math::camera::rh::proj::directx::perspective(fov, 1.0, SHADOW_PERSPECTIVE_NEAR, far) * view
+}
+
+fn normalized_or_down(direction: Vec3) -> Vec3 {
+    if direction.is_finite() && direction.length_squared() > 1e-12 {
+        direction.normalize()
+    } else {
+        Vec3::NEG_Y
+    }
+}
+
+/// Escala de profundidad de una proyección en perspectiva (`far/(far-near)`),
+/// la constante con la que el shader convierte el bias de mundo a clip según
+/// la distancia del receptor.
+pub fn perspective_clip_scale(range: f32) -> f32 {
+    let far = range.max(SHADOW_PERSPECTIVE_NEAR + 0.01);
+    far / (far - SHADOW_PERSPECTIVE_NEAR)
+}
+
 /// Unidades de clip de profundidad por unidad de mundo a lo largo de `dir`
 /// (para pasar un bias en unidades de mundo al shader).
 pub fn clip_per_world(light_view_proj: Mat4, dir: Vec3) -> f32 {
@@ -456,5 +518,218 @@ mod tests {
     fn shadow_compare_filter_follows_format_support() {
         assert_eq!(shadow_compare_filter(true), vk::Filter::LINEAR);
         assert_eq!(shadow_compare_filter(false), vk::Filter::NEAREST);
+    }
+
+    /// Proyecta `point` con `matrix` y devuelve (ndc, w de clip).
+    fn clip_ndc(matrix: Mat4, point: Vec3) -> (Vec3, f32) {
+        let clip = matrix * point.extend(1.0);
+        (clip.truncate() / clip.w, clip.w)
+    }
+
+    /// La matriz del foco mira desde la luz a lo largo de su dirección real
+    /// (no al centro de la escena): el eje cae en el centro del mapa, la
+    /// profundidad crece con la distancia y el borde del cono `outer_angle`
+    /// toca radio NDC 1.
+    #[test]
+    fn spot_projection_follows_the_emission_cone() {
+        let position = Vec3::new(1.5, 4.0, -2.0);
+        let outer_deg = 45.0f32;
+        let range = 12.0f32;
+        for raw in [Vec3::NEG_Y, Vec3::new(0.4, -1.0, 0.3), Vec3::NEG_Z, Vec3::Y] {
+            let dir = raw.normalize();
+            let matrix = light_view_proj_spot(position, raw, outer_deg, range);
+            let (center, w) = clip_ndc(matrix, position + dir * 4.0);
+            assert!(w.is_finite() && w > 0.0, "w={w} dir={dir:?}");
+            assert!(
+                center.x.abs() < 1e-4 && center.y.abs() < 1e-4,
+                "el eje de emisión debe caer en el centro del mapa: {center:?} dir={dir:?}"
+            );
+            assert!(
+                center.z > 0.0 && center.z < 1.0,
+                "el punto sobre el eje dentro del rango debe tener profundidad válida: {}",
+                center.z
+            );
+            let (near, _) = clip_ndc(matrix, position + dir * 2.0);
+            let (far, _) = clip_ndc(matrix, position + dir * 8.0);
+            assert!(
+                far.z > near.z + 0.01,
+                "la profundidad debe crecer al alejarse de la luz: {near:?} -> {far:?}"
+            );
+
+            let perp = dir
+                .cross(if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y })
+                .normalize();
+            let depth = 4.0;
+            let tan_outer = outer_deg.to_radians().tan();
+            let edge = position + dir * depth + perp * (depth * tan_outer);
+            let (edge_ndc, _) = clip_ndc(matrix, edge);
+            let radius = edge_ndc.truncate().length();
+            assert!(
+                (radius - 1.0).abs() < 1e-3,
+                "el borde del cono debe quedar a radio NDC 1: {radius} dir={dir:?}"
+            );
+            let inside = position + dir * depth + perp * (depth * tan_outer * 0.8);
+            let (inside_ndc, _) = clip_ndc(matrix, inside);
+            assert!(
+                inside_ndc.x.abs() <= 1.0 && inside_ndc.y.abs() <= 1.0,
+                "un punto dentro del cono debe caer dentro del mapa: {inside_ndc:?}"
+            );
+            let (behind, w_behind) = clip_ndc(matrix, position - dir * 2.0);
+            assert!(
+                w_behind < 0.0 || !(0.0..=1.0).contains(&behind.z),
+                "un punto detrás de la luz queda fuera del mapa: z={} w={w_behind}",
+                behind.z
+            );
+            let (beyond, _) = clip_ndc(matrix, position + dir * (range + 1.0));
+            assert!(
+                beyond.z > 1.0,
+                "más allá del rango la profundidad sale del mapa: {}",
+                beyond.z
+            );
+        }
+    }
+
+    /// La matriz del área proyecta desde su posición a lo largo de la normal
+    /// de emisión mundial, con el alcance como plano lejano y un frustum que
+    /// se ensancha con el lado del cuadrado.
+    #[test]
+    fn area_projection_follows_the_emission_normal_and_range() {
+        let position = Vec3::new(-1.0, 5.0, 2.0);
+        let size = 2.0f32;
+        let range = 12.0f32;
+        for raw in [Vec3::NEG_Y, Vec3::new(0.4, -1.0, 0.3), Vec3::NEG_Z, Vec3::Y] {
+            let dir = raw.normalize();
+            let matrix = light_view_proj_area(position, raw, size, range);
+            let (center, w) = clip_ndc(matrix, position + dir * 4.0);
+            assert!(w.is_finite() && w > 0.0, "w={w} dir={dir:?}");
+            assert!(
+                center.x.abs() < 1e-4 && center.y.abs() < 1e-4,
+                "la normal de emisión debe caer en el centro del mapa: {center:?} dir={dir:?}"
+            );
+            assert!((0.0..=1.0).contains(&center.z));
+            let (at_far, _) = clip_ndc(matrix, position + dir * range);
+            assert!(
+                (at_far.z - 1.0).abs() < 1e-4,
+                "el alcance debe ser el plano lejano: {}",
+                at_far.z
+            );
+            let (beyond, _) = clip_ndc(matrix, position + dir * (range + 2.0));
+            assert!(
+                beyond.z > 1.0,
+                "más allá del alcance queda fuera del mapa: {}",
+                beyond.z
+            );
+            let (behind, w_behind) = clip_ndc(matrix, position - dir * 2.0);
+            assert!(
+                w_behind < 0.0 || !(0.0..=1.0).contains(&behind.z),
+                "detrás del plano emisor queda fuera del mapa: z={} w={w_behind}",
+                behind.z
+            );
+            let perp = dir
+                .cross(if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y })
+                .normalize();
+            let (lateral, _) = clip_ndc(matrix, position + dir * 4.0 + perp);
+            assert!(
+                lateral.x.abs() <= 1.0 && lateral.y.abs() <= 1.0,
+                "un punto cercano al eje debe caer dentro del mapa: {lateral:?}"
+            );
+        }
+
+        // Un área más grande abre el frustum: el mismo desplazamiento lateral
+        // proyecta más cerca del centro.
+        let position = Vec3::new(0.0, 4.0, 0.0);
+        let dir = Vec3::NEG_Y;
+        let offset = Vec3::new(3.0, 0.0, 0.0);
+        let small = light_view_proj_area(position, dir, 1.0, range);
+        let big = light_view_proj_area(position, dir, 4.0, range);
+        let (small_ndc, _) = clip_ndc(small, position + dir * 4.0 + offset);
+        let (big_ndc, _) = clip_ndc(big, position + dir * 4.0 + offset);
+        let small_radius = small_ndc.truncate().length();
+        let big_radius = big_ndc.truncate().length();
+        assert!(small_radius > 0.0 && small_radius < 1.0, "{small_radius}");
+        assert!(big_radius > 0.0 && big_radius < 1.0, "{big_radius}");
+        assert!(
+            big_radius < small_radius,
+            "un área mayor debe ensanchar el frustum: {big_radius} vs {small_radius}"
+        );
+    }
+
+    /// El bias de mundo pasado a clip con la derivada real de la perspectiva
+    /// no anula la sombra de un punto del suelo que tiene un oclusor delante.
+    #[test]
+    fn perspective_bias_keeps_a_floor_behind_an_occluder_in_shadow() {
+        let position = Vec3::new(0.0, 4.0, 0.0);
+        let dir = Vec3::NEG_Y;
+        let floor = Vec3::ZERO;
+        let occluder = Vec3::new(0.0, 2.0, 0.0);
+        let range = 12.0f32;
+        let cases = [
+            (
+                "spot",
+                light_view_proj_spot(position, dir, 45.0, range),
+                floor,
+                occluder,
+            ),
+            (
+                "area",
+                light_view_proj_area(position, dir, 2.0, range),
+                floor,
+                occluder,
+            ),
+        ];
+        for (name, matrix, receiver, blocker) in cases {
+            let (receiver_ndc, receiver_w) = clip_ndc(matrix, receiver);
+            let (blocker_ndc, _) = clip_ndc(matrix, blocker);
+            assert!(
+                receiver_w > 0.0 && (0.0..=1.0).contains(&receiver_ndc.z),
+                "{name}: receptor fuera del mapa"
+            );
+            assert!(
+                blocker_ndc.z < receiver_ndc.z,
+                "{name}: el oclusor debe estar más cerca de la luz"
+            );
+
+            let scale = perspective_clip_scale(range);
+            let expected_scale = range / (range - SHADOW_PERSPECTIVE_NEAR);
+            assert!(
+                (scale - expected_scale).abs() < 1e-5,
+                "{name}: escala {scale} != {expected_scale}"
+            );
+            // ndotl = 1 en el suelo: el bias de pendiente es cero.
+            let bias_world = SHADOW_BIAS_BASE;
+            let bias = bias_world * (scale - receiver_ndc.z).max(0.0) / receiver_w.max(1e-4);
+            let shader_ref = receiver_ndc.z - bias;
+            assert!(
+                shader_ref <= receiver_ndc.z,
+                "{name}: el bias debe restar profundidad"
+            );
+            assert!(
+                shader_ref > blocker_ndc.z,
+                "{name}: un bias de {bias} no puede dejar iluminado el suelo (ref {shader_ref} > oclusor {})",
+                blocker_ndc.z
+            );
+            // El sampler compara LESS_OR_EQUAL con la profundidad guardada
+            // del oclusor: ref > guardada devuelve 0.0, es decir
+            // `shadow_factor < 1.0` sobre el suelo sombreado.
+            let shadow_factor = if shader_ref <= blocker_ndc.z {
+                1.0
+            } else {
+                0.0
+            };
+            assert!(
+                shadow_factor < 1.0,
+                "{name}: el suelo detrás del oclusor debe quedar en sombra"
+            );
+
+            // La derivada usada por el shader coincide con la de la matriz.
+            let step = 0.05;
+            let (ahead, _) = clip_ndc(matrix, receiver + dir * step);
+            let measured = (ahead.z - receiver_ndc.z) / step;
+            let analytic = (scale - receiver_ndc.z) / receiver_w;
+            assert!(
+                (measured - analytic).abs() <= analytic.abs() * 0.05 + 1e-6,
+                "{name}: derivada medida {measured} vs analítica {analytic}"
+            );
+        }
     }
 }

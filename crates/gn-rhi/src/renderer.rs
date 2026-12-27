@@ -19,7 +19,8 @@ use crate::{
     Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
     clip_per_world_depth, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
     create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
-    destroy_depth, destroy_texture, grid_and_gizmo_vertices, line_vertices_bytes, mip_level_count,
+    destroy_depth, destroy_texture, grid_and_gizmo_vertices, light_view_proj_area,
+    light_view_proj_spot, line_vertices_bytes, mip_level_count, perspective_clip_scale,
     procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
 
@@ -468,9 +469,9 @@ pub struct LightData {
     pub outer_angle: f32,
     /// Lado del cuadrado de la luz de área.
     pub size: f32,
-    /// Candidata a proyectar su propia sombra: direccionales, focos
-    /// (spot) y puntos reciben slot (máximo `MAX_SHADOW_LIGHTS`);
-    /// el resto ilumina sin sombra.
+    /// Candidata a proyectar su propia sombra: direccionales, puntos,
+    /// focos (spot) y áreas reciben slot (máximo `MAX_SHADOW_LIGHTS`);
+    /// las demás iluminan sin sombra.
     pub casts_shadow: bool,
 }
 
@@ -484,12 +485,11 @@ fn prepare_lights(lights: &[LightData]) -> (Vec<LightData>, bool) {
 }
 
 /// Regla de los slots de sombra (4e revisión, D105, determinista):
-/// cada luz DIRECCIONAL, FOCAL (spot) o PUNTO marcada recibe el
+/// cada luz DIRECCIONAL, FOCAL (spot), PUNTO o ÁREA marcada recibe el
 /// siguiente slot libre (0..4) en el orden de la lista ya recortada
-/// a 8; las no marcadas, las de área y las que exceden el tope de 4
-/// reciben -1 (iluminan sin sombra). El segundo valor dice si hubo
-/// exceso sobre el tope. Función pura para fijar la regla con tests
-/// sin GPU.
+/// a 8; las no marcadas y las que exceden el tope de 4 reciben -1
+/// (iluminan sin sombra). El segundo valor dice si hubo exceso sobre
+/// el tope. Función pura para fijar la regla con tests sin GPU.
 fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
     let mut slots = Vec::with_capacity(lights.len());
     let mut next_slot = 0i32;
@@ -497,7 +497,7 @@ fn shadow_slots(lights: &[LightData]) -> (Vec<i32>, bool) {
     for light in lights {
         let shadow_slot_kind = matches!(
             light.kind,
-            LightKind::Directional | LightKind::Spot | LightKind::Point
+            LightKind::Directional | LightKind::Spot | LightKind::Point | LightKind::Area
         );
         if light.casts_shadow && shadow_slot_kind {
             if (next_slot as usize) < MAX_SHADOW_LIGHTS {
@@ -1809,14 +1809,29 @@ impl Renderer {
                 } else {
                     Vec3::NEG_Y
                 };
-                // Direccionales: proyección infinita (ojo lejos del
-                // centro). Puntos y focos: ojo en su posición real.
+                // Direccionales: proyección ortográfica infinita. Punto: caja
+                // desde la posición de la luz (omnidireccional). Foco: cono en
+                // perspectiva real. Área: perspectiva según su normal y tamaño.
                 let matrix = match light.kind {
-                    LightKind::Point | LightKind::Spot => gn_math::light_view_proj_at(
+                    LightKind::Point => gn_math::light_view_proj_at(
                         Vec3::from_array(light.position),
                         (bounds.min, bounds.max),
                     ),
-                    _ => gn_math::light_view_proj(dir, (bounds.min, bounds.max)),
+                    LightKind::Spot => light_view_proj_spot(
+                        Vec3::from_array(light.position),
+                        dir,
+                        light.outer_angle,
+                        light.range,
+                    ),
+                    LightKind::Area => light_view_proj_area(
+                        Vec3::from_array(light.position),
+                        dir,
+                        light.size,
+                        light.range,
+                    ),
+                    LightKind::Directional => {
+                        gn_math::light_view_proj(dir, (bounds.min, bounds.max))
+                    }
                 };
                 let slot = slot as usize;
                 light_view_projs[slot] = matrix.to_cols_array();
@@ -1824,19 +1839,17 @@ impl Renderer {
                 if slot == 0 {
                     texel_world_slot0 = texel_world;
                 }
-                shadow_params[slot] = [
-                    // El bias en mundo se convierte a clip a lo largo del eje
-                    // de profundidad del mapa: para direccionales coincide con
-                    // su dirección; para punto/foco el eje va al centro de la
-                    // caja y no es `light.direction`.
-                    match light.kind {
-                        LightKind::Point | LightKind::Spot => clip_per_world_depth(matrix),
-                        _ => clip_per_world(matrix, dir),
-                    },
-                    SHADOW_BIAS_BASE,
-                    SHADOW_BIAS_SLOPE,
-                    texel_world,
-                ];
+                // Las proyecciones en perspectiva (foco y área) codifican la
+                // escala `far/(far-near)` como valor negativo: el shader usa
+                // `(scale - z_ndc) / w` para pasar el bias de mundo a clip a la
+                // distancia real del receptor, sin comerse la sombra en el suelo.
+                let clip_param = match light.kind {
+                    LightKind::Spot | LightKind::Area => -perspective_clip_scale(light.range),
+                    LightKind::Point => clip_per_world_depth(matrix),
+                    LightKind::Directional => clip_per_world(matrix, dir),
+                };
+                shadow_params[slot] =
+                    [clip_param, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, texel_world];
                 // Caché (4c.6 parcial): este slot/frame solo regraba
                 // si la huella (dirección + escena) cambió desde que
                 // se grabó su imagen actual.
@@ -4909,12 +4922,13 @@ mod offscreen_tests {
         gn_log::assert_clean("test every_light_kind_lights_the_cube");
     }
 
-    /// Punto y foco junto a una pared no iluminan el otro lado: su mapa de
-    /// sombra se construye con el ojo en la posición de la luz. El punto del
-    /// suelo al otro lado de la pared queda a oscuras con sombras, se enciende
-    /// al apagarlas o al quitar la pared; el lado de la luz no se oscurece.
+    /// Punto, foco y área junto a una pared no iluminan el otro lado: su mapa
+    /// de sombra se construye con el ojo en la posición de la luz. El punto
+    /// del suelo al otro lado de la pared queda a oscuras con sombras (el
+    /// `shadow_factor` del shader baja de 1), se enciende al apagarlas o al
+    /// quitar la pared; el lado de la luz no se oscurece en el punto.
     #[test]
-    fn point_and_spot_lights_are_blocked_by_a_wall() {
+    fn point_spot_and_area_lights_are_blocked_by_a_wall() {
         gn_log::init();
         gn_log::reset_validation_errors();
         let width = 128;
@@ -4968,11 +4982,17 @@ mod offscreen_tests {
             outer_angle: 60.0,
             ..point_light
         };
+        let area_light = LightData {
+            kind: LightKind::Area,
+            direction: spot_dir.to_array(),
+            size: 1.0,
+            ..point_light
+        };
         let brightness = |rgba: &[u8], (x, y): (u32, u32)| -> u32 {
             let p = pixel(rgba, width, x, y);
             u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
         };
-        for light in [point_light, spot_light] {
+        for light in [point_light, spot_light, area_light] {
             renderer.set_lights(&[light], 0.0);
             renderer.set_shadows_enabled(true);
             let with_wall = renderer
@@ -5014,7 +5034,7 @@ mod offscreen_tests {
                 );
             }
         }
-        gn_log::assert_clean("test point_and_spot_lights_are_blocked_by_a_wall");
+        gn_log::assert_clean("test point_spot_and_area_lights_are_blocked_by_a_wall");
     }
 
     /// D129: el pase 2D dibuja el quad de UI encima de la escena (blending
@@ -5371,10 +5391,10 @@ mod multi_light_tests {
         assert_eq!(shadow_slots(&four), (vec![0, 1, 2, 3], false));
     }
 
-    /// Las direccionales, focos (spot) y puntos con casts_shadow
-    /// reciben slot en orden; el área marcada no consume slot.
+    /// Las direccionales, focos (spot), puntos y áreas con casts_shadow
+    /// reciben slot en orden.
     #[test]
-    fn shadow_slots_for_directional_spot_and_point_lights() {
+    fn shadow_slots_for_directional_spot_point_and_area_lights() {
         let punctual = LightData {
             kind: LightKind::Point,
             casts_shadow: true,
@@ -5395,7 +5415,31 @@ mod multi_light_tests {
             casts_shadow: true,
             ..LightData::default()
         };
-        assert_eq!(shadow_slots(&[area]), (vec![-1], false));
+        assert_eq!(
+            shadow_slots(&[area]),
+            (vec![0], false),
+            "el área marcada también proyecta sombra"
+        );
+        let unmarked_spot = LightData {
+            kind: LightKind::Spot,
+            casts_shadow: false,
+            ..LightData::default()
+        };
+        let unmarked_area = LightData {
+            kind: LightKind::Area,
+            casts_shadow: false,
+            ..LightData::default()
+        };
+        assert_eq!(
+            shadow_slots(&[unmarked_spot, unmarked_area]),
+            (vec![-1, -1], false),
+            "foco y área sin marca no consumen slot"
+        );
+        assert_eq!(
+            shadow_slots(&[spot, area]),
+            (vec![0, 1], false),
+            "foco y área marcados reciben slots consecutivos"
+        );
     }
 
     #[test]

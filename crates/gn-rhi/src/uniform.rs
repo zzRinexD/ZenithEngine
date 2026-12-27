@@ -18,8 +18,9 @@ pub const MAX_SHADOW_LIGHTS: usize = 4;
 /// (8 vec4, w=intensidad), lights_pos@464 (8 vec4, w=tipo de luz),
 /// lights_params@592 (8 vec4), ambient_intensity@720,
 /// light_view_projs@736 (4 mat4, una por luz con sombra),
-/// shadow_params@992 (4 vec4: clip por mundo, bias base, bias de
-/// pendiente y texel en mundo, por slot), shadow_pcf@1056, size 1072.
+/// shadow_params@992 (4 vec4: clip por mundo o escala negativa de
+/// perspectiva, bias base, bias de pendiente y texel en mundo, por slot),
+/// shadow_pcf@1056, size 1072.
 /// (4e: el UBO era de 352 B con una sola luz y una sola matriz;
 /// ver D105.)
 #[repr(C)]

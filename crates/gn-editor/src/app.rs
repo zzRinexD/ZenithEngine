@@ -7049,15 +7049,13 @@ impl EditorApp {
                             edit = Some(InspectorEdit::LightAreaSize(size));
                         }
                     }
-                    // La sombra del pase actual solo existe para la
-                    // direccional: en los demás tipos no se ofrece.
-                    if kind == gn_scene::LightKind::Directional {
-                        let checkbox =
-                            toggle_switch(ui, &mut casts_shadow, i18n.t(TextKey::ShadowCasting));
-                        shadow_rect = Some(checkbox.rect);
-                        if checkbox.clicked() {
-                            edit = Some(InspectorEdit::LightShadow(casts_shadow));
-                        }
+                    // La casilla de sombra se ofrece para los cuatro tipos de
+                    // luz: direccional, punto, foco y área.
+                    let checkbox =
+                        toggle_switch(ui, &mut casts_shadow, i18n.t(TextKey::ShadowCasting));
+                    shadow_rect = Some(checkbox.rect);
+                    if checkbox.clicked() {
+                        edit = Some(InspectorEdit::LightShadow(casts_shadow));
                     }
                     edit
                 },
@@ -15136,14 +15134,24 @@ impl EditorApp {
                     }
                 }
                 gn_scene::LightKind::Area => {
-                    // Cuadrado horizontal (plano XZ), como un panel de
-                    // techo que emite hacia abajo.
+                    // Cuadrado en el plano perpendicular a la normal de
+                    // emisión (-Z local rotado al mundo), la misma que usa
+                    // el shader y la matriz de sombra.
+                    let (_, rot, _) = global.to_scale_rotation_translation();
+                    let dir = (rot * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                    let up_ref = if dir.y.abs() > 0.999 {
+                        gn_math::Vec3::X
+                    } else {
+                        gn_math::Vec3::Y
+                    };
+                    let right = up_ref.cross(dir).normalize_or_zero();
+                    let up = dir.cross(right).normalize_or_zero();
                     let half = light.size * 0.5;
                     let corners = [
-                        pos + gn_math::Vec3::new(-half, 0.0, -half),
-                        pos + gn_math::Vec3::new(half, 0.0, -half),
-                        pos + gn_math::Vec3::new(half, 0.0, half),
-                        pos + gn_math::Vec3::new(-half, 0.0, half),
+                        pos - right * half - up * half,
+                        pos + right * half - up * half,
+                        pos + right * half + up * half,
+                        pos - right * half + up * half,
                     ];
                     for i in 0..4 {
                         world_segments.push((corners[i], corners[(i + 1) % 4]));
@@ -25460,6 +25468,69 @@ end
         let props = crate::inspector::light_properties_of(&app.world, light).expect("luz");
         assert!(!props.casts_shadow, "rehacer quita la sombra otra vez");
         gn_log::assert_clean("test toggling_shadow_casting_is_undoable_and_updates_the_image");
+    }
+
+    /// El Inspector ofrece la casilla «Proyecta sombra» también para luces
+    /// de área (antes solo aparecía en la direccional) y el clic llega al
+    /// mundo material de la entidad.
+    #[test]
+    fn area_light_inspector_shows_and_toggles_shadow_casting() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let mut app =
+            EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
+        let area = app
+            .execute_create_kind(CreateKind::Light(gn_scene::LightKind::Area), None)
+            .expect("luz de área");
+        app.selection.select(Some(area));
+        app.light_shadow_rect = None;
+        let props = crate::inspector::light_properties_of(&app.world, area).expect("luz");
+        assert!(props.casts_shadow, "la luz de área nace marcando sombra");
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut time = 0.0;
+        for _ in 0..4 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let rect = app
+            .light_shadow_rect
+            .expect("la casilla de sombra se pinta para la luz de área");
+        assert!(
+            rect.width() > 0.0 && rect.height() > 0.0,
+            "la casilla de sombra del área debe tener tamaño visible: {rect:?}"
+        );
+        let undo_before = app.history.undo_len();
+        let center = rect.center();
+        let modifiers = egui::Modifiers::default();
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        panels_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(center)],
+            &mut time,
+        );
+        panels_frame(&ctx, &mut app, vec![press(true)], &mut time);
+        panels_frame(&ctx, &mut app, vec![press(false)], &mut time);
+        for _ in 0..2 {
+            panels_frame(&ctx, &mut app, Vec::new(), &mut time);
+        }
+        let props = crate::inspector::light_properties_of(&app.world, area).expect("luz");
+        assert!(
+            !props.casts_shadow,
+            "desmarcar la casilla del área debe actualizar su luz en el mundo"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            undo_before + 1,
+            "desmarcar la casilla del área es un comando deshacible"
+        );
+        gn_log::assert_clean("test area_light_inspector_shows_and_toggles_shadow_casting");
     }
 
     /// 4e etapa 2 (ruta real de UI): la segunda luz se selecciona por

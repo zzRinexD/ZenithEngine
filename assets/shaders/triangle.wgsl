@@ -1,5 +1,6 @@
-// Cubo texturizado con Lambert de hasta 8 luces direccionales (4e,
-// D105): cada luz marcada proyecta su propia sombra (D75, máx. 4).
+// Cubo texturizado con Lambert de hasta 8 luces (direccional, punto,
+// foco y área; 4e, D105): cada luz marcada proyecta su propia sombra
+// (D75, máx. 4).
 // Cámara, luces y sombras en UBO (set 0), material en set 1. UV
 // origen arriba-izquierda (D37). El pase principal es reverse-Z;
 // los mapas de sombras usan profundidad normal, son independientes.
@@ -37,8 +38,9 @@ struct Camera {
     ambient_intensity: vec4f,
     // Una matriz de luz por slot de sombra (4e revisión).
     light_view_projs: array<mat4x4f, 4>,
-    // Por slot: x=clip por mundo (0 = slot sin uso), y=bias base,
-    // z=bias de pendiente, w=texel en mundo.
+    // Por slot: x=clip por mundo en ortográfica o -far/(far-near) en
+    // perspectiva (0 = slot sin uso), y=bias base, z=bias de pendiente,
+    // w=texel en mundo.
     shadow_params: array<vec4f, 4>,
     // x=radio PCF (0..3), y=1/2048 (texel en uv), z=texel en mundo, w=reservado.
     shadow_pcf: vec4f,
@@ -126,35 +128,41 @@ fn shadow_factor(
         sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.25),
         2.0,
     );
-    // Bias constante + pendiente (total ≤ 0.05, D76/D77), en las
-    // unidades de clip de ESTA luz (params.x).
-    let bias = min(
-        params.y + params.z * tan_theta,
-        0.05,
-    ) * params.x;
+    // Bias constante + pendiente (total ≤ 0.05, D76/D77), en mundo.
+    // En perspectiva (foco/área, params.x < 0) el bias se convierte a clip
+    // con la derivada real de la profundidad a la distancia del receptor;
+    // así no se anula la sombra del suelo por exceso de bias.
+    let bias_world = min(params.y + params.z * tan_theta, 0.05);
+    let persp = params.x < 0.0;
+    var bias = bias_world * params.x;
+    if (persp) {
+        bias = bias_world * max(-params.x - light_ndc.z, 0.0) / max(light_clip.w, 1e-4);
+    }
 
     // Sesgo de plano receptor (D77): gradiente de profundidad de clip
     // de luz por unidad de uv, a partir de la normal y de las filas de
-    // la matriz. La proyección es ortográfica (afín), así que el
-    // gradiente es constante sobre el plano del receptor.
-    let m = view_proj;
-    let r0 = vec3f(m[0][0], m[1][0], m[2][0]);
-    let r1 = vec3f(m[0][1], m[1][1], m[2][1]);
-    let r2 = vec3f(m[0][2], m[1][2], m[2][2]);
-    let dir_u = cross(r1, n);
-    let dir_v = cross(r0, n);
-    let den_u = dot(r0, dir_u);
-    let den_v = dot(r1, dir_v);
+    // la matriz. Solo es exacto en proyección ortográfica (afín); la
+    // perspectiva ya tiene su bias dependiente de la distancia.
     var grad = vec2f(0.0);
-    if (abs(den_u) > 1e-9) {
-        grad.x = 2.0 * dot(r2, dir_u) / den_u;
+    if (!persp) {
+        let m = view_proj;
+        let r0 = vec3f(m[0][0], m[1][0], m[2][0]);
+        let r1 = vec3f(m[0][1], m[1][1], m[2][1]);
+        let r2 = vec3f(m[0][2], m[1][2], m[2][2]);
+        let dir_u = cross(r1, n);
+        let dir_v = cross(r0, n);
+        let den_u = dot(r0, dir_u);
+        let den_v = dot(r1, dir_v);
+        if (abs(den_u) > 1e-9) {
+            grad.x = 2.0 * dot(r2, dir_u) / den_u;
+        }
+        if (abs(den_v) > 1e-9) {
+            grad.y = -2.0 * dot(r2, dir_v) / den_v;
+        }
+        // Clamp de caras rasantes: equivale a tanθ ≤ 5.
+        let max_grad = 5.0 * params.w * params.x / camera.shadow_pcf.y;
+        grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
     }
-    if (abs(den_v) > 1e-9) {
-        grad.y = -2.0 * dot(r2, dir_v) / den_v;
-    }
-    // Clamp de caras rasantes: equivale a tanθ ≤ 5.
-    let max_grad = 5.0 * params.w * params.x / camera.shadow_pcf.y;
-    grad = clamp(grad, vec2f(-max_grad), vec2f(max_grad));
 
     let radius = i32(camera.shadow_pcf.x);
     var sum = 0.0;
@@ -227,15 +235,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             var to_light = camera.lights_pos[li].xyz - input.world_pos;
             if (kind == 3) {
                 // Área cuadrada: punto representativo (el más cercano del
-                // cuadrado, en un plano horizontal). El cuadrado emite
-                // hacia abajo, independientemente de la rotación de la
-                // luz, para que la referencia visual y la iluminación
-                // coincidan.
-                let area_axis = vec3f(0.0, -1.0, 0.0);
+                // cuadrado, en el plano perpendicular a la normal de
+                // emisión `axis`, el -Z mundial de la entidad). La matriz
+                // de su sombra usa la misma normal y orientación.
+                let area_axis = axis;
+                // Mismo up auxiliar que `light_view_proj_area`: X cuando la
+                // normal es casi vertical para que el cuadrado coincida con
+                // el de la matriz de sombra.
                 let up_ref = select(
                     vec3f(0.0, 1.0, 0.0),
-                    vec3f(0.0, 0.0, 1.0),
-                    abs(area_axis.y) > 0.99,
+                    vec3f(1.0, 0.0, 0.0),
+                    abs(area_axis.y) > 0.999,
                 );
                 let right = normalize(cross(up_ref, area_axis));
                 let up = cross(area_axis, right);
@@ -272,7 +282,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let slot = i32(camera.lights_dir[li].w);
         // Sin aporte de esta luz (ndotl = 0) el término es cero con
         // cualquier sombra: no muestrear su mapa sale idéntico.
-        if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x > 0.0) {
+        if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x != 0.0) {
             let params = camera.shadow_params[slot];
             let m = camera.light_view_projs[slot];
             if (slot == 0) {

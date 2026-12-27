@@ -462,7 +462,8 @@ impl LightKind {
 ///
 /// Con varias luces (4e, D105) cada una ilumina por su cuenta y se suman;
 /// `casts_shadow` marca candidatas y la regla determinista de cuál
-/// proyecta sombra vive en el renderer (hoy solo las direccionales).
+/// proyecta sombra vive en el renderer (direccionales, puntos, focos y
+/// áreas hasta el máximo de mapas; las demás iluminan sin sombra).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Light {
     pub kind: LightKind,
