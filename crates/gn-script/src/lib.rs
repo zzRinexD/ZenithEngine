@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
     rc::Rc,
+    sync::Arc,
 };
 
 use mlua::{Lua, Table, Value};
@@ -893,13 +894,24 @@ impl fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
+/// Caché de tablas vectoriales por entidad dentro de una llamada.
+#[derive(Default)]
+pub(crate) struct EntityProxyCache {
+    pub position: Option<Table>,
+    pub rotation: Option<Table>,
+    pub scale: Option<Table>,
+}
+
 /// Estado compartido de una llamada: lo leen y escriben las funciones de la
 /// API que se instalaron en la tabla de entorno del script.
 pub(crate) struct CallState {
     /// Entidad dueña del componente Script.
     pub self_entity: u64,
     /// Entidades visibles en esta llamada, por id.
-    pub entities: HashMap<u64, EntityState>,
+    pub entities_base: Rc<HashMap<u64, EntityState>>,
+    pub entities_owned: Option<HashMap<u64, EntityState>>,
+    /// Caché de tablas vectoriales por entidad.
+    pub entity_proxies: HashMap<u64, EntityProxyCache>,
     /// Órdenes acumuladas.
     pub commands: Vec<HostCommand>,
     /// Mensajes acumulados.
@@ -911,7 +923,7 @@ pub(crate) struct CallState {
     /// Tiempo acumulado.
     pub elapsed: f64,
     /// Entrada congelada.
-    pub input: InputSnapshot,
+    pub input: Rc<InputSnapshot>,
     /// Sal de esta instancia de script: prefijo de sus handles de audio
     /// (dos instancias no reparten el mismo handle).
     pub audio_salt: u64,
@@ -923,13 +935,15 @@ impl Default for CallState {
     fn default() -> Self {
         Self {
             self_entity: 0,
-            entities: HashMap::new(),
+            entities_base: Rc::new(HashMap::new()),
+            entities_owned: None,
+            entity_proxies: HashMap::new(),
             commands: Vec::new(),
             logs: Vec::new(),
             script: String::new(),
             delta: 0.0,
             elapsed: 0.0,
-            input: InputSnapshot::default(),
+            input: Rc::new(InputSnapshot::default()),
             audio_salt: 0,
             next_audio: 0,
         }
@@ -939,18 +953,30 @@ impl Default for CallState {
 impl CallState {
     /// Estado de la entidad `id`, si está en la foto.
     pub fn entity(&self, id: u64) -> Option<&EntityState> {
-        self.entities.get(&id)
+        if let Some(owned) = &self.entities_owned {
+            owned.get(&id)
+        } else {
+            self.entities_base.get(&id)
+        }
     }
 
     /// Estado mutable de la entidad `id`: las escrituras de un script se
     /// reflejan al leer en la misma llamada.
     pub fn entity_mut(&mut self, id: u64) -> Option<&mut EntityState> {
-        self.entities.get_mut(&id)
+        let owned = self
+            .entities_owned
+            .get_or_insert_with(|| (*self.entities_base).clone());
+        owned.get_mut(&id)
     }
 
     /// Entidad por nombre (la primera en orden de id).
     pub fn entity_by_name(&self, name: &str) -> Option<u64> {
-        let mut entities: Vec<&EntityState> = self.entities.values().collect();
+        let source = if let Some(owned) = &self.entities_owned {
+            owned
+        } else {
+            &*self.entities_base
+        };
+        let mut entities: Vec<&EntityState> = source.values().collect();
         entities.sort_by_key(|entity| entity.id);
         entities
             .iter()
@@ -1074,6 +1100,8 @@ struct ScriptInstance {
     state: Rc<RefCell<CallState>>,
     /// Estado visible desde los proxies y el reparto de mensajes.
     shared: Rc<ScriptShared>,
+    /// Caché de funciones de ciclo de vida por nombre (RegistryKey).
+    function_cache: HashMap<String, Option<mlua::RegistryKey>>,
     /// ¿El script pertenece a una entidad UI (D128)? Solo entonces
     /// `position`/`size`/`rotation` se sincronizan al Transform2D.
     ui: bool,
@@ -1095,6 +1123,8 @@ impl ScriptInstance {
         api::sandbox(&lua);
         let state = Rc::new(RefCell::new(CallState::default()));
         state.borrow_mut().audio_salt = salt;
+        state.borrow_mut().script = spec.path.clone();
+        state.borrow_mut().self_entity = spec.entity;
         let env = lua
             .create_table()
             .expect("Lua nueva sin memoria no puede crear una tabla");
@@ -1118,6 +1148,7 @@ impl ScriptInstance {
             shared,
             ui: spec.ui,
             last_ui_transform: UiTransform::default(),
+            function_cache: HashMap::new(),
             failed: None,
             failure_reported: false,
         };
@@ -1202,20 +1233,21 @@ impl ScriptInstance {
     }
 
     /// Prepara el estado de una llamada con la foto del anfitrión.
-    fn begin_call(&self, context: &FrameContext) {
+    fn begin_call(
+        &self,
+        context: &FrameContext,
+        shared_entities: Rc<HashMap<u64, EntityState>>,
+        shared_input: Rc<InputSnapshot>,
+    ) {
         let mut state = self.state.borrow_mut();
-        state.self_entity = self.entity;
-        state.entities = context
-            .entities
-            .iter()
-            .map(|entity| (entity.id, entity.clone()))
-            .collect();
+        state.entities_base = shared_entities;
+        state.entities_owned = None;
+        state.entity_proxies.clear();
         state.commands.clear();
         state.logs.clear();
-        state.script = self.path.clone();
         state.delta = context.delta;
         state.elapsed = context.elapsed;
-        state.input = context.input.clone();
+        state.input = shared_input;
     }
 
     /// Recoge las órdenes y mensajes de la llamada.
@@ -1261,7 +1293,14 @@ impl ScriptInstance {
 
     /// Llama `function` (si el script la define) con `args` y recoge lo que
     /// pidió. Un error la desactiva y solo afecta a esta instancia.
-    fn call(&mut self, function: &str, context: &FrameContext, args: LuaArgs<'_>) -> CallReport {
+    fn call(
+        &mut self,
+        function: &str,
+        context: &FrameContext,
+        args: LuaArgs<'_>,
+        shared_entities: Rc<HashMap<u64, EntityState>>,
+        shared_input: Rc<InputSnapshot>,
+    ) -> CallReport {
         if let Some(reason) = &self.failed {
             if self.failure_reported {
                 return CallReport::default();
@@ -1273,7 +1312,8 @@ impl ScriptInstance {
                 ..CallReport::default()
             };
         }
-        self.begin_call(context);
+        self.cache_function(function);
+        self.begin_call(context, shared_entities, shared_input);
         // Un proxy de otro script no puede reentrar aquí mientras corre.
         let result = {
             let _busy = BusyGuard::acquire(&self.shared.busy);
@@ -1299,9 +1339,22 @@ impl ScriptInstance {
         }
     }
 
+    /// Asegura que la función de ciclo de vida está cacheada en el registro.
+    fn cache_function(&mut self, function: &str) {
+        if !self.function_cache.contains_key(function) {
+            let func: Option<mlua::Function> = self.env.get(function).ok();
+            let key = func.and_then(|f| self.lua.create_registry_value(f).ok());
+            self.function_cache.insert(function.to_string(), key);
+        }
+    }
+
     fn invoke(&self, function: &str, args: LuaArgs<'_>) -> mlua::Result<()> {
-        let function: Option<mlua::Function> = self.env.get(function)?;
-        let Some(function) = function else {
+        let func: Option<mlua::Function> = self
+            .function_cache
+            .get(function)
+            .and_then(|key| key.as_ref())
+            .and_then(|key| self.lua.registry_value::<mlua::Function>(key).ok());
+        let Some(function) = func else {
             return Ok(());
         };
         // El tope es una red de seguridad: si el hook no se pudiera
@@ -1431,12 +1484,27 @@ impl ScriptManager {
             ScriptEvent::TriggerExit { other } => ("on_trigger_exit", LuaArgs::Name(other)),
             ScriptEvent::Ui(event) => (event.function(), LuaArgs::None),
         };
+        let shared_entities: Rc<HashMap<u64, EntityState>> = Rc::new(
+            context
+                .entities
+                .iter()
+                .cloned()
+                .map(|entity| (entity.id, entity))
+                .collect(),
+        );
+        let shared_input: Rc<InputSnapshot> = Rc::new(context.input.clone());
         let mut reports = Vec::new();
         for index in 0..self.instances.len() {
             if self.instances[index].entity != entity {
                 continue;
             }
-            let report = self.instances[index].call(function, context, args);
+            let report = self.instances[index].call(
+                function,
+                context,
+                args,
+                shared_entities.clone(),
+                shared_input.clone(),
+            );
             reports.push(report);
             reports.extend(self.deliver_messages(context));
         }
@@ -1445,13 +1513,28 @@ impl ScriptManager {
 
     fn call_all(&mut self, function: &str, context: &FrameContext) -> Vec<CallReport> {
         let mut reports = Vec::new();
+        let shared_entities: Rc<HashMap<u64, EntityState>> = Rc::new(
+            context
+                .entities
+                .iter()
+                .cloned()
+                .map(|entity| (entity.id, entity))
+                .collect(),
+        );
+        let shared_input: Rc<InputSnapshot> = Rc::new(context.input.clone());
         for index in 0..self.instances.len() {
             let args = if function == "start" {
                 LuaArgs::None
             } else {
                 LuaArgs::Delta(context.delta)
             };
-            let report = self.instances[index].call(function, context, args);
+            let report = self.instances[index].call(
+                function,
+                context,
+                args,
+                shared_entities.clone(),
+                shared_input.clone(),
+            );
             reports.push(report);
             // Los mensajes de esta llamada se reparten en el acto: el
             // destino los recibe en el mismo paso, en orden de envío.
@@ -1464,6 +1547,9 @@ impl ScriptManager {
     /// >= 2 y `on_message` definido). Los que envían los propios
     /// `on_message` se entregan en el mismo bucle, con un tope.
     fn deliver_messages(&mut self, context: &FrameContext) -> Vec<CallReport> {
+        if self.host.messages.borrow().is_empty() {
+            return Vec::new();
+        }
         let mut reports = Vec::new();
         let mut delivered = 0usize;
         loop {
@@ -1502,10 +1588,21 @@ impl ScriptManager {
             {
                 continue;
             }
+            let shared_entities: Rc<HashMap<u64, EntityState>> = Rc::new(
+                context
+                    .entities
+                    .iter()
+                    .cloned()
+                    .map(|entity| (entity.id, entity))
+                    .collect(),
+            );
+            let shared_input: Rc<InputSnapshot> = Rc::new(context.input.clone());
             reports.push(instance.call(
                 "on_message",
                 context,
                 LuaArgs::Message(&message.message, message.data.as_ref()),
+                shared_entities,
+                shared_input,
             ));
         }
         reports
@@ -1530,9 +1627,12 @@ impl ScriptManager {
     pub fn sync_ui_focus(&mut self, focused_entity: Option<u64>) {
         for instance in &self.instances {
             if let Ok(mut state) = instance.state.try_borrow_mut() {
-                for (id, entry) in state.entities.iter_mut() {
-                    if let Some(ui) = &mut entry.ui {
-                        ui.focused = focused_entity == Some(*id);
+                let ids: Vec<u64> = state.entities_base.keys().copied().collect();
+                for id in ids {
+                    if let Some(entry) = state.entity_mut(id) {
+                        if let Some(ui) = &mut entry.ui {
+                            ui.focused = focused_entity == Some(id);
+                        }
                     }
                 }
             }
@@ -2965,5 +3065,38 @@ mod tests {
                 focused: true
             }
         )));
+    }
+    #[test]
+    fn benchmark_100_scripts_60_frames() {
+        let source = "function update(dt)\n  entity.rotation.y = entity.rotation.y + dt\nend";
+        let mut manager = ScriptManager::new();
+        for i in 0..100u64 {
+            manager.add(spec(i, source));
+        }
+        let entities: Vec<EntityState> = (0..100u64)
+            .map(|id| EntityState {
+                id,
+                name: format!("e{id}"),
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                ..EntityState::default()
+            })
+            .collect();
+        let ctx = FrameContext {
+            delta: 0.016,
+            elapsed: 0.0,
+            input: InputSnapshot::default(),
+            entities,
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..60 {
+            let _ = manager.update(&ctx);
+        }
+        let elapsed_ms = start.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 300,
+            "60 frames x 100 scripts tardaron {elapsed_ms} ms (umbral 300 ms)"
+        );
     }
 }

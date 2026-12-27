@@ -565,9 +565,12 @@ pub fn run_terminal_command(
     pending: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     std::thread::spawn(move || {
-        let trimmed = command.trim();
+        let mut trimmed = command.trim();
         if trimmed.is_empty() {
             return;
+        }
+        if trimmed == "help" {
+            trimmed = "zenith help";
         }
         if trimmed == "clear" || trimmed == "cls" {
             let mut g = pending.lock().unwrap();

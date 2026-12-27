@@ -1049,3 +1049,9 @@ Tests: parser de `zenith` (6 unitarios), consola (10). `cargo check --workspace`
 - **gn-project**: `AssetSource` con `from_zpak`, `from_root`, `from_project_root`, `read`, `read_text`, `exists` y `root`. `ZpakReader` con `open`, `get`, `read_text`. `serde_json` añadido a `gn-runtime`.
 
 Tests: `gn-project` 7 (zen.config, WindowMode, migración), `gn-editor` 3 (empaquetador .zpak), `gn-runtime` 13 (incluyendo 2 nuevos de zen.config/.zpak). `cargo check --workspace` OK.
+
+## D144 (optimización de scripts y Terminal, 2026-12-27): implementado
+
+- **Micro-fix Terminal (gn-editor)**: reserva explícita del ancho del icono vectorial con llocate_exact_size antes de dibujar la etiqueta «Terminal»; espaciado limpio bajo los botones Clear/Copy y .stick_to_bottom(true) en el ScrollArea; redirección de help (sin argumentos) a zenith help.
+- **gn-script**: eliminación de lecturas de disco por frame; contexto de solo lectura compartido mediante Rc (InputSnapshot e índice de entidades); caché de funciones de ciclo de vida por VM con mlua::RegistryKey; caché de tablas vectoriales por entidad; benchmark de regresión (100 entidades × 60 frames).
+

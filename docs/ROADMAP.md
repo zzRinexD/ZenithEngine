@@ -120,3 +120,5 @@ Localization & Languages (i18n):
 Phase 1 (LTR Languages): Editor, web, and documentation support for Portuguese, French, Italian, German, Russian, Polish, Japanese, Simplified/Traditional Chinese, and Korean.
 
 Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require structural UI refactoring).
+- D144: optimización de ejecución de múltiples scripts por frame y pulido de UI de Terminal (micro-fix icono, auto-scroll, atajo help).
+

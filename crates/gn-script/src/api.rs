@@ -220,6 +220,9 @@ fn entity_table(
     let table = lua.create_table()?;
     let metatable = lua.create_table()?;
     let index_state = state.clone();
+    let position_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Position)?;
+    let rotation_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Rotation)?;
+    let scale_proxy = vector_proxy(lua, state.clone(), entity, VectorField::Scale)?;
     metatable.set(
         "__index",
         lua.create_function(
@@ -232,24 +235,9 @@ fn entity_table(
                         .unwrap_or_default();
                     Ok(Value::String(lua.create_string(&name)?))
                 }
-                "position" => Ok(Value::Table(vector_proxy(
-                    lua,
-                    index_state.clone(),
-                    entity,
-                    VectorField::Position,
-                )?)),
-                "rotation" => Ok(Value::Table(vector_proxy(
-                    lua,
-                    index_state.clone(),
-                    entity,
-                    VectorField::Rotation,
-                )?)),
-                "scale" => Ok(Value::Table(vector_proxy(
-                    lua,
-                    index_state.clone(),
-                    entity,
-                    VectorField::Scale,
-                )?)),
+                "position" => Ok(Value::Table(position_proxy.clone())),
+                "rotation" => Ok(Value::Table(rotation_proxy.clone())),
+                "scale" => Ok(Value::Table(scale_proxy.clone())),
                 // Sub-tablas de componentes: nil si la entidad no los tiene.
                 "collider" => match index_state.borrow().entity(entity).and_then(|e| e.collider) {
                     Some(_) => Ok(Value::Table(collider_table(
@@ -575,9 +563,10 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
                 .borrow_mut()
                 .commands
                 .push(HostCommand::SetCursorLocked { locked });
-            locked_state.borrow_mut().input.cursor_locked = locked;
+            let mut state = locked_state.borrow_mut();
+            Rc::make_mut(&mut state.input).cursor_locked = locked;
             if locked {
-                locked_state.borrow_mut().input.cursor_visible = false;
+                Rc::make_mut(&mut state.input).cursor_visible = false;
             }
             Ok(())
         })?,
@@ -595,7 +584,8 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
                 .borrow_mut()
                 .commands
                 .push(HostCommand::SetCursorVisible { visible });
-            visible_state.borrow_mut().input.cursor_visible = visible;
+            let mut state = visible_state.borrow_mut();
+            Rc::make_mut(&mut state.input).cursor_visible = visible;
             Ok(())
         })?,
     )?;
@@ -1133,7 +1123,9 @@ fn share_value(lua: &Lua, value: &Value) -> mlua::Result<Option<Value>> {
 fn prepare_cross_call(target: &ScriptShared, caller: &CallState) {
     let mut state = target.state.borrow_mut();
     state.self_entity = target.entity;
-    state.entities = caller.entities.clone();
+    state.entities_base = caller.entities_base.clone();
+    state.entities_owned = None;
+    state.entity_proxies.clear();
     state.commands.clear();
     state.logs.clear();
     state.script = target.path.clone();
