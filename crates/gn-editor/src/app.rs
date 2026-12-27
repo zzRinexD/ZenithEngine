@@ -180,6 +180,25 @@ pub(crate) fn play_repaint_active(play_paused: Option<bool>) -> bool {
     matches!(play_paused, Some(false))
 }
 
+/// Máquina de estados de la captura real del Viewport en PlayMode.
+/// Devuelve el nuevo valor de `play_viewport_captured`.
+pub(crate) fn play_viewport_captured_next(
+    current: bool,
+    play_active: bool,
+    paused: bool,
+    esc_pressed: bool,
+    clicked_in_viewport: bool,
+    play_cursor_locked: bool,
+) -> bool {
+    if !play_active || paused || esc_pressed || !play_cursor_locked {
+        return false;
+    }
+    if clicked_in_viewport {
+        return true;
+    }
+    current
+}
+
 /// Objeto creable desde el menú de la Jerarquía (5h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreateKind {
@@ -1313,10 +1332,27 @@ impl PlayMode {
                         );
                     }
                 }
-                gn_script::HostCommand::SetTextureMapping { entity, wrap_mode, uv_tiling, uv_offset, uv_rotation } => {
+                gn_script::HostCommand::SetTextureMapping {
+                    entity,
+                    wrap_mode,
+                    uv_tiling,
+                    uv_offset,
+                    uv_rotation,
+                } => {
                     if let Some(entity) = self.entity_by_id(entity) {
-                        let wrap = match wrap_mode.as_str() { "clamp" => gn_scene::TextureWrapMode::Clamp, _ => gn_scene::TextureWrapMode::Repeat };
-                        let _ = self.world.insert(entity, gn_scene::TextureMapping { wrap_mode: wrap, uv_tiling, uv_offset, uv_rotation });
+                        let wrap = match wrap_mode.as_str() {
+                            "clamp" => gn_scene::TextureWrapMode::Clamp,
+                            _ => gn_scene::TextureWrapMode::Repeat,
+                        };
+                        let _ = self.world.insert(
+                            entity,
+                            gn_scene::TextureMapping {
+                                wrap_mode: wrap,
+                                uv_tiling,
+                                uv_offset,
+                                uv_rotation,
+                            },
+                        );
                     }
                 }
                 gn_script::HostCommand::SetUiAnchor { entity, anchor } => {
@@ -5173,6 +5209,9 @@ pub struct EditorApp {
     /// Último rect del Viewport en puntos de egui: ancla la proyección del
     /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
     viewport_rect: Option<egui::Rect>,
+    /// ¿Está el Viewport capturado (cursor grab real) durante PlayMode?
+    /// Se activa al clicar dentro del Viewport y se libera con Esc/pausa/stop.
+    play_viewport_captured: bool,
     /// Ítems de picking cacheados (D87): la escena no cambia en la etapa 2;
     /// la etapa 3 lo invalidará al editar transformaciones.
     pick_items_cache: Option<Vec<PickItem>>,
@@ -6673,31 +6712,74 @@ impl EditorApp {
                         ui.label(i18n.t(TextKey::TextureWrapMode));
                         egui::ComboBox::from_id_salt("texture_wrap_mode")
                             .selected_text(match mapping.wrap_mode {
-                                gn_scene::TextureWrapMode::Repeat => i18n.t(TextKey::TextureWrapRepeat),
-                                gn_scene::TextureWrapMode::Clamp => i18n.t(TextKey::TextureWrapClamp),
+                                gn_scene::TextureWrapMode::Repeat => {
+                                    i18n.t(TextKey::TextureWrapRepeat)
+                                }
+                                gn_scene::TextureWrapMode::Clamp => {
+                                    i18n.t(TextKey::TextureWrapClamp)
+                                }
                             })
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(mapping.wrap_mode == gn_scene::TextureWrapMode::Repeat, i18n.t(TextKey::TextureWrapRepeat)).clicked() {
-                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Repeat; changed = true;
+                                if ui
+                                    .selectable_label(
+                                        mapping.wrap_mode == gn_scene::TextureWrapMode::Repeat,
+                                        i18n.t(TextKey::TextureWrapRepeat),
+                                    )
+                                    .clicked()
+                                {
+                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Repeat;
+                                    changed = true;
                                 }
-                                if ui.selectable_label(mapping.wrap_mode == gn_scene::TextureWrapMode::Clamp, i18n.t(TextKey::TextureWrapClamp)).clicked() {
-                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Clamp; changed = true;
+                                if ui
+                                    .selectable_label(
+                                        mapping.wrap_mode == gn_scene::TextureWrapMode::Clamp,
+                                        i18n.t(TextKey::TextureWrapClamp),
+                                    )
+                                    .clicked()
+                                {
+                                    mapping.wrap_mode = gn_scene::TextureWrapMode::Clamp;
+                                    changed = true;
                                 }
                             });
                     });
                     ui.horizontal(|ui| {
                         ui.label(i18n.t(TextKey::TextureTiling));
-                        if ui.add(egui::DragValue::new(&mut mapping.uv_tiling[0]).speed(0.1)).changed() { changed = true; }
-                        if ui.add(egui::DragValue::new(&mut mapping.uv_tiling[1]).speed(0.1)).changed() { changed = true; }
+                        if ui
+                            .add(egui::DragValue::new(&mut mapping.uv_tiling[0]).speed(0.1))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut mapping.uv_tiling[1]).speed(0.1))
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label(i18n.t(TextKey::TextureOffset));
-                        if ui.add(egui::DragValue::new(&mut mapping.uv_offset[0]).speed(0.01)).changed() { changed = true; }
-                        if ui.add(egui::DragValue::new(&mut mapping.uv_offset[1]).speed(0.01)).changed() { changed = true; }
+                        if ui
+                            .add(egui::DragValue::new(&mut mapping.uv_offset[0]).speed(0.01))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut mapping.uv_offset[1]).speed(0.01))
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label(i18n.t(TextKey::TextureUvRotation));
-                        if ui.add(egui::DragValue::new(&mut mapping.uv_rotation).speed(1.0)).changed() { changed = true; }
+                        if ui
+                            .add(egui::DragValue::new(&mut mapping.uv_rotation).speed(1.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     });
                     if changed {
                         let _ = self.world.insert(entity, mapping);
@@ -7928,6 +8010,7 @@ impl EditorApp {
             light_field_rects: Vec::new(),
             light_shadow_rect: None,
             viewport_rect: None,
+            play_viewport_captured: false,
             pick_items_cache: None,
             viewport_size: (0, 0),
             viewport_dirty: true,
@@ -8899,7 +8982,15 @@ impl EditorApp {
                 mouse_moved = (pd.x, pd.y);
             }
         });
-        if !play.paused && play.play_cursor_locked {
+        // D135 + D137: el script ve el cursor bloqueado solo cuando Lua lo
+        // pidió (`play_cursor_locked`) Y el Viewport ya lo capturó (clic
+        // dentro del Viewport). Mientras el cursor siga libre en el editor,
+        // `mouse_delta` es cero para que el juego no mueva la cámara del
+        // jugador prematuramente.
+        let captured_and_locked =
+            !play.paused && play.play_cursor_locked && self.play_viewport_captured;
+        snapshot.cursor_locked = captured_and_locked;
+        if captured_and_locked {
             snapshot.mouse_delta = [mouse_moved.0, mouse_moved.1];
         }
         play.set_input(snapshot);
@@ -8968,6 +9059,7 @@ impl EditorApp {
         }
         play.previous_tab = previous_tab;
         play.start_scripts();
+        self.play_viewport_captured = false;
         self.play = Some(play);
         self.play_notice = None;
         self.console.enter_play_mode();
@@ -10688,7 +10780,11 @@ impl EditorApp {
     /// Material con la textura de `source` (imagen del proyecto o textura
     /// base embebida en un modelo glTF/GLB), con caché por ruta: la misma
     /// fuente se decodifica y sube a Vulkan una sola vez.
-    fn texture_material(&mut self, source: &str, mapping: Option<gn_scene::TextureMapping>) -> Result<Handle<MaterialTag>, TextureError> {
+    fn texture_material(
+        &mut self,
+        source: &str,
+        mapping: Option<gn_scene::TextureMapping>,
+    ) -> Result<Handle<MaterialTag>, TextureError> {
         let cache_key = format!("{source}|{mapping:?}");
         if let Some(handle) = self.texture_cache.get(&cache_key) {
             return Ok(handle.clone());
@@ -10726,14 +10822,16 @@ impl EditorApp {
             .upload_material(
                 [1.0, 1.0, 1.0, 1.0],
                 Some((&image.pixels, image.width, image.height)),
-                match mapping.wrap_mode { gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat, gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp },
+                match mapping.wrap_mode {
+                    gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat,
+                    gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp,
+                },
                 mapping.uv_tiling,
                 mapping.uv_offset,
                 mapping.uv_rotation,
             )
             .map_err(|error| TextureError::Load(error.to_string()))?;
-        self.texture_cache
-            .insert(cache_key, handle.clone());
+        self.texture_cache.insert(cache_key, handle.clone());
         info!(
             "textura: {source} subida ({}x{})",
             image.width, image.height
@@ -14604,7 +14702,7 @@ impl EditorApp {
         self.window_had_focus = focused;
         // Con un arrastre del gizmo en curso la cámara no se alimenta: el
         // click derecho no debe interferir con el arrastre (5c).
-        let changed = if self.gizmo_drag.is_some() {
+        let changed = if self.gizmo_drag.is_some() || self.play_viewport_captured {
             false
         } else {
             self.nav.apply(
@@ -14632,37 +14730,6 @@ impl EditorApp {
         // estado pedido por Lua, y al pausar con F6 (o al detener) se
         // libera y se muestra el cursor para interactuar con la UI
         // incidental y los controles del editor.
-        let (want_grab, want_visible) = match &self.play {
-            Some(play) => cursor_effective(
-                true,
-                play.paused,
-                play.play_cursor_locked,
-                play.play_cursor_visible,
-                false,
-            ),
-            None => cursor_effective(false, false, false, true, self.nav.is_captured()),
-        };
-        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
-            debug!(
-                "viewport: cursor grab={} visible={} (play={})",
-                want_grab,
-                want_visible,
-                self.play.is_some()
-            );
-            self.cursor_grabbed = want_grab;
-            self.cursor_visible_last = want_visible;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
-                egui::CursorGrab::Locked
-            } else {
-                egui::CursorGrab::None
-            }));
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
-            info!(
-                "viewport: cursor {} (grab del sistema)",
-                if want_grab { "capturado" } else { "liberado" }
-            );
-        }
-
         // 5c: gizmo sobre la selección (Mover y Rotar). El hover resalta el eje
         // más cercano al cursor (repinta una vez al cambiar); pulsar
         // sobre un eje agarra el arrastre y consume el click (la
@@ -15048,11 +15115,85 @@ impl EditorApp {
         if self.viewport_dirty {
             self.render_viewport(&ctx, width, height);
         }
+        // El área del Viewport es interactiva (clic y arrastre) para poder
+        // leer el clic directamente desde su `Response` y activar la captura
+        // del cursor en Modo Play sin confiar en `primary_clicked()` +
+        // `rect.contains` (el widget Image del Viewport consume el clic).
+        let viewport_response = ui.interact(
+            rect,
+            ui.scope_id().with("viewport_image"),
+            egui::Sense::click_and_drag(),
+        );
         if let Some(texture) = &self.viewport_texture {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
             ui.painter()
                 .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
+
+        // D135 + D137: estado efectivo del cursor y captura real del
+        // Viewport en PlayMode. Se evalúa DESPUÉS de pintar el Viewport y
+        // de actualizar `play_viewport_captured` con el clic de este frame
+        // (`viewport_response.clicked()`), para que el `CursorGrab` no se
+        // envíe un frame tarde ni antes de dibujar el Viewport.
+        if let Some(play) = &self.play {
+            if play.paused {
+                self.play_viewport_captured = false;
+            }
+            let play_active = true;
+            let paused = play.paused;
+            let play_cursor_locked = play.play_cursor_locked;
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_in_viewport = if play_cursor_locked {
+                viewport_response.clicked()
+                    || viewport_response.drag_started_by(egui::PointerButton::Primary)
+            } else {
+                false
+            };
+            self.play_viewport_captured = play_viewport_captured_next(
+                self.play_viewport_captured,
+                play_active,
+                paused,
+                esc_pressed,
+                clicked_in_viewport,
+                play_cursor_locked,
+            );
+        } else {
+            self.play_viewport_captured = false;
+        }
+        let (want_grab, want_visible) = match &self.play {
+            Some(play) => {
+                let captured = self.play_viewport_captured;
+                let locked = play.play_cursor_locked && captured;
+                let visible = if captured {
+                    play.play_cursor_visible
+                } else {
+                    true
+                };
+                cursor_effective(true, play.paused, locked, visible, false)
+            }
+            None => cursor_effective(false, false, false, true, self.nav.is_captured()),
+        };
+        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
+            debug!(
+                "viewport: cursor grab={} visible={} (play={})",
+                want_grab,
+                want_visible,
+                self.play.is_some()
+            );
+            self.cursor_grabbed = want_grab;
+            self.cursor_visible_last = want_visible;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
+                egui::CursorGrab::Locked
+            } else {
+                egui::CursorGrab::None
+            }));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
+            info!(
+                "viewport: cursor {} (grab del sistema)",
+                if want_grab { "capturado" } else { "liberado" }
+            );
+        }
+
         // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,
         // recortados al rect del Viewport: siempre encima de la escena
         // (sin test de profundidad posible en este overlay) y con la
@@ -29017,40 +29158,47 @@ end
 
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        // Movimiento crudo del ratón con la ventana enfocada y sin botón
-        // derecho: con el cursor bloqueado es el único delta que llega.
+        let raw = |events: Vec<egui::Event>| egui::RawInput {
+            focused: true,
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        // Cursor bloqueado por Lua pero Viewport AÚN no capturado: el script
+        // ve is_cursor_locked() == false y mouse_delta == (0, 0), para que
+        // no mueva la cámara mientras el cursor sigue libre en el editor.
+        app.play_viewport_captured = false;
         let mut output = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                events: vec![egui::Event::MouseMoved(egui::vec2(7.0, -3.0))],
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 720.0),
-                )),
-                ..Default::default()
-            },
+            raw(vec![egui::Event::MouseMoved(egui::vec2(7.0, -3.0))]),
             |ctx| app.apply_play_input(ctx),
         );
         output.textures_delta.clear();
         let input = &app.play.as_ref().expect("play").input;
+        assert!(!input.cursor_locked, "sin captura no está bloqueado");
+        assert_eq!(
+            input.mouse_delta,
+            [0.0, 0.0],
+            "sin captura del Viewport el mouse_delta se descarta"
+        );
+        // Al hacer clic dentro del Viewport se captura y entonces sí fluye el delta.
+        app.play_viewport_captured = true;
+        let mut output = ctx.run_ui(
+            raw(vec![egui::Event::MouseMoved(egui::vec2(7.0, -3.0))]),
+            |ctx| app.apply_play_input(ctx),
+        );
+        output.textures_delta.clear();
+        let input = &app.play.as_ref().expect("play").input;
+        assert!(input.cursor_locked, "capturado => está bloqueado");
         assert_eq!(
             input.mouse_delta,
             [7.0, -3.0],
-            "mouse_delta se alimenta del movimiento crudo con el cursor bloqueado"
+            "mouse_delta se alimenta del movimiento crudo con el cursor bloqueado y capturado"
         );
         // Un frame siguiente sin movimiento no deja un delta residual.
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                events: vec![],
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| app.apply_play_input(ctx),
-        );
+        let mut output = ctx.run_ui(raw(vec![]), |ctx| app.apply_play_input(ctx));
         output.textures_delta.clear();
         let input = &app.play.as_ref().expect("play").input;
         assert_eq!(
@@ -29083,11 +29231,77 @@ end
             (false, true),
             "play + paused => grab=false, visible=true"
         );
+    }
+
+    #[test]
+    fn play_viewport_captured_state_machine() {
+        // clic dentro del Viewport con locked => captura activa
+        assert!(crate::app::play_viewport_captured_next(
+            false, true, false, false, true, true
+        ));
+        // Escape libera
+        assert!(!crate::app::play_viewport_captured_next(
+            true, true, false, true, false, true
+        ));
+        // pausa libera
+        assert!(!crate::app::play_viewport_captured_next(
+            true, true, true, false, false, true
+        ));
         // No playing => navegación libre D81.
         assert_eq!(
             crate::app::cursor_effective(false, false, false, true, true),
             (true, false),
             "edición + nav_captured => grab=true, visible=false"
+        );
+    }
+
+    /// Hacer clic dentro del Viewport en PlayMode (con `play_cursor_locked`)
+    /// captura el cursor en el mismo frame leyendo el clic directamente de
+    /// `viewport_response.clicked()`, sin depender de `primary_clicked()` +
+    /// `rect.contains`.
+    #[test]
+    fn play_viewport_captured_from_viewport_click() {
+        gn_log::init();
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        app.central_tab = CentralTab::Viewport;
+        let play = app.play.as_mut().expect("play");
+        play.play_cursor_locked = true;
+        play.paused = false;
+
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        // Primer frame: se dibuja el Viewport y se fija su rect.
+        let _ = viewport_frame(&ctx, &mut app, Vec::new(), 0.0);
+        let rect = app.viewport_rect.expect("rect del Viewport tras el layout");
+        let center = rect.center();
+
+        // Segundo frame: clic dentro del Viewport => se captura el cursor.
+        let click = vec![
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let _ = viewport_frame(&ctx, &mut app, click, 0.016);
+        assert!(
+            app.play_viewport_captured,
+            "clic en el Viewport captura el cursor"
+        );
+
+        // Sin clic el frame siguiente la captura persiste.
+        let _ = viewport_frame(&ctx, &mut app, Vec::new(), 0.032);
+        assert!(
+            app.play_viewport_captured,
+            "la captura persiste entre frames"
         );
     }
 
@@ -30785,4 +30999,3 @@ mod play_light_tests {
         assert_eq!(items[1].text, "Viewport");
     }
 }
-
