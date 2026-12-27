@@ -242,6 +242,8 @@ pub struct PreparedEntity {
     pub material_key: Option<String>,
     pub material: Option<PreparedMaterial>,
     pub collision: Option<gn_physics::CollisionMesh>,
+    /// Mapeo UV y modo de repetición de la textura.
+    pub texture_mapping: gn_scene::TextureMapping,
 }
 
 /// Resuelve en CPU (sin GPU) lo que el runtime necesita de cada entidad:
@@ -310,6 +312,7 @@ pub fn prepare_assets(
                         width: image.width,
                         height: image.height,
                     });
+                    entry.texture_mapping = world.texture_mapping_of(entity).unwrap_or_default();
                 }
                 gn_scene::TextureSource::Model(relative) => {
                     let Some(raw) = asset_source.read(relative.as_str()) else {
@@ -336,6 +339,8 @@ pub fn prepare_assets(
                             width: image.width,
                             height: image.height,
                         });
+                        entry.texture_mapping =
+                            world.texture_mapping_of(entity).unwrap_or_default();
                     }
                 }
             }
@@ -2379,6 +2384,61 @@ mod tests {
         assert_eq!(entry.mesh.as_ref().unwrap().indices.len(), 6);
         assert_eq!(entry.collision.as_ref().unwrap().indices.len(), 2);
         assert_eq!(entry.material.as_ref().unwrap().width, 900);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_assets_preserves_texture_mapping() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let dir = temp_project("runtime_mapping");
+        std::fs::create_dir_all(dir.join("assets/textures")).unwrap();
+        std::fs::write(dir.join("assets/textures/tex.png"), PNG_1X1).unwrap();
+
+        let mut world = gn_scene::World::new();
+        let entity = world.spawn_empty();
+        world.insert(entity, gn_scene::Name("E".into())).unwrap();
+        world.insert(entity, gn_scene::MeshSource::Cube).unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::TextureSource::Image("assets/textures/tex.png".into()),
+            )
+            .unwrap();
+        world
+            .insert(
+                entity,
+                gn_scene::TextureMapping {
+                    wrap_mode: gn_scene::TextureWrapMode::Clamp,
+                    uv_tiling: [0.5, 2.0],
+                    uv_offset: [0.25, 0.75],
+                    uv_rotation: 45.0,
+                },
+            )
+            .unwrap();
+        world.propagate();
+        let json = world.to_scene(None).to_json().unwrap();
+        std::fs::write(dir.join("scenes/inicio.zen"), json).unwrap();
+
+        let project = load_project(&dir).expect("proyecto");
+        let mut image_cache = gn_assets::ImageCache::new(2);
+        let scene_text = std::fs::read_to_string(&project.scene).unwrap();
+        let scene = gn_scene::SceneFile::from_json(&scene_text).unwrap();
+        let world = gn_scene::World::from_scene(&scene).unwrap();
+        let prepared = prepare_assets(&project.asset_source, &world, &mut image_cache).unwrap();
+        let entry = prepared.values().next().expect("recursos de la entidad");
+        assert_eq!(
+            entry.texture_mapping.wrap_mode,
+            gn_scene::TextureWrapMode::Clamp
+        );
+        assert_eq!(entry.texture_mapping.uv_tiling, [0.5, 2.0]);
+        assert_eq!(entry.texture_mapping.uv_offset, [0.25, 0.75]);
+        assert_eq!(entry.texture_mapping.uv_rotation, 45.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

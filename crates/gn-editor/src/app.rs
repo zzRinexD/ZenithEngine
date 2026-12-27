@@ -9630,6 +9630,7 @@ impl EditorApp {
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.reset_lua_tabs();
                 self.rescan_explorer();
+                self.texture_cache.clear();
                 let scenes = std::path::Path::new("scenes");
                 if let Some(scene) = self.create_default_scene_named(scenes, "principal") {
                     if let Err(err) = self.load_scene_from(&scene) {
@@ -9742,6 +9743,7 @@ impl EditorApp {
         );
         self.project = Some(project);
         self.attach_project_ipc(&root);
+        self.texture_cache.clear();
         Ok(())
     }
 
@@ -11043,15 +11045,30 @@ impl EditorApp {
         source: &str,
         mapping: Option<gn_scene::TextureMapping>,
     ) -> Result<Handle<MaterialTag>, TextureError> {
-        let cache_key = format!("{source}|{mapping:?}");
-        if let Some(handle) = self.texture_cache.get(&cache_key) {
-            return Ok(handle.clone());
-        }
         let mapping = mapping.unwrap_or_default();
         let path = match &self.project {
             Some(project) => project.absolute(std::path::Path::new(source)),
             None => std::path::PathBuf::from(source),
         };
+        // Invalidación por contenido: incluir mtime y tamaño del archivo en
+        // disco para que una edición externa del .png/.gltf recargue la
+        // textura sin reiniciar el editor.
+        let file_signature = std::fs::metadata(&path)
+            .ok()
+            .map(|metadata| {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                format!("{}:{}", modified, metadata.len())
+            })
+            .unwrap_or_default();
+        let cache_key = format!("{source}|{mapping:?}|{file_signature}");
+        if let Some(handle) = self.texture_cache.get(&cache_key) {
+            return Ok(handle.clone());
+        }
         let image = if crate::project::is_loadable_model(&path) {
             let model =
                 gn_assets::load_gltf_cached(&path, &mut self.image_cache).map_err(|error| {

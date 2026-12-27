@@ -412,16 +412,20 @@ impl RuntimeApp {
                     handle
                 }
             };
+            let mapping = entry.texture_mapping;
             let material = match (entry.material_key, entry.material) {
                 (Some(key), Some(material)) => match material_cache.get(&key) {
                     Some(handle) => handle.clone(),
                     None => match renderer.upload_material(
                         [1.0, 1.0, 1.0, 1.0],
                         Some((&material.pixels, material.width, material.height)),
-                        gn_rhi::TextureWrapMode::Repeat,
-                        [1.0, 1.0],
-                        [0.0, 0.0],
-                        0.0,
+                        match mapping.wrap_mode {
+                            gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat,
+                            gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp,
+                        },
+                        mapping.uv_tiling,
+                        mapping.uv_offset,
+                        mapping.uv_rotation,
                     ) {
                         Ok(handle) => {
                             material_cache.insert(key, handle.clone());

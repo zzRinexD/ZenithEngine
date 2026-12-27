@@ -222,7 +222,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     var uv = input.uv - vec2f(0.5, 0.5);
     uv = mat2x2f(c, s, -s, c) * uv;
     uv = uv + vec2f(0.5, 0.5);
-    let tiling = max(push.uv_transform.xy, vec2f(1.0, 1.0));
+    let tiling = max(push.uv_transform.xy, vec2f(0.001, 0.001));
     uv = uv * tiling + push.uv_transform.zw;
     let base = textureSample(albedo, samp, uv) * push.color;
     let n = normalize(input.normal);
