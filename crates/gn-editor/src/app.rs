@@ -8703,8 +8703,8 @@ impl EditorApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(460.0)
-            .max_width(480.0)
+            .default_width(560.0)
+            .max_width(600.0)
             .show(ctx, |ui| {
                 egui::Grid::new("game_settings")
                     .num_columns(2)
@@ -8725,7 +8725,13 @@ impl EditorApp {
                         // Ruta del icono .ico.
                         ui.label(i18n.t(TextKey::SettingsIconPath));
                         ui.horizontal(|ui| {
-                            if ui.text_edit_singleline(&mut dlg.icon_path).changed() {
+                            if ui
+                                .add_sized(
+                                    [230.0, 0.0],
+                                    egui::TextEdit::singleline(&mut dlg.icon_path),
+                                )
+                                .changed()
+                            {
                                 dlg.dirty = true;
                             }
                             if ui.button(i18n.t(TextKey::SettingsBrowseIcon)).clicked()
@@ -8888,8 +8894,8 @@ impl EditorApp {
             open = false;
         }
         dlg.open = open;
-        if save || !open {
-            // Guardar en zen.config al cerrar o al guardar explícitamente.
+        if save {
+            // Guardar en zen.config únicamente al pulsar Guardar.
             if let Some(root) = &project_root {
                 let mut config = crate::project::ZenConfig {
                     game_name: dlg.game_name.trim().to_string(),
@@ -8911,10 +8917,12 @@ impl EditorApp {
                     error!("zen.config: {error}");
                 }
             }
-            if !open {
-                dlg.open = false;
-                self.game_settings = None;
-            }
+            dlg.open = false;
+            self.game_settings = None;
+        } else if !open {
+            // Cierre (X o Cancelar) sin guardar: se descartan los cambios.
+            dlg.open = false;
+            self.game_settings = None;
         }
     }
 

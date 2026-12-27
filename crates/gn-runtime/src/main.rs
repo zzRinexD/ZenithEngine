@@ -143,11 +143,19 @@ fn main() {
         }
     }
     let window = project.window_config().window;
-    let (width, height) = window.resolution();
+    let (width, height) = if let Some(config) = &project.zen_config {
+        if config.window_mode == gn_project::WindowMode::Windowed {
+            (config.resolution[0], config.resolution[1])
+        } else {
+            window.resolution()
+        }
+    } else {
+        window.resolution()
+    };
     let desc = WindowDesc {
-        // D137: título = nombre de la escena (o nombre del .zen sin
-        // extensión), no el nombre interno del proyecto (.zenproj).
-        title: game::scene_window_title(&project),
+        // Título inicial: zen.config.window_title si no está vacío; si no,
+        // nombre de la escena cargada (D137).
+        title: game::initial_window_title(&project),
         width,
         height,
         maximized: window.maximized(),
@@ -484,8 +492,8 @@ impl App for RuntimeApp {
         self.context = Some(context);
         self.renderer = Some(renderer);
         self.start_game();
-        // D137: el título refleja la escena cargada (nombre o nombre del .zen).
-        let _ = window.set_title(&game::scene_window_title(&self.project));
+        // Título inicial: zen.config.window_title o nombre de la escena.
+        let _ = window.set_title(&game::initial_window_title(&self.project));
         assert_clean("inicio del runtime");
     }
 

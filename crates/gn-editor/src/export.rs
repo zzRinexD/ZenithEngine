@@ -124,7 +124,7 @@ pub fn package_game(
     project_root: &Path,
     config: &ZenConfig,
     output_dir: &Path,
-    _scenes: Vec<String>,
+    scenes: Vec<String>,
     _platform: ExportPlatform,
     mode: ExportMode,
     runtime_exe: &Path,
@@ -172,6 +172,19 @@ pub fn package_game(
         }
     }
 
+    // Escenas a incluir: las seleccionadas por el usuario, más la escena de
+    // arranque si no estaba en la lista (para no dejar el juego sin entrada).
+    let mut selected_scenes: Vec<String> = scenes
+        .into_iter()
+        .map(|scene| scene.replace('\\', "/"))
+        .collect();
+    if let Some(start) = &config.start_scene {
+        let start = start.replace('\\', "/");
+        if !selected_scenes.iter().any(|scene| scene == &start) {
+            selected_scenes.push(start);
+        }
+    }
+
     let zpak = match mode {
         ExportMode::Packed => {
             let zpak_path = output_dir.join("game.zpak");
@@ -183,16 +196,20 @@ pub fn package_game(
                 .map_err(|e| format!("error zpak: {e}"))?;
 
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-            let zen_config_path = project_root.join(ZEN_CONFIG);
-            if zen_config_path.is_file() {
-                let content = std::fs::read(&zen_config_path)
-                    .map_err(|e| format!("no se pudo leer zen.config: {e}"))?;
-                entries.push((ZEN_CONFIG.to_string(), content));
+            // zen.config siempre viaja dentro del paquete.
+            let zen_config_json = serde_json::to_string_pretty(config)
+                .map_err(|e| format!("no se pudo serializar zen.config: {e}"))?;
+            entries.push((ZEN_CONFIG.to_string(), zen_config_json.into_bytes()));
+            // Solo las escenas seleccionadas.
+            for scene in &selected_scenes {
+                let scene_path = project_root.join(scene);
+                if scene_path.is_file() {
+                    let content = std::fs::read(&scene_path)
+                        .map_err(|e| format!("no se pudo leer {}: {e}", scene_path.display()))?;
+                    entries.push((scene.clone(), content));
+                }
             }
-            let scenes_dir = project_root.join("scenes");
-            if scenes_dir.is_dir() {
-                collect_dir(&scenes_dir, project_root, &mut entries)?;
-            }
+            // Todos los assets.
             let assets_dir = project_root.join("assets");
             if assets_dir.is_dir() {
                 collect_dir(&assets_dir, project_root, &mut entries)?;
@@ -208,8 +225,29 @@ pub fn package_game(
             Some(zpak_path)
         }
         ExportMode::OpenFolder => {
-            copy_dir(&project_root.join("scenes"), &output_dir.join("scenes")).ok();
-            copy_dir(&project_root.join("assets"), &output_dir.join("assets")).ok();
+            // zen.config también en carpeta abierta (paridad con el paquete).
+            let zen_config_json = serde_json::to_string_pretty(config)
+                .map_err(|e| format!("no se pudo serializar zen.config: {e}"))?;
+            std::fs::write(output_dir.join(ZEN_CONFIG), zen_config_json)
+                .map_err(|e| format!("no se pudo escribir zen.config: {e}"))?;
+            // Solo las escenas seleccionadas, preservando su ruta relativa.
+            for scene in &selected_scenes {
+                let scene_path = project_root.join(scene);
+                if scene_path.is_file() {
+                    let destination = output_dir.join(scene);
+                    if let Some(parent) = destination.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+                    }
+                    std::fs::copy(&scene_path, &destination)
+                        .map_err(|e| format!("no se pudo copiar {}: {e}", scene_path.display()))?;
+                }
+            }
+            // Todos los assets.
+            let assets_dir = project_root.join("assets");
+            if assets_dir.is_dir() {
+                copy_dir(&assets_dir, &output_dir.join("assets"))?;
+            }
             None
         }
     };
@@ -374,6 +412,72 @@ mod tests {
         )
         .expect_err("sin runtime");
         assert!(err.contains("runtime"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaging_packed_includes_only_selected_scenes() {
+        let dir = temp_dir("package_packed_selected");
+        let project = dir.join("MiJuego");
+        let runtime = fake_project(&project);
+        // Segunda escena que NO debe empaquetarse.
+        std::fs::write(project.join("scenes/extra.zen"), "escena extra").unwrap();
+        let output = dir.join("salida");
+        let config = ZenConfig {
+            game_name: "Mi Juego".into(),
+            window_title: "Mi Juego".into(),
+            icon_path: None,
+            window_mode: WindowMode::Windowed,
+            resolution: [1280, 720],
+            start_scene: Some("scenes/inicio.zen".into()),
+        };
+        let report = package_game(
+            &project,
+            &config,
+            &output,
+            vec!["scenes/inicio.zen".into()],
+            ExportPlatform::Windows,
+            ExportMode::Packed,
+            &runtime,
+        )
+        .expect("exporta");
+        let zpak = gn_project::ZpakReader::open(report.zpak.as_ref().unwrap()).expect("zpak");
+        let paths: Vec<&str> = zpak
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert!(paths.contains(&"scenes/inicio.zen"), "{paths:?}");
+        assert!(paths.contains(&"zen.config"), "{paths:?}");
+        assert!(paths.contains(&"assets/scripts/jugador.lua"), "{paths:?}");
+        assert!(!paths.contains(&"scenes/extra.zen"), "{paths:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaging_open_folder_copies_zen_config() {
+        let dir = temp_dir("package_open_zen_config");
+        let project = dir.join("MiJuego");
+        let runtime = fake_project(&project);
+        let output = dir.join("salida");
+        let config = ZenConfig::default();
+        let report = package_game(
+            &project,
+            &config,
+            &output,
+            vec!["scenes/inicio.zen".into()],
+            ExportPlatform::Windows,
+            ExportMode::OpenFolder,
+            &runtime,
+        )
+        .expect("exporta");
+        assert!(report.executable.is_file());
+        assert!(output.join("scenes/inicio.zen").is_file());
+        assert!(output.join("assets/scripts/jugador.lua").is_file());
+        assert!(
+            output.join("zen.config").is_file(),
+            "falta zen.config en carpeta abierta"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

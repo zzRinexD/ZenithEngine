@@ -1068,3 +1068,12 @@ Tests: `gn-project` 7 (zen.config, WindowMode, migración), `gn-editor` 3 (empaq
 
 ## D146
 Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tiling, uv_offset, uv_rotation). Implementado en gn-scene, gn-rhi, gn-editor y gn-i18n.
+
+## D147 (exportación y runtime empaquetado, 2026-12-27): implementado
+
+- **Materialización de `.zpak`**: `AssetSource::from_project_root` extrae las entradas a una caché en `temp_dir()/gn_zpak_cache/...` preservando rutas relativas, reutilizándola si el tamaño de las entradas coincide. `AssetSource::root()` apunta a esa caché, de modo que glTF con URIs externas, audio y texturas de UI funcionan sin carpetas sueltas en la carpeta del juego.
+- **Escena inicial**: `first_scene` acepta `&AssetSource` y lista `scenes/*.zen` desde disco o desde el zpak, resolviendo el fallo `os error 3` cuando `start_scene` está vacío.
+- **Selector de escenas efectivo**: `package_game` usa `scenes: Vec<String>` para incluir únicamente las escenas seleccionadas (más la escena de arranque), tanto en `.zpak` como en carpeta abierta; en carpeta abierta también copia `zen.config`.
+- **Runtime**: en modo ventana usa `zen.config.resolution` (no fijo a 1280x720) y `zen.config.window_title` (fallback al nombre de la escena) como título inicial.
+- **UX**: `game_settings_dialog` amplía su ancho (560/600), fija el campo de icono a 230 px para que `Examinar...` sea visible y corrige `Cancelar` para no guardar (guardado solo con `Guardar`).
+- **Tests**: `gn-runtime` 14, `gn-editor` export 5, `gn-project` 8. `cargo check --workspace` y `cargo build --release -p gn-runtime` OK.

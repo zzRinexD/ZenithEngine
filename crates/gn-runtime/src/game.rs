@@ -72,6 +72,18 @@ pub fn scene_window_title(project: &GameProject) -> String {
     scene_title_from(&text, &project.scene)
 }
 
+/// Título inicial de la ventana del juego: prioriza `zen.config.window_title`
+/// si no está vacío y cae al nombre de la escena cargada en caso contrario.
+pub fn initial_window_title(project: &GameProject) -> String {
+    if let Some(config) = &project.zen_config {
+        let title = config.window_title.trim();
+        if !title.is_empty() {
+            return title.to_string();
+        }
+    }
+    scene_window_title(project)
+}
+
 /// Busca el manifiesto de un juego en `dir`: `game.zenproj`, luego
 /// `project.zenproj`, luego el único `*.zenproj` que haya.
 pub fn find_project_file(dir: &Path) -> Option<PathBuf> {

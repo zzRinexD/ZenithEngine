@@ -121,4 +121,5 @@ Phase 1 (LTR Languages): Editor, web, and documentation support for Portuguese, 
 
 Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require structural UI refactoring).
 - D144: optimización de ejecución de múltiples scripts por frame y pulido de UI de Terminal (micro-fix icono, auto-scroll, atajo help).
+- Bloque exportación (2026-12-27): selector de escenas efectivo en `package_game`, `zen.config` en carpeta abierta, `resolution`/`window_title` aplicados en runtime, caché materializada del `.zpak` para glTF/audio/UI y UX de `game_settings_dialog` corregida.
 
