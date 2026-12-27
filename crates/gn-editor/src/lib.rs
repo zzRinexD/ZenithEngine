@@ -20,6 +20,7 @@ pub mod layout;
 pub mod lua_transform;
 pub mod nav;
 pub mod outline;
+pub mod pe_icon;
 pub mod project;
 pub mod scene;
 pub mod scene_io;

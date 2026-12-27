@@ -159,16 +159,13 @@ pub fn package_game(
     std::fs::write(&manifest_out, manifest.to_json()?)
         .map_err(|e| format!("no se pudo escribir manifiesto: {e}"))?;
 
-    if cfg!(windows) {
-        if let Some(icon) = &config.icon_path {
-            if !icon.is_empty() {
-                let icon_src = project_root.join(icon);
-                if icon_src.is_file() {
-                    let icon_dst =
-                        output_dir.join(format!("{}.ico", sanitize_name(&config.game_name)));
-                    let _ = std::fs::copy(&icon_src, &icon_dst);
-                }
-            }
+    if cfg!(windows)
+        && let Some(icon) = &config.icon_path
+        && !icon.is_empty()
+    {
+        let icon_src = project_root.join(icon);
+        if icon_src.is_file() {
+            crate::pe_icon::embed_icon(&executable, &icon_src)?;
         }
     }
 
@@ -478,6 +475,60 @@ mod tests {
             output.join("zen.config").is_file(),
             "falta zen.config en carpeta abierta"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaging_embeds_icon_without_loose_ico() {
+        use std::io::Cursor;
+        let dir = temp_dir("package_icon_embed");
+        let project = dir.join("MiJuego");
+        let runtime = fake_project(&project);
+        // El incrustador requiere un PE real: sustituimos el runtime falso.
+        let pe_runtime = project.join(if cfg!(windows) {
+            "runtime_falso.exe"
+        } else {
+            "runtime_falso"
+        });
+        std::fs::copy(std::env::current_exe().unwrap(), &pe_runtime).unwrap();
+        std::fs::create_dir_all(project.join("assets")).unwrap();
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255]));
+        let mut ico_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut ico_bytes), image::ImageFormat::Ico)
+            .unwrap();
+        std::fs::write(project.join("assets/icon.ico"), &ico_bytes).unwrap();
+
+        let output = dir.join("salida");
+        let mut config = ZenConfig::default();
+        config.icon_path = Some("assets/icon.ico".into());
+        let report = package_game(
+            &project,
+            &config,
+            &output,
+            vec!["scenes/inicio.zen".into()],
+            ExportPlatform::Windows,
+            ExportMode::Packed,
+            &runtime,
+        )
+        .expect("exporta");
+        let loose_icos: Vec<_> = std::fs::read_dir(&output)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("ico"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            loose_icos.is_empty(),
+            "no debe quedar .ico suelto: {loose_icos:?}"
+        );
+        assert!(crate::pe_icon::has_group_icon(&report.executable).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
