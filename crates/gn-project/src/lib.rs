@@ -306,6 +306,52 @@ impl ProjectManifest {
     }
 }
 
+/// Materializa las entradas de un `.zpak` en un directorio de caché en
+/// disco, preservando las rutas relativas. Devuelve la raíz de la caché.
+/// Si una entrada no se puede escribir se devuelve error.
+fn extract_zpak_to_cache(root: &Path, zpak: &ZpakReader) -> Result<PathBuf, String> {
+    let cache_root = std::env::temp_dir()
+        .join("gn_zpak_cache")
+        .join(sanitize_cache_key(root));
+    std::fs::create_dir_all(&cache_root).map_err(|error| {
+        format!(
+            "no se pudo crear la caché {}: {error}",
+            cache_root.display()
+        )
+    })?;
+    for entry in &zpak.entries {
+        let destination = cache_root.join(&entry.path);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("no se pudo crear {}: {error}", parent.display()))?;
+        }
+        let needs_write = match std::fs::metadata(&destination) {
+            Ok(metadata) => metadata.len() != entry.content.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
+            std::fs::write(&destination, &entry.content).map_err(|error| {
+                format!("no se pudo escribir {}: {error}", destination.display())
+            })?;
+        }
+    }
+    Ok(cache_root)
+}
+
+/// Clave estable y segura para una carpeta de caché a partir de la raíz.
+fn sanitize_cache_key(root: &Path) -> String {
+    root.to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,14 +599,24 @@ impl AssetSource {
 
     /// Construye una fuente probando primero `.zpak` y, si no existe, la
     /// carpeta raíz.
+    ///
+    /// Cuando hay `.zpak`, además de conservarlo en memoria se materializa
+    /// su contenido en un directorio de caché en disco (preservando las
+    /// rutas relativas). Eso permite que los consumidores basados en disco
+    /// (resolución de URIs externas de glTF, audio, fuentes de UI) sigan
+    /// funcionando sin carpetas sueltas en la carpeta del juego: la caché
+    /// se reutiliza entre arranques y se regenera si cambia el tamaño de
+    /// alguna entrada.
     pub fn from_project_root(root: &Path) -> Self {
         let zpak_path = root.join("game.zpak");
         if zpak_path.is_file() {
             match ZpakReader::open(&zpak_path) {
                 Ok(zpak) => {
+                    let extracted =
+                        extract_zpak_to_cache(root, &zpak).unwrap_or_else(|_| root.to_path_buf());
                     return AssetSource {
                         zpak: Some(zpak),
-                        root: Some(root.to_path_buf()),
+                        root: Some(extracted),
                     };
                 }
                 Err(_) => {} // fallback a disco
@@ -570,6 +626,15 @@ impl AssetSource {
             zpak: None,
             root: Some(root.to_path_buf()),
         }
+    }
+
+    /// Entradas del `.zpak` cargado (vacío si no hay paquete). Útil para
+    /// listar escenas/assets sin tocar el disco.
+    pub fn entries(&self) -> &[ZpakEntry] {
+        self.zpak
+            .as_ref()
+            .map(|zpak| zpak.entries.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Normaliza una ruta recibida (posiblemente absoluta o con barras

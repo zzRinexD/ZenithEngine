@@ -342,13 +342,12 @@ impl RuntimeApp {
         let asset_source = self.project.asset_source.clone();
         let collision_meshes = self.upload_game_assets(&asset_source, &mut world);
         sync_camera(&mut self.camera, &world);
-        let mut session =
-            game::GameSession::with_collision_meshes(
-                project.root.clone(),
-                project.asset_source.clone(),
-                world,
-                collision_meshes,
-            );
+        let mut session = game::GameSession::with_collision_meshes(
+            project.root.clone(),
+            project.asset_source.clone(),
+            world,
+            collision_meshes,
+        );
         // D133: layout 2D resuelto contra el viewport actual.
         session
             .world
@@ -697,8 +696,11 @@ impl App for RuntimeApp {
         // renderer las cachea (no se recargan por frame).
         for key in texture_keys {
             if !self.ui_texture_cache.contains_key(&key) {
-                let decoded = gn_assets::load_image(&session.asset_root.join(&key))
-                    .ok()
+                let decoded = self
+                    .project
+                    .asset_source
+                    .read(&key)
+                    .and_then(|bytes| gn_assets::load_image_from_bytes(&bytes).ok())
                     .map(|image| (image.width, image.height, image.pixels));
                 if decoded.is_none() {
                     warn!("runtime: no se pudo cargar la textura de UI {key}");

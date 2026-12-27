@@ -138,21 +138,20 @@ pub fn load_project(path: &Path) -> Result<GameProject, String> {
         .and_then(|c| c.start_scene.clone())
         .or_else(|| manifest.game.as_ref().and_then(|g| g.scene.clone()));
     let scene_rel_clone = scene_rel.clone();
+    let asset_source = AssetSource::from_project_root(&root);
     let scene_path = match scene_rel {
         Some(relative) => root.join(relative),
-        None => first_scene(&root.join("scenes"))?,
+        None => first_scene(&asset_source)?,
     };
     // Si la escena no está en disco, puede estar en el .zpak.
-    let scene_exists = scene_path.is_file()
-        || AssetSource::from_project_root(&root)
-            .exists(scene_rel_clone.as_deref().unwrap_or_default());
-    if !scene_exists {
+    let scene_exists =
+        scene_path.is_file() || asset_source.exists(scene_rel_clone.as_deref().unwrap_or_default());
+    if !scene_exists && scene_rel_clone.is_some() {
         return Err(format!(
             "la escena inicial {} no existe",
             scene_path.display()
         ));
     }
-    let asset_source = AssetSource::from_project_root(&root);
     Ok(GameProject {
         root,
         manifest,
@@ -163,19 +162,43 @@ pub fn load_project(path: &Path) -> Result<GameProject, String> {
 }
 
 /// Primera escena `.zen` de una carpeta (ordenada por nombre).
-fn first_scene(dir: &Path) -> Result<PathBuf, String> {
-    let mut scenes: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|error| format!("no se pudo leer {}: {error}", dir.display()))?
+fn first_scene(asset_source: &AssetSource) -> Result<PathBuf, String> {
+    // 1. Disco (carpeta abierta o caché materializada del .zpak).
+    if let Some(root) = asset_source.root() {
+        let dir = root.join("scenes");
+        if dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            let mut scenes: Vec<PathBuf> = entries
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    (path.extension()? == "zen").then_some(path)
+                })
+                .collect();
+            scenes.sort();
+            if let Some(first) = scenes.into_iter().next() {
+                return Ok(first);
+            }
+        }
+    }
+    // 2. .zpak en memoria: listar entradas con prefijo scenes/ y extensión .zen.
+    let mut scenes: Vec<String> = asset_source
+        .entries()
+        .iter()
         .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            (path.extension()? == "zen").then_some(path)
+            let path = &entry.path;
+            if path.starts_with("scenes/") && path.ends_with(".zen") {
+                Some(path.clone())
+            } else {
+                None
+            }
         })
         .collect();
     scenes.sort();
-    scenes
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no hay ninguna escena .zen en {}", dir.display()))
+    if let Some(first) = scenes.into_iter().next() {
+        return Ok(PathBuf::from(first));
+    }
+    Err("no hay ninguna escena .zen en el paquete".into())
 }
 
 /// Malla en CPU lista para subir a la GPU.
@@ -586,6 +609,9 @@ pub struct GameSession {
     pub audio: gn_audio::AudioEngine,
     /// Raíz del proyecto (rutas relativas de audio y scripts).
     pub asset_root: PathBuf,
+    /// Fuente de assets del juego (`.zpak` en memoria o carpetas en disco).
+    #[allow(dead_code)]
+    pub asset_source: AssetSource,
     /// Tiempo de juego acumulado.
     pub elapsed: f64,
     /// Entrada del frame (el runtime la rellena desde la ventana).
@@ -636,10 +662,7 @@ impl GameSession {
                 let source = match asset_source.read_text(&entry.path) {
                     Some(source) => source,
                     None => {
-                        warn!(
-                            "runtime: no se pudo leer el script {}",
-                            entry.path
-                        );
+                        warn!("runtime: no se pudo leer el script {}", entry.path);
                         continue;
                     }
                 };
@@ -698,7 +721,11 @@ impl GameSession {
             physics,
             scripts,
             audio: gn_audio::AudioEngine::new(),
-            asset_root: root,
+            asset_root: asset_source
+                .root()
+                .map(|path| path.to_path_buf())
+                .unwrap_or_else(|| root.clone()),
+            asset_source,
             elapsed: 0.0,
             input: gn_script::InputSnapshot::default(),
             ui_input: gn_scene::UiInputState::default(),
@@ -2010,6 +2037,7 @@ mod tests {
         world.propagate();
         let mut session = GameSession::with_collision_meshes(
             dir.clone(),
+            AssetSource::from_project_root(&dir),
             world,
             std::collections::HashMap::new(),
         );
@@ -2053,6 +2081,7 @@ mod tests {
         world.propagate();
         let mut session = GameSession::with_collision_meshes(
             dir.clone(),
+            AssetSource::from_project_root(&dir),
             world,
             std::collections::HashMap::new(),
         );
@@ -2156,6 +2185,7 @@ mod tests {
         world.propagate();
         let mut session = GameSession::with_collision_meshes(
             dir.clone(),
+            AssetSource::from_project_root(&dir),
             world,
             std::collections::HashMap::new(),
         );
@@ -2207,6 +2237,7 @@ mod tests {
         world.propagate();
         let mut session = GameSession::with_collision_meshes(
             dir.clone(),
+            AssetSource::from_project_root(&dir),
             world,
             std::collections::HashMap::new(),
         );
@@ -2529,10 +2560,68 @@ mod tests {
         assert!(project.zen_config.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn first_scene_discovered_from_zpak_without_disk_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "gng_runtime_{}_first_scene_zpak",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Manifiesto sin bloque game (sin start_scene).
+        std::fs::write(
+            root.join("game.zenproj"),
+            ProjectManifest::new("Demo").to_json().unwrap(),
+        )
+        .unwrap();
+        // zen.config sin start_scene.
+        let config = gn_project::ZenConfig {
+            game_name: "Demo".into(),
+            window_title: "Demo".into(),
+            icon_path: None,
+            window_mode: gn_project::WindowMode::Windowed,
+            resolution: [1280, 720],
+            start_scene: None,
+        };
+        // Escenas solo dentro del zpak, sin carpeta scenes/ en disco.
+        let scene_a = r#"{"name":"Escena A"}"#;
+        let scene_b = r#"{"name":"Escena B"}"#;
+        // Empaquetar manualmente con el formato ZPAK del runtime.
+        use std::io::Write;
+        let mut out = Vec::new();
+        out.write_all(b"ZPAK").unwrap();
+        out.write_all(&1u32.to_le_bytes()).unwrap();
+        let entries = [
+            ("zen.config", serde_json::to_string(&config).unwrap()),
+            ("scenes/a.zen", scene_a.to_string()),
+            ("scenes/b.zen", scene_b.to_string()),
+        ];
+        out.write_all(&(entries.len() as u32).to_le_bytes())
+            .unwrap();
+        for (rel, content) in &entries {
+            let p = rel.as_bytes();
+            out.write_all(&(p.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(p).unwrap();
+            out.write_all(&(content.len() as u32).to_le_bytes())
+                .unwrap();
+            out.write_all(content.as_bytes()).unwrap();
+        }
+        std::fs::write(root.join("game.zpak"), &out).unwrap();
+        // Asegurarse de que no haya carpeta scenes/ en disco.
+        let _ = std::fs::remove_dir_all(root.join("scenes"));
+
+        let project = load_project(&root).expect("carga desde zpak sin start_scene");
+        assert_eq!(
+            project.scene.file_name().and_then(|name| name.to_str()),
+            Some("a.zen")
+        );
+        let text = project
+            .asset_source
+            .read_text(project.scene.to_str().unwrap())
+            .expect("escena legible");
+        assert!(text.contains("Escena A"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
-
-
-
-
-
-
