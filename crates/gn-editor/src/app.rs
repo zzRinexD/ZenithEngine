@@ -168,6 +168,11 @@ pub(crate) fn cursor_effective(
         (false, true)
     } else if locked {
         (true, visible)
+    } else if nav_captured {
+        // Caso 1 (OPCIÓN A): clic derecho libre en PlayMode sin
+        // `set_cursor_locked` → captura/oculta el cursor como la
+        // navegación libre D81 mientras dura el arrastre.
+        (true, false)
     } else {
         (false, visible)
     };
@@ -15169,7 +15174,7 @@ impl EditorApp {
                 } else {
                     true
                 };
-                cursor_effective(true, play.paused, locked, visible, false)
+                cursor_effective(true, play.paused, locked, visible, self.nav.is_captured())
             }
             None => cursor_effective(false, false, false, true, self.nav.is_captured()),
         };
@@ -29224,6 +29229,13 @@ end
             crate::app::cursor_effective(true, false, false, true, false),
             (false, true),
             "play + unlocked => grab=false, visible=true"
+        );
+        // OPCIÓN A caso 1: PlayMode sin set_cursor_locked pero con clic
+        // derecho arrastrado (nav_captured) => captura/oculta el cursor.
+        assert_eq!(
+            crate::app::cursor_effective(true, false, false, true, true),
+            (true, false),
+            "play + unlocked + nav_captured => grab=true, visible=false"
         );
         // Play en pausa => liberar y mostrar, independientemente de locked.
         assert_eq!(
