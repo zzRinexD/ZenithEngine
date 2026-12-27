@@ -1162,12 +1162,41 @@ fn apply_command(
                 None => None,
             };
             match parent {
-                Some(parent) => world
-                    .set_parent_at(entity, parent, index)
-                    .map_err(|_| HistoryError::StaleEntity(*id))?,
-                None => world
-                    .remove_parent(entity)
-                    .map_err(|_| HistoryError::StaleEntity(*id))?,
+                Some(parent) => {
+                    // Mismo camino que el arrastre de Jerarquía (D149):
+                    // `set_parent_keep_world`/`set_parent_at_keep_world`
+                    // conservan la matriz global del hijo al cambiar de
+                    // padre y retiran su ParentInverse; después se
+                    // reaplica la foto exacta del comando (cuaternión,
+                    // local y ParentInverse incluidos, también al
+                    // reordenar con corrección).
+                    let remaining = world
+                        .children(parent)
+                        .into_iter()
+                        .filter(|child| *child != entity)
+                        .count();
+                    if index >= remaining {
+                        world
+                            .set_parent_keep_world(entity, parent)
+                            .map_err(|_| HistoryError::StaleEntity(*id))?;
+                    } else {
+                        world
+                            .set_parent_at_keep_world(entity, parent, index)
+                            .map_err(|_| HistoryError::StaleEntity(*id))?;
+                    }
+                }
+                None => {
+                    let kept = world.local_transform_for_new_parent(entity, None);
+                    world
+                        .remove_parent(entity)
+                        .map_err(|_| HistoryError::StaleEntity(*id))?;
+                    if let Some(local) = kept {
+                        set_local_transform(world, entity, local).map_err(HistoryError::Edit)?;
+                    }
+                    world
+                        .set_parent_inverse(entity, None)
+                        .map_err(|_| HistoryError::StaleEntity(*id))?;
+                }
             }
             set_local_transform(world, entity, transform).map_err(HistoryError::Edit)?;
             world

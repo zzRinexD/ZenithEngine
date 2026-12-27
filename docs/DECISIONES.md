@@ -1085,3 +1085,19 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Runtime**: en modo ventana usa `zen.config.resolution` (no fijo a 1280x720) y `zen.config.window_title` (fallback al nombre de la escena) como título inicial.
 - **UX**: `game_settings_dialog` amplía su ancho (560/600), fija el campo de icono a 230 px para que `Examinar...` sea visible y corrige `Cancelar` para no guardar (guardado solo con `Guardar`).
 - **Tests**: `gn-runtime` 14, `gn-editor` export 5, `gn-project` 8. `cargo check --workspace` y `cargo build --release -p gn-runtime` OK.
+
+## D149 (transformadas Local/Global exactas en Inspector, Gizmos y reparenting, 2026-12-27): implementado
+
+- **Inspector Local/Global exacto**: `inspector::effective_parent_matrix(world, entity) = global(padre) · ParentInverse` es la matriz padre efectiva de `propagate_3d`. `set_global_position` y `set_global_rotation` convierten el valor deseado al local con su inversa real, conservando escala/rotación. `global_components_of` sigue usando `world_transform_of`. `local_for_global`/`local_for_global_*` usan la misma matriz efectiva.
+
+- **Conmutador Local/Global**: se ofrece cuando Local y Global difieren (padre, `ParentInverse` o hijos). Raíz hoja no lo muestra. Por defecto Global. Compartido entre Inspector y Viewport.
+
+- **Gizmos 3D**: Mover y Rotar usan ejes del mundo en Global y ejes girados por la rotación global de la entidad en Local (`gizmo::local_rotation_axes`). Escalar conserva los ejes locales embebidos en el global (D99) en ambos espacios. `MoveDrag`/`RotateDrag` guardan la dirección real en `axis_dir` (`begin_along`); `GizmoView` añade `world_axes`, `ring_screen_basis_along`, `ring_segments_along`, `ring_angle_along` con wrappers por índice compatibles.
+
+- **Arrastre sobre hija**: `apply_gizmo_target` conserva la global de los hijos solo en Local y con hijos, usando la inversa real del padre.
+
+- **Reparenting**: Jerarquía usa `set_parent_keep_world`/`set_parent_at_keep_world`; reordenar dentro del mismo padre conserva `before_transform` y su `ParentInverse` (bug corregido). `execute_reparent` calcula `after_transform = local_transform_for_new_parent` al cambiar de padre. `Command::Reparent` aplica mediante keep_world y reaplica la foto exacta para Undo/Redo.
+
+- **Tests**: `gn-editor` 372 pasan, incluyendo ediciones globales exactas sobre hija con padre transformado y `ParentInverse`, drag de gizmo y reparenting.
+
+- **Validación**: `cargo check --workspace` y `--release` OK.

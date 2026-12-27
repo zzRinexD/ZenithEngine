@@ -116,10 +116,28 @@ pub fn global_position_of(world: &World, entity: Entity) -> Option<Vec3> {
     Some(global.transform_point3(Vec3::ZERO))
 }
 
+/// Matriz efectiva del padre que multiplica al Transform local de
+/// `entity` en `propagate_3d`: `global(padre) · ParentInverse`, o
+/// identidad si no tiene ninguno de los dos (D149). Incluye la
+/// `ParentInverse` de la propia entidad, que es la corrección de
+/// emparentado del editor; la global de un hijo es
+/// `matriz_padre_efectiva · local.matrix()`.
+fn effective_parent_matrix(world: &World, entity: Entity) -> Result<Mat4, EditError> {
+    let parent_global = match world.parent_of(entity) {
+        Some(parent) => world
+            .global_transform_of(parent)
+            .ok_or(EditError::StaleEntity)?,
+        None => Mat4::IDENTITY,
+    };
+    let parent_inverse = world.parent_inverse_of(entity).unwrap_or(Mat4::IDENTITY);
+    Ok(parent_global * parent_inverse)
+}
+
 /// Pone la posición **global** de `entity` a `target` reescribiendo su
-/// traslación local: `local = inversa(global del padre) · target` (con
-/// padre identidad si es una raíz). Es la operación del arrastre del
-/// gizmo de mover (5c, D97): el arrastre pide un objetivo global absoluto
+/// traslación local: `local = inversa(padre efectivo) · target` (con
+/// padre efectivo = `global(padre) · ParentInverse`, identidad en
+/// raíces sin corrección, D149). Es la operación del arrastre del gizmo
+/// de mover (5c, D97): el arrastre pide un objetivo global absoluto
 /// calculado desde la foto inicial del arrastre, así que cada frame de
 /// arrastre reaplica el mismo objetivo sin acumular errores. Propaga.
 /// Componentes no finitas devuelven error y no tocan el mundo.
@@ -133,13 +151,8 @@ pub fn set_global_position(
             return Err(EditError::InvalidValue(component));
         }
     }
-    let parent_global = match world.parent_of(entity) {
-        Some(parent) => world
-            .global_transform_of(parent)
-            .ok_or(EditError::StaleEntity)?,
-        None => Mat4::IDENTITY,
-    };
-    let local = parent_global.inverse().transform_point3(target);
+    let parent_effective = effective_parent_matrix(world, entity)?;
+    let local = parent_effective.inverse().transform_point3(target);
     if !local.is_finite() {
         return Err(EditError::InvalidValue(target.x));
     }
@@ -180,16 +193,9 @@ pub fn set_global_rotation(
     if global_rotation.length_squared() < 1e-12 {
         return Err(EditError::InvalidValue(global_rotation.x));
     }
-    let parent_rotation = match world.parent_of(entity) {
-        Some(parent) => {
-            world
-                .global_transform_of(parent)
-                .ok_or(EditError::StaleEntity)?
-                .to_scale_rotation_translation()
-                .1
-        }
-        None => Quat::IDENTITY,
-    };
+    let parent_rotation = effective_parent_matrix(world, entity)?
+        .to_scale_rotation_translation()
+        .1;
     let local = (parent_rotation.inverse() * global_rotation.normalize()).normalize();
     modify_transform(world, entity, |transform| {
         transform.rotation = local;
@@ -231,18 +237,14 @@ pub fn global_components_of(world: &World, entity: Entity) -> Option<Transform> 
 }
 
 /// Transform local que deja la matriz GLOBAL de `entity` en `desired`
-/// colgando de su padre actual: `local = inversa(global del padre) ·
-/// desired`, descompuesto. Con cizalladura (escala no uniforme del
-/// padre) la descomposición es la mejor aproximación, como en el
-/// gizmo. No toca el mundo.
+/// colgando de su padre actual: `local = inversa(padre efectivo) ·
+/// desired` (padre efectivo = `global(padre) · ParentInverse`, D149),
+/// descompuesto. Con cizalladura (escala no uniforme del padre) la
+/// descomposición es la mejor aproximación, como en el gizmo. No toca
+/// el mundo.
 fn local_for_global(world: &World, entity: Entity, desired: Mat4) -> Result<Transform, EditError> {
-    let parent_global = match world.parent_of(entity) {
-        Some(parent) => world
-            .global_transform_of(parent)
-            .ok_or(EditError::StaleEntity)?,
-        None => Mat4::IDENTITY,
-    };
-    let local = parent_global.inverse() * desired;
+    let parent_effective = effective_parent_matrix(world, entity)?;
+    let local = parent_effective.inverse() * desired;
     if !local.is_finite() {
         return Err(EditError::InvalidValue(0.0));
     }
@@ -1370,6 +1372,189 @@ mod tests {
             quat_angle_degrees(local, expected) < 1e-3,
             "local {local:?} vs inversa(padre)·objetivo {expected:?}"
         );
+    }
+
+    /// D149: con un padre trasladado, rotado y escalado, las tres
+    /// ediciones globales del Inspector (posición, rotación y escala)
+    /// llegan exactas a la global y conservan el resto de componentes.
+    #[test]
+    fn global_inspector_edits_on_child_of_transformed_parent_are_exact() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(4.0, -2.0, 7.0),
+                    rotation: Quat::from_euler(EulerRot::YXZ, 0.7, -0.35, 0.2),
+                    scale: Vec3::splat(2.0),
+                },
+            )
+            .unwrap();
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(1.0, 0.5, -2.0),
+                    rotation: Quat::from_euler(EulerRot::YXZ, -0.3, 0.8, 0.4),
+                    scale: Vec3::new(0.5, 1.5, 2.0),
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.propagate();
+
+        let initial = global_components_of(&world, child).unwrap();
+
+        // Posición global en Y: exacta en el mundo y conserva X, Z,
+        // rotación y escala globales.
+        let local = local_for_global_position(&world, child, 1, 9.5).unwrap();
+        assert!(set_local_transform(&mut world, child, local).unwrap());
+        let after_pos = global_components_of(&world, child).unwrap();
+        assert!(
+            close(
+                after_pos.translation.to_array(),
+                [initial.translation.x, 9.5, initial.translation.z]
+            ),
+            "posición global tras editar Y: {:?} (antes {:?})",
+            after_pos.translation,
+            initial.translation
+        );
+        assert!(quat_angle_degrees(after_pos.rotation, initial.rotation) < 0.1);
+        assert!(close(after_pos.scale.to_array(), initial.scale.to_array()));
+
+        // Rotación global (yaw 30°) conserva posición y escala globales.
+        let local = local_for_global_rotation(&world, child, 1, 30.0).unwrap();
+        assert!(set_local_transform(&mut world, child, local).unwrap());
+        let after_rot = global_components_of(&world, child).unwrap();
+        let shown = quat_to_degrees(after_rot.rotation);
+        assert!((shown[1] - 30.0).abs() < 1e-2, "yaw global: {shown:?}");
+        assert!(close(
+            after_rot.translation.to_array(),
+            after_pos.translation.to_array()
+        ));
+        assert!(close(after_rot.scale.to_array(), initial.scale.to_array()));
+
+        // Escala global en X (el padre escala x2) conserva posición y
+        // rotación globales.
+        let local = local_for_global_scale(&world, child, 0, 1.75).unwrap();
+        assert!(set_local_transform(&mut world, child, local).unwrap());
+        let after_scale = global_components_of(&world, child).unwrap();
+        assert!(
+            (after_scale.scale.x - 1.75).abs() < 1e-3,
+            "escala global: {:?}",
+            after_scale.scale
+        );
+        assert!(close(
+            after_scale.translation.to_array(),
+            after_pos.translation.to_array()
+        ));
+        assert!(quat_angle_degrees(after_scale.rotation, after_rot.rotation) < 0.1);
+    }
+
+    /// D149: la `ParentInverse` de la entidad forma parte de la matriz
+    /// padre efectiva (`global(padre) · ParentInverse`), también en una
+    /// raíz; las ediciones globales la invierten en vez de ignorarla.
+    #[test]
+    fn global_edits_include_parent_inverse_of_the_entity() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world
+            .insert(
+                parent,
+                Transform {
+                    translation: Vec3::new(-3.0, 1.0, 2.0),
+                    rotation: Quat::from_rotation_y(0.6),
+                    scale: Vec3::splat(2.0),
+                },
+            )
+            .unwrap();
+        let inverse = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.5),
+            Quat::from_rotation_x(-0.4),
+            Vec3::new(1.5, -0.5, 3.0),
+        );
+        let child = world.spawn();
+        world
+            .insert(
+                child,
+                Transform {
+                    translation: Vec3::new(2.0, 0.0, 1.0),
+                    rotation: Quat::from_rotation_z(0.3),
+                    scale: Vec3::new(1.0, 2.0, 0.5),
+                },
+            )
+            .unwrap();
+        world.set_parent(child, parent).unwrap();
+        world.set_parent_inverse(child, Some(inverse)).unwrap();
+        world.propagate();
+        let effective = world.global_transform_of(parent).unwrap() * inverse;
+        let local_initial = world.transform_of(child).unwrap();
+        assert!(
+            world
+                .global_transform_of(child)
+                .unwrap()
+                .abs_diff_eq(effective * local_initial.matrix(), 1e-4),
+            "la matriz efectiva reproduce la global de propagate_3d"
+        );
+
+        let target = Vec3::new(5.0, -1.0, 2.5);
+        assert!(set_global_position(&mut world, child, target).unwrap());
+        let global_pos = global_position_of(&world, child).unwrap();
+        assert!(global_pos.abs_diff_eq(target, 1e-3), "{global_pos:?}");
+        let expected_local = effective.inverse().transform_point3(target);
+        assert!(close(
+            position_of(&world, child).unwrap(),
+            expected_local.to_array()
+        ));
+
+        let local = local_for_global_rotation(&world, child, 1, 45.0).unwrap();
+        assert!(set_local_transform(&mut world, child, local).unwrap());
+        let after_rot = global_components_of(&world, child).unwrap();
+        let shown = quat_to_degrees(after_rot.rotation);
+        assert!((shown[1] - 45.0).abs() < 1e-2, "yaw global: {shown:?}");
+        assert!(close(after_rot.translation.to_array(), target.to_array()));
+
+        let local = local_for_global_scale(&world, child, 0, 1.25).unwrap();
+        assert!(set_local_transform(&mut world, child, local).unwrap());
+        let after_scale = global_components_of(&world, child).unwrap();
+        assert!(
+            (after_scale.scale.x - 1.25).abs() < 1e-3,
+            "escala global: {:?}",
+            after_scale.scale
+        );
+        assert!(close(after_scale.translation.to_array(), target.to_array()));
+
+        // Raíz con ParentInverse: propagate_3d también aplica la inversa
+        // sin padre, así que las ediciones globales deben hacerlo igual.
+        let root = world.spawn();
+        world
+            .insert(
+                root,
+                Transform {
+                    translation: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent_inverse(root, Some(inverse)).unwrap();
+        let root_target = Vec3::new(-2.0, 4.0, 1.0);
+        assert!(set_global_position(&mut world, root, root_target).unwrap());
+        let root_global = global_position_of(&world, root).unwrap();
+        assert!(
+            root_global.abs_diff_eq(root_target, 1e-3),
+            "{root_global:?}"
+        );
+        let expected_root_local = inverse.inverse().transform_point3(root_target);
+        assert!(close(
+            position_of(&world, root).unwrap(),
+            expected_root_local.to_array()
+        ));
+        let root_rotation = Quat::from_axis_angle(Vec3::Y, 0.9);
+        assert!(set_global_rotation(&mut world, root, root_rotation).unwrap());
+        let root_global_rotation = global_components_of(&world, root).unwrap().rotation;
+        assert!(quat_angle_degrees(root_global_rotation, root_rotation) < 0.1);
     }
 
     #[test]

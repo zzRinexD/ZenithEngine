@@ -4667,9 +4667,12 @@ enum RowLayout {
 }
 
 /// Espacio de edición del Transform (Inspector) y de los gizmos
-/// (Viewport): local («solo él») o global («con sus hijos»). El
-/// conmutador es compartido y arranca en Global, como el gizmo de
-/// siempre.
+/// (Viewport) (D149). En Local el Inspector edita los campos locales
+/// («solo él»: los hijos conservan su global) y Mover/Rotar usan ejes
+/// orientados por la rotación global de la entidad; en Global el
+/// Inspector muestra y edita valores del mundo («con sus hijos») y
+/// Mover/Rotar usan los ejes del mundo. El conmutador es compartido y
+/// arranca en Global.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TransformSpace {
     Local,
@@ -6055,12 +6058,13 @@ impl EditorApp {
     ) -> Option<(gn_scene::Entity, InspectorEdit)> {
         if let Some(transform) = self.world.transform_of(entity) {
             // Los campos editan el espacio elegido: local («solo él») o global,
-            // que es la transformación del mundo descompuesta. El conmutador
-            // solo existe si hay hijos a los que arrastrar; una hoja (tenga o
-            // no padre) se edita siempre en Global: su Local solo tiene
-            // sentido como opción de un padre.
-            let has_children = !self.world.children(entity).is_empty();
-            let global_space = !has_children || self.transform_space == TransformSpace::Global;
+            // que es la transformación del mundo descompuesta (con la inversa
+            // real del padre y su ParentInverse, D149). El conmutador existe
+            // cuando Local y Global difieren: entidad con padre (o corrección
+            // padre-inversa) o con hijos a los que conservar en Local. Una
+            // raíz hoja edita igual en ambos y no lo muestra.
+            let can_toggle_space = self.has_transform_space_choice(entity);
+            let global_space = !can_toggle_space || self.transform_space == TransformSpace::Global;
             let global = global_space
                 .then(|| crate::inspector::global_components_of(&self.world, entity))
                 .flatten();
@@ -6107,10 +6111,11 @@ impl EditorApp {
                     // Filas en línea más bajas que las apiladas: un hueco
                     // vertical mayor entre ellas para que la sección respire.
                     ui.spacing_mut().item_spacing.y = INSPECTOR_ROW_SPACING_Y;
-                    // El conmutador solo tiene sentido si la entidad puede
-                    // arrastrar hijos: sin hijos, campos normales.
+                    // El conmutador solo tiene sentido si Local y Global
+                    // difieren (padre, hijos o ParentInverse): una raíz hoja
+                    // no lo muestra.
                     self.space_toggle_rects.clear();
-                    if has_children {
+                    if can_toggle_space {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let mut toggles = Vec::new();
@@ -11791,10 +11796,18 @@ impl EditorApp {
             .unwrap_or(0);
         let before_transform = self.world.transform_of(entity).unwrap_or_default();
         let before_parent_inverse = self.world.parent_inverse_of(entity);
-        let after_transform = self
-            .world
-            .local_transform_for_new_parent(entity, new_parent)
-            .unwrap_or(before_transform);
+        // Cambiar de padre conserva la matriz global: el local resultante
+        // sale de `local_transform_for_new_parent` (la misma cuenta que
+        // `set_parent_keep_world`/`set_parent_at_keep_world`, D149).
+        // Reordenar dentro del mismo padre no toca la transformada local
+        // NI su ParentInverse (la global no depende del índice).
+        let after_transform = if new_parent == before_parent {
+            before_transform
+        } else {
+            self.world
+                .local_transform_for_new_parent(entity, new_parent)
+                .unwrap_or(before_transform)
+        };
         // Cambiar de padre retira la matriz padre-inversa (regla del motor):
         // la nueva foto local ya la lleva doblada. Reordenar sin cambiar de
         // padre la conserva.
@@ -13232,6 +13245,16 @@ impl EditorApp {
         Ok(self.commit_components_change(entity, before, after))
     }
 
+    /// ¿Tiene sentido ofrecer el conmutador Local/Global para `entity`?
+    /// Sí con padre o `ParentInverse` (Local y Global son transforms
+    /// distintas) o con hijos (en Local se conservan sus globales). Una
+    /// raíz hoja edita igual en ambos espacios (D149).
+    fn has_transform_space_choice(&self, entity: gn_scene::Entity) -> bool {
+        self.world.parent_of(entity).is_some()
+            || self.world.parent_inverse_of(entity).is_some()
+            || !self.world.children(entity).is_empty()
+    }
+
     /// ¿La edición local debe conservar la global de los hijos? Solo en el
     /// espacio Local y con hijos: «mover solo él».
     fn local_edit_keeps_children(&self, entity: gn_scene::Entity) -> bool {
@@ -13428,6 +13451,17 @@ impl EditorApp {
         crate::gizmo::light_markers(self.inspected_world(), view)
     }
 
+    /// Ejes globales de Mover y Rotar según el espacio (D149): los del
+    /// mundo en Global; en Local, los ejes locales girados por la
+    /// rotación global de la entidad. `None` si no se pueden calcular.
+    fn gizmo_axes(&self, entity: gn_scene::Entity) -> Option<[gn_math::Vec3; 3]> {
+        if self.transform_space == TransformSpace::Local {
+            crate::gizmo::local_rotation_axes(&self.world, entity)
+        } else {
+            Some(crate::gizmo::GizmoView::world_axes())
+        }
+    }
+
     /// Segmentos del gizmo de Mover en pantalla para la selección actual.
     fn gizmo_segments(&self, view: &crate::gizmo::GizmoView) -> Vec<crate::gizmo::AxisSegment> {
         if self.tool != crate::gizmo::GizmoTool::Move {
@@ -13439,7 +13473,10 @@ impl EditorApp {
         let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
             return Vec::new();
         };
-        view.segments(origin)
+        let Some(axes) = self.gizmo_axes(entity) else {
+            return Vec::new();
+        };
+        view.segments_along(origin, axes)
     }
 
     /// Anillos del gizmo de Rotar en pantalla para la selección actual (5c etapa 2).
@@ -13453,7 +13490,10 @@ impl EditorApp {
         let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
             return Vec::new();
         };
-        view.ring_segments(origin)
+        let Some(axes) = self.gizmo_axes(entity) else {
+            return Vec::new();
+        };
+        view.ring_segments_along(origin, axes)
     }
 
     /// Aplica una orientación global del gizmo de Rotar (5c etapa 2): la
@@ -13475,7 +13515,8 @@ impl EditorApp {
     /// Segmentos de las manijas de Escalar (5c etapa 3): a lo largo de
     /// los ejes **locales** de la entidad embebidos en su global (la
     /// escala es una propiedad local; escalar un eje global de un objeto
-    /// rotado sería cizalladura, no representable en su Transform, D99).
+    /// rotado sería cizalladura, no representable en su Transform, D99;
+    /// por eso Escalar conserva los ejes locales también en Global, D149).
     fn gizmo_scale_segments(
         &self,
         view: &crate::gizmo::GizmoView,
@@ -15131,31 +15172,40 @@ impl EditorApp {
             && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
             && let Some(drag) = (match self.tool {
                 crate::gizmo::GizmoTool::Move => match hover {
-                    crate::gizmo::GizmoHover::Axis(axis) => crate::gizmo::MoveDrag::begin(
-                        entity,
-                        axis,
-                        origin,
-                        &view,
-                        gn_math::Vec2::new(pos.x, pos.y),
-                    )
-                    .map(crate::gizmo::GizmoDrag::Move),
+                    crate::gizmo::GizmoHover::Axis(axis) => self
+                        .gizmo_axes(entity)
+                        .and_then(|axes| axes.get(axis).copied())
+                        .and_then(|dir| {
+                            crate::gizmo::MoveDrag::begin_along(
+                                entity,
+                                axis,
+                                dir,
+                                origin,
+                                &view,
+                                gn_math::Vec2::new(pos.x, pos.y),
+                            )
+                        })
+                        .map(crate::gizmo::GizmoDrag::Move),
                     crate::gizmo::GizmoHover::Uniform => None,
                 },
                 crate::gizmo::GizmoTool::Rotate => match hover {
-                    crate::gizmo::GizmoHover::Axis(axis) => {
-                        crate::inspector::global_rotation_of(&self.world, entity)
-                            .and_then(|start_rotation| {
-                                crate::gizmo::RotateDrag::begin(
-                                    entity,
-                                    axis,
-                                    origin,
-                                    start_rotation,
-                                    &view,
-                                    gn_math::Vec2::new(pos.x, pos.y),
-                                )
-                            })
-                            .map(crate::gizmo::GizmoDrag::Rotate)
-                    }
+                    crate::gizmo::GizmoHover::Axis(axis) => self
+                        .gizmo_axes(entity)
+                        .and_then(|axes| axes.get(axis).copied())
+                        .and_then(|dir| {
+                            let start_rotation =
+                                crate::inspector::global_rotation_of(&self.world, entity)?;
+                            crate::gizmo::RotateDrag::begin_along(
+                                entity,
+                                axis,
+                                dir,
+                                origin,
+                                start_rotation,
+                                &view,
+                                gn_math::Vec2::new(pos.x, pos.y),
+                            )
+                        })
+                        .map(crate::gizmo::GizmoDrag::Rotate),
                     crate::gizmo::GizmoHover::Uniform => None,
                 },
                 crate::gizmo::GizmoTool::Scale => {
@@ -16012,17 +16062,20 @@ impl EditorApp {
         );
         self.tool_button_rects = tool_rects;
 
-        // Pestañas Global/Local del gizmo, solo con un padre seleccionado
-        // (una carpeta no: no tiene Transform que editar en un espacio u
-        // otro): debajo de las herramientas y asomando por el borde
-        // izquierdo, como pestañas del Viewport. S cambia a Global y D a
+        // Pestañas Global/Local del gizmo cuando la selección tiene
+        // Transform y dos espacios distintos (padre, hijos o
+        // ParentInverse; una carpeta no tiene Transform que editar):
+        // debajo de las herramientas y asomando por el borde izquierdo,
+        // como pestañas del Viewport (D149). S cambia a Global y D a
         // Local; nunca durante la captura de cámara (ahí S/D mueven la
         // cámara) ni con un campo de texto con el foco.
-        let has_children = self.selection.selected().is_some_and(|entity| {
-            !self.world.is_folder(entity) && !self.world.children(entity).is_empty()
+        let can_toggle_space = self.selection.selected().is_some_and(|entity| {
+            self.world.transform_of(entity).is_some()
+                && !self.world.is_folder(entity)
+                && self.has_transform_space_choice(entity)
         });
         self.space_tabs_rects.clear();
-        if has_children {
+        if can_toggle_space {
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(tabs_rect)
@@ -25375,7 +25428,7 @@ end
             "su local no cambia: se mueve con el padre"
         );
 
-        // Sin hijos no se ofrece el conmutador.
+        // Sin hijos ni padre no se ofrece el conmutador.
         app.selection.select(Some(cube));
         frame(Vec::new(), &mut app);
         assert!(
@@ -25386,8 +25439,8 @@ end
         gn_log::assert_clean("test local_space_moves_only_the_entity_and_global_moves_children");
     }
 
-    /// Una hoja, aunque tenga padre, se edita en Global y no muestra el
-    /// conmutador: el Local es una opción de un padre.
+    /// Una hoja con padre se edita en Global por defecto y ofrece el
+    /// conmutador Local/Global (D149).
     #[test]
     fn childless_entities_edit_in_global_space() {
         gn_log::init();
@@ -25416,9 +25469,10 @@ end
         for _ in 0..4 {
             frame(Vec::new(), &mut app);
         }
+        // Una hoja con padre ahora ofrece Local/Global (D149).
         assert!(
-            app.space_toggle_rects.is_empty(),
-            "una hoja no muestra Local/Global: {:?}",
+            !app.space_toggle_rects.is_empty(),
+            "una hoja con padre muestra Local/Global: {:?}",
             app.space_toggle_rects
         );
         let center = app.inspector_field_rects[0].center();

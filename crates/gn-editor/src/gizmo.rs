@@ -7,10 +7,11 @@
 //! pantalla; por eso el hit-test se hace contra los mismos segmentos en
 //! píxeles que se pintan.
 //!
-//! Espacio de trabajo: ejes **globales** (el mundo). Mover pide un
-//! objetivo global absoluto y `inspector::set_global_position` lo
-//! convierte a la local de la entidad (con hijos, vía la inversa de la
-//! global del padre).
+//! Espacio de trabajo: Global usa los ejes **del mundo** y Local los
+//! ejes girados con la rotación global de la entidad (D149). Mover pide
+//! un objetivo global absoluto y `inspector::set_global_position` lo
+//! convierte a la local de la entidad con la inversa real de su padre
+//! efectivo (`global(padre) · ParentInverse`).
 
 use gn_core::Camera;
 use gn_math::{Quat, Vec2, Vec3, Vec4};
@@ -283,6 +284,11 @@ impl GizmoView {
         self.segments_along(origin_world, [Vec3::X, Vec3::Y, Vec3::Z])
     }
 
+    /// Ejes del mundo (espacio Global de los gizmos, D149).
+    pub fn world_axes() -> [Vec3; 3] {
+        [Vec3::X, Vec3::Y, Vec3::Z]
+    }
+
     /// Como [`Self::segments`] pero a lo largo de las direcciones dadas
     /// (las manijas de Escalar siguen los ejes **locales** de la entidad
     /// embebidos en su global, D99).
@@ -355,13 +361,13 @@ impl GizmoView {
         self.light_marker_kind(origin_world, direction_world, LightKind::Directional)
     }
 
-    pub fn ring_screen_basis(
+    /// Base en pantalla del anillo cuyo eje global es `dir` (unitario).
+    pub fn ring_screen_basis_along(
         &self,
         origin_world: Vec3,
-        axis: usize,
+        dir: Vec3,
     ) -> Option<(Vec2, Vec2, Vec2, f32)> {
         let center = self.project(origin_world)?;
-        let dir = axis_direction(axis)?;
         let screen_dir = match self.project(origin_world + dir) {
             Some(head) => {
                 let delta = head - center;
@@ -379,11 +385,25 @@ impl GizmoView {
         Some((center, screen_dir, major, minor_factor))
     }
 
+    pub fn ring_screen_basis(
+        &self,
+        origin_world: Vec3,
+        axis: usize,
+    ) -> Option<(Vec2, Vec2, Vec2, f32)> {
+        self.ring_screen_basis_along(origin_world, axis_direction(axis)?)
+    }
+
     pub fn ring_segments(&self, origin_world: Vec3) -> Vec<RingSegment> {
+        self.ring_segments_along(origin_world, GizmoView::world_axes())
+    }
+
+    /// Como [`Self::ring_segments`] pero con ejes arbitrarios (los ejes
+    /// locales de la entidad en el espacio Local, D149).
+    pub fn ring_segments_along(&self, origin_world: Vec3, axes: [Vec3; 3]) -> Vec<RingSegment> {
         let mut rings = Vec::with_capacity(3);
-        for axis in 0..3 {
+        for (axis, dir) in axes.iter().enumerate() {
             let Some((center, screen_dir, major, minor_factor)) =
-                self.ring_screen_basis(origin_world, axis)
+                self.ring_screen_basis_along(origin_world, *dir)
             else {
                 continue;
             };
@@ -409,7 +429,13 @@ impl GizmoView {
     /// ángulo definido). Girar el cursor sobre el anillo dibujado mueve
     /// este ángulo en el mismo sentido.
     pub fn ring_angle(&self, origin_world: Vec3, axis: usize, cursor_px: Vec2) -> Option<f32> {
-        let dir = axis_direction(axis)?;
+        self.ring_angle_along(origin_world, axis_direction(axis)?, cursor_px)
+    }
+
+    /// Igual que [`Self::ring_angle`] con una normal arbitraria (eje local
+    /// en el espacio Local, D149).
+    pub fn ring_angle_along(&self, origin_world: Vec3, dir: Vec3, cursor_px: Vec2) -> Option<f32> {
+        let dir = dir.try_normalize()?;
         let (ray_origin, ray_dir) = self.ray(cursor_px);
         let denom = ray_dir.dot(dir);
         if denom.abs() < 1e-6 {
@@ -571,17 +597,20 @@ pub fn snap_value(value: f32, step: f32) -> f32 {
 pub struct MoveDrag {
     /// Entidad arrastrada.
     pub entity: Entity,
-    /// Eje agarrado (0, 1 o 2, global).
+    /// Eje agarrado (0, 1 o 2; la dirección real está en `axis_dir`).
     pub axis: usize,
     /// Posición global al agarrar.
     pub start_global: Vec3,
+    /// Dirección global unitaria del eje agarrado (eje del mundo en
+    /// Global o eje local de la entidad en Local, D149).
+    axis_dir: Vec3,
     grab_param: f32,
 }
 
 impl MoveDrag {
-    /// Empieza el arrastre sobre `axis` con el cursor en `cursor_px`;
-    /// `origin_world` es la posición global actual de la entidad.
-    /// `None` si el rayo va paralelo al eje (no agarrable ahí).
+    /// Empieza el arrastre sobre `axis` (eje del mundo) con el cursor en
+    /// `cursor_px`; `origin_world` es la posición global actual de la
+    /// entidad. `None` si el rayo va paralelo al eje (no agarrable ahí).
     pub fn begin(
         entity: Entity,
         axis: usize,
@@ -589,13 +618,34 @@ impl MoveDrag {
         view: &GizmoView,
         cursor_px: Vec2,
     ) -> Option<Self> {
-        let dir = axis_direction(axis)?;
+        Self::begin_along(
+            entity,
+            axis,
+            axis_direction(axis)?,
+            origin_world,
+            view,
+            cursor_px,
+        )
+    }
+
+    /// Como [`Self::begin`] con una dirección global arbitraria (el eje
+    /// local de la entidad en el espacio Local, D149).
+    pub fn begin_along(
+        entity: Entity,
+        axis: usize,
+        axis_dir: Vec3,
+        origin_world: Vec3,
+        view: &GizmoView,
+        cursor_px: Vec2,
+    ) -> Option<Self> {
+        let dir = axis_dir.try_normalize()?;
         let (ray_origin, ray_dir) = view.ray(cursor_px);
         let grab_param = axis_param(ray_origin, ray_dir, origin_world, dir)?;
         Some(Self {
             entity,
             axis,
             start_global: origin_world,
+            axis_dir: dir,
             grab_param,
         })
     }
@@ -605,14 +655,13 @@ impl MoveDrag {
     /// desplazamiento es la diferencia de parámetros respecto al
     /// agarrado, opcionalmente ajustado a la rejilla de 0.25 con Ctrl.
     pub fn target(&self, view: &GizmoView, cursor_px: Vec2, snap: bool) -> Option<Vec3> {
-        let dir = axis_direction(self.axis)?;
         let (ray_origin, ray_dir) = view.ray(cursor_px);
-        let param = axis_param(ray_origin, ray_dir, self.start_global, dir)?;
+        let param = axis_param(ray_origin, ray_dir, self.start_global, self.axis_dir)?;
         let mut delta = param - self.grab_param;
         if snap {
             delta = snap_value(delta, SNAP_MOVE_STEP);
         }
-        Some(self.start_global + dir * delta)
+        Some(self.start_global + self.axis_dir * delta)
     }
 }
 
@@ -643,20 +692,23 @@ enum RotateAngleMethod {
 pub struct RotateDrag {
     /// Entidad arrastrada.
     pub entity: Entity,
-    /// Eje agarrado (0, 1 o 2, global).
+    /// Eje agarrado (0, 1 o 2; la dirección real está en `axis_dir`).
     pub axis: usize,
     /// Posición global al agarrar (ancla del anillo).
     pub start_global: Vec3,
     /// Orientación global al agarrar.
     pub start_global_rotation: Quat,
+    /// Dirección global unitaria del eje de giro (eje del mundo en
+    /// Global o eje local de la entidad en Local, D149).
+    axis_dir: Vec3,
     grab_angle: f32,
     method: RotateAngleMethod,
 }
 
 impl RotateDrag {
-    /// Empieza el arrastre sobre el anillo de `axis` con el cursor en
-    /// `cursor_px`. `None` si el cursor no tiene ángulo sobre el anillo
-    /// (rayo paralelo al plano o punto central).
+    /// Empieza el arrastre sobre el anillo de `axis` (eje del mundo) con
+    /// el cursor en `cursor_px`. `None` si el cursor no tiene ángulo
+    /// sobre el anillo (rayo paralelo al plano o punto central).
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         entity: Entity,
@@ -666,11 +718,34 @@ impl RotateDrag {
         view: &GizmoView,
         cursor_px: Vec2,
     ) -> Option<Self> {
-        let dir = axis_direction(axis)?;
+        Self::begin_along(
+            entity,
+            axis,
+            axis_direction(axis)?,
+            origin_world,
+            start_global_rotation,
+            view,
+            cursor_px,
+        )
+    }
+
+    /// Como [`Self::begin`] con una dirección global arbitraria para el
+    /// eje de giro (el eje local de la entidad en el espacio Local, D149).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_along(
+        entity: Entity,
+        axis: usize,
+        axis_dir: Vec3,
+        origin_world: Vec3,
+        start_global_rotation: Quat,
+        view: &GizmoView,
+        cursor_px: Vec2,
+    ) -> Option<Self> {
+        let dir = axis_dir.try_normalize()?;
         let (_, ray_dir) = view.ray(cursor_px);
         let (grab_angle, method) = if ray_dir.dot(dir).abs() >= 0.12 {
             (
-                view.ring_angle(origin_world, axis, cursor_px)?,
+                view.ring_angle_along(origin_world, dir, cursor_px)?,
                 RotateAngleMethod::Plane,
             )
         } else {
@@ -678,9 +753,11 @@ impl RotateDrag {
             // la cámara demo centrada mirando el anillo X): la
             // intersección con el plano no está definida. Respaldo en
             // pantalla alrededor del punto frontal del anillo (D98).
-            let (center, _, major, _) = view.ring_screen_basis(origin_world, axis)?;
+            let (center, _, major, _) = view.ring_screen_basis_along(origin_world, dir)?;
             let to_camera = -view.forward;
-            let front = (to_camera - dir * to_camera.dot(dir)).normalize();
+            let front = (to_camera - dir * to_camera.dot(dir))
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
             let sign_front = match view.project(origin_world + front) {
                 Some(head) if (head - center).dot(major) < 0.0 => -1.0,
                 _ => 1.0,
@@ -697,6 +774,7 @@ impl RotateDrag {
             axis,
             start_global: origin_world,
             start_global_rotation,
+            axis_dir: dir,
             grab_angle,
             method,
         })
@@ -724,9 +802,10 @@ impl RotateDrag {
     /// ajustado a pasos de 15° con Ctrl), como cuaternión sobre el eje
     /// global premultiplicado a la orientación inicial.
     pub fn target_quat(&self, view: &GizmoView, cursor_px: Vec2, snap: bool) -> Option<Quat> {
-        let dir = axis_direction(self.axis)?;
         let angle = match self.method {
-            RotateAngleMethod::Plane => view.ring_angle(self.start_global, self.axis, cursor_px)?,
+            RotateAngleMethod::Plane => {
+                view.ring_angle_along(self.start_global, self.axis_dir, cursor_px)?
+            }
             RotateAngleMethod::ScreenEdge { .. } => Self::edge_angle(self.method, cursor_px),
         };
         let mut delta = (angle - self.grab_angle)
@@ -735,7 +814,7 @@ impl RotateDrag {
         if snap {
             delta = snap_value(delta, SNAP_ROTATE_STEP_DEGREES.to_radians());
         }
-        Some(Quat::from_axis_angle(dir, delta) * self.start_global_rotation)
+        Some(Quat::from_axis_angle(self.axis_dir, delta) * self.start_global_rotation)
     }
 }
 
@@ -774,6 +853,21 @@ pub fn local_axes_global(world: &gn_scene::World, entity: Entity) -> Option<[Vec
         *slot = transformed.normalize();
     }
     Some(axes)
+}
+
+/// Direcciones globales de los ejes locales girados por la **rotación
+/// global** de la entidad (sin el sesgo de escala del padre): las de
+/// Mover y Rotar en el espacio Local (D149). `None` si no hay global o
+/// la rotación extraída no es finita.
+pub fn local_rotation_axes(world: &gn_scene::World, entity: Entity) -> Option<[Vec3; 3]> {
+    let rotation = world
+        .global_transform_of(entity)?
+        .to_scale_rotation_translation()
+        .1;
+    let axes = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
+    axes.iter()
+        .all(|axis| axis.is_finite() && axis.length_squared() > 1e-12)
+        .then_some(axes)
 }
 
 /// Un arrastre completo de la herramienta Escalar (etapa 3, D99): foto

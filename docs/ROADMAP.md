@@ -124,3 +124,4 @@ Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require
 - Bloque exportación (2026-12-27): selector de escenas efectivo en `package_game`, `zen.config` en carpeta abierta, `resolution`/`window_title` aplicados en runtime, caché materializada del `.zpak` para glTF/audio/UI y UX de `game_settings_dialog` corregida.
 - D148 (2026-12-27): compresión de texturas BC1/BC3 en VRAM, formato `.ztex`, pre-compresión en export y carga directa en runtime.
 
+- D149 (2026-12-27): transformadas Local/Global exactas en Inspector, Gizmos y reparenting (effective_parent_matrix, gizmos orientados, reparenting sin salto), gn-editor 372 tests OK.
