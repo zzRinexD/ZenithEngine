@@ -6704,6 +6704,7 @@ impl EditorApp {
                         if let Some(src) = self.world.texture_source_of(entity) {
                             let _ = self.apply_texture_source_change(entity, src);
                         }
+                        self.viewport_dirty = true;
                     }
                     if let Some(notice) = &notice {
                         ui.label(egui::RichText::new(notice).color(crate::theme::ERROR_TEXT));
@@ -15038,6 +15039,11 @@ impl EditorApp {
         let height = ((rect.height() * pixels_per_point) as u32).clamp(1, 4096);
         if (width, height) != self.viewport_size {
             self.viewport_dirty = true;
+        }
+        if let Some(play) = &self.play {
+            if !play.paused {
+                self.viewport_dirty = true;
+            }
         }
         if self.viewport_dirty {
             self.render_viewport(&ctx, width, height);
