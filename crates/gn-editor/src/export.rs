@@ -211,6 +211,9 @@ pub fn package_game(
             if assets_dir.is_dir() {
                 collect_dir(&assets_dir, project_root, &mut entries)?;
             }
+            // Pre-comprimir texturas >= 64x64 a .ztex (con caché en
+            // <proyecto>/.zenith/texcache/) y empaquetarlas también.
+            compress_project_textures(project_root, &mut entries)?;
 
             let count = entries.len() as u32;
             file.write_all(&count.to_le_bytes())
@@ -299,6 +302,87 @@ fn collect_dir(
             entries.push((rel.replace('\\', "/"), content));
         }
     }
+    Ok(())
+}
+
+/// Recorre `assets/` y pre-comprime las imágenes >= 64x64 a `.ztex`,
+/// añadiéndolas como entradas adicionales al paquete (con caché en disco
+/// indexada por el hash del archivo original).
+fn compress_project_textures(
+    project_root: &Path,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let assets_dir = project_root.join("assets");
+    if !assets_dir.is_dir() {
+        return Ok(());
+    }
+    let texcache = project_root.join(".zenith").join("texcache");
+    let _ = std::fs::create_dir_all(&texcache);
+
+    fn walk(
+        dir: &Path,
+        project_root: &Path,
+        texcache: &Path,
+        entries: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        for entry in
+            std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?
+        {
+            let path = entry
+                .map_err(|error| format!("entrada ilegible: {error}"))?
+                .path();
+            if path.is_dir() {
+                walk(&path, project_root, texcache, entries)?;
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase);
+            let is_image = matches!(
+                extension.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "tga")
+            );
+            if !is_image {
+                continue;
+            }
+            let bytes =
+                std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let hash = gn_core::store::content_hash(&bytes);
+            let cache_file = texcache.join(format!("{hash}.ztex"));
+            let ztex_bytes = if cache_file.is_file() {
+                std::fs::read(&cache_file)
+                    .map_err(|error| format!("{}: {error}", cache_file.display()))?
+            } else {
+                let image = match gn_assets::load_image(&path) {
+                    Ok(image) => image,
+                    Err(_) => continue,
+                };
+                match gn_assets::compress_image(&image.pixels, image.width, image.height) {
+                    Some(compressed) => {
+                        let ztex = gn_assets::ztex_to_bytes(&compressed);
+                        let _ = std::fs::create_dir_all(texcache);
+                        let _ = std::fs::write(&cache_file, &ztex);
+                        ztex
+                    }
+                    None => continue,
+                }
+            };
+            let relative = path
+                .strip_prefix(project_root)
+                .map_err(|error| format!("ruta inválida: {error}"))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let ztex_relative = std::path::Path::new(&relative)
+                .with_extension("ztex")
+                .to_string_lossy()
+                .replace('\\', "/");
+            entries.push((ztex_relative, ztex_bytes));
+        }
+        Ok(())
+    }
+
+    walk(&assets_dir, project_root, &texcache, entries)?;
     Ok(())
 }
 

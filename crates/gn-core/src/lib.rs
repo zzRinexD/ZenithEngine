@@ -14,6 +14,7 @@ pub mod redraw;
 pub use redraw::{RedrawMode, RedrawReason, RedrawState};
 
 pub mod store;
+pub mod compressed_texture;
 pub use store::{Cache, Handle, Store, StoreStats, can_destroy};
 
 /// Reloj de la aplicación.

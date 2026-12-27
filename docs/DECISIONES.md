@@ -1069,6 +1069,14 @@ Tests: `gn-project` 7 (zen.config, WindowMode, migración), `gn-editor` 3 (empaq
 ## D146
 Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tiling, uv_offset, uv_rotation). Implementado en gn-scene, gn-rhi, gn-editor y gn-i18n.
 
+## D148 (compresión de texturas BC1/BC3-BC7 y formato .ztex, 2026-12-27): implementado
+
+- **gn-assets**: compresor puro en Rust vía `texpresso` (BC1 para texturas opacas, BC3 para texturas con alpha), generación completa de mipmaps (filtro caja) y formato `.ztex` (magia `ZTEX`, versión, dimensiones, formato, tabla de offsets/longitudes y datos comprimidos). Solo se comprimen imágenes >= 64x64.
+- **gn-rhi**: `create_texture_compressed` sube BC1/BC3/BC7 con mipmaps pre-generados por copia directa (sin blit) y `Renderer::upload_texture_compressed` / `upload_material_compressed` integran la caché por contenido.
+- **gn-editor**: al exportar en modo empaquetado se pre-comprimen las texturas >= 64x64 a `.ztex` con caché en `<proyecto>/.zenith/texcache/` indexada por hash del archivo original; los `.ztex` se empaquetan junto a los originales.
+- **gn-runtime**: `prepare_assets` prefiere `.ztex` si existe en el `AssetSource` y, si no, comprime en memoria; `main.rs` sube la textura comprimida con su `TextureMapping` real.
+- **Tests**: `gn-assets` 25 (compresión, detección opaco/transparente, bytes 8x/4x, roundtrip `.ztex`), `gn-runtime` 15, `gn-rhi` compila. `cargo check --workspace` y `cargo build --release -p gn-runtime` OK.
+
 ## D147 (exportación y runtime empaquetado, 2026-12-27): implementado
 
 - **Materialización de `.zpak`**: `AssetSource::from_project_root` extrae las entradas a una caché en `temp_dir()/gn_zpak_cache/...` preservando rutas relativas, reutilizándola si el tamaño de las entradas coincide. `AssetSource::root()` apunta a esa caché, de modo que glTF con URIs externas, audio y texturas de UI funcionan sin carpetas sueltas en la carpeta del juego.

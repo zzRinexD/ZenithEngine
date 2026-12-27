@@ -413,31 +413,53 @@ impl RuntimeApp {
                 }
             };
             let mapping = entry.texture_mapping;
-            let material = match (entry.material_key, entry.material) {
-                (Some(key), Some(material)) => match material_cache.get(&key) {
-                    Some(handle) => handle.clone(),
-                    None => match renderer.upload_material(
-                        [1.0, 1.0, 1.0, 1.0],
-                        Some((&material.pixels, material.width, material.height)),
-                        match mapping.wrap_mode {
-                            gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat,
-                            gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp,
-                        },
-                        mapping.uv_tiling,
-                        mapping.uv_offset,
-                        mapping.uv_rotation,
-                    ) {
-                        Ok(handle) => {
-                            material_cache.insert(key, handle.clone());
-                            handle
-                        }
-                        Err(err) => {
-                            warn!("runtime: no se pudo subir la textura: {err}");
-                            default_material.clone()
-                        }
+            let material = if let Some(compressed) = entry.compressed {
+                match renderer.upload_material_compressed(
+                    [1.0, 1.0, 1.0, 1.0],
+                    &compressed,
+                    match mapping.wrap_mode {
+                        gn_scene::TextureWrapMode::Repeat => gn_rhi::TextureWrapMode::Repeat,
+                        gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp,
                     },
-                },
-                _ => default_material.clone(),
+                    mapping.uv_tiling,
+                    mapping.uv_offset,
+                    mapping.uv_rotation,
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        warn!("runtime: no se pudo subir la textura comprimida: {err}");
+                        default_material.clone()
+                    }
+                }
+            } else {
+                match (entry.material_key, entry.material) {
+                    (Some(key), Some(material)) => match material_cache.get(&key) {
+                        Some(handle) => handle.clone(),
+                        None => match renderer.upload_material(
+                            [1.0, 1.0, 1.0, 1.0],
+                            Some((&material.pixels, material.width, material.height)),
+                            match mapping.wrap_mode {
+                                gn_scene::TextureWrapMode::Repeat => {
+                                    gn_rhi::TextureWrapMode::Repeat
+                                }
+                                gn_scene::TextureWrapMode::Clamp => gn_rhi::TextureWrapMode::Clamp,
+                            },
+                            mapping.uv_tiling,
+                            mapping.uv_offset,
+                            mapping.uv_rotation,
+                        ) {
+                            Ok(handle) => {
+                                material_cache.insert(key, handle.clone());
+                                handle
+                            }
+                            Err(err) => {
+                                warn!("runtime: no se pudo subir la textura: {err}");
+                                default_material.clone()
+                            }
+                        },
+                    },
+                    _ => default_material.clone(),
+                }
             };
             if let Err(err) = world.insert(entity, gn_scene::MeshRenderer { mesh, material }) {
                 warn!("runtime: no se pudo asignar el material: {err}");

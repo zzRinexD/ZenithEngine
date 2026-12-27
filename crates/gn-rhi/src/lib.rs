@@ -50,8 +50,9 @@ pub use shadow::{
     texel_world_size,
 };
 pub use texture::{
-    Texture, TextureWrapMode, create_sampler, create_texture, destroy_texture, mip_dimensions,
-    mip_level_count, procedural_pixels, sampler_lod_range, supports_linear_blit,
+    Texture, TextureWrapMode, create_sampler, create_texture, create_texture_compressed,
+    destroy_texture, mip_dimensions, mip_level_count, procedural_pixels, sampler_lod_range,
+    supports_linear_blit,
 };
 pub use ui_pipeline::UiPipeline;
 pub use ui2d::{

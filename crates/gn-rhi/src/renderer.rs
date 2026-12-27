@@ -5,6 +5,7 @@ use std::{collections::HashSet, slice, sync::Arc};
 use ash::{khr::swapchain, vk};
 use gn_core::{
     Camera,
+    compressed_texture::CompressedTextureData,
     store::{Cache, Handle, MaterialTag, MeshTag, content_hash},
 };
 use gn_log::{error, info, warn};
@@ -18,8 +19,8 @@ use crate::{
     SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem, Ui3dPipeline,
     Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
     clip_per_world_depth, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
-    create_sampler, create_shadow_sampler, create_texture, cube_indices, cube_vertices,
-    destroy_depth, destroy_texture, grid_and_gizmo_vertices, light_view_proj_area,
+    create_sampler, create_shadow_sampler, create_texture, create_texture_compressed, cube_indices,
+    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, light_view_proj_area,
     light_view_proj_spot, line_vertices_bytes, mip_level_count, perspective_clip_scale,
     procedural_pixels, texel_world_size, ui_vertices_bytes,
 };
@@ -198,9 +199,6 @@ struct MaterialKey {
     texture: TextureKey,
     color: [u32; 4],
     wrap_mode: TextureWrapMode,
-
-
-
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -1001,8 +999,18 @@ impl Renderer {
         // máxima que admite el cargador (8192 px/lado -> 14 niveles,
         // gn-assets MAX_TEXTURE_SIDE). Vulkan limita al último nivel existente
         // de cada textura, así que la blanca 1x1 (1 nivel) no se ve afectada.
-        let sampler = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192), TextureWrapMode::Repeat)?;
-        let sampler_clamp = create_sampler(&ctx, anisotropy, mip_level_count(8192, 8192), TextureWrapMode::Clamp)?;
+        let sampler = create_sampler(
+            &ctx,
+            anisotropy,
+            mip_level_count(8192, 8192),
+            TextureWrapMode::Repeat,
+        )?;
+        let sampler_clamp = create_sampler(
+            &ctx,
+            anisotropy,
+            mip_level_count(8192, 8192),
+            TextureWrapMode::Clamp,
+        )?;
         info!(
             "sampler: linear, mipmap_linear, repeat, anisotropía={}",
             anisotropy
@@ -1078,9 +1086,6 @@ impl Renderer {
                         1.0f32.to_bits(),
                     ],
                     wrap_mode: TextureWrapMode::Repeat,
-
-
-
                 },
                 GpuMaterial {
                     set: material_set,
@@ -1612,6 +1617,32 @@ impl Renderer {
         Ok(handle)
     }
 
+    /// Sube una textura ya comprimida (BC1/BC3/BC7) con mipmaps pre-generados
+    /// y devuelve su handle fuerte.
+    pub fn upload_texture_compressed(
+        &mut self,
+        data: &gn_core::compressed_texture::CompressedTextureData,
+    ) -> Result<Handle<Texture>> {
+        let key = TextureKey {
+            hash: gn_core::store::content_hash(
+                &data
+                    .mips
+                    .first()
+                    .map(|mip| mip.data.as_slice())
+                    .unwrap_or(&[]),
+            ),
+            srgb: true,
+        };
+        if let Some(handle) = self.textures.hit(&key) {
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle);
+        }
+        let texture = create_texture_compressed(&self.ctx, &mut self.allocator, data)?;
+        let handle = self.textures.insert(key, texture, self.frame_counter);
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
+    }
+
     /// Sube un material (factor de color + textura base opcional RGBA8) y
     /// devuelve su handle fuerte. El material guarda un handle fuerte a su
     /// textura: la imagen/vista no se destruye mientras el material viva.
@@ -1632,9 +1663,6 @@ impl Renderer {
             texture: texture_key_value,
             color: color.map(f32::to_bits),
             wrap_mode,
-
-
-
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -1683,6 +1711,95 @@ impl Renderer {
                 .image_info(slice::from_ref(&sampler_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        let handle = self
+            .materials
+            .insert(
+                key,
+                GpuMaterial {
+                    set,
+                    color,
+                    wrap_mode,
+                    uv_tiling,
+                    uv_offset,
+                    uv_rotation,
+                    texture,
+                },
+                self.frame_counter,
+            )
+            .cast::<Material>();
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
+    }
+
+    /// Sube un material cuya textura ya viene comprimida (BC1/BC3/BC7) y
+    /// devuelve su handle fuerte.
+    pub fn upload_material_compressed(
+        &mut self,
+        color: [f32; 4],
+        data: &CompressedTextureData,
+        wrap_mode: TextureWrapMode,
+        uv_tiling: [f32; 2],
+        uv_offset: [f32; 2],
+        uv_rotation: f32,
+    ) -> Result<MaterialHandle> {
+        let texture_key_value = TextureKey {
+            hash: gn_core::store::content_hash(
+                &data
+                    .mips
+                    .first()
+                    .map(|mip| mip.data.as_slice())
+                    .unwrap_or(&[]),
+            ),
+            srgb: true,
+        };
+        let key = MaterialKey {
+            texture: texture_key_value,
+            color: color.map(f32::to_bits),
+            wrap_mode,
+        };
+        if let Some(handle) = self.materials.hit(&key) {
+            if let Some(mat) = self.materials.get_mut(&handle) {
+                mat.uv_tiling = uv_tiling;
+                mat.uv_offset = uv_offset;
+                mat.uv_rotation = uv_rotation;
+            }
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle.cast::<Material>());
+        }
+        let texture = self.upload_texture_compressed(data)?;
+        let view = self
+            .textures
+            .get(&texture)
+            .expect("textura comprimida del material")
+            .view;
+        let set_layouts = [self.pipeline.material_layout];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&set_layouts);
+        let set = unsafe { self.ctx.device.allocate_descriptor_sets(&allocate)?[0] };
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler = match wrap_mode {
+            TextureWrapMode::Repeat => self.sampler,
+            TextureWrapMode::Clamp => self.sampler_clamp,
+        };
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
             .materials

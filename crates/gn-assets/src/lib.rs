@@ -8,11 +8,14 @@
 
 use std::{fmt, path::Path};
 
+use gn_core::compressed_texture::{CompressedMip, CompressedTextureData, CompressedTextureFormat};
 use gn_core::store::Cache;
 use gn_math::{Mat4, Vec3};
 
 /// CachÃ© de imÃ¡genes decodificadas por contenido codificado (D56).
 pub type ImageCache = Cache<(Vec<u8>, bool), ImageData>;
+
+// El descriptor compartido vive en gn-core; se usa cualificado donde haga falta.
 
 /// Datos de una imagen RGBA8.
 #[derive(Debug, Clone, PartialEq)]
@@ -560,6 +563,199 @@ fn flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         }
     }
     normals
+}
+
+/// ¿La imagen RGBA8 es completamente opaca (alpha == 255 en todos los
+/// píxeles)?
+pub fn is_opaque(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|pixel| pixel[3] == 255)
+}
+
+/// Genera la cadena de mipmaps (filtro caja) de una imagen RGBA8.
+pub fn generate_mipmaps(rgba: &[u8], width: u32, height: u32) -> Vec<(Vec<u8>, u32, u32)> {
+    let mut levels = vec![(rgba.to_vec(), width, height)];
+    let mut current_width = width;
+    let mut current_height = height;
+    while current_width > 1 || current_height > 1 {
+        let next_width = (current_width / 2).max(1);
+        let next_height = (current_height / 2).max(1);
+        let (pixels, w, h) = downscale_rgba(
+            &levels.last().unwrap().0,
+            current_width,
+            current_height,
+            next_width,
+            next_height,
+        );
+        levels.push((pixels, w, h));
+        current_width = w;
+        current_height = h;
+        if current_width == 1 && current_height == 1 {
+            break;
+        }
+    }
+    levels
+}
+
+fn downscale_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> (Vec<u8>, u32, u32) {
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut count = 0u32;
+            for dy in 0..2u32 {
+                for dx in 0..2u32 {
+                    let sx = (2 * x + dx).min(src_w - 1);
+                    let sy = (2 * y + dy).min(src_h - 1);
+                    let idx = ((sy * src_w + sx) * 4) as usize;
+                    r += src[idx] as u32;
+                    g += src[idx + 1] as u32;
+                    b += src[idx + 2] as u32;
+                    a += src[idx + 3] as u32;
+                    count += 1;
+                }
+            }
+            let idx = ((y * dst_w + x) * 4) as usize;
+            out[idx] = (r / count) as u8;
+            out[idx + 1] = (g / count) as u8;
+            out[idx + 2] = (b / count) as u8;
+            out[idx + 3] = (a / count) as u8;
+        }
+    }
+    (out, dst_w, dst_h)
+}
+
+/// Comprime una imagen RGBA8 a bloques GPU (BC1 si es opaca, BC3 si tiene
+/// transparencia). Devuelve `None` si las dimensiones son < 64 (no vale la
+/// pena comprimir).
+pub fn compress_image(rgba: &[u8], width: u32, height: u32) -> Option<CompressedTextureData> {
+    if width < 64 || height < 64 {
+        return None;
+    }
+    if rgba.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let opaque = is_opaque(rgba);
+    let (format, tex_format) = if opaque {
+        (CompressedTextureFormat::Bc1Srgb, texpresso::Format::Bc1)
+    } else {
+        (CompressedTextureFormat::Bc3Srgb, texpresso::Format::Bc3)
+    };
+    let params = texpresso::Params::default();
+    let levels = generate_mipmaps(rgba, width, height);
+    let mut mips = Vec::with_capacity(levels.len());
+    for (data, w, h) in levels {
+        let size = tex_format.compressed_size(w as usize, h as usize);
+        let mut buf = vec![0u8; size];
+        tex_format.compress(&data, w as usize, h as usize, params, &mut buf);
+        mips.push(CompressedMip {
+            width: w,
+            height: h,
+            data: buf,
+        });
+    }
+    Some(CompressedTextureData {
+        width,
+        height,
+        format,
+        mips,
+    })
+}
+
+/// Serializa una textura comprimida al formato `.ztex`.
+pub fn ztex_to_bytes(data: &CompressedTextureData) -> Vec<u8> {
+    let format_id: u32 = match data.format {
+        CompressedTextureFormat::Bc1Srgb => 0,
+        CompressedTextureFormat::Bc3Srgb => 1,
+        CompressedTextureFormat::Bc7Srgb => 2,
+    };
+    // Calcular offset de la sección de datos.
+    let table_size = data.mips.len() * 8;
+    let header_size = 4 + 4 + 4 + 4 + 4 + 4 + table_size; // magic, version, w, h, format, mip_count, table
+    let mut offsets = Vec::with_capacity(data.mips.len());
+    let mut cursor = header_size as u32;
+    for mip in &data.mips {
+        offsets.push((cursor, mip.data.len() as u32));
+        cursor += mip.data.len() as u32;
+    }
+    let mut out = Vec::with_capacity(cursor as usize);
+    out.extend_from_slice(b"ZTEX");
+    out.extend_from_slice(&1u32.to_le_bytes()); // version
+    out.extend_from_slice(&data.width.to_le_bytes());
+    out.extend_from_slice(&data.height.to_le_bytes());
+    out.extend_from_slice(&format_id.to_le_bytes());
+    out.extend_from_slice(&(data.mips.len() as u32).to_le_bytes());
+    for (offset, len) in &offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    for mip in &data.mips {
+        out.extend_from_slice(&mip.data);
+    }
+    out
+}
+
+/// Deserializa una textura comprimida desde bytes `.ztex`.
+pub fn ztex_from_bytes(bytes: &[u8]) -> Result<CompressedTextureData, AssetError> {
+    if bytes.len() < 24 || &bytes[0..4] != b"ZTEX" {
+        return Err(AssetError::Parse("magia .ztex inválida".into()));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != 1 {
+        return Err(AssetError::Parse(format!(
+            "versión .ztex {version} no soportada"
+        )));
+    }
+    let width = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let format_id = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let format = match format_id {
+        0 => CompressedTextureFormat::Bc1Srgb,
+        1 => CompressedTextureFormat::Bc3Srgb,
+        2 => CompressedTextureFormat::Bc7Srgb,
+        other => {
+            return Err(AssetError::Parse(format!(
+                "formato .ztex desconocido: {other}"
+            )));
+        }
+    };
+    let mip_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let table_start = 24usize;
+    let table_end = table_start + mip_count * 8;
+    if bytes.len() < table_end {
+        return Err(AssetError::Parse(".ztex truncado (tabla)".into()));
+    }
+    let mut mips = Vec::with_capacity(mip_count);
+    for i in 0..mip_count {
+        let off = table_start + i * 8;
+        let offset = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if offset + len > bytes.len() {
+            return Err(AssetError::Parse(".ztex truncado (mip)".into()));
+        }
+        // Las dimensiones de cada mip se derivan dividiendo por 2.
+        let mip_w = (width >> i as u32).max(1);
+        let mip_h = (height >> i as u32).max(1);
+        mips.push(CompressedMip {
+            width: mip_w,
+            height: mip_h,
+            data: bytes[offset..offset + len].to_vec(),
+        });
+    }
+    Ok(CompressedTextureData {
+        width,
+        height,
+        format,
+        mips,
+    })
 }
 
 #[cfg(test)]
@@ -1115,5 +1311,72 @@ mod cache_tests {
         );
         assert_eq!(first.images[0].pixels, second.images[0].pixels);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compress_image_detects_opaque_vs_transparent() {
+        // Imagen 64x64 opaca.
+        let mut opaque = vec![0u8; 64 * 64 * 4];
+        for pixel in opaque.chunks_exact_mut(4) {
+            pixel[0] = 10;
+            pixel[1] = 20;
+            pixel[2] = 30;
+            pixel[3] = 255;
+        }
+        let compressed = compress_image(&opaque, 64, 64).expect("comprime");
+        assert_eq!(compressed.format, CompressedTextureFormat::Bc1Srgb);
+        assert_eq!(
+            compressed.mips[0].data.len(),
+            texpresso::Format::Bc1.compressed_size(64, 64)
+        );
+
+        // Imagen 64x64 con transparencia.
+        let mut transparent = opaque.clone();
+        transparent[3] = 128;
+        let compressed_t = compress_image(&transparent, 64, 64).expect("comprime");
+        assert_eq!(compressed_t.format, CompressedTextureFormat::Bc3Srgb);
+        assert_eq!(
+            compressed_t.mips[0].data.len(),
+            texpresso::Format::Bc3.compressed_size(64, 64)
+        );
+
+        // Imagen pequeña no se comprime.
+        let small = vec![0u8; 16 * 16 * 4];
+        assert!(compress_image(&small, 16, 16).is_none());
+    }
+
+    #[test]
+    fn ztex_roundtrips() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for (i, byte) in rgba.iter_mut().enumerate() {
+            *byte = (i % 256) as u8;
+        }
+        // forzar opacidad completa
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let compressed = compress_image(&rgba, 64, 64).expect("comprime");
+        let bytes = ztex_to_bytes(&compressed);
+        let decoded = ztex_from_bytes(&bytes).expect("deserializa");
+        assert_eq!(decoded, compressed);
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 64);
+        assert_eq!(decoded.format, CompressedTextureFormat::Bc1Srgb);
+    }
+
+    #[test]
+    fn compressed_bytes_are_smaller() {
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[0] = 100;
+            pixel[1] = 150;
+            pixel[2] = 200;
+            pixel[3] = 255;
+        }
+        let compressed = compress_image(&rgba, 128, 128).expect("comprime");
+        let rgba_bytes = 128 * 128 * 4;
+        let compressed_bytes = compressed.mips[0].data.len();
+        // BC1 = 8 bytes por bloque 4x4 -> 8x menos (aprox).
+        assert!(compressed_bytes * 8 <= rgba_bytes + 1024);
     }
 }

@@ -244,6 +244,8 @@ pub struct PreparedEntity {
     pub collision: Option<gn_physics::CollisionMesh>,
     /// Mapeo UV y modo de repetición de la textura.
     pub texture_mapping: gn_scene::TextureMapping,
+    /// Textura comprimida (.ztex / BC1/BC3) si está disponible.
+    pub compressed: Option<gn_core::compressed_texture::CompressedTextureData>,
 }
 
 /// Resuelve en CPU (sin GPU) lo que el runtime necesita de cada entidad:
@@ -301,18 +303,37 @@ pub fn prepare_assets(
             match texture {
                 gn_scene::TextureSource::Unassigned => {}
                 gn_scene::TextureSource::Image(relative) => {
-                    let Some(raw) = asset_source.read(relative.as_str()) else {
-                        return Err(format!("textura {relative} no encontrada en el paquete"));
-                    };
-                    let image = load_image_from_bytes(&raw)
-                        .map_err(|error| format!("textura {relative}: {error}"))?;
-                    entry.material_key = Some(format!("image:{relative}"));
-                    entry.material = Some(PreparedMaterial {
-                        pixels: image.pixels,
-                        width: image.width,
-                        height: image.height,
-                    });
+                    let ztex_path = std::path::Path::new(relative.as_str())
+                        .with_extension("ztex")
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     entry.texture_mapping = world.texture_mapping_of(entity).unwrap_or_default();
+                    if asset_source.exists(&ztex_path)
+                        && let Some(raw) = asset_source.read(&ztex_path)
+                        && let Ok(compressed) = gn_assets::ztex_from_bytes(&raw)
+                    {
+                        entry.compressed = Some(compressed);
+                        entry.material_key = Some(format!("ztex:{ztex_path}"));
+                    } else {
+                        let Some(raw) = asset_source.read(relative.as_str()) else {
+                            return Err(format!("textura {relative} no encontrada en el paquete"));
+                        };
+                        let image = load_image_from_bytes(&raw)
+                            .map_err(|error| format!("textura {relative}: {error}"))?;
+                        if let Some(compressed) =
+                            gn_assets::compress_image(&image.pixels, image.width, image.height)
+                        {
+                            entry.compressed = Some(compressed);
+                            entry.material_key = Some(format!("image:{relative}"));
+                        } else {
+                            entry.material_key = Some(format!("image:{relative}"));
+                            entry.material = Some(PreparedMaterial {
+                                pixels: image.pixels,
+                                width: image.width,
+                                height: image.height,
+                            });
+                        }
+                    }
                 }
                 gn_scene::TextureSource::Model(relative) => {
                     let Some(raw) = asset_source.read(relative.as_str()) else {
@@ -341,11 +362,22 @@ pub fn prepare_assets(
                         });
                         entry.texture_mapping =
                             world.texture_mapping_of(entity).unwrap_or_default();
+                        if let Some(compressed) =
+                            gn_assets::compress_image(&image.pixels, image.width, image.height)
+                        {
+                            entry.compressed = Some(compressed);
+                            entry.material = None;
+                            entry.material_key = Some(format!("model:{relative}:{index}"));
+                        }
                     }
                 }
             }
         }
-        if entry.mesh.is_some() || entry.material.is_some() || entry.collision.is_some() {
+        if entry.mesh.is_some()
+            || entry.material.is_some()
+            || entry.compressed.is_some()
+            || entry.collision.is_some()
+        {
             prepared.insert(entity, entry);
         }
     }
@@ -454,7 +486,7 @@ pub fn validate(project: &GameProject) -> Result<Validation, String> {
         .count();
     let textures = prepared
         .values()
-        .filter(|entry| entry.material.is_some())
+        .filter(|entry| entry.material.is_some() || entry.compressed.is_some())
         .count();
     let collision_meshes = prepared
         .values()
@@ -2383,7 +2415,13 @@ mod tests {
         let entry = prepared.values().next().expect("recursos de la entidad");
         assert_eq!(entry.mesh.as_ref().unwrap().indices.len(), 6);
         assert_eq!(entry.collision.as_ref().unwrap().indices.len(), 2);
-        assert_eq!(entry.material.as_ref().unwrap().width, 900);
+        let texture_width = entry
+            .material
+            .as_ref()
+            .map(|material| material.width)
+            .or_else(|| entry.compressed.as_ref().map(|compressed| compressed.width))
+            .expect("textura resuelta");
+        assert_eq!(texture_width, 900);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

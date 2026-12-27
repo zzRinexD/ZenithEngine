@@ -3,6 +3,7 @@
 use std::slice;
 
 use ash::vk;
+use gn_core::compressed_texture::{CompressedTextureData, CompressedTextureFormat};
 use gn_log::info;
 
 use crate::{Context, GpuAllocator, Result, RhiError};
@@ -336,6 +337,204 @@ pub fn create_texture(
         format,
         width,
         height,
+        mip_levels,
+        allocation,
+    })
+}
+
+/// Crea una textura a partir de datos ya comprimidos (BC1/BC3/BC7), con
+/// mipmaps pre-generados. Sube cada nivel por copia directa (sin blit).
+pub fn create_texture_compressed(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    data: &CompressedTextureData,
+) -> Result<Texture> {
+    // Verificar soporte de compresión BC.
+    let features = unsafe {
+        ctx.instance
+            .get_physical_device_features(ctx.physical_device)
+    };
+    if features.texture_compression_bc == 0 {
+        return Err(RhiError::MissingRequirement(
+            "la GPU no soporta textureCompressionBC".into(),
+        ));
+    }
+    let format = match data.format {
+        CompressedTextureFormat::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        CompressedTextureFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+        CompressedTextureFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
+    };
+    let mip_levels = data.mips.len() as u32;
+    if mip_levels == 0 {
+        return Err(RhiError::MissingRequirement("sin mipmaps".into()));
+    }
+    let image_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: data.width,
+            height: data.height,
+            depth: 1,
+        })
+        .mip_levels(mip_levels)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { ctx.device.create_image(&image_info, None)? };
+    let requirements = unsafe { ctx.device.get_image_memory_requirements(image) };
+    let allocation = allocator.allocate_image(requirements)?;
+    unsafe {
+        ctx.device
+            .bind_image_memory(image, allocation.memory(), allocation.offset())?
+    };
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(0)
+                .level_count(mip_levels)
+                .base_array_layer(0)
+                .layer_count(1),
+        );
+    let view = unsafe { ctx.device.create_image_view(&view_info, None)? };
+
+    // Staging buffer con todos los mipmaps.
+    let total_bytes: u64 = data.mips.iter().map(|mip| mip.data.len() as u64).sum();
+    let mut staging = allocator.create_buffer(
+        total_bytes.max(1),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        gpu_allocator::MemoryLocation::CpuToGpu,
+    )?;
+    let mut offset = 0u64;
+    for mip in &data.mips {
+        allocator.write_bytes_at(&mut staging, offset, &mip.data)?;
+        offset += mip.data.len() as u64;
+    }
+
+    unsafe {
+        let pool_info =
+            vk::CommandPoolCreateInfo::default().queue_family_index(ctx.queue_family_index);
+        let pool = ctx.device.create_command_pool(&pool_info, None)?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffer = ctx.device.allocate_command_buffers(&allocate)?[0];
+        ctx.device.begin_command_buffer(
+            command_buffer,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )?;
+
+        let to_transfer = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(mip_levels)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        ctx.device.cmd_pipeline_barrier2(
+            command_buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_transfer)),
+        );
+
+        let mut buffer_offset = 0u64;
+        for (level, mip) in data.mips.iter().enumerate() {
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(buffer_offset)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(level as u32)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D::default())
+                .image_extent(vk::Extent3D {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: 1,
+                });
+            ctx.device.cmd_copy_buffer_to_image(
+                command_buffer,
+                staging.buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                slice::from_ref(&copy),
+            );
+            buffer_offset += mip.data.len() as u64;
+        }
+
+        let to_read = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(mip_levels)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        ctx.device.cmd_pipeline_barrier2(
+            command_buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_read)),
+        );
+
+        ctx.device.end_command_buffer(command_buffer)?;
+        let fence = ctx
+            .device
+            .create_fence(&vk::FenceCreateInfo::default(), None)?;
+        ctx.device.queue_submit(
+            ctx.queue,
+            slice::from_ref(
+                &vk::SubmitInfo::default().command_buffers(slice::from_ref(&command_buffer)),
+            ),
+            fence,
+        )?;
+        ctx.device
+            .wait_for_fences(slice::from_ref(&fence), true, u64::MAX)?;
+        ctx.device.destroy_fence(fence, None);
+        ctx.device.destroy_command_pool(pool, None);
+    }
+    allocator.destroy_buffer(staging)?;
+
+    info!(
+        "textura comprimida: {}x{}, formato={:?}, mips={}",
+        data.width, data.height, format, mip_levels
+    );
+    Ok(Texture {
+        image,
+        view,
+        format,
+        width: data.width,
+        height: data.height,
         mip_levels,
         allocation,
     })

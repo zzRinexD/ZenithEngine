@@ -141,6 +141,31 @@ impl GpuAllocator {
 
     /// Escribe en un buffer mapeado (staging). Solo se usa si el memory type
     /// es HOST_VISIBLE; si no es HOST_COHERENT se hace flush explícito.
+    /// Escribe `bytes` en un buffer mapeado a partir de `offset` bytes.
+    pub fn write_bytes_at(&self, buffer: &mut GpuBuffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        assert!(offset + bytes.len() as u64 <= buffer.size);
+        let allocation = &mut buffer.allocation;
+        let mapped = allocation.mapped_slice_mut().ok_or_else(|| {
+            RhiError::MissingRequirement("el buffer de staging no es HOST_VISIBLE".into())
+        })?;
+        mapped[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+
+        if !allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            let range = vk::MappedMemoryRange::default()
+                .memory(unsafe { allocation.memory() })
+                .offset(allocation.offset() + offset)
+                .size(bytes.len() as u64);
+            unsafe {
+                self.device
+                    .flush_mapped_memory_ranges(slice::from_ref(&range))?
+            };
+        }
+        Ok(())
+    }
+
     pub fn write_bytes(&self, buffer: &mut GpuBuffer, bytes: &[u8]) -> Result<()> {
         assert!(bytes.len() as u64 <= buffer.size);
         let allocation = &mut buffer.allocation;
