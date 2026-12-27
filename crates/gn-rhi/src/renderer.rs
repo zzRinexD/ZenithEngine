@@ -198,9 +198,9 @@ struct MaterialKey {
     texture: TextureKey,
     color: [u32; 4],
     wrap_mode: TextureWrapMode,
-    uv_tiling_bits: [u32; 2],
-    uv_offset_bits: [u32; 2],
-    uv_rotation_bits: u32,
+
+
+
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -1078,9 +1078,9 @@ impl Renderer {
                         1.0f32.to_bits(),
                     ],
                     wrap_mode: TextureWrapMode::Repeat,
-                    uv_tiling_bits: [1.0f32.to_bits(), 1.0f32.to_bits()],
-                    uv_offset_bits: [0.0f32.to_bits(), 0.0f32.to_bits()],
-                    uv_rotation_bits: 0.0f32.to_bits(),
+
+
+
                 },
                 GpuMaterial {
                     set: material_set,
@@ -1632,9 +1632,9 @@ impl Renderer {
             texture: texture_key_value,
             color: color.map(f32::to_bits),
             wrap_mode,
-            uv_tiling_bits: uv_tiling.map(f32::to_bits),
-            uv_offset_bits: uv_offset.map(f32::to_bits),
-            uv_rotation_bits: uv_rotation.to_bits(),
+
+
+
         };
         if let Some(handle) = self.materials.hit(&key) {
             self.log_resource_stats("carga", 0, 0, 0);
