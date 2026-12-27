@@ -6,11 +6,18 @@
 //! síncrono de cada petición.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
+
+/// Callback para despertar el bucle de la UI cuando llega una petición IPC
+/// (el editor en reposo usa repintado bajo demanda).
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Deserialize)]
 struct Request {
@@ -34,31 +41,55 @@ pub struct IpcServer {
     port: u16,
     rx: Receiver<IpcRequest>,
     project_dir: PathBuf,
+    stop: Arc<AtomicBool>,
 }
 
 impl IpcServer {
     /// Arranca el servidor en un hilo de fondo y escribe el puerto en
     /// `<project_dir>/.zenith/ipc.port`.
     pub fn start(project_dir: PathBuf) -> Result<Self, String> {
+        Self::start_with_wake(project_dir, None)
+    }
+
+    /// Como [`IpcServer::start`], avisando con `wake` cuando entra una
+    /// petición para que la UI la atienda aunque esté en reposo.
+    pub fn start_with_wake(
+        project_dir: PathBuf,
+        wake: Option<WakeCallback>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("no se pudo abrir el listener IPC: {e}"))?;
         let port = listener
             .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?
+            .map_err(|e| format!("no se pudo obtener la dirección del listener IPC: {e}"))?
             .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("no se pudo activar el modo no bloqueante del IPC: {e}"))?;
 
         let zenith_dir = project_dir.join(".zenith");
         std::fs::create_dir_all(&zenith_dir)
-            .map_err(|e| format!("no se pudo crear .zenith: {e}"))?;
-        std::fs::write(zenith_dir.join("ipc.port"), port.to_string())
-            .map_err(|e| format!("no se pudo escribir ipc.port: {e}"))?;
+            .map_err(|e| format!("no se pudo crear {}: {e}", zenith_dir.display()))?;
+        let port_file = zenith_dir.join("ipc.port");
+        std::fs::write(&port_file, port.to_string())
+            .map_err(|e| format!("no se pudo escribir {}: {e}", port_file.display()))?;
 
         let (tx, rx) = mpsc::channel::<IpcRequest>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
         thread::spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(stream) = incoming else { continue };
-                let tx = tx.clone();
-                thread::spawn(move || handle_connection(stream, tx));
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx = tx.clone();
+                        let wake = wake.clone();
+                        thread::spawn(move || handle_connection(stream, tx, wake));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
             }
         });
 
@@ -66,6 +97,7 @@ impl IpcServer {
             port,
             rx,
             project_dir,
+            stop,
         })
     }
 
@@ -78,17 +110,26 @@ impl IpcServer {
     }
 
     pub fn remove_port_file(&self) {
-        let _ = std::fs::remove_file(self.project_dir.join(".zenith").join("ipc.port"));
+        let path = self.project_dir.join(".zenith").join("ipc.port");
+        // Solo borra el archivo si sigue apuntando a este servidor: así no
+        // puede pisar el de otro servidor más reciente del mismo proyecto.
+        let is_ours = std::fs::read_to_string(&path)
+            .map(|content| content.trim() == self.port.to_string())
+            .unwrap_or(false);
+        if is_ours {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         self.remove_port_file();
     }
 }
 
-fn handle_connection(mut stream: TcpStream, tx: Sender<IpcRequest>) {
+fn handle_connection(mut stream: TcpStream, tx: Sender<IpcRequest>, wake: Option<WakeCallback>) {
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
@@ -118,6 +159,9 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<IpcRequest>) {
     };
     if tx.send(req).is_err() {
         return;
+    }
+    if let Some(wake) = &wake {
+        wake();
     }
     // Esperar respuesta del hilo principal (bloquea solo este hilo de conexión).
     let response = resp_rx

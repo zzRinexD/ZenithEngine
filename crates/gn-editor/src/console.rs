@@ -558,9 +558,13 @@ impl ConsoleState {
 
 /// Ejecuta un comando del SO en un hilo secundario, capturando
 /// stdout/stderr en `pending`. Soporta `cd` persistente y `clear`/`cls`.
+/// Inyecta `ZENITH_IPC_PORT` y `ZENITH_PROJECT_DIR` para que `zenith`
+/// alcance el servidor IPC del proyecto abierto desde cualquier carpeta.
 pub fn run_terminal_command(
     cwd: std::path::PathBuf,
     zenith_dir: Option<std::path::PathBuf>,
+    ipc_port: Option<u16>,
+    project_dir: Option<std::path::PathBuf>,
     command: String,
     pending: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
@@ -613,6 +617,12 @@ pub fn run_terminal_command(
                 new_path.push_str(&path);
                 cmd.env("PATH", new_path);
             }
+        }
+        if let Some(port) = ipc_port {
+            cmd.env("ZENITH_IPC_PORT", port.to_string());
+        }
+        if let Some(root) = &project_dir {
+            cmd.env("ZENITH_PROJECT_DIR", root);
         }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());

@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+
+const IPC_PORT_ENV: &str = "ZENITH_IPC_PORT";
+const PROJECT_DIR_ENV: &str = "ZENITH_PROJECT_DIR";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -370,20 +374,125 @@ fn command_to_json(cmd: &Command) -> serde_json::Value {
     }
 }
 
-fn find_ipc_port() -> Option<u16> {
-    let mut dir = env::current_dir().ok()?;
-    loop {
-        let port_file = dir.join(".zenith").join("ipc.port");
-        if let Ok(content) = std::fs::read_to_string(&port_file) {
-            if let Ok(port) = content.trim().parse::<u16>() {
-                return Some(port);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IpcEndpoint {
+    port: u16,
+    source: String,
+}
+
+/// Busca el editor activo: primero `ZENITH_IPC_PORT`, luego
+/// `<proyecto>/.zenith/ipc.port` subiendo desde `current_dir` y desde
+/// `ZENITH_PROJECT_DIR`. Si no hay editor, el error enumera las rutas
+/// comprobadas.
+fn discover_ipc_endpoint(
+    env_port: Option<&str>,
+    current_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+) -> Result<IpcEndpoint, String> {
+    let mut searched: Vec<PathBuf> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    if let Some(raw) = env_port {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            notes.push(format!("{IPC_PORT_ENV} está vacío"));
+        } else {
+            match trimmed.parse::<u16>() {
+                Ok(port) if port != 0 => {
+                    return Ok(IpcEndpoint {
+                        port,
+                        source: format!("{IPC_PORT_ENV}={port}"),
+                    });
+                }
+                _ => notes.push(format!("{IPC_PORT_ENV}={raw:?} no es un puerto válido")),
             }
         }
-        if !dir.pop() {
-            break;
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = current_dir {
+        roots.push(dir.to_path_buf());
+    }
+    if let Some(dir) = project_dir {
+        let resolved = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else if let Some(cwd) = current_dir {
+            cwd.join(dir)
+        } else {
+            dir.to_path_buf()
+        };
+        roots.push(resolved);
+    }
+
+    for root in &roots {
+        let mut dir = Some(root.as_path());
+        while let Some(current) = dir {
+            let file = current.join(".zenith").join("ipc.port");
+            if !searched.contains(&file) {
+                searched.push(file.clone());
+                if let Ok(content) = std::fs::read_to_string(&file) {
+                    match content.trim().parse::<u16>() {
+                        Ok(port) if port != 0 => {
+                            return Ok(IpcEndpoint {
+                                port,
+                                source: file.display().to_string(),
+                            });
+                        }
+                        _ => notes.push(format!("{} no contiene un puerto válido", file.display())),
+                    }
+                }
+            }
+            dir = current.parent();
         }
     }
-    None
+
+    let searched_text = if searched.is_empty() {
+        "no hay directorio actual ni ZENITH_PROJECT_DIR".to_string()
+    } else {
+        searched
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut message = format!(
+        "editor is not running; offline mode is not implemented yet (rutas buscadas: {searched_text})"
+    );
+    if !notes.is_empty() {
+        message.push_str(&format!(" [{}]", notes.join("; ")));
+    }
+    Err(message)
+}
+
+fn resolve_ipc_endpoint() -> Result<IpcEndpoint, String> {
+    let env_port = env::var(IPC_PORT_ENV).ok();
+    let current = env::current_dir().ok();
+    let project = env::var_os(PROJECT_DIR_ENV).map(PathBuf::from);
+    discover_ipc_endpoint(env_port.as_deref(), current.as_deref(), project.as_deref())
+}
+
+fn send_live(endpoint: &IpcEndpoint, payload: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", endpoint.port)).map_err(|error| {
+        format!(
+            "no se pudo conectar con el editor en 127.0.0.1:{} (puerto de {}): {error}; abre un proyecto en GameDitor",
+            endpoint.port, endpoint.source
+        )
+    })?;
+    stream.write_all(payload.as_bytes()).map_err(|error| {
+        format!(
+            "no se pudo enviar la petición al editor en 127.0.0.1:{}: {error}",
+            endpoint.port
+        )
+    })?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).map_err(|error| {
+        format!(
+            "no se pudo leer la respuesta del editor en 127.0.0.1:{}: {error}",
+            endpoint.port
+        )
+    })?;
+    Ok(buf)
 }
 
 fn print_help() {
@@ -424,38 +533,49 @@ fn main() {
         print_help();
         return;
     }
-    // Modo Live: intentar enviar por TCP al editor.
-    if let Some(port) = find_ipc_port() {
-        let req = Request {
-            command: command_name(&cmd),
-            args: command_to_json(&cmd),
-        };
-        let json = serde_json::to_string(&req).unwrap_or_default();
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(mut stream) => {
-                let _ = stream.write_all(json.as_bytes());
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut buf = String::new();
-                let _ = stream.read_to_string(&mut buf);
-                if let Ok(resp) = serde_json::from_str::<Response>(&buf) {
-                    if resp.ok {
-                        println!("{}", resp.message);
-                        std::process::exit(0);
-                    } else {
-                        eprintln!("{}", resp.message);
-                        std::process::exit(1);
-                    }
-                } else {
-                    println!("{}", buf);
-                    std::process::exit(0);
-                }
-            }
-            Err(_) => {}
+    // Modo Live: enviar por TCP al editor activo.
+    let req = Request {
+        command: command_name(&cmd),
+        args: command_to_json(&cmd),
+    };
+    let json = match serde_json::to_string(&req) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("zenith: no se pudo serializar la petición: {error}");
+            std::process::exit(1);
         }
+    };
+    let endpoint = match resolve_ipc_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(message) => {
+            eprintln!("zenith: {message}");
+            std::process::exit(1);
+        }
+    };
+    let response = match send_live(&endpoint, &json) {
+        Ok(response) => response,
+        Err(message) => {
+            eprintln!("zenith: {message}");
+            std::process::exit(1);
+        }
+    };
+    if let Ok(resp) = serde_json::from_str::<Response>(&response) {
+        if resp.ok {
+            println!("{}", resp.message);
+            std::process::exit(0);
+        }
+        eprintln!("{}", resp.message);
+        std::process::exit(1);
     }
-    // Modo Offline: no implementado aun.
-    eprintln!("zenith: editor is not running; offline mode is not implemented yet");
-    std::process::exit(1);
+    if response.trim().is_empty() {
+        eprintln!(
+            "zenith: el editor de 127.0.0.1:{} cerró la conexión sin responder",
+            endpoint.port
+        );
+        std::process::exit(1);
+    }
+    println!("{response}");
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -603,5 +723,96 @@ mod tests {
         assert_eq!(v["kind"], "cube");
         assert_eq!(v["name"], "P");
         assert_eq!(v["position"][1], 2.0);
+    }
+
+    fn temp_cli_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gng_cli_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear carpeta temporal");
+        dir
+    }
+
+    #[test]
+    fn env_ipc_port_takes_priority() {
+        let endpoint = discover_ipc_endpoint(Some("43210"), None, None).expect("puerto de entorno");
+        assert_eq!(endpoint.port, 43210);
+        assert!(
+            endpoint.source.contains(IPC_PORT_ENV),
+            "{}",
+            endpoint.source
+        );
+    }
+
+    #[test]
+    fn finds_port_file_walking_up_from_current_dir() {
+        let dir = temp_cli_dir("cwd");
+        let nested = dir.join("a").join("b");
+        std::fs::create_dir_all(&nested).expect("subcarpetas");
+        std::fs::create_dir_all(dir.join(".zenith")).expect(".zenith");
+        std::fs::write(dir.join(".zenith").join("ipc.port"), "41234\n").expect("ipc.port");
+        let endpoint =
+            discover_ipc_endpoint(None, Some(&nested), None).expect("encuentra subiendo");
+        assert_eq!(endpoint.port, 41234);
+        assert!(endpoint.source.ends_with("ipc.port"), "{}", endpoint.source);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_port_file_from_project_dir_outside_project() {
+        let project = temp_cli_dir("project");
+        let outside = temp_cli_dir("outside");
+        std::fs::create_dir_all(project.join(".zenith")).expect(".zenith");
+        std::fs::write(project.join(".zenith").join("ipc.port"), "51234").expect("ipc.port");
+        let endpoint = discover_ipc_endpoint(None, Some(&outside), Some(&project))
+            .expect("ZENITH_PROJECT_DIR");
+        assert_eq!(endpoint.port, 51234);
+        assert!(
+            endpoint.source.contains(
+                &project
+                    .join(".zenith")
+                    .join("ipc.port")
+                    .display()
+                    .to_string()
+            ),
+            "{}",
+            endpoint.source
+        );
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn missing_editor_error_lists_every_searched_path() {
+        let current = temp_cli_dir("missing_cwd");
+        let project = temp_cli_dir("missing_project");
+        let error = discover_ipc_endpoint(None, Some(&current), Some(&project))
+            .expect_err("sin editor debe fallar");
+        assert!(error.contains("editor is not running"), "{error}");
+        assert!(
+            error.contains(
+                &current
+                    .join(".zenith")
+                    .join("ipc.port")
+                    .display()
+                    .to_string()
+            ),
+            "falta la ruta del cwd: {error}"
+        );
+        assert!(
+            error.contains(
+                &project
+                    .join(".zenith")
+                    .join("ipc.port")
+                    .display()
+                    .to_string()
+            ),
+            "falta la ruta del proyecto: {error}"
+        );
+
+        let invalid =
+            discover_ipc_endpoint(Some("no-es-puerto"), None, None).expect_err("puerto inválido");
+        assert!(invalid.contains("no es un puerto válido"), "{invalid}");
+        let _ = std::fs::remove_dir_all(&current);
+        let _ = std::fs::remove_dir_all(&project);
     }
 }

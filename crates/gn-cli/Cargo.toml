@@ -16,3 +16,6 @@ gn-scene = { path = "../gn-scene" }
 gn-project = { path = "../gn-project" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+gn-editor = { path = "../gn-editor" }

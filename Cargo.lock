@@ -1167,6 +1167,7 @@ dependencies = [
 name = "gn-cli"
 version = "0.9.0-beta"
 dependencies = [
+ "gn-editor",
  "gn-i18n",
  "gn-project",
  "gn-scene",

@@ -5176,6 +5176,9 @@ pub struct EditorApp {
     /// Explorador navega su árbol y las escenas se crean dentro.
     project: Option<crate::project::Project>,
     ipc: Option<crate::ipc::IpcServer>,
+    /// Último contexto egui conocido para despertar el repintado cuando el
+    /// servidor IPC recibe una petición (OnDemand duerme sin eventos).
+    ipc_repaint_ctx: Arc<std::sync::Mutex<Option<egui::Context>>>,
     /// Árbol escaneado del proyecto para el Explorador (se rescaniza
     /// tras cada operación de archivos).
     explorer_tree: Option<crate::project::ProjectEntry>,
@@ -7356,8 +7359,10 @@ impl EditorApp {
         None
     }
 
-    #[allow(dead_code)] // los tests construyen el editor por aquí
-    fn poll_ipc(&mut self) {
+    /// Atiende las peticiones IPC pendientes del proyecto abierto. La llama
+    /// `eframe::App::ui` en cada repintado; los tests de integración la usan
+    /// para bombear el servidor sin ventana.
+    pub fn poll_ipc(&mut self) {
         let Some(ipc) = self.ipc.as_ref() else {
             return;
         };
@@ -7637,7 +7642,9 @@ impl EditorApp {
         }
     }
 
-    fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
+    /// Construye el editor con renderer headless (sin ventana), el mismo
+    /// punto de partida que usan la app y los tests de integración.
+    pub fn new(i18n: I18n, exit_after_frames: Option<u64>) -> Result<Self, gn_rhi::RhiError> {
         Self::new_with_options(i18n, exit_after_frames, false)
     }
 
@@ -7880,6 +7887,7 @@ impl EditorApp {
             viewport_renders: 0,
             project: None,
             ipc: None,
+            ipc_repaint_ctx: Arc::new(std::sync::Mutex::new(None)),
             explorer_tree: None,
             explorer: crate::explorer::ExplorerState::new(),
             pending_delete: None,
@@ -9172,6 +9180,36 @@ impl EditorApp {
         }
     }
 
+    /// Arranca el servidor IPC del proyecto abierto, apunta la terminal del
+    /// editor a su raíz y deja escrito `<raíz>/.zenith/ipc.port` para que
+    /// cualquier `zenith` (dentro o fuera del editor) encuentre el editor.
+    fn attach_project_ipc(&mut self, root: &std::path::Path) {
+        // Suelta el servidor anterior antes de arrancar el nuevo: su Drop
+        // limpia el ipc.port viejo y no puede borrar el recién escrito si
+        // se reabre el mismo proyecto.
+        self.ipc = None;
+        self.console.terminal_cwd = root.to_path_buf();
+        let slot = Arc::clone(&self.ipc_repaint_ctx);
+        let wake: crate::ipc::WakeCallback = Arc::new(move || {
+            if let Ok(guard) = slot.lock()
+                && let Some(ctx) = guard.as_ref()
+            {
+                ctx.request_repaint();
+            }
+        });
+        match crate::ipc::IpcServer::start_with_wake(root.to_path_buf(), Some(wake)) {
+            Ok(server) => {
+                info!(
+                    "ipc: escuchando en 127.0.0.1:{} para {}",
+                    server.port(),
+                    root.display()
+                );
+                self.ipc = Some(server);
+            }
+            Err(err) => error!("ipc: no se pudo arrancar para {}: {err}", root.display()),
+        }
+    }
+
     /// Crea un proyecto en `dir` (nombre = nombre de la carpeta), lo abre
     /// y crea/abre su escena principal, que nace con la escena por
     /// defecto del editor (no vacía).
@@ -9184,6 +9222,7 @@ impl EditorApp {
         match crate::project::Project::create(dir, name) {
             Ok(project) => {
                 info!("proyecto: creado «{}» en {}", project.name(), dir.display());
+                let root = project.root().to_path_buf();
                 // Proyecto nuevo: arranca con los valores por defecto del manifiesto.
                 self.show_colliders = project.manifest().show_colliders;
                 self.show_ui = project.manifest().show_ui;
@@ -9191,11 +9230,7 @@ impl EditorApp {
                 self.show_lighting = project.manifest().show_lighting;
                 self.show_grid = project.manifest().show_grid;
                 self.project = Some(project);
-                if let Some(p) = self.project.as_ref() {
-                    if let Ok(srv) = crate::ipc::IpcServer::start(p.root().to_path_buf()) {
-                        self.ipc = Some(srv);
-                    }
-                }
+                self.attach_project_ipc(&root);
                 self.explorer = crate::explorer::ExplorerState::new();
                 self.reset_lua_tabs();
                 self.rescan_explorer();
@@ -9289,8 +9324,9 @@ impl EditorApp {
 
     /// Abre el proyecto de `dir` y escanea su árbol para el Explorador.
     /// No toca la escena abierta.
-    fn open_project_from(&mut self, dir: &std::path::Path) -> Result<(), String> {
+    pub fn open_project_from(&mut self, dir: &std::path::Path) -> Result<(), String> {
         let project = crate::project::Project::open(dir).map_err(|error| error.to_string())?;
+        let root = project.root().to_path_buf();
         self.explorer_tree = Some(project.scan());
         self.explorer = crate::explorer::ExplorerState::new();
         // Las pestañas de código del proyecto anterior ya no valen: sus
@@ -9308,11 +9344,7 @@ impl EditorApp {
             dir.display()
         );
         self.project = Some(project);
-        if let Some(p) = self.project.as_ref() {
-            if let Ok(srv) = crate::ipc::IpcServer::start(p.root().to_path_buf()) {
-                self.ipc = Some(srv);
-            }
-        }
+        self.attach_project_ipc(&root);
         Ok(())
     }
 
@@ -15953,6 +15985,9 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Ok(mut slot) = self.ipc_repaint_ctx.lock() {
+            *slot = Some(ui.ctx().clone());
+        }
         self.frames += 1;
         self.poll_ipc();
         let ctx = ui.ctx().clone();
@@ -16296,9 +16331,13 @@ impl EditorApp {
                 let zenith_dir = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                let ipc_port = self.ipc.as_ref().map(|server| server.port());
+                let project_dir = self.project.as_ref().map(|p| p.root().to_path_buf());
                 crate::console::run_terminal_command(
                     self.console.terminal_cwd.clone(),
                     zenith_dir,
+                    ipc_port,
+                    project_dir,
                     cmd,
                     self.console.terminal_pending.clone(),
                 );
@@ -18147,6 +18186,14 @@ mod tests {
             "la estructura de assets se crea con el proyecto"
         );
         assert!(app.project.is_some(), "el proyecto queda abierto");
+        assert!(
+            dir.join(".zenith/ipc.port").is_file(),
+            "crear proyecto arranca el servidor IPC y publica su puerto"
+        );
+        assert_eq!(
+            app.console.terminal_cwd, dir,
+            "la terminal del editor sigue la raíz del proyecto"
+        );
         assert_eq!(
             app.scene_path.as_deref(),
             Some(dir.join("scenes/principal.zen").as_path()),
@@ -18167,6 +18214,68 @@ mod tests {
             "la cámara de la escena por defecto está marcada como principal"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Abrir un proyecto arranca su servidor IPC, publica `.zenith/ipc.port`
+    /// y sincroniza el cwd de la terminal; reabrir o cambiar de proyecto no
+    /// deja el archivo viejo ni borra el recién escrito.
+    #[test]
+    fn opening_a_project_starts_ipc_and_syncs_terminal_cwd() {
+        let dir_a = temp_project_dir("ipc_open_a");
+        let dir_b = temp_project_dir("ipc_open_b");
+        crate::project::Project::create(&dir_a, "A").expect("crear A");
+        crate::project::Project::create(&dir_b, "B").expect("crear B");
+
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir_a).expect("abrir A");
+        let port_a = app.ipc.as_ref().expect("servidor IPC al abrir").port();
+        assert_eq!(app.console.terminal_cwd, dir_a);
+        assert_eq!(
+            std::fs::read_to_string(dir_a.join(".zenith").join("ipc.port"))
+                .expect("ipc.port de A")
+                .trim()
+                .parse::<u16>()
+                .expect("puerto de A"),
+            port_a
+        );
+
+        // Reabrir el mismo proyecto: el Drop del servidor anterior no puede
+        // borrar el ipc.port recién escrito por el nuevo.
+        app.open_project_from(&dir_a).expect("reabrir A");
+        let reopened = std::fs::read_to_string(dir_a.join(".zenith").join("ipc.port"))
+            .expect("ipc.port sigue tras reabrir")
+            .trim()
+            .parse::<u16>()
+            .expect("puerto al reabrir");
+        assert_eq!(
+            reopened,
+            app.ipc.as_ref().expect("servidor al reabrir").port()
+        );
+
+        // Cambiar de proyecto retira el puerto del anterior y sigue con el nuevo.
+        app.open_project_from(&dir_b).expect("abrir B");
+        assert!(
+            !dir_a.join(".zenith").join("ipc.port").exists(),
+            "el puerto de A se limpia al cambiar de proyecto"
+        );
+        assert_eq!(app.console.terminal_cwd, dir_b);
+        let port_b = app.ipc.as_ref().expect("servidor B").port();
+        assert_eq!(
+            std::fs::read_to_string(dir_b.join(".zenith").join("ipc.port"))
+                .expect("ipc.port de B")
+                .trim()
+                .parse::<u16>()
+                .expect("puerto de B"),
+            port_b
+        );
+
+        drop(app);
+        assert!(
+            !dir_b.join(".zenith").join("ipc.port").exists(),
+            "al cerrar el editor se retira el puerto"
+        );
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// Una pasada completa de paneles no puede pintar avisos de choque de
