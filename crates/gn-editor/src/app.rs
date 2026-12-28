@@ -191,6 +191,24 @@ pub(crate) fn play_repaint_active(play_paused: Option<bool>) -> bool {
     matches!(play_paused, Some(false))
 }
 
+/// Escala un delta de ratón de puntos lógicos de egui a píxeles físicos,
+/// para igualar la sensibilidad del editor con la del .exe exportado.
+pub(crate) fn scale_play_mouse_delta(delta: (f32, f32), pixels_per_point: f32) -> (f32, f32) {
+    (delta.0 * pixels_per_point, delta.1 * pixels_per_point)
+}
+
+/// Visibilidad efectiva del cursor en PlayMode para el snapshot de scripts.
+pub(crate) fn play_cursor_visible_for_snapshot(
+    captured_and_locked: bool,
+    play_cursor_visible: bool,
+) -> bool {
+    if captured_and_locked {
+        play_cursor_visible
+    } else {
+        true
+    }
+}
+
 /// Máquina de estados de la captura real del Viewport en PlayMode.
 /// Devuelve el nuevo valor de `play_viewport_captured`.
 pub(crate) fn play_viewport_captured_next(
@@ -9248,13 +9266,17 @@ impl EditorApp {
         // `pointer.delta()` es cero; el movimiento real llega crudo
         // (DeviceEvent::MouseMotion → `Event::MouseMoved`). Lo acumulamos
         // aquí mismo (sin depender de la captura del editor) y lo usamos como
-        // `mouse_delta` de los scripts.
+        // `mouse_delta` de los scripts. Se escala por `pixels_per_point` para
+        // que la sensibilidad sea idéntica a la del .exe exportado (píxeles
+        // físicos) independientemente de la escala DPI de Windows.
+        let pixels_per_point = ctx.pixels_per_point();
         let mut mouse_moved = (0.0f32, 0.0f32);
         ctx.input(|input| {
             for event in &input.events {
                 if let egui::Event::MouseMoved(delta) = event {
-                    mouse_moved.0 += delta.x;
-                    mouse_moved.1 += delta.y;
+                    let scaled = scale_play_mouse_delta((delta.x, delta.y), pixels_per_point);
+                    mouse_moved.0 += scaled.0;
+                    mouse_moved.1 += scaled.1;
                 }
             }
             // Fallback igual que D81 (choose_delta): cuando eframe/egui en
@@ -9263,7 +9285,7 @@ impl EditorApp {
             // sí lleva el movimiento crudo del ratón.
             if mouse_moved == (0.0, 0.0) {
                 let pd = input.pointer.delta();
-                mouse_moved = (pd.x, pd.y);
+                mouse_moved = scale_play_mouse_delta((pd.x, pd.y), pixels_per_point);
             }
         });
         // D135 + D137: el script ve el cursor bloqueado solo cuando Lua lo
@@ -9277,6 +9299,11 @@ impl EditorApp {
         if captured_and_locked {
             snapshot.mouse_delta = [mouse_moved.0, mouse_moved.1];
         }
+        // Visibilidad efectiva del cursor en PlayMode.
+        snapshot.cursor_visible = play_cursor_visible_for_snapshot(
+            captured_and_locked,
+            play.play_cursor_visible,
+        );
         play.set_input(snapshot);
     }
 
@@ -29700,6 +29727,20 @@ end
             app.play_viewport_captured,
             "la captura persiste entre frames"
         );
+    }
+
+    #[test]
+    fn play_mouse_delta_is_scaled_to_physical_pixels() {
+        assert_eq!(scale_play_mouse_delta((10.0, -20.0), 1.25), (12.5, -25.0));
+        assert_eq!(scale_play_mouse_delta((0.0, 0.0), 2.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn play_cursor_visible_propagates_to_snapshot() {
+        assert!(play_cursor_visible_for_snapshot(false, false));
+        assert!(play_cursor_visible_for_snapshot(false, true));
+        assert!(!play_cursor_visible_for_snapshot(true, false));
+        assert!(play_cursor_visible_for_snapshot(true, true));
     }
 
     /// Con `show_play_ui == false` en PlayMode, la capa UI del Viewport del

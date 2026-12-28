@@ -1110,3 +1110,17 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Traducciones**: los 12 idiomas tienen traducción nativa exhaustiva para el 100% de `TextKey::ALL` (304 claves), con 304 brazos explícitos por idioma y sin wildcard `_ => spanish(key)` ni fallback a español (exhaustividad garantizada en compilación). Los marcadores de formato (`{error}`, `{path}`, `{command}`, `{axis}`, `{flag}`, `{subcommand}`, etc.) se conservan intactos en todas las lenguas.
 - **Tests**: `gn-i18n` 22 pasan, incluido `traducciones_de_los_doce_idiomas_conservan_placeholders_y_no_estan_vacias` (304 claves × 12 idiomas = 3.648 traducciones verificadas: texto no vacío y placeholders idénticos a `english`) y `todos_los_idiomas_son_distintos_del_ingles`. `gn-editor` `theme::tests::` 5 pasan, incluida la cobertura de glifos CJK/cirílico de las 304 claves en los 12 idiomas. `cargo check --workspace` OK.
 - **Estado**: Fase 1 (LTR) de Localización (i18n) en el Editor **100% COMPLETADA** (12 idiomas × 304 claves).
+
+## D151 (captura de cursor unificada, foco Alt+Tab y fallback Confined, 2026-12-28): implementado
+
+- **Propagaci�n de estado real**: ...
+
+
+## D151 (captura de cursor unificada, foco Alt+Tab y fallback Confined, 2026-12-28): implementado
+
+- **Propagacion de estado real**: gn-runtime rellena InputSnapshot::cursor_locked (solo si el juego lo pidio, hay foco y el Viewport lo capturo) y cursor_visible en cada frame; gn-editor hace lo mismo en PlayMode. Asi input.is_cursor_locked() e input.is_cursor_visible() devuelven el estado real en el .exe y en el editor.
+- **Foco real (Alt+Tab)**: RuntimeApp rastrea focused y viewport_captured. DeviceEvent::MouseMotion solo acumula deltas con foco; al perder foco se libera el grab y se muestra el cursor, manteniendo session.cursor_locked para re-capturar con clic.
+- **Grab robusto**: apply_cursor intenta CursorGrabMode::Locked y cae a Confined con recentrado al centro cada frame; idempotente (cachea el ultimo estado) para evitar spam de warn! y llamadas repetidas a set_cursor_grab.
+- **Unidades de mouse_delta**: pixeles fisicos en ambos (runtime via DeviceEvent::MouseMotion; editor escalando los deltas de egui por pixels_per_point).
+- **input.mouse_position()**: nueva API que devuelve {x, y} en pixeles fisicos o nil si el cursor esta fuera de la ventana.
+- **Tests**: gn-script, gn-platform, gn-runtime y gn-editor pasan; maquina de estados de foco/clic/re-captura cubierta.

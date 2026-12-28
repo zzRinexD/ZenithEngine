@@ -126,3 +126,12 @@ Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require
 
 - D149 (2026-12-27): transformadas Local/Global exactas en Inspector, Gizmos y reparenting (effective_parent_matrix, gizmos orientados, reparenting sin salto), gn-editor 372 tests OK.
 - D150 (2026-12-27): Fase 1 (LTR) de i18n 100% COMPLETADA: 12 idiomas × 304 claves con traducciones nativas exhaustivas (sin wildcards ni fallback), fuentes CJK/cirílico, persistencia global del idioma en el editor.
+
+
+## Captura de cursor unificada (D151)
+
+- mouse_delta en pixeles fisicos en editor y runtime.
+- Foco real (Alt+Tab): sin acumulacion de deltas ni grab sin foco; re-captura con clic.
+- Fallback Confined con recentrado cuando Locked no esta soportado.
+- input.mouse_position() expuesto a scripts (pixeles fisicos o nil).
+- input.is_cursor_locked()/is_cursor_visible() reflejan el estado real.
