@@ -15555,9 +15555,17 @@ impl EditorApp {
             let paused = play.paused;
             let play_cursor_locked = play.play_cursor_locked;
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let primary_pressed_in_viewport = ctx.input(|input| {
+                input.pointer.primary_pressed()
+                    && input
+                        .pointer
+                        .hover_pos()
+                        .map_or(false, |pos| rect.contains(pos))
+            });
             let clicked_in_viewport = if play_cursor_locked {
                 viewport_response.clicked()
                     || viewport_response.drag_started_by(egui::PointerButton::Primary)
+                    || primary_pressed_in_viewport
             } else {
                 false
             };
@@ -29741,6 +29749,20 @@ end
         assert!(play_cursor_visible_for_snapshot(false, true));
         assert!(!play_cursor_visible_for_snapshot(true, false));
         assert!(play_cursor_visible_for_snapshot(true, true));
+    }
+
+    #[test]
+    fn play_viewport_captured_activates_on_primary_press() {
+        assert!(crate::app::play_viewport_captured_next(
+            false, true, false, false, true, true
+        ));
+    }
+
+    #[test]
+    fn play_cursor_not_overridden_by_nav() {
+        let (grab, visible) = cursor_effective(true, false, true, false, true);
+        assert!(grab, "PlayMode mantiene el grab aunque nav esté capturado");
+        assert!(!visible, "el cursor se oculta en PlayMode");
     }
 
     /// Con `show_play_ui == false` en PlayMode, la capa UI del Viewport del
