@@ -12,6 +12,7 @@
 //! seleccionan textos como en una página web; los campos de edición
 //! (`DragValue`/`TextEdit`) no se ven afectados.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -193,9 +194,70 @@ pub fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f
     (lighter + 0.05) / (darker + 0.05)
 }
 
+/// Rutas candidatas de fuentes del sistema con glifos CJK y cirílicos.
+/// Solo se cargan las que existan en disco (D150).
+fn system_fallback_paths() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let windows_dir = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windows_dir.join("Fonts");
+        [
+            "msgothic.ttc",
+            "yuGothM.ttc",
+            "msyh.ttc",
+            "msjh.ttc",
+            "malgun.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
+        ]
+        .into_iter()
+        .map(|file| fonts_dir.join(file))
+        .collect()
+    } else {
+        [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.otf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+}
+
+/// Añade las fuentes de respaldo al final de las tres familias que usa la
+/// interfaz: proporcional, títulos seminegrita y monoespaciada. Así egui
+/// recurre a ellas para cualquier glifo que Inter o la monoespaciada no
+/// cubran (ruso, japonés, chino, coreano) también en títulos, consola y
+/// terminal.
+fn attach_system_fallbacks(definitions: &mut egui::FontDefinitions, fallback_names: &[String]) {
+    let families = [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        egui::FontFamily::Name(FONT_SEMIBOLD.into()),
+    ];
+    for family in families {
+        if let Some(entries) = definitions.families.get_mut(&family) {
+            entries.extend(fallback_names.iter().cloned());
+        }
+    }
+}
+
 /// Definiciones de fuentes del editor: Inter (regular y seminegrita)
 /// al frente de la familia proporcional, con las fuentes de egui
-/// detrás como reserva para cualquier glifo que faltara.
+/// detrás como reserva para cualquier glifo que faltara. Las fuentes
+/// del sistema para CJK y cirílico se añaden a todas las familias.
 pub fn font_definitions() -> egui::FontDefinitions {
     let mut definitions = egui::FontDefinitions::default();
     definitions.font_data.insert(
@@ -224,36 +286,17 @@ pub fn font_definitions() -> egui::FontDefinitions {
     // Fuentes de respaldo del sistema para CJK y cirílico (D150): se
     // registran solo si existen en disco, así el editor compila y corre en
     // cualquier plataforma sin depender de ellas.
-    let fallback_paths: &[&str] = if cfg!(target_os = "windows") {
-        &[
-            "C:\\\\Windows\\\\Fonts\\\\msgothic.ttc",
-            "C:\\\\Windows\\\\Fonts\\\\yuGothM.ttc",
-            "C:\\\\Windows\\\\Fonts\\\\msyh.ttc",
-            "C:\\\\Windows\\\\Fonts\\\\msjh.ttc",
-            "C:\\\\Windows\\\\Fonts\\\\malgun.ttf",
-            "C:\\\\Windows\\\\Fonts\\\\segoeui.ttf",
-        ]
-    } else {
-        &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        ]
-    };
-    for (index, path) in fallback_paths.iter().enumerate() {
+    let mut fallback_names = Vec::new();
+    for (index, path) in system_fallback_paths().iter().enumerate() {
         if let Ok(bytes) = std::fs::read(path) {
             let name = format!("system_fallback_{index}");
             definitions
                 .font_data
                 .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
-            if let Some(proportional) = definitions
-                .families
-                .get_mut(&egui::FontFamily::Proportional)
-            {
-                proportional.push(name);
-            }
+            fallback_names.push(name);
         }
     }
+    attach_system_fallbacks(&mut definitions, &fallback_names);
 
     definitions
 }
@@ -467,40 +510,108 @@ mod tests {
         );
     }
 
+    fn ui_families() -> [(&'static str, egui::FontId); 3] {
+        [
+            ("proportional", egui::FontId::proportional(14.0)),
+            (
+                "InterSemiBold",
+                egui::FontId::new(17.0, egui::FontFamily::Name(FONT_SEMIBOLD.into())),
+            ),
+            ("monospace", egui::FontId::monospace(12.0)),
+        ]
+    }
+
+    #[test]
+    fn fuentes_de_respaldo_se_aplican_a_todas_las_familias() {
+        let fallback_names = vec![
+            "system_fallback_0".to_string(),
+            "system_fallback_1".to_string(),
+        ];
+        let mut definitions = egui::FontDefinitions::default();
+        definitions.families.insert(
+            egui::FontFamily::Name(FONT_SEMIBOLD.into()),
+            vec![FONT_SEMIBOLD.to_owned(), FONT_REGULAR.to_owned()],
+        );
+        attach_system_fallbacks(&mut definitions, &fallback_names);
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            egui::FontFamily::Name(FONT_SEMIBOLD.into()),
+        ] {
+            let entries = definitions
+                .families
+                .get(&family)
+                .unwrap_or_else(|| panic!("falta la familia {family:?}"));
+            for name in &fallback_names {
+                assert!(
+                    entries.contains(name),
+                    "la familia {family:?} no incluye la fuente de respaldo {name}"
+                );
+            }
+        }
+
+        // En una máquina con fuentes del sistema, las cargadas de verdad
+        // también deben quedar en las tres familias.
+        let real = font_definitions();
+        let loaded: Vec<String> = real
+            .font_data
+            .keys()
+            .filter(|name| name.starts_with("system_fallback_"))
+            .cloned()
+            .collect();
+        if !loaded.is_empty() {
+            for family in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name(FONT_SEMIBOLD.into()),
+            ] {
+                let entries = real
+                    .families
+                    .get(&family)
+                    .unwrap_or_else(|| panic!("falta la familia {family:?}"));
+                for name in &loaded {
+                    assert!(
+                        entries.contains(name),
+                        "la familia {family:?} no incluye la fuente de respaldo {name}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn inter_covers_every_character_the_ui_can_show() {
         let mut fonts = egui::epaint::Fonts::new(
             egui::epaint::text::TextOptions::default(),
             font_definitions(),
         );
-        let i18n = gn_i18n::I18n::spanish();
-        let mut missing: Vec<char> = Vec::new();
-        for key in gn_i18n::TextKey::ALL {
-            for c in i18n.t(key).chars() {
-                if !fonts.has_glyph(&egui::FontId::proportional(14.0), c) && !missing.contains(&c) {
-                    missing.push(c);
+        let families = ui_families();
+        let mut missing = std::collections::BTreeSet::new();
+        for locale in gn_i18n::Locale::ALL {
+            let i18n = gn_i18n::I18n::new(locale);
+            for key in gn_i18n::TextKey::ALL {
+                for c in i18n.t(key).chars() {
+                    for (family_name, font_id) in &families {
+                        if !fonts.has_glyph(font_id, c) {
+                            missing.insert(format!("{family_name}/{locale:?}: {c:?}"));
+                        }
+                    }
                 }
             }
         }
         // Y lo que pintan los campos numéricos y formatos habituales.
         for c in "0123456789.,:()+-…".chars() {
-            if !fonts.has_glyph(&egui::FontId::proportional(14.0), c) && !missing.contains(&c) {
-                missing.push(c);
-            }
-        }
-        // Y la seminegrita de los títulos, con la misma cobertura.
-        let semibold = egui::FontId::new(17.0, egui::FontFamily::Name(FONT_SEMIBOLD.into()));
-        for key in gn_i18n::TextKey::ALL {
-            for c in i18n.t(key).chars() {
-                let tag = ('S', c);
-                if !fonts.has_glyph(&semibold, c) && !missing.contains(&tag.1) {
-                    missing.push(c);
+            for (family_name, font_id) in &families {
+                if !fonts.has_glyph(font_id, c) {
+                    missing.insert(format!("{family_name}/común: {c:?}"));
                 }
             }
         }
         assert!(
             missing.is_empty(),
-            "la Inter incrustada no cubre estos caracteres: {missing:?}"
+            "faltan glifos en las fuentes de la UI ({}): {:?}",
+            missing.len(),
+            missing.iter().take(20).collect::<Vec<_>>()
         );
     }
 }

@@ -17,8 +17,8 @@ pub const SETTINGS_FILE: &str = "settings.json";
 /// los ausentes toman su valor por defecto (compatibilidad entre versiones).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorSettings {
-    /// Idioma de la interfaz por su código (`"en"`/`"es"`). Ausente = el
-    /// idioma nativo (inglés).
+    /// Idioma de la interfaz por su código (`"en"`, `"es"`, `"pt"`, …).
+    /// Ausente = el idioma nativo (inglés).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
 }
@@ -137,7 +137,7 @@ mod tests {
     fn unknown_or_broken_locale_falls_back_to_english() {
         let dir = temp_dir("fallback");
         let path = dir.join("settings.json");
-        std::fs::write(&path, r#"{"locale":"fr"}"#).unwrap();
+        std::fs::write(&path, r#"{"locale":"xx"}"#).unwrap();
         assert_eq!(load_locale(&path), Locale::English, "idioma desconocido");
         std::fs::write(&path, "no es json").unwrap();
         assert_eq!(load_locale(&path), Locale::English, "archivo roto");

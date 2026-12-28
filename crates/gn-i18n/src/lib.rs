@@ -1,8 +1,8 @@
-//! Internacionalización de textos visibles al usuario (D66/D80).
+//! Internacionalización de textos visibles al usuario (D66/D80/D150).
 //!
 //! Ningún literal visible al usuario vive en `gn-editor`: todo pasa por un
-//! [`TextKey`] resuelto aquí. El inglés es el idioma nativo (por defecto); el
-//! español está disponible como segundo idioma. Añadir un idioma es añadir
+//! [`TextKey`] resuelto aquí. El inglés es el idioma nativo (por defecto) y
+//! hay doce idiomas LTR disponibles en [`Locale`]. Añadir un idioma es añadir
 //! una variante a [`Locale`] y su tabla. Sin dependencias: compila en
 //! cualquier destino del motor.
 
@@ -37,7 +37,7 @@ pub enum Locale {
 }
 
 impl Locale {
-    /// Código corto del idioma (`"en"` / `"es"`).
+    /// Código corto del idioma (`"en"`, `"es"`, `"pt"`, …).
     pub fn code(self) -> &'static str {
         match self {
             Locale::English => "en",
@@ -89,8 +89,8 @@ impl Locale {
         Locale::Ko,
     ];
 
-    /// Idioma por su código corto (`"en"`/`"es"`, sin distinguir mayúsculas
-    /// ni espacios). `None` si no se reconoce.
+    /// Idioma por su código corto (`"en"`, `"es"`, `"pt"`, …, sin distinguir
+    /// mayúsculas ni espacios). `None` si no se reconoce.
     pub fn from_code(code: &str) -> Option<Self> {
         let normalized = code.trim();
         let lower = normalized.to_ascii_lowercase();
@@ -620,11 +620,105 @@ pub enum TextKey {
     SettingsStartScene,
     /// Botón «Examinar…» del icono .ico.
     SettingsBrowseIcon,
+    /// Marcador de escena de arranque por defecto («(primera escena)»).
+    FirstSceneDefault,
+    /// Valor vacío mostrado entre paréntesis («(ninguno)»).
+    NoneOption,
+    /// Botón para abrir la carpeta de salida al terminar una exportación.
+    OpenFolder,
+    /// Filtro del diálogo nativo para elegir el icono `.ico` de Windows.
+    WindowsIconFilter,
+    /// Estado: el icono `icon.ico` del proyecto está listo.
+    IconReady,
+    /// Estado: no se encuentra el icono configurado del proyecto.
+    IconNotFound,
+    /// Insignia de severidad informativa en la consola.
+    ConsoleBadgeInfo,
+    /// Insignia de severidad de advertencia en la consola.
+    ConsoleBadgeWarn,
+    /// Insignia de severidad de error en la consola.
+    ConsoleBadgeError,
+    /// Terminal: error al enviar una línea vacía.
+    TerminalCommandEmpty,
+    /// Terminal: orden `zenith` desconocida.
+    TerminalUnknownCommand,
+    /// Terminal: uso general de `zenith`.
+    TerminalUsageSubcommand,
+    /// Terminal: uso de `zenith create`.
+    TerminalUsageCreate,
+    /// Terminal: falta el valor de `--name`.
+    TerminalNameRequiresValue,
+    /// Terminal: falta el vector de `--position`.
+    TerminalPositionRequiresXyz,
+    /// Terminal: falta el vector de `--rotation`.
+    TerminalRotationRequiresXyz,
+    /// Terminal: falta el vector de `--scale`.
+    TerminalScaleRequiresXyz,
+    /// Terminal: coordenada (`x`/`y`/`z`) no numérica.
+    TerminalInvalidCoordinate,
+    /// Terminal: opción desconocida de `zenith create`.
+    TerminalUnknownFlag,
+    /// Terminal: uso de `zenith move`.
+    TerminalUsageMove,
+    /// Terminal: uso de `zenith rotate`.
+    TerminalUsageRotate,
+    /// Terminal: uso de `zenith scale`.
+    TerminalUsageScale,
+    /// Terminal: uso de `zenith delete`.
+    TerminalUsageDelete,
+    /// Terminal: subcomando desconocido de `zenith`.
+    TerminalUnknownSubcommand,
+    /// Terminal: confirmación de cambio de directorio.
+    TerminalChangedDirectory,
+    /// Terminal: el directorio solicitado no existe.
+    TerminalDirectoryNotFound,
+    /// Terminal: no se pudo lanzar el proceso del sistema.
+    TerminalSpawnFailed,
+    /// Nombre de juego por defecto si el proyecto no define ninguno.
+    DefaultGameName,
+    /// Exportación: error de entrada del paquete `.zpak`.
+    ExportZpakError,
+    /// Exportación: falta el ejecutable del runtime.
+    ExportRuntimeMissing,
+    /// Exportación: no se pudo crear un archivo o carpeta.
+    ExportCreateFailed,
+    /// Exportación: no se pudo copiar el runtime.
+    ExportCopyRuntimeFailed,
+    /// Exportación: no se pudo leer el manifiesto del proyecto.
+    ExportReadManifestFailed,
+    /// Exportación: no se pudo escribir el manifiesto exportado.
+    ExportWriteManifestFailed,
+    /// Exportación: no se pudo crear `game.zpak`.
+    ExportCreateZpakFailed,
+    /// Exportación: no se pudo serializar `zen.config`.
+    ExportSerializeConfigFailed,
+    /// Exportación: no se pudo leer un archivo del proyecto.
+    ExportReadFileFailed,
+    /// Exportación: no se pudo escribir `zen.config`.
+    ExportWriteConfigFailed,
+    /// Exportación: no se pudo copiar un archivo del proyecto.
+    ExportCopyFileFailed,
+    /// Exportación: falta una carpeta requerida.
+    ExportFolderMissing,
+    /// Exportación: una entrada de directorio no se pudo leer.
+    ExportUnreadableEntry,
+    /// Exportación: no se pudo copiar un archivo.
+    ExportCopyFailed,
+    /// Exportación: prefijo de ruta seguido del error del sistema.
+    ExportPathError,
+    /// Exportación: ruta relativa inválida.
+    ExportInvalidPath,
+    /// Exportación: no se pudo lanzar `cargo`.
+    ExportCargoSpawnFailed,
+    /// Exportación: falló `cargo build --release`.
+    ExportCargoBuildFailed,
+    /// Exportación: error al esperar el proceso de `cargo`.
+    ExportCargoFailed,
 }
 
 impl TextKey {
     /// Todas las claves, para tests de cobertura de traducción.
-    pub const ALL: [TextKey; 224] = [
+    pub const ALL: [TextKey; 304] = [
         TextKey::AppTitle,
         TextKey::Hierarchy,
         TextKey::Explorer,
@@ -636,11 +730,34 @@ impl TextKey {
         TextKey::DemoCube,
         TextKey::DemoCubeSecond,
         TextKey::PrimitiveCube,
+        TextKey::DemoSphere,
+        TextKey::DemoCapsule,
         TextKey::DemoEmpty,
         TextKey::DemoFolder,
         TextKey::FolderNoComponents,
         TextKey::DemoCamera,
         TextKey::DemoLight,
+        TextKey::DemoLightSecondary,
+        TextKey::DemoParent,
+        TextKey::DemoChild,
+        TextKey::DeleteEntity,
+        TextKey::DuplicateEntity,
+        TextKey::FolderColor,
+        TextKey::FolderColorDefault,
+        TextKey::FolderColorRed,
+        TextKey::FolderColorOrange,
+        TextKey::FolderColorYellow,
+        TextKey::FolderColorGreen,
+        TextKey::FolderColorCyan,
+        TextKey::FolderColorBlue,
+        TextKey::FolderColorPurple,
+        TextKey::FolderColorPink,
+        TextKey::FolderColorGray,
+        TextKey::ChannelR,
+        TextKey::ChannelG,
+        TextKey::ChannelB,
+        TextKey::HexField,
+        TextKey::ShadowCasting,
         TextKey::Position,
         TextKey::AxisX,
         TextKey::AxisY,
@@ -649,10 +766,16 @@ impl TextKey {
         TextKey::Scale,
         TextKey::ComponentTransform,
         TextKey::ComponentMesh,
-        TextKey::Unassigned,
         TextKey::ComponentMaterial,
+        TextKey::Unassigned,
         TextKey::ComponentLight,
         TextKey::ComponentTexture,
+        TextKey::TextureWrapMode,
+        TextKey::TextureTiling,
+        TextKey::TextureOffset,
+        TextKey::TextureUvRotation,
+        TextKey::TextureWrapRepeat,
+        TextKey::TextureWrapClamp,
         TextKey::ComponentCamera,
         TextKey::ComponentCollider,
         TextKey::ComponentPhysics,
@@ -685,6 +808,7 @@ impl TextKey {
         TextKey::ColliderOffset,
         TextKey::Friction,
         TextKey::Restitution,
+        TextKey::ContactOffset,
         TextKey::IsTrigger,
         TextKey::BodyType,
         TextKey::BodyDynamic,
@@ -717,6 +841,9 @@ impl TextKey {
         TextKey::UseModelTexture,
         TextKey::LightColor,
         TextKey::LightIntensity,
+        TextKey::ColorRed,
+        TextKey::ColorGreen,
+        TextKey::ColorBlue,
         TextKey::Reset,
         TextKey::ToolMove,
         TextKey::ToolRotate,
@@ -849,6 +976,53 @@ impl TextKey {
         TextKey::SettingsResolutionHeight,
         TextKey::SettingsStartScene,
         TextKey::SettingsBrowseIcon,
+        TextKey::FirstSceneDefault,
+        TextKey::NoneOption,
+        TextKey::OpenFolder,
+        TextKey::WindowsIconFilter,
+        TextKey::IconReady,
+        TextKey::IconNotFound,
+        TextKey::ConsoleBadgeInfo,
+        TextKey::ConsoleBadgeWarn,
+        TextKey::ConsoleBadgeError,
+        TextKey::TerminalCommandEmpty,
+        TextKey::TerminalUnknownCommand,
+        TextKey::TerminalUsageSubcommand,
+        TextKey::TerminalUsageCreate,
+        TextKey::TerminalNameRequiresValue,
+        TextKey::TerminalPositionRequiresXyz,
+        TextKey::TerminalRotationRequiresXyz,
+        TextKey::TerminalScaleRequiresXyz,
+        TextKey::TerminalInvalidCoordinate,
+        TextKey::TerminalUnknownFlag,
+        TextKey::TerminalUsageMove,
+        TextKey::TerminalUsageRotate,
+        TextKey::TerminalUsageScale,
+        TextKey::TerminalUsageDelete,
+        TextKey::TerminalUnknownSubcommand,
+        TextKey::TerminalChangedDirectory,
+        TextKey::TerminalDirectoryNotFound,
+        TextKey::TerminalSpawnFailed,
+        TextKey::DefaultGameName,
+        TextKey::ExportZpakError,
+        TextKey::ExportRuntimeMissing,
+        TextKey::ExportCreateFailed,
+        TextKey::ExportCopyRuntimeFailed,
+        TextKey::ExportReadManifestFailed,
+        TextKey::ExportWriteManifestFailed,
+        TextKey::ExportCreateZpakFailed,
+        TextKey::ExportSerializeConfigFailed,
+        TextKey::ExportReadFileFailed,
+        TextKey::ExportWriteConfigFailed,
+        TextKey::ExportCopyFileFailed,
+        TextKey::ExportFolderMissing,
+        TextKey::ExportUnreadableEntry,
+        TextKey::ExportCopyFailed,
+        TextKey::ExportPathError,
+        TextKey::ExportInvalidPath,
+        TextKey::ExportCargoSpawnFailed,
+        TextKey::ExportCargoBuildFailed,
+        TextKey::ExportCargoFailed,
     ];
 }
 
@@ -914,6 +1088,31 @@ impl I18n {
         Self::new(Locale::Pl)
     }
 
+    /// Ruso.
+    pub fn russian() -> Self {
+        Self::new(Locale::Ru)
+    }
+
+    /// Japonés.
+    pub fn japanese() -> Self {
+        Self::new(Locale::Ja)
+    }
+
+    /// Chino simplificado.
+    pub fn chinese_simplified() -> Self {
+        Self::new(Locale::ZhHans)
+    }
+
+    /// Chino tradicional.
+    pub fn chinese_traditional() -> Self {
+        Self::new(Locale::ZhHant)
+    }
+
+    /// Coreano.
+    pub fn korean() -> Self {
+        Self::new(Locale::Ko)
+    }
+
     pub fn locale(self) -> Locale {
         self.locale
     }
@@ -939,6 +1138,15 @@ impl I18n {
     /// Texto de una clave por su nombre (`"Hierarchy"`), si existe.
     pub fn t_key_name(self, name: &str) -> Option<&'static str> {
         TextKey::from_name(name).map(|key| self.t(key))
+    }
+
+    /// Texto de `key` sustituyendo los marcadores `{nombre}` de `args`.
+    pub fn format(self, key: TextKey, args: &[(&str, &str)]) -> String {
+        let mut text = self.t(key).to_string();
+        for (name, value) in args {
+            text = text.replace(&format!("{{{name}}}"), value);
+        }
+        text
     }
 
     /// Texto visible de una UI: `text_key` si resuelve, si no `text`.
@@ -1215,6 +1423,55 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::SettingsResolutionHeight => "Alto",
         TextKey::SettingsStartScene => "Escena de arranque",
         TextKey::SettingsBrowseIcon => "Examinar…",
+        TextKey::FirstSceneDefault => "(primera escena)",
+        TextKey::NoneOption => "(ninguno)",
+        TextKey::OpenFolder => "Abrir carpeta",
+        TextKey::WindowsIconFilter => "Icono Windows",
+        TextKey::IconReady => "✓ icon.ico listo",
+        TextKey::IconNotFound => "icono no encontrado",
+        TextKey::ConsoleBadgeInfo => "INFO",
+        TextKey::ConsoleBadgeWarn => "AVISO",
+        TextKey::ConsoleBadgeError => "ERROR",
+        TextKey::TerminalCommandEmpty => "comando vacío",
+        TextKey::TerminalUnknownCommand => "comando desconocido: {command}",
+        TextKey::TerminalUsageSubcommand => "uso: zenith <subcomando>",
+        TextKey::TerminalUsageCreate => "uso: zenith create <tipo>",
+        TextKey::TerminalNameRequiresValue => "--name requiere valor",
+        TextKey::TerminalPositionRequiresXyz => "--position requiere x y z",
+        TextKey::TerminalRotationRequiresXyz => "--rotation requiere x y z",
+        TextKey::TerminalScaleRequiresXyz => "--scale requiere x y z",
+        TextKey::TerminalInvalidCoordinate => "{axis} inválido",
+        TextKey::TerminalUnknownFlag => "flag desconocido: {flag}",
+        TextKey::TerminalUsageMove => "uso: zenith move <entidad> <x> <y> <z>",
+        TextKey::TerminalUsageRotate => "uso: zenith rotate <entidad> <x> <y> <z>",
+        TextKey::TerminalUsageScale => "uso: zenith scale <entidad> <x> <y> <z>",
+        TextKey::TerminalUsageDelete => "uso: zenith delete <entidad>",
+        TextKey::TerminalUnknownSubcommand => "subcomando desconocido: {subcommand}",
+        TextKey::TerminalChangedDirectory => "(cd -> {path})",
+        TextKey::TerminalDirectoryNotFound => "cd: no existe el directorio: {path}",
+        TextKey::TerminalSpawnFailed => "no se pudo iniciar el proceso: {error}",
+        TextKey::DefaultGameName => "Juego",
+        TextKey::ExportZpakError => "error zpak: {error}",
+        TextKey::ExportRuntimeMissing => {
+            "no existe el ejecutable del runtime: {path} (compila en release)"
+        }
+        TextKey::ExportCreateFailed => "no se pudo crear {path}: {error}",
+        TextKey::ExportCopyRuntimeFailed => "no se pudo copiar runtime: {error}",
+        TextKey::ExportReadManifestFailed => "no se pudo leer manifiesto: {error}",
+        TextKey::ExportWriteManifestFailed => "no se pudo escribir manifiesto: {error}",
+        TextKey::ExportCreateZpakFailed => "no se pudo crear game.zpak: {error}",
+        TextKey::ExportSerializeConfigFailed => "no se pudo serializar zen.config: {error}",
+        TextKey::ExportReadFileFailed => "no se pudo leer {path}: {error}",
+        TextKey::ExportWriteConfigFailed => "no se pudo escribir zen.config: {error}",
+        TextKey::ExportCopyFileFailed => "no se pudo copiar {path}: {error}",
+        TextKey::ExportFolderMissing => "no existe la carpeta {path}",
+        TextKey::ExportUnreadableEntry => "entrada ilegible: {error}",
+        TextKey::ExportCopyFailed => "no se pudo copiar: {error}",
+        TextKey::ExportPathError => "{path}: {error}",
+        TextKey::ExportInvalidPath => "ruta inválida: {error}",
+        TextKey::ExportCargoSpawnFailed => "no se pudo ejecutar cargo: {error}",
+        TextKey::ExportCargoBuildFailed => "cargo build --release: {error}",
+        TextKey::ExportCargoFailed => "cargo: {error}",
     }
 }
 
@@ -1593,12 +1850,417 @@ fn english(key: TextKey) -> &'static str {
         TextKey::SettingsResolutionHeight => "Height",
         TextKey::SettingsStartScene => "Start scene",
         TextKey::SettingsBrowseIcon => "Browse…",
+        TextKey::FirstSceneDefault => "(first scene)",
+        TextKey::NoneOption => "(none)",
+        TextKey::OpenFolder => "Open folder",
+        TextKey::WindowsIconFilter => "Windows icon",
+        TextKey::IconReady => "✓ icon.ico ready",
+        TextKey::IconNotFound => "icon not found",
+        TextKey::ConsoleBadgeInfo => "INFO",
+        TextKey::ConsoleBadgeWarn => "WARN",
+        TextKey::ConsoleBadgeError => "ERROR",
+        TextKey::TerminalCommandEmpty => "empty command",
+        TextKey::TerminalUnknownCommand => "unknown command: {command}",
+        TextKey::TerminalUsageSubcommand => "usage: zenith <subcommand>",
+        TextKey::TerminalUsageCreate => "usage: zenith create <type>",
+        TextKey::TerminalNameRequiresValue => "--name requires a value",
+        TextKey::TerminalPositionRequiresXyz => "--position requires x y z",
+        TextKey::TerminalRotationRequiresXyz => "--rotation requires x y z",
+        TextKey::TerminalScaleRequiresXyz => "--scale requires x y z",
+        TextKey::TerminalInvalidCoordinate => "invalid {axis}",
+        TextKey::TerminalUnknownFlag => "unknown flag: {flag}",
+        TextKey::TerminalUsageMove => "usage: zenith move <entity> <x> <y> <z>",
+        TextKey::TerminalUsageRotate => "usage: zenith rotate <entity> <x> <y> <z>",
+        TextKey::TerminalUsageScale => "usage: zenith scale <entity> <x> <y> <z>",
+        TextKey::TerminalUsageDelete => "usage: zenith delete <entity>",
+        TextKey::TerminalUnknownSubcommand => "unknown subcommand: {subcommand}",
+        TextKey::TerminalChangedDirectory => "(cd -> {path})",
+        TextKey::TerminalDirectoryNotFound => "cd: no such directory: {path}",
+        TextKey::TerminalSpawnFailed => "failed to spawn: {error}",
+        TextKey::DefaultGameName => "Game",
+        TextKey::ExportZpakError => "zpak error: {error}",
+        TextKey::ExportRuntimeMissing => "runtime executable not found: {path} (build in release)",
+        TextKey::ExportCreateFailed => "could not create {path}: {error}",
+        TextKey::ExportCopyRuntimeFailed => "could not copy runtime: {error}",
+        TextKey::ExportReadManifestFailed => "could not read manifest: {error}",
+        TextKey::ExportWriteManifestFailed => "could not write manifest: {error}",
+        TextKey::ExportCreateZpakFailed => "could not create game.zpak: {error}",
+        TextKey::ExportSerializeConfigFailed => "could not serialize zen.config: {error}",
+        TextKey::ExportReadFileFailed => "could not read {path}: {error}",
+        TextKey::ExportWriteConfigFailed => "could not write zen.config: {error}",
+        TextKey::ExportCopyFileFailed => "could not copy {path}: {error}",
+        TextKey::ExportFolderMissing => "folder does not exist: {path}",
+        TextKey::ExportUnreadableEntry => "unreadable entry: {error}",
+        TextKey::ExportCopyFailed => "could not copy: {error}",
+        TextKey::ExportPathError => "{path}: {error}",
+        TextKey::ExportInvalidPath => "invalid path: {error}",
+        TextKey::ExportCargoSpawnFailed => "could not run cargo: {error}",
+        TextKey::ExportCargoBuildFailed => "cargo build --release failed: {error}",
+        TextKey::ExportCargoFailed => "cargo error: {error}",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_contiene_todas_las_variantes_del_enum() {
+        macro_rules! check_all_variants {
+            ($($variant:ident),* $(,)?) => {{
+                let variants = [$(TextKey::$variant),*];
+                let exhaustive = |key: TextKey| match key {
+                    $(TextKey::$variant => (),)*
+                };
+                let _ = exhaustive;
+                assert_eq!(
+                    TextKey::ALL.len(),
+                    variants.len(),
+                    "TextKey::ALL debe tener una entrada por variante del enum"
+                );
+                let unique: std::collections::HashSet<TextKey> =
+                    TextKey::ALL.into_iter().collect();
+                assert_eq!(
+                    unique.len(),
+                    TextKey::ALL.len(),
+                    "TextKey::ALL no debe contener duplicados"
+                );
+                for variant in variants {
+                    assert!(
+                        TextKey::ALL.contains(&variant),
+                        "falta {variant:?} en TextKey::ALL"
+                    );
+                }
+            }};
+        }
+        check_all_variants!(
+            AppTitle,
+            Hierarchy,
+            Explorer,
+            Components,
+            Viewport,
+            ExplorerPlaceholder,
+            NoSelection,
+            DemoPlane,
+            DemoCube,
+            DemoCubeSecond,
+            PrimitiveCube,
+            DemoSphere,
+            DemoCapsule,
+            DemoEmpty,
+            DemoFolder,
+            FolderNoComponents,
+            DemoCamera,
+            DemoLight,
+            DemoLightSecondary,
+            DemoParent,
+            DemoChild,
+            DeleteEntity,
+            DuplicateEntity,
+            FolderColor,
+            FolderColorDefault,
+            FolderColorRed,
+            FolderColorOrange,
+            FolderColorYellow,
+            FolderColorGreen,
+            FolderColorCyan,
+            FolderColorBlue,
+            FolderColorPurple,
+            FolderColorPink,
+            FolderColorGray,
+            ChannelR,
+            ChannelG,
+            ChannelB,
+            HexField,
+            ShadowCasting,
+            Position,
+            AxisX,
+            AxisY,
+            AxisZ,
+            Rotation,
+            Scale,
+            ComponentTransform,
+            ComponentMesh,
+            ComponentMaterial,
+            Unassigned,
+            ComponentLight,
+            ComponentTexture,
+            TextureWrapMode,
+            TextureTiling,
+            TextureOffset,
+            TextureUvRotation,
+            TextureWrapRepeat,
+            TextureWrapClamp,
+            ComponentCamera,
+            ComponentCollider,
+            ComponentPhysics,
+            ComponentUi,
+            ComponentTransform2D,
+            UiPresence,
+            ShowUi,
+            ShowEditorUi,
+            ShowGameUi,
+            ShowInViewport,
+            UiPresenceIncidental,
+            UiPresenceDiegetic,
+            UiLayer,
+            UiSize,
+            UiPlane,
+            UiPlaneXy,
+            UiPlaneXz,
+            UiPlaneZy,
+            UiWidth,
+            UiHeight,
+            DemoUi,
+            IncompatibleSpatial,
+            ColliderShape,
+            ShapeBox,
+            ShapeSphere,
+            ShapeCapsule,
+            ShapeMesh,
+            ShapePlane,
+            ColliderTransform,
+            ColliderOffset,
+            Friction,
+            Restitution,
+            ContactOffset,
+            IsTrigger,
+            BodyType,
+            BodyDynamic,
+            BodyStatic,
+            BodyKinematic,
+            Mass,
+            UseGravity,
+            Pushable,
+            FreezeRotation,
+            ViewportSettings,
+            SectionSceneViewport,
+            ShowColliders,
+            Projection,
+            Perspective,
+            Orthographic,
+            FieldOfView,
+            OrthographicSize,
+            NearPlane,
+            FarPlane,
+            MainCamera,
+            NoActiveCamera,
+            Play,
+            StopPlay,
+            Playing,
+            NoActiveCameraForPlay,
+            Pause,
+            Resume,
+            Step,
+            NoEmbeddedTexture,
+            UseModelTexture,
+            LightColor,
+            LightIntensity,
+            ColorRed,
+            ColorGreen,
+            ColorBlue,
+            Reset,
+            ToolMove,
+            ToolRotate,
+            ToolScale,
+            UnnamedEntity,
+            HierarchySelectedHidden,
+            ToolScaleUnavailable,
+            FileMenu,
+            SaveScene,
+            OpenScene,
+            OpenProject,
+            NewProject,
+            ExportGame,
+            ExportTitle,
+            GameName,
+            OutputFolder,
+            Browse,
+            WindowMode,
+            WindowMode1280,
+            WindowMode1920,
+            WindowModeMaximized,
+            WindowModeFullscreen,
+            Export,
+            ExportCompiling,
+            ExportPackaging,
+            ExportDone,
+            ExportFailed,
+            Discard,
+            UnsavedChanges,
+            NewScene,
+            Rename,
+            Delete,
+            Cancel,
+            Search,
+            ViewGrid,
+            ViewList,
+            IconSize,
+            DropToImport,
+            ElementOne,
+            ElementMany,
+            SceneFileType,
+            ExportSummary,
+            ExportOpenSettings,
+            ExportScenes,
+            ExportPlatform,
+            ExportPlatformWindows,
+            ExportPlatformLinux,
+            ExportPlatformAndroid,
+            ExportComingSoon,
+            ExportModePacked,
+            ExportModeOpenFolder,
+            ExportZpakFile,
+            ExportEmbedIcon,
+            WorldRoot,
+            TransformSpaceLocal,
+            TransformSpaceGlobal,
+            Parental,
+            ClearParentInverse,
+            ColorPicker,
+            Hex,
+            Copy,
+            ComponentScript,
+            NoScript,
+            ScriptPath,
+            CreateScript,
+            ScriptName,
+            Create,
+            Reload,
+            ScriptVariables,
+            MoveUp,
+            MoveDown,
+            ScriptNoProject,
+            Edit,
+            Line,
+            Column,
+            Save,
+            Saved,
+            Close,
+            Preferences,
+            Language,
+            LanguageEnglish,
+            LanguageSpanish,
+            LightType,
+            PointLight,
+            SpotLight,
+            AreaLight,
+            LightRange,
+            LightInnerAngle,
+            LightOuterAngle,
+            LightAreaSize,
+            ShowLogicalEntities,
+            ShowLighting,
+            ChangeName,
+            Console,
+            ConsoleLogs,
+            ConsoleTerminal,
+            ConsoleFilterAll,
+            ConsoleFilterWarnings,
+            ConsoleFilterErrors,
+            ConsoleFilterInfo,
+            ConsoleSearchPlaceholder,
+            ConsoleClear,
+            ConsoleCopyAll,
+            ConsoleNoLogs,
+            ConsoleOpenInEditor,
+            ConsoleErrorSingular,
+            ConsoleErrorPlural,
+            ConsoleWarningSingular,
+            ConsoleWarningPlural,
+            ConsoleLuaRuntime,
+            TerminalTitle,
+            TerminalWelcome,
+            TerminalPlaceholder,
+            TerminalPromptPrefix,
+            TerminalHelpHint,
+            TerminalClearOutput,
+            TerminalCopyOutput,
+            TerminalOptions,
+            SettingsTitle,
+            SettingsGameName,
+            SettingsWindowTitle,
+            SettingsIconPath,
+            SettingsWindowMode,
+            SettingsWindowModeWindowed,
+            SettingsWindowModeMaximized,
+            SettingsWindowModeBorderlessFullscreen,
+            SettingsWindowModeFullscreen,
+            SettingsResolution,
+            SettingsResolutionWidth,
+            SettingsResolutionHeight,
+            SettingsStartScene,
+            SettingsBrowseIcon,
+            FirstSceneDefault,
+            NoneOption,
+            OpenFolder,
+            WindowsIconFilter,
+            IconReady,
+            IconNotFound,
+            ConsoleBadgeInfo,
+            ConsoleBadgeWarn,
+            ConsoleBadgeError,
+            TerminalCommandEmpty,
+            TerminalUnknownCommand,
+            TerminalUsageSubcommand,
+            TerminalUsageCreate,
+            TerminalNameRequiresValue,
+            TerminalPositionRequiresXyz,
+            TerminalRotationRequiresXyz,
+            TerminalScaleRequiresXyz,
+            TerminalInvalidCoordinate,
+            TerminalUnknownFlag,
+            TerminalUsageMove,
+            TerminalUsageRotate,
+            TerminalUsageScale,
+            TerminalUsageDelete,
+            TerminalUnknownSubcommand,
+            TerminalChangedDirectory,
+            TerminalDirectoryNotFound,
+            TerminalSpawnFailed,
+            DefaultGameName,
+            ExportZpakError,
+            ExportRuntimeMissing,
+            ExportCreateFailed,
+            ExportCopyRuntimeFailed,
+            ExportReadManifestFailed,
+            ExportWriteManifestFailed,
+            ExportCreateZpakFailed,
+            ExportSerializeConfigFailed,
+            ExportReadFileFailed,
+            ExportWriteConfigFailed,
+            ExportCopyFileFailed,
+            ExportFolderMissing,
+            ExportUnreadableEntry,
+            ExportCopyFailed,
+            ExportPathError,
+            ExportInvalidPath,
+            ExportCargoSpawnFailed,
+            ExportCargoBuildFailed,
+            ExportCargoFailed,
+        );
+    }
+
+    #[test]
+    fn constructores_de_los_doce_idiomas() {
+        for (i18n, locale) in [
+            (I18n::english(), Locale::English),
+            (I18n::spanish(), Locale::Spanish),
+            (I18n::portuguese(), Locale::Pt),
+            (I18n::french(), Locale::Fr),
+            (I18n::italian(), Locale::It),
+            (I18n::german(), Locale::De),
+            (I18n::polish(), Locale::Pl),
+            (I18n::russian(), Locale::Ru),
+            (I18n::japanese(), Locale::Ja),
+            (I18n::chinese_simplified(), Locale::ZhHans),
+            (I18n::chinese_traditional(), Locale::ZhHant),
+            (I18n::korean(), Locale::Ko),
+        ] {
+            assert_eq!(i18n.locale(), locale);
+            assert_eq!(i18n, I18n::new(locale));
+        }
+    }
 
     #[test]
     fn todas_las_claves_tienen_texto_en_espanol() {
@@ -1648,6 +2310,17 @@ mod tests {
         assert_eq!(i18n.resolve_text("hola", "Hierarchy"), "Jerarquía");
         assert_eq!(i18n.resolve_text("hola", ""), "hola");
         assert_eq!(i18n.resolve_text("hola", "NoExiste"), "hola");
+        assert_eq!(
+            i18n.format(TextKey::TerminalUnknownCommand, &[("command", "foo")]),
+            "comando desconocido: foo"
+        );
+        assert_eq!(
+            I18n::english().format(
+                TextKey::ExportCreateFailed,
+                &[("path", "out"), ("error", "boom")]
+            ),
+            "could not create out: boom"
+        );
     }
 
     #[test]

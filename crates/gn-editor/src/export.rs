@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use gn_i18n::{I18n, TextKey};
 use gn_project::{
     GameConfig, GameWindowMode, PROJECT_MANIFEST, ProjectManifest, WindowMode, ZEN_CONFIG,
     ZenConfig,
@@ -41,8 +42,8 @@ pub fn workspace_root() -> PathBuf {
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
-pub fn executable_name(game_name: &str) -> String {
-    let base = sanitize_name(game_name);
+pub fn executable_name(game_name: &str, i18n: I18n) -> String {
+    let base = sanitize_name(game_name, i18n);
     if cfg!(windows) {
         format!("{base}.exe")
     } else {
@@ -50,7 +51,7 @@ pub fn executable_name(game_name: &str) -> String {
     }
 }
 
-pub fn sanitize_name(name: &str) -> String {
+pub fn sanitize_name(name: &str, i18n: I18n) -> String {
     let clean: String = name
         .trim()
         .chars()
@@ -63,14 +64,16 @@ pub fn sanitize_name(name: &str) -> String {
         })
         .collect();
     if clean.trim().is_empty() {
-        "Juego".into()
+        i18n.t(TextKey::DefaultGameName).to_string()
     } else {
         clean
     }
 }
 
-pub fn default_output_dir(project_root: &Path, game_name: &str) -> PathBuf {
-    project_root.join("export").join(sanitize_name(game_name))
+pub fn default_output_dir(project_root: &Path, game_name: &str, i18n: I18n) -> PathBuf {
+    project_root
+        .join("export")
+        .join(sanitize_name(game_name, i18n))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,20 +106,20 @@ fn write_zpak_entry<W: Write>(
     writer: &mut W,
     relative_path: &str,
     content: &[u8],
+    i18n: I18n,
 ) -> Result<(), String> {
     let path_bytes = relative_path.as_bytes();
+    let zpak_error = |error: std::io::Error| {
+        i18n.format(TextKey::ExportZpakError, &[("error", &error.to_string())])
+    };
     writer
         .write_all(&(path_bytes.len() as u32).to_le_bytes())
-        .map_err(|e| format!("error zpak: {e}"))?;
-    writer
-        .write_all(path_bytes)
-        .map_err(|e| format!("error zpak: {e}"))?;
+        .map_err(zpak_error)?;
+    writer.write_all(path_bytes).map_err(zpak_error)?;
     writer
         .write_all(&(content.len() as u32).to_le_bytes())
-        .map_err(|e| format!("error zpak: {e}"))?;
-    writer
-        .write_all(content)
-        .map_err(|e| format!("error zpak: {e}"))?;
+        .map_err(zpak_error)?;
+    writer.write_all(content).map_err(zpak_error)?;
     Ok(())
 }
 
@@ -128,24 +131,59 @@ pub fn package_game(
     _platform: ExportPlatform,
     mode: ExportMode,
     runtime_exe: &Path,
+    i18n: I18n,
 ) -> Result<ExportReport, String> {
     if !runtime_exe.is_file() {
-        return Err(format!(
-            "no existe el ejecutable del runtime: {} (compila en release)",
-            runtime_exe.display()
+        return Err(i18n.format(
+            TextKey::ExportRuntimeMissing,
+            &[("path", &runtime_exe.display().to_string())],
         ));
     }
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("no se pudo crear {}: {e}", output_dir.display()))?;
+    let create_error = |path: &Path, error: std::io::Error| {
+        i18n.format(
+            TextKey::ExportCreateFailed,
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        )
+    };
+    let read_error = |path: &Path, error: std::io::Error| {
+        i18n.format(
+            TextKey::ExportReadFileFailed,
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        )
+    };
+    let zpak_error = |error: std::io::Error| {
+        i18n.format(TextKey::ExportZpakError, &[("error", &error.to_string())])
+    };
 
-    let executable = output_dir.join(executable_name(&config.game_name));
-    std::fs::copy(runtime_exe, &executable)
-        .map_err(|e| format!("no se pudo copiar runtime: {e}"))?;
+    std::fs::create_dir_all(output_dir).map_err(|e| create_error(output_dir, e))?;
+
+    let executable = output_dir.join(executable_name(&config.game_name, i18n));
+    std::fs::copy(runtime_exe, &executable).map_err(|e| {
+        i18n.format(
+            TextKey::ExportCopyRuntimeFailed,
+            &[("error", &e.to_string())],
+        )
+    })?;
 
     let manifest_path = project_root.join(PROJECT_MANIFEST);
-    let text = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("no se pudo leer manifiesto: {e}"))?;
-    let mut manifest = ProjectManifest::from_json(&text)?;
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        i18n.format(
+            TextKey::ExportReadManifestFailed,
+            &[("error", &e.to_string())],
+        )
+    })?;
+    let mut manifest = ProjectManifest::from_json(&text).map_err(|e| {
+        i18n.format(
+            TextKey::ExportReadManifestFailed,
+            &[("error", &e.to_string())],
+        )
+    })?;
     let window = match config.window_mode {
         WindowMode::Windowed => GameWindowMode::Window1280x720,
         WindowMode::Maximized => GameWindowMode::Maximized,
@@ -156,8 +194,18 @@ pub fn package_game(
         scene: config.start_scene.clone(),
     });
     let manifest_out = output_dir.join("game.zenproj");
-    std::fs::write(&manifest_out, manifest.to_json()?)
-        .map_err(|e| format!("no se pudo escribir manifiesto: {e}"))?;
+    let manifest_json = manifest.to_json().map_err(|e| {
+        i18n.format(
+            TextKey::ExportWriteManifestFailed,
+            &[("error", &e.to_string())],
+        )
+    })?;
+    std::fs::write(&manifest_out, manifest_json).map_err(|e| {
+        i18n.format(
+            TextKey::ExportWriteManifestFailed,
+            &[("error", &e.to_string())],
+        )
+    })?;
 
     if cfg!(windows)
         && let Some(icon) = &config.icon_path
@@ -185,68 +233,88 @@ pub fn package_game(
     let zpak = match mode {
         ExportMode::Packed => {
             let zpak_path = output_dir.join("game.zpak");
-            let mut file = std::fs::File::create(&zpak_path)
-                .map_err(|e| format!("no se pudo crear game.zpak: {e}"))?;
-            file.write_all(ZPAK_MAGIC)
-                .map_err(|e| format!("error zpak: {e}"))?;
+            let mut file = std::fs::File::create(&zpak_path).map_err(|e| {
+                i18n.format(
+                    TextKey::ExportCreateZpakFailed,
+                    &[("error", &e.to_string())],
+                )
+            })?;
+            file.write_all(ZPAK_MAGIC).map_err(zpak_error)?;
             file.write_all(&ZPAK_VERSION.to_le_bytes())
-                .map_err(|e| format!("error zpak: {e}"))?;
+                .map_err(zpak_error)?;
 
             let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
             // zen.config siempre viaja dentro del paquete.
-            let zen_config_json = serde_json::to_string_pretty(config)
-                .map_err(|e| format!("no se pudo serializar zen.config: {e}"))?;
+            let zen_config_json = serde_json::to_string_pretty(config).map_err(|e| {
+                i18n.format(
+                    TextKey::ExportSerializeConfigFailed,
+                    &[("error", &e.to_string())],
+                )
+            })?;
             entries.push((ZEN_CONFIG.to_string(), zen_config_json.into_bytes()));
             // Solo las escenas seleccionadas.
             for scene in &selected_scenes {
                 let scene_path = project_root.join(scene);
                 if scene_path.is_file() {
-                    let content = std::fs::read(&scene_path)
-                        .map_err(|e| format!("no se pudo leer {}: {e}", scene_path.display()))?;
+                    let content =
+                        std::fs::read(&scene_path).map_err(|e| read_error(&scene_path, e))?;
                     entries.push((scene.clone(), content));
                 }
             }
             // Todos los assets.
             let assets_dir = project_root.join("assets");
             if assets_dir.is_dir() {
-                collect_dir(&assets_dir, project_root, &mut entries)?;
+                collect_dir(&assets_dir, project_root, &mut entries, i18n)?;
             }
             // Pre-comprimir texturas >= 64x64 a .ztex (con caché en
             // <proyecto>/.zenith/texcache/) y empaquetarlas también.
-            compress_project_textures(project_root, &mut entries)?;
+            compress_project_textures(project_root, &mut entries, i18n)?;
 
             let count = entries.len() as u32;
-            file.write_all(&count.to_le_bytes())
-                .map_err(|e| format!("error zpak: {e}"))?;
+            file.write_all(&count.to_le_bytes()).map_err(zpak_error)?;
             for (path, content) in entries {
-                write_zpak_entry(&mut file, &path, &content)?;
+                write_zpak_entry(&mut file, &path, &content, i18n)?;
             }
-            file.flush().map_err(|e| format!("error zpak: {e}"))?;
+            file.flush().map_err(zpak_error)?;
             Some(zpak_path)
         }
         ExportMode::OpenFolder => {
             // zen.config también en carpeta abierta (paridad con el paquete).
-            let zen_config_json = serde_json::to_string_pretty(config)
-                .map_err(|e| format!("no se pudo serializar zen.config: {e}"))?;
-            std::fs::write(output_dir.join(ZEN_CONFIG), zen_config_json)
-                .map_err(|e| format!("no se pudo escribir zen.config: {e}"))?;
+            let zen_config_json = serde_json::to_string_pretty(config).map_err(|e| {
+                i18n.format(
+                    TextKey::ExportSerializeConfigFailed,
+                    &[("error", &e.to_string())],
+                )
+            })?;
+            std::fs::write(output_dir.join(ZEN_CONFIG), zen_config_json).map_err(|e| {
+                i18n.format(
+                    TextKey::ExportWriteConfigFailed,
+                    &[("error", &e.to_string())],
+                )
+            })?;
             // Solo las escenas seleccionadas, preservando su ruta relativa.
             for scene in &selected_scenes {
                 let scene_path = project_root.join(scene);
                 if scene_path.is_file() {
                     let destination = output_dir.join(scene);
                     if let Some(parent) = destination.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+                        std::fs::create_dir_all(parent).map_err(|e| create_error(parent, e))?;
                     }
-                    std::fs::copy(&scene_path, &destination)
-                        .map_err(|e| format!("no se pudo copiar {}: {e}", scene_path.display()))?;
+                    std::fs::copy(&scene_path, &destination).map_err(|e| {
+                        i18n.format(
+                            TextKey::ExportCopyFileFailed,
+                            &[
+                                ("path", &scene_path.display().to_string()),
+                                ("error", &e.to_string()),
+                            ],
+                        )
+                    })?;
                 }
             }
             // Todos los assets.
             let assets_dir = project_root.join("assets");
             if assets_dir.is_dir() {
-                copy_dir(&assets_dir, &output_dir.join("assets"))?;
+                copy_dir(&assets_dir, &output_dir.join("assets"), i18n)?;
             }
             None
         }
@@ -260,21 +328,43 @@ pub fn package_game(
     })
 }
 
-pub fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn copy_dir(src: &Path, dst: &Path, i18n: I18n) -> Result<(), String> {
+    let read_error = |path: &Path, error: std::io::Error| {
+        i18n.format(
+            TextKey::ExportReadFileFailed,
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        )
+    };
     if !src.is_dir() {
-        return Err(format!("no existe la carpeta {}", src.display()));
+        return Err(i18n.format(
+            TextKey::ExportFolderMissing,
+            &[("path", &src.display().to_string())],
+        ));
     }
-    std::fs::create_dir_all(dst).map_err(|e| format!("no se pudo crear {}: {e}", dst.display()))?;
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("no se pudo leer {}: {e}", src.display()))?
-    {
-        let entry = entry.map_err(|e| format!("entrada ilegible: {e}"))?;
+    std::fs::create_dir_all(dst).map_err(|e| {
+        i18n.format(
+            TextKey::ExportCreateFailed,
+            &[
+                ("path", &dst.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        )
+    })?;
+    for entry in std::fs::read_dir(src).map_err(|e| read_error(src, e))? {
+        let entry = entry.map_err(|e| {
+            i18n.format(TextKey::ExportUnreadableEntry, &[("error", &e.to_string())])
+        })?;
         let path = entry.path();
         let target = dst.join(entry.file_name());
         if path.is_dir() {
-            copy_dir(&path, &target)?;
+            copy_dir(&path, &target, i18n)?;
         } else {
-            std::fs::copy(&path, &target).map_err(|e| format!("no se pudo copiar: {e}"))?;
+            std::fs::copy(&path, &target).map_err(|e| {
+                i18n.format(TextKey::ExportCopyFailed, &[("error", &e.to_string())])
+            })?;
         }
     }
     Ok(())
@@ -284,21 +374,30 @@ fn collect_dir(
     dir: &Path,
     project_root: &Path,
     entries: &mut Vec<(String, Vec<u8>)>,
+    i18n: I18n,
 ) -> Result<(), String> {
-    for entry in
-        std::fs::read_dir(dir).map_err(|e| format!("no se pudo leer {}: {e}", dir.display()))?
-    {
-        let entry = entry.map_err(|e| format!("entrada ilegible: {e}"))?;
+    let read_error = |path: &Path, error: std::io::Error| {
+        i18n.format(
+            TextKey::ExportReadFileFailed,
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
+        )
+    };
+    for entry in std::fs::read_dir(dir).map_err(|e| read_error(dir, e))? {
+        let entry = entry.map_err(|e| {
+            i18n.format(TextKey::ExportUnreadableEntry, &[("error", &e.to_string())])
+        })?;
         let path = entry.path();
         if path.is_dir() {
-            collect_dir(&path, project_root, entries)?;
+            collect_dir(&path, project_root, entries, i18n)?;
         } else if let Some(rel) = path
             .strip_prefix(project_root)
             .ok()
             .and_then(|p| p.to_str())
         {
-            let content = std::fs::read(&path)
-                .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+            let content = std::fs::read(&path).map_err(|e| read_error(&path, e))?;
             entries.push((rel.replace('\\', "/"), content));
         }
     }
@@ -311,6 +410,7 @@ fn collect_dir(
 fn compress_project_textures(
     project_root: &Path,
     entries: &mut Vec<(String, Vec<u8>)>,
+    i18n: I18n,
 ) -> Result<(), String> {
     let assets_dir = project_root.join("assets");
     if !assets_dir.is_dir() {
@@ -324,15 +424,28 @@ fn compress_project_textures(
         project_root: &Path,
         texcache: &Path,
         entries: &mut Vec<(String, Vec<u8>)>,
+        i18n: I18n,
     ) -> Result<(), String> {
-        for entry in
-            std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?
-        {
+        let path_error = |path: &Path, error: std::io::Error| {
+            i18n.format(
+                TextKey::ExportPathError,
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &error.to_string()),
+                ],
+            )
+        };
+        for entry in std::fs::read_dir(dir).map_err(|error| path_error(dir, error))? {
             let path = entry
-                .map_err(|error| format!("entrada ilegible: {error}"))?
+                .map_err(|error| {
+                    i18n.format(
+                        TextKey::ExportUnreadableEntry,
+                        &[("error", &error.to_string())],
+                    )
+                })?
                 .path();
             if path.is_dir() {
-                walk(&path, project_root, texcache, entries)?;
+                walk(&path, project_root, texcache, entries, i18n)?;
                 continue;
             }
             let extension = path
@@ -346,13 +459,11 @@ fn compress_project_textures(
             if !is_image {
                 continue;
             }
-            let bytes =
-                std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            let bytes = std::fs::read(&path).map_err(|error| path_error(&path, error))?;
             let hash = gn_core::store::content_hash(&bytes);
             let cache_file = texcache.join(format!("{hash}.ztex"));
             let ztex_bytes = if cache_file.is_file() {
-                std::fs::read(&cache_file)
-                    .map_err(|error| format!("{}: {error}", cache_file.display()))?
+                std::fs::read(&cache_file).map_err(|error| path_error(&cache_file, error))?
             } else {
                 let image = match gn_assets::load_image(&path) {
                     Ok(image) => image,
@@ -370,7 +481,9 @@ fn compress_project_textures(
             };
             let relative = path
                 .strip_prefix(project_root)
-                .map_err(|error| format!("ruta inválida: {error}"))?
+                .map_err(|error| {
+                    i18n.format(TextKey::ExportInvalidPath, &[("error", &error.to_string())])
+                })?
                 .to_string_lossy()
                 .replace('\\', "/");
             let ztex_relative = std::path::Path::new(&relative)
@@ -382,7 +495,7 @@ fn compress_project_textures(
         Ok(())
     }
 
-    walk(&assets_dir, project_root, &texcache, entries)?;
+    walk(&assets_dir, project_root, &texcache, entries, i18n)?;
     Ok(())
 }
 
@@ -445,6 +558,7 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::Packed,
             &runtime,
+            I18n::english(),
         )
         .expect("exporta");
         assert!(report.executable.is_file());
@@ -468,6 +582,7 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::OpenFolder,
             &runtime,
+            I18n::english(),
         )
         .expect("exporta");
         assert!(report.executable.is_file());
@@ -490,9 +605,23 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::Packed,
             &dir.join("no_existe.exe"),
+            I18n::english(),
         )
         .expect_err("sin runtime");
         assert!(err.contains("runtime"), "{err}");
+        let err_es = package_game(
+            &project,
+            &config,
+            &dir.join("salida"),
+            vec![],
+            ExportPlatform::Windows,
+            ExportMode::Packed,
+            &dir.join("no_existe.exe"),
+            I18n::spanish(),
+        )
+        .expect_err("sin runtime");
+        assert!(err_es.contains("runtime"), "{err_es}");
+        assert!(err_es.contains("no existe"), "{err_es}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -520,6 +649,7 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::Packed,
             &runtime,
+            I18n::english(),
         )
         .expect("exporta");
         let zpak = gn_project::ZpakReader::open(report.zpak.as_ref().unwrap()).expect("zpak");
@@ -550,6 +680,7 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::OpenFolder,
             &runtime,
+            I18n::english(),
         )
         .expect("exporta");
         assert!(report.executable.is_file());
@@ -594,6 +725,7 @@ mod tests {
             ExportPlatform::Windows,
             ExportMode::Packed,
             &runtime,
+            I18n::english(),
         )
         .expect("exporta");
         let loose_icos: Vec<_> = std::fs::read_dir(&output)
@@ -614,5 +746,17 @@ mod tests {
         );
         assert!(crate::pe_icon::has_group_icon(&report.executable).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_game_name_follows_the_locale() {
+        assert_eq!(sanitize_name("   ", I18n::english()), "Game");
+        assert_eq!(sanitize_name("   ", I18n::spanish()), "Juego");
+        let expected_executable = if cfg!(windows) { "Game.exe" } else { "Game" };
+        assert_eq!(executable_name("", I18n::english()), expected_executable);
+        assert_eq!(
+            default_output_dir(Path::new("proyecto"), "", I18n::english()),
+            PathBuf::from("proyecto").join("export").join("Game")
+        );
     }
 }

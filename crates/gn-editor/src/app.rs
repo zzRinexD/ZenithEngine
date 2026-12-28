@@ -8218,7 +8218,7 @@ impl EditorApp {
                 let config = crate::project::ZenConfig::load(project.root())
                     .and_then(|r| r.ok())
                     .unwrap_or_default();
-                crate::export::default_output_dir(project.root(), &config.game_name)
+                crate::export::default_output_dir(project.root(), &config.game_name, self.i18n)
             }
             None => std::path::PathBuf::new(),
         };
@@ -8334,14 +8334,15 @@ impl EditorApp {
         let mode = self.export.mode;
         let workspace = crate::export::workspace_root();
         let precompiled_runtime = crate::export::precompiled_runtime_next_to_editor();
+        let i18n = self.i18n;
         let (sender, receiver) = std::sync::mpsc::channel();
         self.export.receiver = Some(receiver);
         self.export.running = true;
         self.export.status = if precompiled_runtime.is_some() {
             // GameDitor portable: el runtime ya viaja junto al editor.
-            self.i18n.t(TextKey::ExportPackaging).to_string()
+            i18n.t(TextKey::ExportPackaging).to_string()
         } else {
-            self.i18n.t(TextKey::ExportCompiling).to_string()
+            i18n.t(TextKey::ExportCompiling).to_string()
         };
         std::thread::spawn(move || {
             let runtime_exe = if let Some(precompiled) = precompiled_runtime {
@@ -8360,8 +8361,9 @@ impl EditorApp {
                 {
                     Ok(child) => child,
                     Err(error) => {
-                        let _ = sender.send(ExportMessage::Failed(format!(
-                            "no se pudo ejecutar cargo: {error}"
+                        let _ = sender.send(ExportMessage::Failed(i18n.format(
+                            TextKey::ExportCargoSpawnFailed,
+                            &[("error", &error.to_string())],
                         )));
                         return;
                     }
@@ -8389,14 +8391,18 @@ impl EditorApp {
                 match child.wait() {
                     Ok(status) if status.success() => crate::export::runtime_executable(&workspace),
                     Ok(_) => {
-                        let _ = sender.send(ExportMessage::Failed(format!(
-                            "cargo build --release: {}",
-                            tail.join("\n")
+                        let _ = sender.send(ExportMessage::Failed(i18n.format(
+                            TextKey::ExportCargoBuildFailed,
+                            &[("error", &tail.join("\n"))],
                         )));
                         return;
                     }
                     Err(error) => {
-                        let _ = sender.send(ExportMessage::Failed(format!("cargo: {error}")));
+                        let _ =
+                            sender.send(ExportMessage::Failed(i18n.format(
+                                TextKey::ExportCargoFailed,
+                                &[("error", &error.to_string())],
+                            )));
                         return;
                     }
                 }
@@ -8413,6 +8419,7 @@ impl EditorApp {
                 platform,
                 mode,
                 &runtime_exe,
+                i18n,
             ) {
                 Ok(report) => {
                     let _ = sender.send(ExportMessage::Done(report.output_dir));
@@ -8508,8 +8515,11 @@ impl EditorApp {
                                 i18n.t(TextKey::SettingsIconPath),
                                 icon
                             )),
-                            None => ui
-                                .label(format!("{}: (ninguno)", i18n.t(TextKey::SettingsIconPath))),
+                            None => ui.label(format!(
+                                "{}: {}",
+                                i18n.t(TextKey::SettingsIconPath),
+                                i18n.t(TextKey::NoneOption)
+                            )),
                         };
                         ui.label(format!(
                             "{}: {}",
@@ -8538,7 +8548,10 @@ impl EditorApp {
                         ui.label(format!(
                             "{}: {}",
                             i18n.t(TextKey::SettingsStartScene),
-                            config.start_scene.as_deref().unwrap_or("(primera escena)")
+                            config
+                                .start_scene
+                                .as_deref()
+                                .unwrap_or(i18n.t(TextKey::FirstSceneDefault))
                         ));
                     } else {
                         ui.label(i18n.t(TextKey::ExportComingSoon));
@@ -8655,7 +8668,7 @@ impl EditorApp {
                     ui.label(&self.export.status);
                     if !self.export.running {
                         if let Some(dir) = &self.export.export_done_dir {
-                            if ui.button("Abrir carpeta").clicked() {
+                            if ui.button(i18n.t(TextKey::OpenFolder)).clicked() {
                                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
                             }
                         }
@@ -8753,7 +8766,7 @@ impl EditorApp {
                                 && let Some(project_root) = &project_root
                             {
                                 if let Some(chosen) = rfd::FileDialog::new()
-                                    .add_filter("Icono Windows", &["ico"])
+                                    .add_filter(i18n.t(TextKey::WindowsIconFilter), &["ico"])
                                     .set_directory(project_root.clone())
                                     .pick_file()
                                 {
@@ -8780,9 +8793,9 @@ impl EditorApp {
                                 .map(|root| root.join(&dlg.icon_path))
                                 .unwrap_or_default();
                             if icon_path.is_file() {
-                                ui.label("✓ icon.ico listo");
+                                ui.label(i18n.t(TextKey::IconReady));
                             } else {
-                                ui.colored_label(egui::Color32::RED, "icono no encontrado");
+                                ui.colored_label(egui::Color32::RED, i18n.t(TextKey::IconNotFound));
                             }
                         }
                         ui.end_row();
@@ -8860,7 +8873,7 @@ impl EditorApp {
                         ui.label(i18n.t(TextKey::SettingsStartScene));
                         egui::ComboBox::new("settings_start_scene", "")
                             .selected_text(if dlg.start_scene.is_empty() {
-                                "(primera escena)".into()
+                                i18n.t(TextKey::FirstSceneDefault).to_string()
                             } else {
                                 dlg.start_scene.clone()
                             })
@@ -8868,7 +8881,7 @@ impl EditorApp {
                                 if ui
                                     .selectable_label(
                                         dlg.start_scene.is_empty(),
-                                        "(primera escena)",
+                                        i18n.t(TextKey::FirstSceneDefault),
                                     )
                                     .changed()
                                 {
@@ -16731,7 +16744,7 @@ impl EditorApp {
                     self.i18n.t(TextKey::ConsoleCopyAll),
                     ConsoleActionIcon::Clipboard,
                 ) {
-                    ui.ctx().copy_text(self.console.copy_all_text());
+                    ui.ctx().copy_text(self.console.copy_all_text(self.i18n));
                 }
                 if console_action_button(
                     ui,
@@ -16916,6 +16929,7 @@ impl EditorApp {
                     ipc_port,
                     project_dir,
                     cmd,
+                    self.i18n,
                     self.console.terminal_pending.clone(),
                 );
             }
@@ -17397,7 +17411,7 @@ fn render_log_card(
                     .inner_margin(egui::Margin::symmetric(6, 2))
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(entry.level.badge())
+                            egui::RichText::new(i18n.t(entry.level.badge_key()))
                                 .size(10.0)
                                 .strong()
                                 .color(style.badge_fg),

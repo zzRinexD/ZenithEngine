@@ -6,6 +6,8 @@
 
 use std::collections::VecDeque;
 
+use gn_i18n::{I18n, TextKey};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleTab {
     Logs,
@@ -26,13 +28,18 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// Etiqueta visible en la cabecera de una tarjeta.
-    pub fn badge(self) -> &'static str {
+    /// Clave de la etiqueta visible en la cabecera de una tarjeta.
+    pub fn badge_key(self) -> TextKey {
         match self {
-            LogLevel::Info => "INFO",
-            LogLevel::Warn => "WARN",
-            LogLevel::Error => "ERROR",
+            LogLevel::Info => TextKey::ConsoleBadgeInfo,
+            LogLevel::Warn => TextKey::ConsoleBadgeWarn,
+            LogLevel::Error => TextKey::ConsoleBadgeError,
         }
+    }
+
+    /// Etiqueta visible en la cabecera de una tarjeta.
+    pub fn badge(self, i18n: I18n) -> &'static str {
+        i18n.t(self.badge_key())
     }
 }
 
@@ -392,7 +399,7 @@ impl ConsoleState {
     }
 
     /// Texto plano de todas las entradas para el portapapeles.
-    pub fn copy_all_text(&self) -> String {
+    pub fn copy_all_text(&self, i18n: I18n) -> String {
         let mut text = String::new();
         for (index, entry) in self.logs.iter().enumerate() {
             if index > 0 {
@@ -401,7 +408,7 @@ impl ConsoleState {
             text.push_str(&format!(
                 "[{}] {} {}",
                 entry.timestamp,
-                entry.level.badge(),
+                entry.level.badge(i18n),
                 entry.message
             ));
             if let Some(location) = entry.location() {
@@ -415,13 +422,13 @@ impl ConsoleState {
         text
     }
 
-    pub fn parse_command_line(&self, line: &str) -> Result<ZenithCommand, String> {
+    pub fn parse_command_line(&self, line: &str, i18n: I18n) -> Result<ZenithCommand, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.is_empty() {
-            return Err("comando vacío".into());
+            return Err(i18n.t(TextKey::TerminalCommandEmpty).to_string());
         }
         if parts[0] != "zenith" && parts[0] != "help" && parts[0] != "clear" {
-            return Err(format!("comando desconocido: {}", parts[0]));
+            return Err(i18n.format(TextKey::TerminalUnknownCommand, &[("command", parts[0])]));
         }
         if parts[0] == "help" {
             return Ok(ZenithCommand::Help);
@@ -431,12 +438,14 @@ impl ConsoleState {
         }
         // zenith ...
         if parts.len() < 2 {
-            return Err("uso: zenith <subcomando>".into());
+            return Err(i18n.t(TextKey::TerminalUsageSubcommand).to_string());
         }
+        let invalid_axis =
+            |axis: &str| i18n.format(TextKey::TerminalInvalidCoordinate, &[("axis", axis)]);
         match parts[1] {
             "create" => {
                 if parts.len() < 3 {
-                    return Err("uso: zenith create <tipo>".into());
+                    return Err(i18n.t(TextKey::TerminalUsageCreate).to_string());
                 }
                 let kind = parts[2].to_string();
                 let mut name = None;
@@ -448,51 +457,50 @@ impl ConsoleState {
                     match parts[i] {
                         "--name" => {
                             if i + 1 >= parts.len() {
-                                return Err("--name requiere valor".into());
+                                return Err(i18n.t(TextKey::TerminalNameRequiresValue).to_string());
                             }
                             name = Some(parts[i + 1].to_string());
                             i += 2;
                         }
                         "--position" => {
                             if i + 3 >= parts.len() {
-                                return Err("--position requiere x y z".into());
+                                return Err(i18n
+                                    .t(TextKey::TerminalPositionRequiresXyz)
+                                    .to_string());
                             }
-                            let x: f32 =
-                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 =
-                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 =
-                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 = parts[i + 1].parse().map_err(|_| invalid_axis("x"))?;
+                            let y: f32 = parts[i + 2].parse().map_err(|_| invalid_axis("y"))?;
+                            let z: f32 = parts[i + 3].parse().map_err(|_| invalid_axis("z"))?;
                             position = Some([x, y, z]);
                             i += 4;
                         }
                         "--rotation" => {
                             if i + 3 >= parts.len() {
-                                return Err("--rotation requiere x y z".into());
+                                return Err(i18n
+                                    .t(TextKey::TerminalRotationRequiresXyz)
+                                    .to_string());
                             }
-                            let x: f32 =
-                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 =
-                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 =
-                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 = parts[i + 1].parse().map_err(|_| invalid_axis("x"))?;
+                            let y: f32 = parts[i + 2].parse().map_err(|_| invalid_axis("y"))?;
+                            let z: f32 = parts[i + 3].parse().map_err(|_| invalid_axis("z"))?;
                             rotation = Some([x, y, z]);
                             i += 4;
                         }
                         "--scale" => {
                             if i + 3 >= parts.len() {
-                                return Err("--scale requiere x y z".into());
+                                return Err(i18n.t(TextKey::TerminalScaleRequiresXyz).to_string());
                             }
-                            let x: f32 =
-                                parts[i + 1].parse().map_err(|_| "x inválido".to_string())?;
-                            let y: f32 =
-                                parts[i + 2].parse().map_err(|_| "y inválido".to_string())?;
-                            let z: f32 =
-                                parts[i + 3].parse().map_err(|_| "z inválido".to_string())?;
+                            let x: f32 = parts[i + 1].parse().map_err(|_| invalid_axis("x"))?;
+                            let y: f32 = parts[i + 2].parse().map_err(|_| invalid_axis("y"))?;
+                            let z: f32 = parts[i + 3].parse().map_err(|_| invalid_axis("z"))?;
                             scale = Some([x, y, z]);
                             i += 4;
                         }
-                        other => return Err(format!("flag desconocido: {}", other)),
+                        other => {
+                            return Err(
+                                i18n.format(TextKey::TerminalUnknownFlag, &[("flag", other)])
+                            );
+                        }
                     }
                 }
                 Ok(ZenithCommand::Create {
@@ -504,39 +512,39 @@ impl ConsoleState {
                 })
             }
             "move" => {
-                if parts.len() < 5 {
-                    return Err("uso: zenith move <entidad> <x> <y> <z>".into());
+                if parts.len() < 6 {
+                    return Err(i18n.t(TextKey::TerminalUsageMove).to_string());
                 }
                 let entity = parts[2].to_string();
-                let x: f32 = parts[3].parse().map_err(|_| "x inválido".to_string())?;
-                let y: f32 = parts[4].parse().map_err(|_| "y inválido".to_string())?;
-                let z: f32 = parts[5].parse().map_err(|_| "z inválido".to_string())?;
+                let x: f32 = parts[3].parse().map_err(|_| invalid_axis("x"))?;
+                let y: f32 = parts[4].parse().map_err(|_| invalid_axis("y"))?;
+                let z: f32 = parts[5].parse().map_err(|_| invalid_axis("z"))?;
                 Ok(ZenithCommand::Move {
                     entity,
                     pos: [x, y, z],
                 })
             }
             "rotate" => {
-                if parts.len() < 5 {
-                    return Err("uso: zenith rotate <entidad> <x> <y> <z>".into());
+                if parts.len() < 6 {
+                    return Err(i18n.t(TextKey::TerminalUsageRotate).to_string());
                 }
                 let entity = parts[2].to_string();
-                let x: f32 = parts[3].parse().map_err(|_| "x inválido".to_string())?;
-                let y: f32 = parts[4].parse().map_err(|_| "y inválido".to_string())?;
-                let z: f32 = parts[5].parse().map_err(|_| "z inválido".to_string())?;
+                let x: f32 = parts[3].parse().map_err(|_| invalid_axis("x"))?;
+                let y: f32 = parts[4].parse().map_err(|_| invalid_axis("y"))?;
+                let z: f32 = parts[5].parse().map_err(|_| invalid_axis("z"))?;
                 Ok(ZenithCommand::Rotate {
                     entity,
                     rot: [x, y, z],
                 })
             }
             "scale" => {
-                if parts.len() < 5 {
-                    return Err("uso: zenith scale <entidad> <x> <y> <z>".into());
+                if parts.len() < 6 {
+                    return Err(i18n.t(TextKey::TerminalUsageScale).to_string());
                 }
                 let entity = parts[2].to_string();
-                let x: f32 = parts[3].parse().map_err(|_| "x inválido".to_string())?;
-                let y: f32 = parts[4].parse().map_err(|_| "y inválido".to_string())?;
-                let z: f32 = parts[5].parse().map_err(|_| "z inválido".to_string())?;
+                let x: f32 = parts[3].parse().map_err(|_| invalid_axis("x"))?;
+                let y: f32 = parts[4].parse().map_err(|_| invalid_axis("y"))?;
+                let z: f32 = parts[5].parse().map_err(|_| invalid_axis("z"))?;
                 Ok(ZenithCommand::Scale {
                     entity,
                     scl: [x, y, z],
@@ -544,14 +552,14 @@ impl ConsoleState {
             }
             "delete" => {
                 if parts.len() < 3 {
-                    return Err("uso: zenith delete <entidad>".into());
+                    return Err(i18n.t(TextKey::TerminalUsageDelete).to_string());
                 }
                 Ok(ZenithCommand::Delete {
                     entity: parts[2].to_string(),
                 })
             }
             "list" => Ok(ZenithCommand::List),
-            other => Err(format!("subcomando desconocido: {}", other)),
+            other => Err(i18n.format(TextKey::TerminalUnknownSubcommand, &[("subcommand", other)])),
         }
     }
 }
@@ -566,6 +574,7 @@ pub fn run_terminal_command(
     ipc_port: Option<u16>,
     project_dir: Option<std::path::PathBuf>,
     command: String,
+    i18n: I18n,
     pending: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     std::thread::spawn(move || {
@@ -591,9 +600,12 @@ pub fn run_terminal_command(
             };
             let mut g = pending.lock().unwrap();
             if new.exists() {
-                g.push(format!("(cd -> {})", new.display()));
+                g.push(i18n.format(
+                    TextKey::TerminalChangedDirectory,
+                    &[("path", &new.display().to_string())],
+                ));
             } else {
-                g.push(format!("cd: no such directory: {target}"));
+                g.push(i18n.format(TextKey::TerminalDirectoryNotFound, &[("path", target)]));
             }
             return;
         }
@@ -647,7 +659,7 @@ pub fn run_terminal_command(
             }
             Err(e) => {
                 let mut g = pending.lock().unwrap();
-                g.push(format!("failed to spawn: {e}"));
+                g.push(i18n.format(TextKey::TerminalSpawnFailed, &[("error", &e.to_string())]));
             }
         }
     });
@@ -798,8 +810,72 @@ mod tests {
         state.push_log(LogEntry::new(LogLevel::Error, "error", None));
         assert_eq!(state.warning_count(), 1);
         assert_eq!(state.error_count(), 1);
-        let text = state.copy_all_text();
+        let text = state.copy_all_text(I18n::english());
         assert!(text.contains("WARN warn"));
         assert!(text.contains("ERROR error"));
+        let text = state.copy_all_text(I18n::spanish());
+        assert!(text.contains("AVISO warn"));
+        assert!(text.contains("ERROR error"));
+    }
+
+    #[test]
+    fn parser_command_errors_are_localized() {
+        let state = ConsoleState::default();
+        let es = I18n::spanish();
+        assert_eq!(
+            state.parse_command_line("", es).unwrap_err(),
+            "comando vacío"
+        );
+        assert_eq!(
+            state.parse_command_line("otro", es).unwrap_err(),
+            "comando desconocido: otro"
+        );
+        assert_eq!(
+            state.parse_command_line("zenith create", es).unwrap_err(),
+            "uso: zenith create <tipo>"
+        );
+        assert_eq!(
+            state
+                .parse_command_line("zenith create cubo --name", es)
+                .unwrap_err(),
+            "--name requiere valor"
+        );
+        assert_eq!(
+            state
+                .parse_command_line("zenith create cubo --position 1 x 3", es)
+                .unwrap_err(),
+            "y inválido"
+        );
+        assert_eq!(
+            state
+                .parse_command_line("zenith move cubo 1 2", es)
+                .unwrap_err(),
+            "uso: zenith move <entidad> <x> <y> <z>"
+        );
+        assert_eq!(
+            state
+                .parse_command_line("zenith create cubo --raro", es)
+                .unwrap_err(),
+            "flag desconocido: --raro"
+        );
+        assert_eq!(
+            state.parse_command_line("zenith foo", es).unwrap_err(),
+            "subcomando desconocido: foo"
+        );
+        let en = I18n::english();
+        assert_eq!(
+            state.parse_command_line("", en).unwrap_err(),
+            "empty command"
+        );
+        assert_eq!(
+            state.parse_command_line("otro", en).unwrap_err(),
+            "unknown command: otro"
+        );
+        assert_eq!(
+            state
+                .parse_command_line("zenith create cubo --name", en)
+                .unwrap_err(),
+            "--name requires a value"
+        );
     }
 }
