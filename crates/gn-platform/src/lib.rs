@@ -1211,8 +1211,8 @@ impl<A: App> ApplicationHandler for Host<A> {
             }
         }
         if let DeviceEvent::MouseMotion { delta } = event {
-            let accum =
-                accumulates_mouse_motion(self.input.mouse_captured, self.app.wants_mouse_capture());
+            let wants = self.focused && self.app.wants_mouse_capture();
+            let accum = accumulates_mouse_motion(self.input.mouse_captured, wants);
             if accum {
                 self.input.mouse_delta.0 += delta.0 as f32;
                 self.input.mouse_delta.1 += delta.1 as f32;

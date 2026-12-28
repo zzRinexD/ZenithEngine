@@ -625,6 +625,21 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
             Ok(table)
         })?,
     )?;
+    let position_state = state.clone();
+    table.set(
+        "mouse_position",
+        lua.create_function(move |lua, ()| {
+            match position_state.borrow().input.cursor {
+                Some(cursor) => {
+                    let table = lua.create_table()?;
+                    table.set("x", cursor[0])?;
+                    table.set("y", cursor[1])?;
+                    Ok(Value::Table(table))
+                }
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
     let button_state = state.clone();
     table.set(
         "is_mouse_button_down",
@@ -646,9 +661,10 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
                 .commands
                 .push(HostCommand::SetCursorLocked { locked });
             let mut state = locked_state.borrow_mut();
-            Rc::make_mut(&mut state.input).cursor_locked = locked;
+            let input = Rc::make_mut(&mut state.input);
+            input.cursor_locked = locked;
             if locked {
-                Rc::make_mut(&mut state.input).cursor_visible = false;
+                input.cursor_visible = false;
             }
             Ok(())
         })?,

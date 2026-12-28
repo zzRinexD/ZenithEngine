@@ -262,6 +262,24 @@ pub(crate) fn apply_ui_visual_transforms(world: &mut gn_scene::World, asset_sour
     world.propagate();
 }
 
+/// Estado de captura de cursor efectivamente aplicado a la ventana, para
+/// evitar repetir `set_cursor_grab`/`warn!` en cada frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedCursor {
+    locked: bool,
+    focused: bool,
+    viewport_captured: bool,
+    visible: bool,
+    /// 0 = None, 1 = Locked, 2 = Confined.
+    grab: u8,
+}
+
+/// ¿Debe capturarse el cursor? Solo si el juego lo pidió, hay foco y el
+/// Viewport ya lo capturó (clic). Pura para poder probarla sin ventana.
+fn should_capture_cursor(locked: bool, focused: bool, viewport_captured: bool) -> bool {
+    locked && focused && viewport_captured
+}
+
 /// Aplicación mínima del juego: renderer Vulkan + sesión de juego.
 struct RuntimeApp {
     project: game::GameProject,
@@ -271,6 +289,9 @@ struct RuntimeApp {
     camera: Camera,
     size: (u32, u32),
     minimized: bool,
+    focused: bool,
+    viewport_captured: bool,
+    applied_cursor: Option<AppliedCursor>,
     exit_requested: bool,
     previous_keys: HashSet<KeyCode>,
     /// Botón izquierdo mantenido y sus flancos, para la UI (D128).
@@ -302,6 +323,9 @@ impl RuntimeApp {
             camera: Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3),
             size: (1280, 720),
             minimized: false,
+            focused: true,
+            viewport_captured: true,
+            applied_cursor: None,
             exit_requested: false,
             previous_keys: HashSet::new(),
             left_down: false,
@@ -550,10 +574,15 @@ impl App for RuntimeApp {
                 self.pointer.left();
                 self.cursor_delta = (0.0, 0.0);
             }
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+            }
             WindowEvent::Focused(false) => {
                 // Sin foco no llegan los flancos de suelta: se sueltan los
                 // botones para no dejar pulsaciones pendientes (lo mismo que
                 // hace el release_all de la plataforma con su InputState).
+                self.focused = false;
+                self.viewport_captured = false;
                 self.left_down = false;
                 self.left_pressed = false;
                 self.left_released = false;
@@ -568,6 +597,16 @@ impl App for RuntimeApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == winit::event::ElementState::Pressed;
+                if pressed && *button == winit::event::MouseButton::Left {
+                    let locked = self
+                        .session
+                        .as_ref()
+                        .map(|session| session.cursor_locked)
+                        .unwrap_or(false);
+                    if locked {
+                        self.viewport_captured = true;
+                    }
+                }
                 match button {
                     winit::event::MouseButton::Left => {
                         self.left_down = pressed;
@@ -621,6 +660,15 @@ impl App for RuntimeApp {
             self.pointer.accumulate(mouse_delta);
         }
         let mut snapshot = game::input_snapshot(&input.keys, &self.previous_keys, mouse_delta);
+        // Estado real del cursor para los scripts (D135): solo bloqueado si
+        // el juego lo pidió, la ventana tiene foco y el Viewport lo capturó.
+        snapshot.cursor_locked =
+            locked && self.focused && self.viewport_captured;
+        snapshot.cursor_visible = self
+            .session
+            .as_ref()
+            .map(|session| session.cursor_visible)
+            .unwrap_or(true);
         // El puntero alimenta el hit-test de la UI: píxeles físicos de la
         // ventana (origen arriba-izquierda) y flancos de los botones.
         snapshot.cursor = self.pointer.cursor();
@@ -671,18 +719,28 @@ impl App for RuntimeApp {
     fn on_update_with_window(&mut self, dt: f32, input: &InputState, window: &Window) {
         self.on_update(dt, input);
         if let Some(session) = &self.session {
-            apply_cursor(window, session.cursor_locked, session.cursor_visible);
+            apply_cursor(
+                window,
+                session.cursor_locked,
+                session.cursor_visible,
+                self.focused,
+                self.viewport_captured,
+                &mut self.applied_cursor,
+            );
         }
     }
 
     /// D137: con el cursor bloqueado el Host acumula `DeviceEvent::MouseMotion`
     /// en `InputState::mouse_delta` para que el delta relativo fluya.
     fn wants_mouse_capture(&self) -> bool {
-        let want = self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.cursor_locked);
-        want
+        should_capture_cursor(
+            self.session
+                .as_ref()
+                .map(|session| session.cursor_locked)
+                .unwrap_or(false),
+            self.focused,
+            self.viewport_captured,
+        )
     }
 
     fn on_render(&mut self, window: &Window) {
@@ -793,32 +851,107 @@ impl App for RuntimeApp {
 
 /// Aplica la captura y visibilidad del cursor solicitada por el script.
 /// `Locked` requiere ocultar el cursor del sistema; `Confined` es fallback
-/// cuando el WM no soporta bloqueo real.
-fn apply_cursor(window: &Window, locked: bool, visible: bool) {
-    let grab = if locked {
+/// cuando el WM no soporta bloqueo real. `applied` evita repetir
+/// `set_cursor_grab` y los `warn!` en cada frame.
+fn apply_cursor(
+    window: &Window,
+    locked: bool,
+    visible: bool,
+    focused: bool,
+    viewport_captured: bool,
+    applied: &mut Option<AppliedCursor>,
+) {
+    let should_capture = locked && focused && viewport_captured;
+
+    // Estado efectivamente deseado (sin contar el modo de grab conseguido).
+    let desired = AppliedCursor {
+        locked,
+        focused,
+        viewport_captured,
+        visible,
+        grab: 0,
+    };
+
+    // Si nada cambió, solo recentrar en modo Confined (evita tocar borde).
+    if let Some(prev) = *applied
+        && prev.locked == desired.locked
+        && prev.focused == desired.focused
+        && prev.viewport_captured == desired.viewport_captured
+        && prev.visible == desired.visible
+    {
+        if should_capture && prev.grab == 2 {
+            let size = window.inner_size();
+            let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
+                size.width / 2,
+                size.height / 2,
+            ));
+        }
+        return;
+    }
+
+    let mut grab_code: u8 = 0;
+    if !locked {
+        // Cursor libre: honrar la visibilidad pedida.
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        let _ = window.set_cursor_visible(visible);
+    } else if !should_capture {
+        // Bloqueado por Lua pero sin foco/captura real: liberar y mostrar.
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        let _ = window.set_cursor_visible(true);
+    } else {
+        // Captura real: intentar Locked y caer a Confined.
         match window.set_cursor_grab(CursorGrabMode::Locked) {
-            Ok(()) => CursorGrabMode::Locked,
+            Ok(()) => {
+                grab_code = 1;
+            }
             Err(_) => {
                 warn!("runtime: grab Locked no soportado, usando Confined");
                 match window.set_cursor_grab(CursorGrabMode::Confined) {
-                    Ok(()) => CursorGrabMode::Confined,
-                    Err(_) => {
-                        warn!("runtime: no se pudo capturar el cursor");
-                        CursorGrabMode::None
+                    Ok(()) => {
+                        grab_code = 2;
+                    }
+                    Err(err) => {
+                        warn!("runtime: no se pudo capturar el cursor: {err}");
+                        grab_code = 0;
                     }
                 }
             }
         }
-    } else {
-        match window.set_cursor_grab(CursorGrabMode::None) {
-            Ok(()) => {}
-            Err(e) => {
-                warn!("runtime: no se pudo liberar el cursor: {e}");
+        if grab_code == 0 {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            let _ = window.set_cursor_visible(true);
+        } else {
+            if grab_code == 2 {
+                let size = window.inner_size();
+                let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
+                    size.width / 2,
+                    size.height / 2,
+                ));
             }
+            let _ = window.set_cursor_visible(visible || grab_code == 0);
         }
-        CursorGrabMode::None
-    };
-    let _ = window.set_cursor_visible(visible || grab == CursorGrabMode::None);
+    }
+
+    *applied = Some(AppliedCursor {
+        locked,
+        focused,
+        viewport_captured,
+        visible,
+        grab: grab_code,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_capture_cursor_requires_all_three() {
+        assert!(should_capture_cursor(true, true, true));
+        assert!(!should_capture_cursor(false, true, true));
+        assert!(!should_capture_cursor(true, false, true));
+        assert!(!should_capture_cursor(true, true, false));
+    }
 }
 
 /// Sube una malla preparada al renderer.

@@ -2399,6 +2399,26 @@ mod tests {
         );
     }
 
+    /// `input.mouse_position()` devuelve la posición del cursor en píxeles
+    /// físicos (o nil si está fuera de la ventana).
+    #[test]
+    fn the_cursor_position_is_exposed_to_lua() {
+        let source = r#"
+            function update(dt)
+                local pos = input.mouse_position()
+                if pos == nil then
+                    log.info("nil")
+                else
+                    log.info(tostring(pos.x) .. "," .. tostring(pos.y))
+                end
+            end
+        "#;
+        let mut manager = ScriptManager::new();
+        manager.add(spec(1, source));
+        let reports = manager.update(&context());
+        assert_eq!(messages(&reports[0]), ["10.0,20.0"]);
+    }
+
     /// La tabla `audio` existe en todos los scripts y cada función apila su
     /// orden con un handle propio; `entity` y `world.find(...).id` valen
     /// como entidad en `play_on`/`loop_on`.
