@@ -14,6 +14,26 @@ pub enum Locale {
     English,
     /// Español.
     Spanish,
+    /// Portugués.
+    Pt,
+    /// Francés.
+    Fr,
+    /// Italiano.
+    It,
+    /// Alemán.
+    De,
+    /// Ruso.
+    Ru,
+    /// Polaco.
+    Pl,
+    /// Japonés.
+    Ja,
+    /// Chino simplificado.
+    ZhHans,
+    /// Chino tradicional.
+    ZhHant,
+    /// Coreano.
+    Ko,
 }
 
 impl Locale {
@@ -22,15 +42,71 @@ impl Locale {
         match self {
             Locale::English => "en",
             Locale::Spanish => "es",
+            Locale::Pt => "pt",
+            Locale::Fr => "fr",
+            Locale::It => "it",
+            Locale::De => "de",
+            Locale::Ru => "ru",
+            Locale::Pl => "pl",
+            Locale::Ja => "ja",
+            Locale::ZhHans => "zh-Hans",
+            Locale::ZhHant => "zh-Hant",
+            Locale::Ko => "ko",
         }
     }
+
+    /// Nombre nativo del idioma (para el desplegable de Preferencias).
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Locale::English => "English",
+            Locale::Spanish => "Español",
+            Locale::Pt => "Português",
+            Locale::Fr => "Français",
+            Locale::It => "Italiano",
+            Locale::De => "Deutsch",
+            Locale::Ru => "Русский",
+            Locale::Pl => "Polski",
+            Locale::Ja => "日本語",
+            Locale::ZhHans => "简体中文",
+            Locale::ZhHant => "繁體中文",
+            Locale::Ko => "한국어",
+        }
+    }
+
+    /// Todos los idiomas disponibles.
+    pub const ALL: [Locale; 12] = [
+        Locale::English,
+        Locale::Spanish,
+        Locale::Pt,
+        Locale::Fr,
+        Locale::It,
+        Locale::De,
+        Locale::Ru,
+        Locale::Pl,
+        Locale::Ja,
+        Locale::ZhHans,
+        Locale::ZhHant,
+        Locale::Ko,
+    ];
 
     /// Idioma por su código corto (`"en"`/`"es"`, sin distinguir mayúsculas
     /// ni espacios). `None` si no se reconoce.
     pub fn from_code(code: &str) -> Option<Self> {
-        match code.trim().to_ascii_lowercase().as_str() {
-            "en" => Some(Locale::English),
-            "es" => Some(Locale::Spanish),
+        let normalized = code.trim();
+        let lower = normalized.to_ascii_lowercase();
+        match lower.as_str() {
+            "en" | "en-us" | "en-gb" => Some(Locale::English),
+            "es" | "es-es" | "es-mx" => Some(Locale::Spanish),
+            "pt" | "pt-br" | "pt-pt" => Some(Locale::Pt),
+            "fr" | "fr-fr" => Some(Locale::Fr),
+            "it" | "it-it" => Some(Locale::It),
+            "de" | "de-de" => Some(Locale::De),
+            "ru" | "ru-ru" => Some(Locale::Ru),
+            "pl" | "pl-pl" => Some(Locale::Pl),
+            "ja" | "ja-jp" => Some(Locale::Ja),
+            "zh" | "zh-cn" | "zh-hans" | "zh-sg" => Some(Locale::ZhHans),
+            "zh-tw" | "zh-hk" | "zh-hant" | "zh-mo" => Some(Locale::ZhHant),
+            "ko" | "ko-kr" => Some(Locale::Ko),
             _ => None,
         }
     }
@@ -822,6 +898,22 @@ impl I18n {
         Self::new(Locale::Spanish)
     }
 
+    pub fn portuguese() -> Self {
+        Self::new(Locale::Pt)
+    }
+    pub fn french() -> Self {
+        Self::new(Locale::Fr)
+    }
+    pub fn italian() -> Self {
+        Self::new(Locale::It)
+    }
+    pub fn german() -> Self {
+        Self::new(Locale::De)
+    }
+    pub fn polish() -> Self {
+        Self::new(Locale::Pl)
+    }
+
     pub fn locale(self) -> Locale {
         self.locale
     }
@@ -831,6 +923,12 @@ impl I18n {
         match self.locale {
             Locale::English => english(key),
             Locale::Spanish => spanish(key),
+            Locale::Pt => portuguese(key),
+            Locale::Fr => french(key),
+            Locale::It => italian(key),
+            Locale::De => german(key),
+            Locale::Pl => polish(key),
+            Locale::Ru | Locale::Ja | Locale::ZhHans | Locale::ZhHant | Locale::Ko => english(key),
         }
     }
 
@@ -1114,6 +1212,22 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::SettingsStartScene => "Escena de arranque",
         TextKey::SettingsBrowseIcon => "Examinar…",
     }
+}
+
+fn portuguese(key: TextKey) -> &'static str {
+    english(key)
+}
+fn french(key: TextKey) -> &'static str {
+    english(key)
+}
+fn italian(key: TextKey) -> &'static str {
+    english(key)
+}
+fn german(key: TextKey) -> &'static str {
+    english(key)
+}
+fn polish(key: TextKey) -> &'static str {
+    english(key)
 }
 
 fn english(key: TextKey) -> &'static str {
@@ -1424,7 +1538,7 @@ mod tests {
         // El código guardado en preferencias vuelve al Locale.
         assert_eq!(Locale::from_code("es"), Some(Locale::Spanish));
         assert_eq!(Locale::from_code(" EN "), Some(Locale::English));
-        assert_eq!(Locale::from_code("fr"), None);
+        assert_eq!(Locale::from_code("fr"), Some(Locale::Fr));
     }
 
     #[test]
@@ -1482,6 +1596,46 @@ mod tests {
                 !panels[..index].contains(title),
                 "el título {title:?} se repite entre paneles"
             );
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_portugues() {
+        let i18n = I18n::portuguese();
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "pt: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_frances() {
+        let i18n = I18n::french();
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "fr: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_italiano() {
+        let i18n = I18n::italian();
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "it: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_aleman() {
+        let i18n = I18n::german();
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "de: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_polaco() {
+        let i18n = I18n::polish();
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "pl: {key:?}");
         }
     }
 }

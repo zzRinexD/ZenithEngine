@@ -220,6 +220,41 @@ pub fn font_definitions() -> egui::FontDefinitions {
         egui::FontFamily::Name(FONT_SEMIBOLD.into()),
         vec![FONT_SEMIBOLD.to_owned(), FONT_REGULAR.to_owned()],
     );
+
+    // Fuentes de respaldo del sistema para CJK y cirílico (D150): se
+    // registran solo si existen en disco, así el editor compila y corre en
+    // cualquier plataforma sin depender de ellas.
+    let fallback_paths: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            "C:\\\\Windows\\\\Fonts\\\\msgothic.ttc",
+            "C:\\\\Windows\\\\Fonts\\\\yuGothM.ttc",
+            "C:\\\\Windows\\\\Fonts\\\\msyh.ttc",
+            "C:\\\\Windows\\\\Fonts\\\\msjh.ttc",
+            "C:\\\\Windows\\\\Fonts\\\\malgun.ttf",
+            "C:\\\\Windows\\\\Fonts\\\\segoeui.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        ]
+    };
+    for (index, path) in fallback_paths.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("system_fallback_{index}");
+            definitions
+                .font_data
+                .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+            if let Some(proportional) = definitions
+                .families
+                .get_mut(&egui::FontFamily::Proportional)
+            {
+                proportional.push(name);
+            }
+        }
+    }
+
     definitions
 }
 

@@ -8689,11 +8689,8 @@ impl EditorApp {
             .show(ctx, |ui| {
                 ui.set_min_width(260.0);
                 ui.label(i18n.t(TextKey::Language));
-                for locale in [gn_i18n::Locale::English, gn_i18n::Locale::Spanish] {
-                    let label = match locale {
-                        gn_i18n::Locale::English => i18n.t(TextKey::LanguageEnglish),
-                        gn_i18n::Locale::Spanish => i18n.t(TextKey::LanguageSpanish),
-                    };
+                for locale in gn_i18n::Locale::ALL {
+                    let label = locale.native_name();
                     if ui.radio(i18n.locale() == locale, label).clicked() {
                         chosen = Some(locale);
                     }
