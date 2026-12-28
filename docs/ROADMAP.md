@@ -117,7 +117,7 @@ Linux Editor port.
 
 Localization & Languages (i18n):
 
-Phase 1 (LTR Languages): Editor, web, and documentation support for Portuguese, French, Italian, German, Russian, Polish, Japanese, Simplified/Traditional Chinese, and Korean.
+Phase 1 (LTR Languages): Editor, web, and documentation support for Portuguese, French, Italian, German, Russian, Polish, Japanese, Simplified/Traditional Chinese, and Korean. **100% COMPLETADA (2026-12-27): 12 idiomas × 304 claves, traducciones nativas exhaustivas sin fallback (D150).**
 
 Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require structural UI refactoring).
 - D144: optimización de ejecución de múltiples scripts por frame y pulido de UI de Terminal (micro-fix icono, auto-scroll, atajo help).
@@ -125,4 +125,4 @@ Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require
 - D148 (2026-12-27): compresión de texturas BC1/BC3 en VRAM, formato `.ztex`, pre-compresión en export y carga directa en runtime.
 
 - D149 (2026-12-27): transformadas Local/Global exactas en Inspector, Gizmos y reparenting (effective_parent_matrix, gizmos orientados, reparenting sin salto), gn-editor 372 tests OK.
-- D150 (2026-12-27): i18n LTR completo (12 idiomas), fuentes CJK/cirilico, persistencia global del idioma en el editor.
+- D150 (2026-12-27): Fase 1 (LTR) de i18n 100% COMPLETADA: 12 idiomas × 304 claves con traducciones nativas exhaustivas (sin wildcards ni fallback), fuentes CJK/cirílico, persistencia global del idioma en el editor.
