@@ -5265,6 +5265,8 @@ pub struct EditorApp {
     /// Último rect del Viewport en puntos de egui: ancla la proyección del
     /// gizmo y la usa la prueba de UI sin ventana para apuntar al cursor.
     viewport_rect: Option<egui::Rect>,
+    /// Rect del área de juego (pestaña Cámara) en PlayMode.
+    game_view_rect: Option<egui::Rect>,
     /// ¿Está el Viewport capturado (cursor grab real) durante PlayMode?
     /// Se activa al clicar dentro del Viewport y se libera con Esc/pausa/stop.
     play_viewport_captured: bool,
@@ -8072,6 +8074,7 @@ impl EditorApp {
             light_field_rects: Vec::new(),
             light_shadow_rect: None,
             viewport_rect: None,
+            game_view_rect: None,
             play_viewport_captured: false,
             pick_items_cache: None,
             viewport_size: (0, 0),
@@ -9305,10 +9308,11 @@ impl EditorApp {
             play.play_cursor_visible,
         );
 
-        // Captura real del cursor en PlayMode (Viewport y pestaña Cámara).
-        // Se evalúa aquí, una vez por frame, independientemente de la
-        // pestaña activa, para que el clic capture también en la vista
-        // Cámara (Game).
+        // Captura real del cursor en PlayMode: SOLO en la pestaña Cámara
+        // (game_view_rect). En la pestaña Viewport se fuerza liberada.
+        if self.central_tab == CentralTab::Viewport {
+            self.play_viewport_captured = false;
+        }
         if play.paused {
             self.play_viewport_captured = false;
         }
@@ -9316,19 +9320,22 @@ impl EditorApp {
         let play_cursor_visible = play.play_cursor_visible;
         let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let nav_captured = self.nav.is_captured();
-        let primary_pressed_in_viewport = ctx.input(|input| {
+        let capture_rect = if self.central_tab == CentralTab::Camera {
+            self.game_view_rect
+        } else {
+            None
+        };
+        let primary_pressed_in_game_view = ctx.input(|input| {
             input.pointer.primary_pressed()
-                && self
-                    .viewport_rect
-                    .map_or(false, |rect| {
-                        input
-                            .pointer
-                            .hover_pos()
-                            .map_or(false, |pos| rect.contains(pos))
-                    })
+                && capture_rect.map_or(false, |rect| {
+                    input
+                        .pointer
+                        .hover_pos()
+                        .map_or(false, |pos| rect.contains(pos))
+                })
         });
         let clicked_in_viewport = if play_cursor_locked {
-            primary_pressed_in_viewport
+            primary_pressed_in_game_view
         } else {
             false
         };
@@ -14374,7 +14381,7 @@ impl EditorApp {
     /// si no hay cámara activa. Sin gizmos, herramientas ni navegación.
     fn camera_preview_panel(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
-        self.viewport_rect = Some(rect);
+        self.game_view_rect = Some(rect);
         if self.inspected_world().active_camera().is_none() {
             ui.painter().text(
                 rect.center(),
@@ -15583,34 +15590,10 @@ impl EditorApp {
             ui.scope_id().with("viewport_image"),
             egui::Sense::click_and_drag(),
         );
-        if let Some(play) = &self.play {
-            if play.paused {
-                self.play_viewport_captured = false;
-            }
-            let play_cursor_locked = play.play_cursor_locked;
-            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let primary_pressed_in_viewport = ctx.input(|input| {
-                input.pointer.primary_pressed()
-                    && input
-                        .pointer
-                        .hover_pos()
-                        .map_or(false, |pos| rect.contains(pos))
-            });
-            let clicked_in_viewport = if play_cursor_locked {
-                viewport_response.clicked()
-                    || viewport_response.drag_started_by(egui::PointerButton::Primary)
-                    || primary_pressed_in_viewport
-            } else {
-                false
-            };
-            self.play_viewport_captured = play_viewport_captured_next(
-                self.play_viewport_captured,
-                true,
-                play.paused,
-                esc_pressed,
-                clicked_in_viewport,
-                play_cursor_locked,
-            );
+        // En la pestaña Viewport nunca se captura el cursor del juego:
+        // solo la cámara libre de inspección con clic derecho.
+        if self.play.is_some() {
+            self.play_viewport_captured = false;
         } else {
             self.play_viewport_captured = false;
         }
@@ -29765,15 +29748,85 @@ end
         ];
         let _ = viewport_frame(&ctx, &mut app, click, 0.016);
         assert!(
-            app.play_viewport_captured,
-            "clic en el Viewport captura el cursor"
+            !app.play_viewport_captured,
+            "clic en el Viewport NO captura el cursor del juego"
         );
 
-        // Sin clic el frame siguiente la captura persiste.
+        // Sin clic el frame siguiente sigue sin capturar.
         let _ = viewport_frame(&ctx, &mut app, Vec::new(), 0.032);
         assert!(
+            !app.play_viewport_captured,
+            "el Viewport no captura el cursor del juego"
+        );
+    }
+
+    #[test]
+    fn play_game_view_captures_on_primary_press() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        app.central_tab = CentralTab::Camera;
+        app.play.as_mut().unwrap().play_cursor_locked = true;
+        app.game_view_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        ));
+        let center = egui::Pos2::new(100.0, 100.0);
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| app.apply_play_input(ctx));
+        output.textures_delta.clear();
+        assert!(
             app.play_viewport_captured,
-            "la captura persiste entre frames"
+            "clic en game_view captura el cursor del juego"
+        );
+    }
+
+    #[test]
+    fn play_viewport_does_not_capture_cursor() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        app.central_tab = CentralTab::Viewport;
+        app.play.as_mut().unwrap().play_cursor_locked = true;
+        app.viewport_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        ));
+        let center = egui::Pos2::new(100.0, 100.0);
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| app.apply_play_input(ctx));
+        output.textures_delta.clear();
+        assert!(
+            !app.play_viewport_captured,
+            "Viewport no captura el cursor del juego"
         );
     }
 
