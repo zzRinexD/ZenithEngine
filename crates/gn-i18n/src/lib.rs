@@ -1219,37 +1219,115 @@ fn spanish(key: TextKey) -> &'static str {
 }
 
 fn portuguese(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Hierarquia",
+        TextKey::Components => "Componentes",
+        TextKey::Viewport => "Visualização",
+        TextKey::Console => "Terminal",
+        TextKey::Export => "Exportar",
+        TextKey::Preferences => "Preferências",
+        _ => spanish(key),
+    }
 }
 fn french(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Hiérarchie",
+        TextKey::Components => "Composants",
+        TextKey::Viewport => "Vue",
+        TextKey::Console => "Journal",
+        TextKey::Export => "Exporter",
+        TextKey::Preferences => "Préférences",
+        _ => spanish(key),
+    }
 }
 fn italian(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Gerarchia",
+        TextKey::Components => "Componenti",
+        TextKey::Viewport => "Vista",
+        TextKey::Console => "Console di sistema",
+        TextKey::Export => "Esporta",
+        TextKey::Preferences => "Preferenze",
+        _ => spanish(key),
+    }
 }
 fn german(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Hierarchie",
+        TextKey::Components => "Komponenten",
+        TextKey::Viewport => "Ansicht",
+        TextKey::Console => "Konsole",
+        TextKey::Export => "Exportieren",
+        TextKey::Preferences => "Einstellungen",
+        _ => spanish(key),
+    }
 }
 fn polish(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Hierarchia",
+        TextKey::Components => "Komponenty",
+        TextKey::Viewport => "Widok",
+        TextKey::Console => "Dziennik",
+        TextKey::Export => "Eksportuj",
+        TextKey::Preferences => "Preferencje",
+        _ => spanish(key),
+    }
 }
-
 fn russian(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "Иерархия",
+        TextKey::Components => "Компоненты",
+        TextKey::Viewport => "Вид",
+        TextKey::Console => "Консоль",
+        TextKey::Export => "Экспорт",
+        TextKey::Preferences => "Настройки",
+        _ => spanish(key),
+    }
 }
 fn japanese(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "階層",
+        TextKey::Components => "コンポーネント",
+        TextKey::Viewport => "ビューポート",
+        TextKey::Console => "コンソール",
+        TextKey::Export => "エクスポート",
+        TextKey::Preferences => "設定",
+        _ => spanish(key),
+    }
 }
 fn chinese_simplified(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "层级",
+        TextKey::Components => "组件",
+        TextKey::Viewport => "视口",
+        TextKey::Console => "控制台",
+        TextKey::Export => "导出",
+        TextKey::Preferences => "首选项",
+        _ => spanish(key),
+    }
 }
 fn chinese_traditional(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "階層",
+        TextKey::Components => "元件",
+        TextKey::Viewport => "視埠",
+        TextKey::Console => "主控台",
+        TextKey::Export => "匯出",
+        TextKey::Preferences => "偏好設定",
+        _ => spanish(key),
+    }
 }
 fn korean(key: TextKey) -> &'static str {
-    spanish(key)
+    match key {
+        TextKey::Hierarchy => "계층",
+        TextKey::Components => "구성 요소",
+        TextKey::Viewport => "뷰포트",
+        TextKey::Console => "콘솔",
+        TextKey::Export => "내보내기",
+        TextKey::Preferences => "환경설정",
+        _ => spanish(key),
+    }
 }
-
 fn english(key: TextKey) -> &'static str {
     match key {
         TextKey::AppTitle => "GameDitor",
@@ -1708,6 +1786,40 @@ mod tests {
                     continue;
                 }
                 assert!(i18n.t(key) != en.t(key), "{:?}: {key:?}", locale);
+            }
+        }
+    }
+
+    fn has_range(s: &str, lo: u32, hi: u32) -> bool {
+        s.chars().any(|c| (c as u32) >= lo && (c as u32) <= hi)
+    }
+
+    #[test]
+    fn idiomas_nativos_tienen_caracteres_propios() {
+        let ru = I18n::new(Locale::Ru);
+        let ja = I18n::new(Locale::Ja);
+        let zh = I18n::new(Locale::ZhHans);
+        let zht = I18n::new(Locale::ZhHant);
+        let ko = I18n::new(Locale::Ko);
+        assert!(has_range(ru.t(TextKey::Hierarchy), 0x0400, 0x04FF));
+        assert!(
+            has_range(ja.t(TextKey::Hierarchy), 0x3040, 0x30FF)
+                || has_range(ja.t(TextKey::Hierarchy), 0x4E00, 0x9FFF)
+        );
+        assert!(has_range(zh.t(TextKey::Hierarchy), 0x4E00, 0x9FFF));
+        assert!(has_range(zht.t(TextKey::Hierarchy), 0x4E00, 0x9FFF));
+        assert!(has_range(ko.t(TextKey::Hierarchy), 0xAC00, 0xD7AF));
+        for key in [
+            TextKey::Hierarchy,
+            TextKey::Components,
+            TextKey::Viewport,
+            TextKey::Console,
+            TextKey::Export,
+            TextKey::Preferences,
+        ] {
+            for i18n in [&ru, &ja, &zh, &zht, &ko] {
+                assert!(i18n.t(key) != I18n::spanish().t(key));
+                assert!(i18n.t(key) != I18n::english().t(key));
             }
         }
     }
