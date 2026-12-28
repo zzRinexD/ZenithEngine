@@ -8680,7 +8680,7 @@ impl EditorApp {
         }
         let i18n = self.i18n;
         let mut open = self.show_preferences;
-        let mut chosen: Option<gn_i18n::Locale> = None;
+        let mut selected = i18n.locale();
         egui::Window::new(i18n.t(TextKey::Preferences))
             .open(&mut open)
             .collapsible(false)
@@ -8690,15 +8690,13 @@ impl EditorApp {
                 ui.set_min_width(260.0);
                 ui.label(i18n.t(TextKey::Language));
                 for locale in gn_i18n::Locale::ALL {
-                    let label = locale.native_name();
-                    if ui.radio(i18n.locale() == locale, label).clicked() {
-                        chosen = Some(locale);
-                    }
+                    ui.radio_value(&mut selected, locale, locale.native_name());
                 }
             });
         self.show_preferences = open;
-        if let Some(locale) = chosen {
-            self.set_locale(locale);
+        if selected != i18n.locale() {
+            self.set_locale(selected);
+            ctx.request_repaint();
         }
     }
 

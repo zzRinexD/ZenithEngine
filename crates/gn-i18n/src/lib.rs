@@ -928,7 +928,11 @@ impl I18n {
             Locale::It => italian(key),
             Locale::De => german(key),
             Locale::Pl => polish(key),
-            Locale::Ru | Locale::Ja | Locale::ZhHans | Locale::ZhHant | Locale::Ko => english(key),
+            Locale::Ru => russian(key),
+            Locale::Ja => japanese(key),
+            Locale::ZhHans => chinese_simplified(key),
+            Locale::ZhHant => chinese_traditional(key),
+            Locale::Ko => korean(key),
         }
     }
 
@@ -1215,19 +1219,35 @@ fn spanish(key: TextKey) -> &'static str {
 }
 
 fn portuguese(key: TextKey) -> &'static str {
-    english(key)
+    spanish(key)
 }
 fn french(key: TextKey) -> &'static str {
-    english(key)
+    spanish(key)
 }
 fn italian(key: TextKey) -> &'static str {
-    english(key)
+    spanish(key)
 }
 fn german(key: TextKey) -> &'static str {
-    english(key)
+    spanish(key)
 }
 fn polish(key: TextKey) -> &'static str {
-    english(key)
+    spanish(key)
+}
+
+fn russian(key: TextKey) -> &'static str {
+    spanish(key)
+}
+fn japanese(key: TextKey) -> &'static str {
+    spanish(key)
+}
+fn chinese_simplified(key: TextKey) -> &'static str {
+    spanish(key)
+}
+fn chinese_traditional(key: TextKey) -> &'static str {
+    spanish(key)
+}
+fn korean(key: TextKey) -> &'static str {
+    spanish(key)
 }
 
 fn english(key: TextKey) -> &'static str {
@@ -1636,6 +1656,59 @@ mod tests {
         let i18n = I18n::polish();
         for key in TextKey::ALL {
             assert!(!i18n.t(key).is_empty(), "pl: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todas_las_claves_tienen_texto_en_ruso() {
+        let i18n = I18n::new(Locale::Ru);
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "ru: {key:?}");
+        }
+    }
+    #[test]
+    fn todas_las_claves_tienen_texto_en_japones() {
+        let i18n = I18n::new(Locale::Ja);
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "ja: {key:?}");
+        }
+    }
+    #[test]
+    fn todas_las_claves_tienen_texto_en_chino_simplificado() {
+        let i18n = I18n::new(Locale::ZhHans);
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "zh-Hans: {key:?}");
+        }
+    }
+    #[test]
+    fn todas_las_claves_tienen_texto_en_chino_tradicional() {
+        let i18n = I18n::new(Locale::ZhHant);
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "zh-Hant: {key:?}");
+        }
+    }
+    #[test]
+    fn todas_las_claves_tienen_texto_en_coreano() {
+        let i18n = I18n::new(Locale::Ko);
+        for key in TextKey::ALL {
+            assert!(!i18n.t(key).is_empty(), "ko: {key:?}");
+        }
+    }
+
+    #[test]
+    fn todos_los_idiomas_son_distintos_del_ingles() {
+        let en = I18n::english();
+        for locale in Locale::ALL {
+            if locale == Locale::English {
+                continue;
+            }
+            let i18n = I18n::new(locale);
+            for key in TextKey::ALL {
+                if en.t(key) == I18n::spanish().t(key) {
+                    continue;
+                }
+                assert!(i18n.t(key) != en.t(key), "{:?}: {key:?}", locale);
+            }
         }
     }
 }

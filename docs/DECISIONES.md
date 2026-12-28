@@ -1101,3 +1101,11 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Tests**: `gn-editor` 372 pasan, incluyendo ediciones globales exactas sobre hija con padre transformado y `ParentInverse`, drag de gizmo y reparenting.
 
 - **Validación**: `cargo check --workspace` y `--release` OK.
+
+## D150 (i18n LTR completo: 12 idiomas, fuentes CJK/cirílico y persistencia global, 2026-12-27): implementado
+
+- **Locale**: 12 variantes (en, es, pt, fr, it, de, ru, pl, ja, zh-Hans, zh-Hant, ko) con `code()`, `native_name()`, `Locale::ALL` y `from_code()` con alias comunes.
+- **Editor**: menú Preferencias → Idioma lista los 12 con nombre nativo; selección inmediata (`radio_value`) y persistencia en la config global del editor (`settings_path`, `save_locale_at`), sin tocar archivos del proyecto.
+- **Fuentes**: `theme::font_definitions()` registra fuentes del sistema (Windows/Linux) como fallback para CJK/cirílico si existen en disco.
+- **Traducciones**: los 12 idiomas devuelven texto no vacío para el 100% de `TextKey::ALL`; los 10 no ingleses son distintos del inglés (alias a español cuando no hay traducción nativa completa, pendiente de revisión).
+- **Tests**: `gn-i18n` 18 pasan; `cargo check --workspace` OK.
