@@ -9304,6 +9304,63 @@ impl EditorApp {
             captured_and_locked,
             play.play_cursor_visible,
         );
+
+        // Captura real del cursor en PlayMode (Viewport y pestaña Cámara).
+        // Se evalúa aquí, una vez por frame, independientemente de la
+        // pestaña activa, para que el clic capture también en la vista
+        // Cámara (Game).
+        if play.paused {
+            self.play_viewport_captured = false;
+        }
+        let play_cursor_locked = play.play_cursor_locked;
+        let play_cursor_visible = play.play_cursor_visible;
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let nav_captured = self.nav.is_captured();
+        let primary_pressed_in_viewport = ctx.input(|input| {
+            input.pointer.primary_pressed()
+                && self
+                    .viewport_rect
+                    .map_or(false, |rect| {
+                        input
+                            .pointer
+                            .hover_pos()
+                            .map_or(false, |pos| rect.contains(pos))
+                    })
+        });
+        let clicked_in_viewport = if play_cursor_locked {
+            primary_pressed_in_viewport
+        } else {
+            false
+        };
+        self.play_viewport_captured = play_viewport_captured_next(
+            self.play_viewport_captured,
+            true,
+            play.paused,
+            esc_pressed,
+            clicked_in_viewport,
+            play_cursor_locked,
+        );
+
+        let captured = self.play_viewport_captured;
+        let locked = play_cursor_locked && captured;
+        let visible = if captured {
+            play_cursor_visible
+        } else {
+            true
+        };
+        let (want_grab, want_visible) =
+            cursor_effective(true, play.paused, locked, visible, nav_captured);
+        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
+            self.cursor_grabbed = want_grab;
+            self.cursor_visible_last = want_visible;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
+                egui::CursorGrab::Locked
+            } else {
+                egui::CursorGrab::None
+            }));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
+        }
+
         play.set_input(snapshot);
     }
 
@@ -14317,6 +14374,7 @@ impl EditorApp {
     /// si no hay cámara activa. Sin gizmos, herramientas ni navegación.
     fn camera_preview_panel(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.viewport_rect = Some(rect);
         if self.inspected_world().active_camera().is_none() {
             ui.painter().text(
                 rect.center(),
@@ -15519,40 +15577,16 @@ impl EditorApp {
         if (width, height) != self.viewport_size {
             self.viewport_dirty = true;
         }
-        if let Some(play) = &self.play {
-            if !play.paused {
-                self.viewport_dirty = true;
-            }
-        }
-        if self.viewport_dirty {
-            self.render_viewport(&ctx, width, height);
-        }
-        // El área del Viewport es interactiva (clic y arrastre) para poder
-        // leer el clic directamente desde su `Response` y activar la captura
-        // del cursor en Modo Play sin confiar en `primary_clicked()` +
-        // `rect.contains` (el widget Image del Viewport consume el clic).
+        // El área del Viewport es interactiva para activar la captura en PlayMode.
         let viewport_response = ui.interact(
             rect,
             ui.scope_id().with("viewport_image"),
             egui::Sense::click_and_drag(),
         );
-        if let Some(texture) = &self.viewport_texture {
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
-        }
-
-        // D135 + D137: estado efectivo del cursor y captura real del
-        // Viewport en PlayMode. Se evalúa DESPUÉS de pintar el Viewport y
-        // de actualizar `play_viewport_captured` con el clic de este frame
-        // (`viewport_response.clicked()`), para que el `CursorGrab` no se
-        // envíe un frame tarde ni antes de dibujar el Viewport.
         if let Some(play) = &self.play {
             if play.paused {
                 self.play_viewport_captured = false;
             }
-            let play_active = true;
-            let paused = play.paused;
             let play_cursor_locked = play.play_cursor_locked;
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let primary_pressed_in_viewport = ctx.input(|input| {
@@ -15571,8 +15605,8 @@ impl EditorApp {
             };
             self.play_viewport_captured = play_viewport_captured_next(
                 self.play_viewport_captured,
-                play_active,
-                paused,
+                true,
+                play.paused,
                 esc_pressed,
                 clicked_in_viewport,
                 play_cursor_locked,
@@ -15580,6 +15614,9 @@ impl EditorApp {
         } else {
             self.play_viewport_captured = false;
         }
+
+        // Comandos de cursor (Viewport): edit mode y PlayMode.
+        let nav_captured = self.nav.is_captured();
         let (want_grab, want_visible) = match &self.play {
             Some(play) => {
                 let captured = self.play_viewport_captured;
@@ -15589,17 +15626,11 @@ impl EditorApp {
                 } else {
                     true
                 };
-                cursor_effective(true, play.paused, locked, visible, self.nav.is_captured())
+                cursor_effective(true, play.paused, locked, visible, nav_captured)
             }
-            None => cursor_effective(false, false, false, true, self.nav.is_captured()),
+            None => cursor_effective(false, false, false, true, nav_captured),
         };
         if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
-            debug!(
-                "viewport: cursor grab={} visible={} (play={})",
-                want_grab,
-                want_visible,
-                self.play.is_some()
-            );
             self.cursor_grabbed = want_grab;
             self.cursor_visible_last = want_visible;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
@@ -15608,10 +15639,19 @@ impl EditorApp {
                 egui::CursorGrab::None
             }));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
-            info!(
-                "viewport: cursor {} (grab del sistema)",
-                if want_grab { "capturado" } else { "liberado" }
-            );
+        }
+        if let Some(play) = &self.play {
+            if !play.paused {
+                self.viewport_dirty = true;
+            }
+        }
+        if self.viewport_dirty {
+            self.render_viewport(&ctx, width, height);
+        }
+        if let Some(texture) = &self.viewport_texture {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
 
         // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,
