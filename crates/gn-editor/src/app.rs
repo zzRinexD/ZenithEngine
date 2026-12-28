@@ -9325,12 +9325,14 @@ impl EditorApp {
         } else {
             None
         };
+        let ui_claimed = ctx.egui_wants_pointer_input();
         let primary_pressed_in_game_view = ctx.input(|input| {
             input.pointer.primary_pressed()
+                && !ui_claimed
                 && capture_rect.map_or(false, |rect| {
                     input
                         .pointer
-                        .hover_pos()
+                        .interact_pos()
                         .map_or(false, |pos| rect.contains(pos))
                 })
         });
