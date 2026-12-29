@@ -2361,16 +2361,26 @@ impl Renderer {
         draw_items: &[DrawItem],
         outline: Option<OutlineSpec<'_>>,
     ) -> Result<CapturedImage> {
+        self.render_offscreen_with_outline_aspect(width, height, width as f32 / height.max(1) as f32, camera, draw_items, outline)
+    }
+
+    pub fn render_offscreen_with_outline_aspect(
+        &mut self,
+        width: u32,
+        height: u32,
+        aspect: f32,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+        outline: Option<OutlineSpec<'_>>,
+    ) -> Result<CapturedImage> {
         if outline.is_some() && self.bundle.is_some() {
             return Err(RhiError::MissingRequirement(
                 "el contorno solo está disponible en el renderer sin swapchain (editor)".into(),
             ));
         }
-        // Sin ítem para la entidad pedida no hay silueta que dibujar: se
-        // degrada al render plano en vez de fallar (D94).
         let outline =
             outline.filter(|spec| spec.items.iter().any(|item| item.id == spec.selected_id));
-        self.render_offscreen_inner(width, height, camera, draw_items, outline)
+        self.render_offscreen_inner_aspect(width, height, aspect, camera, draw_items, outline)
     }
 
     fn render_offscreen_inner(
@@ -2381,9 +2391,20 @@ impl Renderer {
         draw_items: &[DrawItem],
         outline: Option<OutlineSpec<'_>>,
     ) -> Result<CapturedImage> {
-        let aspect = width as f32 / height.max(1) as f32;
+        self.render_offscreen_inner_aspect(width, height, width as f32 / height.max(1) as f32, camera, draw_items, outline)
+    }
+
+    fn render_offscreen_inner_aspect(
+        &mut self,
+        width: u32,
+        height: u32,
+        aspect: f32,
+        camera: &Camera,
+        draw_items: &[DrawItem],
+        outline: Option<OutlineSpec<'_>>,
+    ) -> Result<CapturedImage> {
         let view = camera.view();
-        let proj = camera_proj(aspect, self.near);
+        let proj = camera_proj(aspect.max(1e-4), self.near);
         self.render_offscreen_matrices(
             width,
             height,

@@ -14,7 +14,7 @@ mod picking_pipeline;
 mod renderer;
 mod shadow;
 mod texture;
-mod ui2d;
+pub mod ui2d;
 mod ui3d_pipeline;
 mod ui_pipeline;
 mod uniform;

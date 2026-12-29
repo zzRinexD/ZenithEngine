@@ -90,6 +90,66 @@ impl UiItem {
         (self.layer, self.order)
     }
 }
+/// arriba-izquierda. Sirve como destino de la proyección del lienzo virtual.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameArea {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<(f32, f32, f32, f32)> for GameArea {
+    fn from(value: (f32, f32, f32, f32)) -> Self {
+        Self {
+            min_x: value.0,
+            min_y: value.1,
+            width: value.2,
+            height: value.3,
+        }
+    }
+}
+
+/// Proyección del lienzo virtual fijo (1000.0 x 1000.0) de UI incidental
+/// hacia el área de juego en pantalla.
+pub trait ProjectVirtualUi {
+    fn project_virtual(self, game_area: GameArea) -> Self;
+}
+
+impl ProjectVirtualUi for UiItem {
+    fn project_virtual(mut self, game_area: GameArea) -> Self {
+        let sx = game_area.width / 1000.0;
+        let sy = game_area.height / 1000.0;
+        self.position[0] = game_area.min_x + self.position[0] * sx;
+        self.position[1] = game_area.min_y + self.position[1] * sy;
+        self.size[0] *= sx;
+        self.size[1] *= sy;
+        let scale = game_area.height / 1000.0;
+        self.font_size *= scale;
+        self.border_width *= scale;
+        self.corner_radius *= scale;
+        if let Some(clip) = self.clip_rect {
+            self.clip_rect = Some([
+                game_area.min_x + clip[0] * sx,
+                game_area.min_y + clip[1] * sy,
+                game_area.min_x + clip[2] * sx,
+                game_area.min_y + clip[3] * sy,
+            ]);
+        }
+        self
+    }
+}
+
+pub fn project_virtual_ui_to_screen<T: ProjectVirtualUi>(
+    item: T,
+    game_area: impl Into<GameArea>,
+) -> T {
+    let area = game_area.into();
+    if area.width == 0.0 || area.height == 0.0 {
+        return item;
+    }
+    item.project_virtual(area)
+}
 
 /// Ordena los elementos por capa y orden jerárquico, descartando los
 /// invisibles. Función pura (el renderer la aplica antes de generar

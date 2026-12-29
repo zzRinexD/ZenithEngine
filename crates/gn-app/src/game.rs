@@ -454,6 +454,8 @@ pub struct GameSession {
     pub running: bool,
     /// Último error de script (se muestra en la consola).
     pub last_script_error: Option<String>,
+    /// Tamaño de pantalla para proyectar la UI incidental (D154).
+    pub viewport_size: (u32, u32),
     accumulator: f32,
     fixed_steps: u64,
     audio_handles: HashMap<u64, u64>,
@@ -571,6 +573,7 @@ impl GameSession {
             cursor_visible: true,
             diegetic_hovered: None,
             diegetic_pressed: None,
+            viewport_size: (0, 0),
         }
     }
 
@@ -647,12 +650,13 @@ impl GameSession {
             .enumerate()
             .map(|(index, entity)| (entity, index as u32))
             .collect();
+        let (vw, vh) = self.viewport_size;
+        let area = (0.0f32, 0.0f32, vw as f32, vh as f32);
         let mut rects = Vec::new();
         for entity in self.world.entities() {
             let Some(ui) = self.world.ui_of(entity) else {
                 continue;
             };
-            // Fase 2: solo UI incidental; la diegética llega en la Fase 5.
             if ui.presence != gn_scene::UiPresence::Incidental {
                 continue;
             }
@@ -661,19 +665,20 @@ impl GameSession {
             };
             let visual = visuals.get(&entity);
             let clip_rect = self.world.ui_clip_rect(entity);
-            rects.push(gn_scene::UiHitRect {
-                entity,
-                // La posición del Transform2D es la esquina superior
-                // izquierda; el hit-test usa el centro del rectángulo resuelto.
-                position: global.rect_center(),
-                size: global.size,
-                rotation: global.rotation,
-                layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
-                order: order.get(&entity).copied().unwrap_or(0),
-                visible: visual.map(|visual| visual.visible).unwrap_or(true),
-                enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
-                clip_rect,
-            });
+            rects.push(gn_scene::project_virtual_ui_to_screen(
+                gn_scene::UiHitRect {
+                    entity,
+                    position: global.rect_center(),
+                    size: global.size,
+                    rotation: global.rotation,
+                    layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
+                    order: order.get(&entity).copied().unwrap_or(0),
+                    visible: visual.map(|visual| visual.visible).unwrap_or(true),
+                    enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
+                    clip_rect,
+                },
+                area,
+            ));
         }
         rects
     }
@@ -1053,6 +1058,8 @@ impl GameSession {
                 visuals.insert(entity, visual);
             }
         }
+        let (vw, vh) = self.viewport_size;
+        let area = (0.0f32, 0.0f32, vw as f32, vh as f32);
         self.world
             .draw_order()
             .into_iter()
@@ -1070,34 +1077,37 @@ impl GameSession {
                     .world
                     .ui_clip_rect(entity)
                     .map(|(min, max)| [min.x, min.y, max.x, max.y]);
-                Some(gn_rhi::UiItem {
-                    position: global.rect_center().to_array(),
-                    size: global.size.to_array(),
-                    rotation: global.rotation,
-                    layer: if visual.layer_set {
-                    visual.layer
-                } else {
-                    ui.layer
-                }
-                .max(1),
-                    order: order as u32,
-                    clip_rect,
-                    background_color: visual.background_color,
-                    border_color: visual.border_color,
-                    border_width: visual.border_width,
-                    corner_radius: visual.corner_radius,
-                    texture: visual.texture.clone(),
-                    tint_color: visual.tint_color,
-                    text,
-                    font_size: visual.font_size,
-                    color: visual.color,
-                    alignment: match visual.alignment {
-                        gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
-                        gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
-                        gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                Some(gn_rhi::ui2d::project_virtual_ui_to_screen(
+                    gn_rhi::UiItem {
+                        position: global.rect_center().to_array(),
+                        size: global.size.to_array(),
+                        rotation: global.rotation,
+                        layer: if visual.layer_set {
+                            visual.layer
+                        } else {
+                            ui.layer
+                        }
+                        .max(1),
+                        order: order as u32,
+                        clip_rect,
+                        background_color: visual.background_color,
+                        border_color: visual.border_color,
+                        border_width: visual.border_width,
+                        corner_radius: visual.corner_radius,
+                        texture: visual.texture.clone(),
+                        tint_color: visual.tint_color,
+                        text,
+                        font_size: visual.font_size,
+                        color: visual.color,
+                        alignment: match visual.alignment {
+                            gn_script::UiAlignment::Left => gn_rhi::UiTextAlignment::Left,
+                            gn_script::UiAlignment::Center => gn_rhi::UiTextAlignment::Center,
+                            gn_script::UiAlignment::Right => gn_rhi::UiTextAlignment::Right,
+                        },
+                        visible: visual.visible,
                     },
-                    visible: visual.visible,
-                })
+                    area,
+                ))
             })
             .collect()
     }
@@ -1716,7 +1726,9 @@ impl GameSession {
                             gn_script::UiDock::Right => gn_scene::UiDock::Right,
                             gn_script::UiDock::Fill => gn_scene::UiDock::Fill,
                         };
-                        if let Err(err) = self.world.insert(target, gn_scene::Ui { dock, ..current }) {
+                        if let Err(err) =
+                            self.world.insert(target, gn_scene::Ui { dock, ..current })
+                        {
                             warn!("app: no se pudo aplicar Ui.dock: {err}");
                         }
                     }

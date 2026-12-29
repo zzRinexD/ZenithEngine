@@ -354,6 +354,9 @@ struct PlayMode {
     /// Estado de hover/pulsación de la UI diegética entre frames (D134).
     diegetic_hovered: Option<gn_scene::Entity>,
     diegetic_pressed: Option<gn_scene::Entity>,
+    /// Tamaño de pantalla para proyectar la UI incidental (D154).
+    viewport_size: (u32, u32),
+    viewport_aspect_ratio: gn_project::ViewportAspectRatio,
 }
 
 impl PlayMode {
@@ -381,6 +384,8 @@ impl PlayMode {
             focused_ui: None,
             diegetic_hovered: None,
             diegetic_pressed: None,
+            viewport_size: (0, 0),
+            viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
         }
     }
 
@@ -409,6 +414,8 @@ impl PlayMode {
             .enumerate()
             .map(|(index, entity)| (entity, index as u32))
             .collect();
+        let (vw, vh) = self.viewport_size;
+        let area = game_area_rect(vw as f32, vh as f32, self.viewport_aspect_ratio.ratio());
         let mut rects = Vec::new();
         for entity in self.world.entities() {
             let Some(ui) = self.world.ui_of(entity) else {
@@ -423,19 +430,21 @@ impl PlayMode {
             };
             let visual = visuals.get(&entity);
             let clip_rect = self.world.ui_clip_rect(entity);
-            rects.push(gn_scene::UiHitRect {
-                entity,
-                // `Transform2D.position` es la esquina superior izquierda; el
-                // hit-test trabaja con el centro del rectángulo resuelto.
-                position: global.rect_center(),
-                size: global.size,
-                rotation: global.rotation,
-                layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
-                order: order.get(&entity).copied().unwrap_or(0),
-                visible: visual.map(|visual| visual.visible).unwrap_or(true),
-                enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
-                clip_rect,
-            });
+            let rect = gn_scene::project_virtual_ui_to_screen(
+                gn_scene::UiHitRect {
+                    entity,
+                    position: global.rect_center(),
+                    size: global.size,
+                    rotation: global.rotation,
+                    layer: visual.map(|visual| visual.layer).unwrap_or(ui.layer),
+                    order: order.get(&entity).copied().unwrap_or(0),
+                    visible: visual.map(|visual| visual.visible).unwrap_or(true),
+                    enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
+                    clip_rect,
+                },
+                (area.0, area.1, area.2, area.3),
+            );
+            rects.push(rect);
         }
         rects
     }
@@ -809,6 +818,8 @@ impl PlayMode {
     /// Elementos visuales de UI en orden de dibujo (capa + jerarquía), listos
     /// para el renderer. Solo UI incidental en esta fase.
     fn ui_render_items(&self, i18n: I18n) -> Vec<gn_rhi::UiItem> {
+        let (vw, vh) = self.viewport_size;
+        let area = game_area_rect(vw as f32, vh as f32, self.viewport_aspect_ratio.ratio());
         let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
             std::collections::HashMap::new();
         for (id, visual) in self.scripts.ui_visuals() {
@@ -862,6 +873,7 @@ impl PlayMode {
                     visible: visual.visible,
                 })
             })
+            .map(|item| gn_rhi::ui2d::project_virtual_ui_to_screen(item, area))
             .collect()
     }
 
@@ -9630,9 +9642,13 @@ impl EditorApp {
             .as_ref()
             .map(|project| project.root().to_path_buf())
             .unwrap_or_default();
-        // D133: layout 2D resuelto contra el viewport actual.
-        play.world
-            .set_ui_viewport(self.viewport_size.0 as f32, self.viewport_size.1 as f32);
+        play.viewport_size = self.viewport_size;
+        play.viewport_aspect_ratio = self.viewport_aspect_ratio;
+        // D133: layout 2D resuelto contra el lienzo virtual 1000x1000.
+        play.world.set_ui_viewport(
+            gn_scene::VIRTUAL_UI_WIDTH,
+            gn_scene::VIRTUAL_UI_HEIGHT,
+        );
         play.collision_meshes = collision_meshes;
         let physics =
             gn_physics::PhysicsSimulation::from_world(&play.world, &play.collision_meshes);
@@ -14333,8 +14349,12 @@ impl EditorApp {
             texture.set(color, egui::TextureOptions::LINEAR);
         }
         self.viewport_size = (width, height);
-        // D133: el layout 2D (anchor/dock) se resuelve contra el viewport.
-        self.world.set_ui_viewport(width as f32, height as f32);
+        // D133/D154: el layout 2D (anchor/dock) se resuelve contra el lienzo
+        // virtual fijo 1000x1000; la proyección a pantalla se hace al render.
+        self.world.set_ui_viewport(
+            gn_scene::VIRTUAL_UI_WIDTH,
+            gn_scene::VIRTUAL_UI_HEIGHT,
+        );
         self.viewport_renders += 1;
     }
 
@@ -14514,9 +14534,13 @@ impl EditorApp {
     /// Datos 2D de cada entidad UI incidental en edición (sin Play): rect de
     /// hit-test y propiedades completas declaradas en sus scripts.
     fn ui_preview(&mut self) -> Vec<(gn_scene::UiHitRect, gn_script::UiVisual)> {
-        // D133: layout 2D resuelto contra el viewport actual.
+        // D133: layout 2D resuelto contra el lienzo virtual 1000x1000.
+        self.world.set_ui_viewport(
+            gn_scene::VIRTUAL_UI_WIDTH,
+            gn_scene::VIRTUAL_UI_HEIGHT,
+        );
         let (vw, vh) = self.viewport_size;
-        self.world.set_ui_viewport(vw as f32, vh as f32);
+        let area = game_area_rect(vw as f32, vh as f32, self.viewport_aspect_ratio.ratio());
         let mut preview = Vec::new();
         for (index, entity) in self.world.draw_order().into_iter().enumerate() {
             let Some(ui) = self.world.ui_of(entity) else {
@@ -14566,11 +14590,9 @@ impl EditorApp {
             }
             .max(1);
             let clip_rect = self.world.ui_clip_rect(entity);
-            preview.push((
+            let hit = gn_scene::project_virtual_ui_to_screen(
                 gn_scene::UiHitRect {
                     entity,
-                    // La posición del Transform2D es la esquina superior
-                    // izquierda; el hit-test usa el centro del rectángulo resuelto.
                     position: global.rect_center(),
                     size: global.size,
                     rotation: global.rotation,
@@ -14580,8 +14602,9 @@ impl EditorApp {
                     enabled: visual.enabled,
                     clip_rect,
                 },
-                visual,
-            ));
+                (area.0, area.1, area.2, area.3),
+            );
+            preview.push((hit, visual));
         }
         preview
     }
@@ -14592,8 +14615,10 @@ impl EditorApp {
         if !self.show_ui {
             return Vec::new();
         }
-        let (vw, vh) = self.viewport_size;
-        self.world.set_ui_viewport(vw as f32, vh as f32);
+        self.world.set_ui_viewport(
+            gn_scene::VIRTUAL_UI_WIDTH,
+            gn_scene::VIRTUAL_UI_HEIGHT,
+        );
         let i18n = self.i18n;
         let mut items = Vec::new();
         for (index, entity) in self.world.draw_order().into_iter().enumerate() {
@@ -14685,6 +14710,8 @@ impl EditorApp {
     /// marco azul; las que no declaran texto se dibujan como marco para que
     /// nunca sean invisibles al editarlas.
     fn ui_preview_items(&mut self) -> Vec<gn_rhi::UiItem> {
+        let (vw, vh) = self.viewport_size;
+        let area = game_area_rect(vw as f32, vh as f32, self.viewport_aspect_ratio.ratio());
         let selected = self.selection.selected();
         let i18n = self.i18n;
         self.ui_preview()
@@ -14736,6 +14763,7 @@ impl EditorApp {
                     visible: rect.visible,
                 }
             })
+            .map(|item| gn_rhi::ui2d::project_virtual_ui_to_screen(item, area))
             .collect()
     }
 
@@ -14774,8 +14802,11 @@ impl EditorApp {
         };
         let (width, height) = self.viewport_size;
          if let Some(play) = &mut self.play {
-             // D133: el layout 2D se resuelve contra el viewport actual.
-             play.world.set_ui_viewport(width as f32, height as f32);
+              // D133/D154: el layout 2D se resuelve contra el lienzo virtual.
+              play.world.set_ui_viewport(
+                  gn_scene::VIRTUAL_UI_WIDTH,
+                  gn_scene::VIRTUAL_UI_HEIGHT,
+              );
              play.world.propagate_2d();
          }
         let i18n = self.i18n;
@@ -14801,7 +14832,8 @@ impl EditorApp {
         ) else {
             return;
         };
-        let aspect = width as f32 / height.max(1) as f32;
+        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        let aspect = area.2 / area.3.max(1.0);
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
         let lights = lights_for_renderer(&self.world);
@@ -14855,6 +14887,48 @@ impl EditorApp {
             ui.painter()
                 .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
         }
+        // D154: encuadre visual letterbox/pillarbox.
+        if self.viewport_aspect_ratio != gn_project::ViewportAspectRatio::Free {
+            let (x, y, w, h) = game_area_rect(
+                rect.width(),
+                rect.height(),
+                self.viewport_aspect_ratio.ratio(),
+            );
+            let area = egui::Rect::from_min_size(
+                egui::Pos2::new(rect.left() + x, rect.top() + y),
+                egui::Vec2::new(w, h),
+            );
+            let painter = ui.painter();
+            if y > 0.0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.right(), rect.top() + y)),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.bottom() - y), rect.right_bottom()),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+            }
+            if x > 0.0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.left() + x, rect.bottom())),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::Pos2::new(rect.right() - x, rect.top()), rect.right_bottom()),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+            }
+            painter.rect_stroke(
+                area,
+                0.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside,
+            );
+        }
     }
 
     /// Render limpio del mundo efímero desde su cámara activa (sin
@@ -14863,8 +14937,11 @@ impl EditorApp {
     fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let i18n = self.i18n;
          if let Some(play) = &mut self.play {
-             // D133: layout 2D resuelto contra el viewport actual.
-             play.world.set_ui_viewport(width as f32, height as f32);
+              // D133/D154: layout 2D resuelto contra el lienzo virtual 1000x1000.
+              play.world.set_ui_viewport(
+                  gn_scene::VIRTUAL_UI_WIDTH,
+                  gn_scene::VIRTUAL_UI_HEIGHT,
+              );
              play.world.propagate_2d();
          }
         let Some(play) = &self.play else {
@@ -14879,7 +14956,8 @@ impl EditorApp {
         ) else {
             return;
         };
-        let aspect = width as f32 / height.max(1) as f32;
+        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        let aspect = area.2 / area.3.max(1.0);
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
         let lights = lights_for_renderer(&play.world);
@@ -15056,9 +15134,11 @@ impl EditorApp {
         renderer.set_lights(&lights, if self.show_lighting { 0.15 } else { 0.0 });
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
-        match renderer.render_offscreen_with_outline(
+        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        match renderer.render_offscreen_with_outline_aspect(
             width,
             height,
+            area.2 / area.3.max(1.0),
             &self.camera,
             draw_items,
             outline,
@@ -16247,6 +16327,48 @@ impl EditorApp {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
             ui.painter()
                 .image(texture.id(), rect, uv, crate::theme::TEXTURE_TINT);
+        }
+        // D154: encuadre visual letterbox/pillarbox.
+        if self.viewport_aspect_ratio != gn_project::ViewportAspectRatio::Free {
+            let (x, y, w, h) = game_area_rect(
+                rect.width(),
+                rect.height(),
+                self.viewport_aspect_ratio.ratio(),
+            );
+            let area = egui::Rect::from_min_size(
+                egui::Pos2::new(rect.left() + x, rect.top() + y),
+                egui::Vec2::new(w, h),
+            );
+            let painter = ui.painter();
+            if y > 0.0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.right(), rect.top() + y)),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.bottom() - y), rect.right_bottom()),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+            }
+            if x > 0.0 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.left() + x, rect.bottom())),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::Pos2::new(rect.right() - x, rect.top()), rect.right_bottom()),
+                    0.0,
+                    egui::Color32::from_rgb(8, 10, 14),
+                );
+            }
+            painter.rect_stroke(
+                area,
+                0.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside,
+            );
         }
 
         // 5c/5e: marcadores de luz y gizmo se pintan tras la textura,

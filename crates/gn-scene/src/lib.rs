@@ -4086,3 +4086,27 @@ mod diegetic_raycast_tests {
 /// Resolucion virtual fija para UI incidental (HUD 2D).
 pub const VIRTUAL_UI_WIDTH: f32 = 1000.0;
 pub const VIRTUAL_UI_HEIGHT: f32 = 1000.0;
+
+/// Proyecta un `UiHitRect` del lienzo virtual 1000x1000 al área de juego.
+pub fn project_virtual_ui_to_screen(
+    mut rect: UiHitRect,
+    game_area: (f32, f32, f32, f32),
+) -> UiHitRect {
+    let (gx, gy, gw, gh) = game_area;
+    if gw == 0.0 || gh == 0.0 {
+        return rect;
+    }
+    let sx = gw / 1000.0;
+    let sy = gh / 1000.0;
+    rect.position.x = gx + rect.position.x * sx;
+    rect.position.y = gy + rect.position.y * sy;
+    rect.size.x *= sx;
+    rect.size.y *= sy;
+    if let Some((min, max)) = rect.clip_rect {
+        rect.clip_rect = Some((
+            Vec2::new(gx + min.x * sx, gy + min.y * sy),
+            Vec2::new(gx + max.x * sx, gy + max.y * sy),
+        ));
+    }
+    rect
+}

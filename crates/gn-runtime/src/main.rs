@@ -389,10 +389,11 @@ impl RuntimeApp {
             world,
             collision_meshes,
         );
+        session.viewport_size = self.size;
         // D133: layout 2D resuelto contra el viewport actual.
         session
             .world
-            .set_ui_viewport(self.size.0 as f32, self.size.1 as f32);
+            .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
         // D132: aplicar position/size/rotation declarados en los scripts .lua
         // de las entidades UI antes del primer frame, igual que el editor en
         // ui_preview, para que un botón no tenga size = (0, 0) ni posición
@@ -830,8 +831,7 @@ impl App for RuntimeApp {
         }
         self.size = (width, height);
         if let Some(session) = &mut self.session {
-            // D133: layout 2D resuelto contra el viewport actual.
-            session.world.set_ui_viewport(width as f32, height as f32);
+            session.viewport_size = (width, height);
         }
         if let Some(renderer) = self.renderer.as_mut()
             && let Err(err) = renderer.recreate(width, height, false)
