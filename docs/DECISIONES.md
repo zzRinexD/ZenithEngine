@@ -1140,3 +1140,9 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Gizmo 3D nativo**: `gizmo_origin` incluye entidades UI diegeticas (con Transform2D y presencia Diegetic). Origen = `GlobalTransform2D.anchor`; ejes segun espacio (Local usa `rotation_axes` de la rotacion global diegetica derivada de `rotation_3d` + rotacion del padre 3D). Mover y Rotar operan mediante `set_diegetic_global_position`/`set_diegetic_global_rotation`; Escalar deshabilitado. El arrastre reutiliza `apply_gizmo_target` sin compensacion de hijos 3D y registra un comando de undo con `EntityComponents`.
 - **Lua/API/hosts**: `Transform2DState` y `UiTransform` incluyen `rotation_3d`; sincronizacion en gn-runtime, gn-app y gn-editor. `HostCommand::SetTransform2D` y `apply_visual_transform` propagan los nuevos campos.
 - **Tests**: gn-scene (propagacion diegetica), gn-editor (gizmo/Inspector XYZ) y Lua (`position_3d`/`rotation_3d`).
+
+### D154 - Lienzo virtual 1000x1000 para UI incidental y selector de aspect ratio (parcial)
+- Constantes VIRTUAL_UI_WIDTH/HEIGHT en gn-scene.
+- ViewportAspectRatio en gn-project (persistente).
+- game_area_rect helper en gn-editor.
+
