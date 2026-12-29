@@ -265,6 +265,14 @@ pub struct OutlineSpec<'a> {
     pub thickness_px: u32,
 }
 
+/// Sección de índices de una sub-malla agrupada por material (D155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubMesh {
+    pub index_offset: u32,
+    pub index_count: u32,
+    pub material_index: usize,
+}
+
 /// Malla en GPU: valor del `Store<GpuMesh>`.
 pub struct GpuMesh {
     vertex: GpuBuffer,
@@ -272,6 +280,11 @@ pub struct GpuMesh {
     index_count: u32,
     /// Caja local de los vértices (para ajustar el mapa de sombras).
     bounds: Aabb,
+    /// Sub-mallas agrupadas por material (D155). Vacío = malla de un solo bloque.
+    pub sub_meshes: Vec<SubMesh>,
+    /// Materiales asociados al modelo (uno por material_index). Vacío = usar el
+    /// material del DrawItem (compatibilidad).
+    pub materials: Vec<MaterialHandle>,
 }
 
 /// Material en GPU: set de descriptor + color + textura (handle fuerte que
@@ -335,8 +348,8 @@ pub struct Renderer {
     #[allow(dead_code)]
     default_texture: Handle<Texture>,
     white_texture: Handle<Texture>,
-normal_texture: Handle<Texture>,
-black_texture: Handle<Texture>,
+    normal_texture: Handle<Texture>,
+    black_texture: Handle<Texture>,
     /// Claves ya avisadas: un aviso por handle inválido y tipo.
     warned_invalid: HashSet<(&'static str, u32, u32)>,
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
@@ -784,7 +797,9 @@ impl Renderer {
             // Una imagen de sombras por slot y frame en vuelo (4e revisión).
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(4 * MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32),
+                .descriptor_count(
+                    4 * MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32,
+                ),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(MAX_MATERIALS + FRAMES_IN_FLIGHT as u32),
@@ -1052,9 +1067,15 @@ impl Renderer {
         let normal_view = textures.get(&normal_texture).expect("normal fallback").view;
         let white_view = textures.get(&white_texture).expect("white fallback").view;
         let black_view = textures.get(&black_texture).expect("black fallback").view;
-        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let normal_info = vk::DescriptorImageInfo::default()
+            .image_view(normal_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default()
+            .image_view(black_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let material_writes = [
             vk::WriteDescriptorSet::default()
@@ -1121,6 +1142,8 @@ impl Renderer {
                     index: index_buffer,
                     index_count: cube_indices().len() as u32,
                     bounds: cube_bounds,
+                    sub_meshes: Vec::new(),
+                    materials: Vec::new(),
                 },
                 0,
             )
@@ -1639,6 +1662,78 @@ impl Renderer {
                                 min: Vec3::ZERO,
                                 max: Vec3::ZERO,
                             }),
+                        sub_meshes: Vec::new(),
+                        materials: Vec::new(),
+                    },
+                    self.frame_counter,
+                )
+                .cast::<Mesh>();
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
+    }
+
+    /// Sube una malla con sub-mallas por material (D155) y devuelve su handle.
+    pub fn upload_mesh_with_submeshes(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        indices: &[u32],
+        sub_meshes: &[SubMesh],
+        materials: &[MaterialHandle],
+    ) -> Result<Handle<Mesh>> {
+        // Reutiliza la caché por geometría (misma clave que upload_mesh).
+        let mut bytes = Vec::with_capacity(positions.len() * 32);
+        for i in 0..positions.len() {
+            for v in positions[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in normals[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in uvs[i] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut key_bytes = bytes;
+        for index in indices {
+            key_bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        let key = MeshKey {
+            hash: content_hash(&key_bytes),
+        };
+        if let Some(handle) = self.meshes.hit(&key) {
+            self.log_resource_stats("carga", 0, 0, 0);
+            return Ok(handle.cast::<Mesh>());
+        }
+        let vertex_bytes_len = key_bytes.len() - indices.len() * 4;
+        let vertex = upload_mesh_vertices(
+            &self.ctx,
+            &mut self.allocator,
+            &key_bytes[..vertex_bytes_len],
+        )?;
+        let index = match upload_u32_indices(&self.ctx, &mut self.allocator, indices) {
+            Ok(index) => index,
+            Err(err) => {
+                let _ = self.allocator.destroy_buffer(vertex);
+                return Err(err);
+            }
+        };
+        let handle =
+            self.meshes
+                .insert(
+                    key,
+                    GpuMesh {
+                        vertex,
+                        index,
+                        index_count: indices.len() as u32,
+                        bounds: Aabb::from_points(positions.iter().map(|p| Vec3::from(*p)))
+                            .unwrap_or(Aabb {
+                                min: Vec3::ZERO,
+                                max: Vec3::ZERO,
+                            }),
+                        sub_meshes: sub_meshes.to_vec(),
+                        materials: materials.to_vec(),
                     },
                     self.frame_counter,
                 )
@@ -1751,12 +1846,30 @@ impl Renderer {
             TextureWrapMode::Clamp => self.sampler_clamp,
         };
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
-        let normal_view = self.textures.get(&self.normal_texture).expect("normal fallback").view;
-        let white_view = self.textures.get(&self.white_texture).expect("white fallback").view;
-        let black_view = self.textures.get(&self.black_texture).expect("black fallback").view;
-        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let normal_view = self
+            .textures
+            .get(&self.normal_texture)
+            .expect("normal fallback")
+            .view;
+        let white_view = self
+            .textures
+            .get(&self.white_texture)
+            .expect("white fallback")
+            .view;
+        let black_view = self
+            .textures
+            .get(&self.black_texture)
+            .expect("black fallback")
+            .view;
+        let normal_info = vk::DescriptorImageInfo::default()
+            .image_view(normal_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default()
+            .image_view(black_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1865,12 +1978,30 @@ impl Renderer {
             TextureWrapMode::Clamp => self.sampler_clamp,
         };
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
-        let normal_view = self.textures.get(&self.normal_texture).expect("normal fallback").view;
-        let white_view = self.textures.get(&self.white_texture).expect("white fallback").view;
-        let black_view = self.textures.get(&self.black_texture).expect("black fallback").view;
-        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let normal_view = self
+            .textures
+            .get(&self.normal_texture)
+            .expect("normal fallback")
+            .view;
+        let white_view = self
+            .textures
+            .get(&self.white_texture)
+            .expect("white fallback")
+            .view;
+        let black_view = self
+            .textures
+            .get(&self.black_texture)
+            .expect("black fallback")
+            .view;
+        let normal_info = vk::DescriptorImageInfo::default()
+            .image_view(normal_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default()
+            .image_view(black_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2464,7 +2595,14 @@ impl Renderer {
         draw_items: &[DrawItem],
         outline: Option<OutlineSpec<'_>>,
     ) -> Result<CapturedImage> {
-        self.render_offscreen_with_outline_aspect(width, height, width as f32 / height.max(1) as f32, camera, draw_items, outline)
+        self.render_offscreen_with_outline_aspect(
+            width,
+            height,
+            width as f32 / height.max(1) as f32,
+            camera,
+            draw_items,
+            outline,
+        )
     }
 
     pub fn render_offscreen_with_outline_aspect(
@@ -2494,7 +2632,14 @@ impl Renderer {
         draw_items: &[DrawItem],
         outline: Option<OutlineSpec<'_>>,
     ) -> Result<CapturedImage> {
-        self.render_offscreen_inner_aspect(width, height, width as f32 / height.max(1) as f32, camera, draw_items, outline)
+        self.render_offscreen_inner_aspect(
+            width,
+            height,
+            width as f32 / height.max(1) as f32,
+            camera,
+            draw_items,
+            outline,
+        )
     }
 
     fn render_offscreen_inner_aspect(
@@ -3815,7 +3960,7 @@ impl Renderer {
                 &[],
             );
             for (item, (mesh_ok, material_ok)) in draw_items.iter().zip(valid_items.iter()) {
-                if !mesh_ok || !material_ok {
+                if !mesh_ok {
                     continue;
                 }
                 // `resolve_items` ya comprobó generación y avisó si era inválido.
@@ -3823,55 +3968,86 @@ impl Renderer {
                     Some(mesh) => mesh,
                     None => continue,
                 };
-                let material = match self.materials.get_by_key(&item.material) {
-                    Some(material) => material,
-                    None => continue,
+                // Sub-mallas por material (D155): si no hay, un solo bloque.
+                let subs: Vec<SubMesh> = if mesh.sub_meshes.is_empty() {
+                    vec![SubMesh {
+                        index_offset: 0,
+                        index_count: mesh.index_count,
+                        material_index: 0,
+                    }]
+                } else {
+                    mesh.sub_meshes.clone()
                 };
-                let push = PushConstants {
-                    model: item.model,
-                    color: material.color,
-                    uv_transform: [
-                        material.uv_tiling[0],
-                        material.uv_tiling[1],
-                        material.uv_offset[0],
-                        material.uv_offset[1],
-                    ],
-                    uv_rotation: material.uv_rotation,
-                    pbr_enabled: 0,
-                    _padding: [0.0; 2],
-                };
-                let bytes: &[u8] = slice::from_raw_parts(
-                    &push as *const PushConstants as *const u8,
-                    std::mem::size_of::<PushConstants>(),
-                );
-                device.cmd_push_constants(
-                    command_buffer,
-                    self.pipeline.layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    bytes,
-                );
-                device.cmd_bind_descriptor_sets(
-                    command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline.layout,
-                    1,
-                    slice::from_ref(&material.set),
-                    &[],
-                );
-                device.cmd_bind_vertex_buffers(
-                    command_buffer,
-                    0,
-                    slice::from_ref(&mesh.vertex.buffer),
-                    &[0],
-                );
-                device.cmd_bind_index_buffer(
-                    command_buffer,
-                    mesh.index.buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+                let use_mesh_materials = !mesh.materials.is_empty();
+                for sub in subs {
+                    if mesh.sub_meshes.is_empty() && !material_ok {
+                        continue;
+                    }
+                    let mat_handle = if use_mesh_materials {
+                        mesh.materials
+                            .get(sub.material_index)
+                            .cloned()
+                            .unwrap_or(item.material.clone())
+                    } else {
+                        item.material.clone()
+                    };
+                    let material = match self.materials.get_by_key(&mat_handle) {
+                        Some(material) => material,
+                        None => continue,
+                    };
+                    let push = PushConstants {
+                        model: item.model,
+                        color: material.color,
+                        uv_transform: [
+                            material.uv_tiling[0],
+                            material.uv_tiling[1],
+                            material.uv_offset[0],
+                            material.uv_offset[1],
+                        ],
+                        uv_rotation: material.uv_rotation,
+                        pbr_enabled: 0,
+                        _padding: [0.0; 2],
+                    };
+                    let bytes: &[u8] = slice::from_raw_parts(
+                        &push as *const PushConstants as *const u8,
+                        std::mem::size_of::<PushConstants>(),
+                    );
+                    device.cmd_push_constants(
+                        command_buffer,
+                        self.pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytes,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout,
+                        1,
+                        slice::from_ref(&material.set),
+                        &[],
+                    );
+                    device.cmd_bind_vertex_buffers(
+                        command_buffer,
+                        0,
+                        slice::from_ref(&mesh.vertex.buffer),
+                        &[0],
+                    );
+                    device.cmd_bind_index_buffer(
+                        command_buffer,
+                        mesh.index.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(
+                        command_buffer,
+                        sub.index_count,
+                        1,
+                        sub.index_offset,
+                        0,
+                        0,
+                    );
+                }
             }
 
             if show_helpers && !self.no_helpers {
@@ -4066,34 +4242,52 @@ impl Renderer {
                 let Some(mesh) = self.meshes.get_by_key(&item.mesh) else {
                     continue;
                 };
-                let push = ShadowPush {
-                    model: item.model,
-                    light_view_proj,
+                let subs: Vec<SubMesh> = if mesh.sub_meshes.is_empty() {
+                    vec![SubMesh {
+                        index_offset: 0,
+                        index_count: mesh.index_count,
+                        material_index: 0,
+                    }]
+                } else {
+                    mesh.sub_meshes.clone()
                 };
-                let bytes: &[u8] = slice::from_raw_parts(
-                    &push as *const ShadowPush as *const u8,
-                    std::mem::size_of::<ShadowPush>(),
-                );
-                device.cmd_push_constants(
-                    command_buffer,
-                    self.shadow_pipeline.layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    bytes,
-                );
-                device.cmd_bind_vertex_buffers(
-                    command_buffer,
-                    0,
-                    slice::from_ref(&mesh.vertex.buffer),
-                    &[0],
-                );
-                device.cmd_bind_index_buffer(
-                    command_buffer,
-                    mesh.index.buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+                for sub in subs {
+                    let push = ShadowPush {
+                        model: item.model,
+                        light_view_proj,
+                    };
+                    let bytes: &[u8] = slice::from_raw_parts(
+                        &push as *const ShadowPush as *const u8,
+                        std::mem::size_of::<ShadowPush>(),
+                    );
+                    device.cmd_push_constants(
+                        command_buffer,
+                        self.shadow_pipeline.layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytes,
+                    );
+                    device.cmd_bind_vertex_buffers(
+                        command_buffer,
+                        0,
+                        slice::from_ref(&mesh.vertex.buffer),
+                        &[0],
+                    );
+                    device.cmd_bind_index_buffer(
+                        command_buffer,
+                        mesh.index.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(
+                        command_buffer,
+                        sub.index_count,
+                        1,
+                        sub.index_offset,
+                        0,
+                        0,
+                    );
+                }
             }
             device.cmd_end_rendering(command_buffer);
 

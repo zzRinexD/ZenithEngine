@@ -5547,7 +5547,11 @@ pub struct EditorApp {
 
 /// Calcula el sub-rectangulo centrado (x, y, w, h) dentro del viewport
 /// para la relacion de aspecto elegida. Si ratio es None (Free), ocupa todo.
-pub fn game_area_rect(viewport_w: f32, viewport_h: f32, aspect: Option<f32>) -> (f32, f32, f32, f32) {
+pub fn game_area_rect(
+    viewport_w: f32,
+    viewport_h: f32,
+    aspect: Option<f32>,
+) -> (f32, f32, f32, f32) {
     let (vw, vh) = (viewport_w, viewport_h);
     let Some(r) = aspect else {
         return (0.0, 0.0, vw, vh);
@@ -5570,7 +5574,6 @@ pub fn game_area_rect(viewport_w: f32, viewport_h: f32, aspect: Option<f32>) -> 
         (x, 0.0, w, h)
     }
 }
-
 
 impl EditorApp {
     /// Empieza a renombrar `entity` en la Jerarquía (doble click o F2):
@@ -6756,7 +6759,8 @@ impl EditorApp {
                             let (x, y) = (edited.position.x, edited.position.y);
                             let offscreen = x < 0.0 || y < 0.0 || x > vw as f32 || y > vh as f32;
                             if offscreen && ui.button("Centrar en pantalla").clicked() {
-                                edited.position = gn_math::Vec2::new(vw as f32 * 0.5, vh as f32 * 0.5);
+                                edited.position =
+                                    gn_math::Vec2::new(vw as f32 * 0.5, vh as f32 * 0.5);
                                 commit = true;
                             }
                         }
@@ -8315,8 +8319,8 @@ impl EditorApp {
             show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
-             show_grid: true,
-             viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
+            show_grid: true,
+            viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
             console: crate::console::ConsoleState::default(),
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
@@ -9645,10 +9649,8 @@ impl EditorApp {
         play.viewport_size = self.viewport_size;
         play.viewport_aspect_ratio = self.viewport_aspect_ratio;
         // D133: layout 2D resuelto contra el lienzo virtual 1000x1000.
-        play.world.set_ui_viewport(
-            gn_scene::VIRTUAL_UI_WIDTH,
-            gn_scene::VIRTUAL_UI_HEIGHT,
-        );
+        play.world
+            .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
         play.collision_meshes = collision_meshes;
         let physics =
             gn_physics::PhysicsSimulation::from_world(&play.world, &play.collision_meshes);
@@ -11363,14 +11365,64 @@ impl EditorApp {
         };
         let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache)
             .map_err(|error| format!("no se pudo cargar el modelo {}: {error}", path.display()))?;
-        let (positions, normals, uvs, indices) = merge_primitives(&model);
+        // Geometría unida + sub-mallas por material (D155).
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        let mut sub_meshes: Vec<gn_rhi::SubMesh> = Vec::new();
+        let mut index_offset = 0u32;
+        for primitive in &model.primitives {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&primitive.positions);
+            normals.extend_from_slice(&primitive.normals);
+            uvs.extend_from_slice(&primitive.uvs);
+            indices.extend(primitive.indices.iter().map(|i| i + base));
+            sub_meshes.push(gn_rhi::SubMesh {
+                index_offset,
+                index_count: primitive.indices.len() as u32,
+                material_index: primitive.material,
+            });
+            index_offset += primitive.indices.len() as u32;
+        }
+        // Sube todos los materiales del modelo.
+        let mut materials: Vec<gn_rhi::MaterialHandle> = Vec::new();
+        for material in &model.materials {
+            let image = material.base_color_texture.map(|i| {
+                let img = &model.images[i];
+                (img.pixels.as_slice(), img.width, img.height)
+            });
+            let handle = self
+                .renderer
+                .as_mut()
+                .ok_or_else(|| {
+                    "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
+                })?
+                .upload_material(
+                    material.base_color_factor,
+                    image,
+                    gn_rhi::TextureWrapMode::Repeat,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    0.0,
+                )
+                .map_err(|error| error.to_string())?;
+            materials.push(handle);
+        }
         let handle = self
             .renderer
             .as_mut()
             .ok_or_else(|| {
                 "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
             })?
-            .upload_mesh(&positions, &normals, &uvs, &indices)
+            .upload_mesh_with_submeshes(
+                &positions,
+                &normals,
+                &uvs,
+                &indices,
+                &sub_meshes,
+                &materials,
+            )
             .map_err(|error| error.to_string())?
             .cast::<MeshTag>();
         self.model_cache
@@ -12791,7 +12843,11 @@ impl EditorApp {
             position: Some(transform.position.to_array()),
             size: Some(transform.size.to_array()),
             rotation: Some(transform.rotation),
-            position_3d: Some([transform.position.x, transform.position.y, transform.position_z]),
+            position_3d: Some([
+                transform.position.x,
+                transform.position.y,
+                transform.position_z,
+            ]),
             size_3d: Some(transform.size.to_array()),
             rotation_3d: Some(transform.rotation_3d),
         };
@@ -14351,10 +14407,8 @@ impl EditorApp {
         self.viewport_size = (width, height);
         // D133/D154: el layout 2D (anchor/dock) se resuelve contra el lienzo
         // virtual fijo 1000x1000; la proyección a pantalla se hace al render.
-        self.world.set_ui_viewport(
-            gn_scene::VIRTUAL_UI_WIDTH,
-            gn_scene::VIRTUAL_UI_HEIGHT,
-        );
+        self.world
+            .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
         self.viewport_renders += 1;
     }
 
@@ -14535,10 +14589,8 @@ impl EditorApp {
     /// hit-test y propiedades completas declaradas en sus scripts.
     fn ui_preview(&mut self) -> Vec<(gn_scene::UiHitRect, gn_script::UiVisual)> {
         // D133: layout 2D resuelto contra el lienzo virtual 1000x1000.
-        self.world.set_ui_viewport(
-            gn_scene::VIRTUAL_UI_WIDTH,
-            gn_scene::VIRTUAL_UI_HEIGHT,
-        );
+        self.world
+            .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
         let (vw, vh) = self.viewport_size;
         let area = game_area_rect(vw as f32, vh as f32, self.viewport_aspect_ratio.ratio());
         let mut preview = Vec::new();
@@ -14615,10 +14667,8 @@ impl EditorApp {
         if !self.show_ui {
             return Vec::new();
         }
-        self.world.set_ui_viewport(
-            gn_scene::VIRTUAL_UI_WIDTH,
-            gn_scene::VIRTUAL_UI_HEIGHT,
-        );
+        self.world
+            .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
         let i18n = self.i18n;
         let mut items = Vec::new();
         for (index, entity) in self.world.draw_order().into_iter().enumerate() {
@@ -14801,14 +14851,12 @@ impl EditorApp {
             return (Vec::new(), Vec::new());
         };
         let (width, height) = self.viewport_size;
-         if let Some(play) = &mut self.play {
-              // D133/D154: el layout 2D se resuelve contra el lienzo virtual.
-              play.world.set_ui_viewport(
-                  gn_scene::VIRTUAL_UI_WIDTH,
-                  gn_scene::VIRTUAL_UI_HEIGHT,
-              );
-             play.world.propagate_2d();
-         }
+        if let Some(play) = &mut self.play {
+            // D133/D154: el layout 2D se resuelve contra el lienzo virtual.
+            play.world
+                .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
+            play.world.propagate_2d();
+        }
         let i18n = self.i18n;
         let items = self
             .play
@@ -14832,7 +14880,11 @@ impl EditorApp {
         ) else {
             return;
         };
-        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        let area = game_area_rect(
+            width as f32,
+            height as f32,
+            self.viewport_aspect_ratio.ratio(),
+        );
         let aspect = area.2 / area.3.max(1.0);
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
@@ -14901,24 +14953,36 @@ impl EditorApp {
             let painter = ui.painter();
             if y > 0.0 {
                 painter.rect_filled(
-                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.right(), rect.top() + y)),
+                    egui::Rect::from_min_max(
+                        rect.left_top(),
+                        egui::Pos2::new(rect.right(), rect.top() + y),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
                 painter.rect_filled(
-                    egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.bottom() - y), rect.right_bottom()),
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.left(), rect.bottom() - y),
+                        rect.right_bottom(),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
             }
             if x > 0.0 {
                 painter.rect_filled(
-                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.left() + x, rect.bottom())),
+                    egui::Rect::from_min_max(
+                        rect.left_top(),
+                        egui::Pos2::new(rect.left() + x, rect.bottom()),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
                 painter.rect_filled(
-                    egui::Rect::from_min_max(egui::Pos2::new(rect.right() - x, rect.top()), rect.right_bottom()),
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.right() - x, rect.top()),
+                        rect.right_bottom(),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
@@ -14926,7 +14990,8 @@ impl EditorApp {
             painter.rect_stroke(
                 area,
                 0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+                egui::StrokeKind::Inside,
             );
         }
     }
@@ -14936,14 +15001,12 @@ impl EditorApp {
     /// así que arrancar el Modo Play no duplica memoria de video.
     fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let i18n = self.i18n;
-         if let Some(play) = &mut self.play {
-              // D133/D154: layout 2D resuelto contra el lienzo virtual 1000x1000.
-              play.world.set_ui_viewport(
-                  gn_scene::VIRTUAL_UI_WIDTH,
-                  gn_scene::VIRTUAL_UI_HEIGHT,
-              );
-             play.world.propagate_2d();
-         }
+        if let Some(play) = &mut self.play {
+            // D133/D154: layout 2D resuelto contra el lienzo virtual 1000x1000.
+            play.world
+                .set_ui_viewport(gn_scene::VIRTUAL_UI_WIDTH, gn_scene::VIRTUAL_UI_HEIGHT);
+            play.world.propagate_2d();
+        }
         let Some(play) = &self.play else {
             return;
         };
@@ -14956,7 +15019,11 @@ impl EditorApp {
         ) else {
             return;
         };
-        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        let area = game_area_rect(
+            width as f32,
+            height as f32,
+            self.viewport_aspect_ratio.ratio(),
+        );
         let aspect = area.2 / area.3.max(1.0);
         let (view, projection) = camera.view_and_projection(&global, aspect);
         let eye = global.to_scale_rotation_translation().2;
@@ -15084,8 +15151,7 @@ impl EditorApp {
                 ui3d_texture_keys.push(key.clone());
             }
         }
-        if playing
-            && let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone())
+        if playing && let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone())
         {
             for key in &ui3d_texture_keys {
                 self.ensure_ui_texture(key, &asset_root);
@@ -15134,7 +15200,11 @@ impl EditorApp {
         renderer.set_lights(&lights, if self.show_lighting { 0.15 } else { 0.0 });
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
-        let area = game_area_rect(width as f32, height as f32, self.viewport_aspect_ratio.ratio());
+        let area = game_area_rect(
+            width as f32,
+            height as f32,
+            self.viewport_aspect_ratio.ratio(),
+        );
         match renderer.render_offscreen_with_outline_aspect(
             width,
             height,
@@ -15169,9 +15239,9 @@ impl EditorApp {
         let mut persist_play_ui = false;
         let mut persist_logical = false;
         let mut persist_lighting = false;
-         let mut persist_grid = false;
-         let mut persist_camera_speed = false;
-         let mut persist_aspect = false;
+        let mut persist_grid = false;
+        let mut persist_camera_speed = false;
+        let mut persist_aspect = false;
         ui.horizontal(|ui| {
             // Barra de pestañas con desplazamiento horizontal (D136): el
             // ScrollArea horizontal limita el ancho al asignado entre
@@ -15281,102 +15351,111 @@ impl EditorApp {
                 let mut logical_toggled = false;
                 let mut lighting_toggled = false;
                 let mut grid_toggled = false;
-                    egui::Popup::menu(&gear)
-                        .frame(frame)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| {
-                    ui.set_width(200.0);
-                    ui.label(
-                        egui::RichText::new(i18n.t(TextKey::SectionSceneViewport).to_uppercase())
+                egui::Popup::menu(&gear)
+                    .frame(frame)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_width(200.0);
+                        ui.label(
+                            egui::RichText::new(
+                                i18n.t(TextKey::SectionSceneViewport).to_uppercase(),
+                            )
                             .small()
                             .color(crate::theme::TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-                    // Opciones del área: contorno de colisiones, UI, entidades
-                    // lógicas, iluminación y rejilla (D140).
-                    toggled = settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
+                        );
+                        ui.add_space(6.0);
+                        // Opciones del área: contorno de colisiones, UI, entidades
+                        // lógicas, iluminación y rejilla (D140).
+                        toggled =
+                            settings_toggle_row(ui, &mut show, i18n.t(TextKey::ShowColliders))
+                                .clicked();
+                        ui_toggled =
+                            settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowEditorUi))
+                                .clicked();
+                        play_ui_toggled =
+                            settings_toggle_row(ui, &mut show_play_ui, i18n.t(TextKey::ShowGameUi))
+                                .clicked();
+                        logical_toggled = settings_toggle_row(
+                            ui,
+                            &mut show_logical,
+                            i18n.t(TextKey::ShowLogicalEntities),
+                        )
                         .clicked();
-                    ui_toggled =
-                        settings_toggle_row(ui, &mut show_ui, i18n.t(TextKey::ShowEditorUi))
-                            .clicked();
-                    play_ui_toggled =
-                        settings_toggle_row(ui, &mut show_play_ui, i18n.t(TextKey::ShowGameUi))
-                            .clicked();
-                    logical_toggled = settings_toggle_row(
-                        ui,
-                        &mut show_logical,
-                        i18n.t(TextKey::ShowLogicalEntities),
-                    )
-                    .clicked();
-                    lighting_toggled =
-                        settings_toggle_row(ui, &mut show_lighting, i18n.t(TextKey::ShowLighting))
-                            .clicked();
-                    grid_toggled =
-                        settings_toggle_row(ui, &mut show_grid, i18n.t(TextKey::ViewGrid))
-                            .clicked();
-                    ui.horizontal(|ui| {
-                        ui.label(i18n.t(TextKey::CameraSpeed));
-                        let frame = egui::Frame::group(ui.style());
-                        let response = frame.show(ui, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut camera_speed)
-                                    .speed(0.5)
-                                    .range(0.1..=10000.0)
-                                    .suffix(" m/s"),
-                            )
-                        });
-                        if response.inner.changed() {
-                            camera_speed_changed = true;
-                        }
-                    });
-                    ui.label("Aspect ratio");
-                    let mut current = self.viewport_aspect_ratio;
-                    let presets = [
-                        (gn_project::ViewportAspectRatio::Free, "Libre"),
-                        (gn_project::ViewportAspectRatio::Ratio16x9, "16:9"),
-                        (gn_project::ViewportAspectRatio::Ratio16x10, "16:10"),
-                        (gn_project::ViewportAspectRatio::Ratio21x9, "21:9"),
-                        (gn_project::ViewportAspectRatio::Ratio20x9, "20:9"),
-                        (gn_project::ViewportAspectRatio::Ratio20x18, "20:18"),
-                        (gn_project::ViewportAspectRatio::Ratio2x1, "2:1"),
-                        (gn_project::ViewportAspectRatio::Ratio4x3, "4:3"),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        for (preset, label) in presets {
-                            if ui.selectable_label(current == preset, label).clicked() {
-                                current = preset;
-                                self.viewport_aspect_ratio = preset;
-                                persist_aspect = true;
-                                self.viewport_dirty = true;
-                            }
-                        }
-                        let custom_active =
-                            matches!(self.viewport_aspect_ratio, gn_project::ViewportAspectRatio::Custom(_, _));
-                        if ui.selectable_label(custom_active, "Custom").clicked() && !custom_active {
-                            self.viewport_aspect_ratio = gn_project::ViewportAspectRatio::Custom(16.0, 9.0);
-                            current = self.viewport_aspect_ratio;
-                            persist_aspect = true;
-                            self.viewport_dirty = true;
-                        }
-                    });
-                    if let gn_project::ViewportAspectRatio::Custom(w, h) =
-                        &mut self.viewport_aspect_ratio
-                    {
+                        lighting_toggled = settings_toggle_row(
+                            ui,
+                            &mut show_lighting,
+                            i18n.t(TextKey::ShowLighting),
+                        )
+                        .clicked();
+                        grid_toggled =
+                            settings_toggle_row(ui, &mut show_grid, i18n.t(TextKey::ViewGrid))
+                                .clicked();
                         ui.horizontal(|ui| {
-                            let r1 = ui.add(
-                                egui::DragValue::new(w).speed(1.0).range(1.0..=10000.0),
+                            ui.label(i18n.t(TextKey::CameraSpeed));
+                            let frame = egui::Frame::group(ui.style());
+                            let response = frame.show(ui, |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut camera_speed)
+                                        .speed(0.5)
+                                        .range(0.1..=10000.0)
+                                        .suffix(" m/s"),
+                                )
+                            });
+                            if response.inner.changed() {
+                                camera_speed_changed = true;
+                            }
+                        });
+                        ui.label("Aspect ratio");
+                        let mut current = self.viewport_aspect_ratio;
+                        let presets = [
+                            (gn_project::ViewportAspectRatio::Free, "Libre"),
+                            (gn_project::ViewportAspectRatio::Ratio16x9, "16:9"),
+                            (gn_project::ViewportAspectRatio::Ratio16x10, "16:10"),
+                            (gn_project::ViewportAspectRatio::Ratio21x9, "21:9"),
+                            (gn_project::ViewportAspectRatio::Ratio20x9, "20:9"),
+                            (gn_project::ViewportAspectRatio::Ratio20x18, "20:18"),
+                            (gn_project::ViewportAspectRatio::Ratio2x1, "2:1"),
+                            (gn_project::ViewportAspectRatio::Ratio4x3, "4:3"),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            for (preset, label) in presets {
+                                if ui.selectable_label(current == preset, label).clicked() {
+                                    current = preset;
+                                    self.viewport_aspect_ratio = preset;
+                                    persist_aspect = true;
+                                    self.viewport_dirty = true;
+                                }
+                            }
+                            let custom_active = matches!(
+                                self.viewport_aspect_ratio,
+                                gn_project::ViewportAspectRatio::Custom(_, _)
                             );
-                            ui.label(":");
-                            let r2 = ui.add(
-                                egui::DragValue::new(h).speed(1.0).range(1.0..=10000.0),
-                            );
-                            if r1.changed() || r2.changed() {
+                            if ui.selectable_label(custom_active, "Custom").clicked()
+                                && !custom_active
+                            {
+                                self.viewport_aspect_ratio =
+                                    gn_project::ViewportAspectRatio::Custom(16.0, 9.0);
+                                current = self.viewport_aspect_ratio;
                                 persist_aspect = true;
                                 self.viewport_dirty = true;
                             }
                         });
-                    }
-                });
+                        if let gn_project::ViewportAspectRatio::Custom(w, h) =
+                            &mut self.viewport_aspect_ratio
+                        {
+                            ui.horizontal(|ui| {
+                                let r1 =
+                                    ui.add(egui::DragValue::new(w).speed(1.0).range(1.0..=10000.0));
+                                ui.label(":");
+                                let r2 =
+                                    ui.add(egui::DragValue::new(h).speed(1.0).range(1.0..=10000.0));
+                                if r1.changed() || r2.changed() {
+                                    persist_aspect = true;
+                                    self.viewport_dirty = true;
+                                }
+                            });
+                        }
+                    });
                 if toggled {
                     self.show_colliders = show;
                     persist_colliders = true;
@@ -15531,8 +15610,7 @@ impl EditorApp {
         if persist_aspect {
             match &mut self.project {
                 Some(project) => {
-                    if let Err(err) =
-                        project.set_viewport_aspect_ratio(self.viewport_aspect_ratio)
+                    if let Err(err) = project.set_viewport_aspect_ratio(self.viewport_aspect_ratio)
                     {
                         error!("proyecto: no se pudo guardar la relación de aspecto: {err}");
                     }
@@ -16367,24 +16445,36 @@ impl EditorApp {
             let painter = ui.painter();
             if y > 0.0 {
                 painter.rect_filled(
-                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.right(), rect.top() + y)),
+                    egui::Rect::from_min_max(
+                        rect.left_top(),
+                        egui::Pos2::new(rect.right(), rect.top() + y),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
                 painter.rect_filled(
-                    egui::Rect::from_min_max(egui::Pos2::new(rect.left(), rect.bottom() - y), rect.right_bottom()),
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.left(), rect.bottom() - y),
+                        rect.right_bottom(),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
             }
             if x > 0.0 {
                 painter.rect_filled(
-                    egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(rect.left() + x, rect.bottom())),
+                    egui::Rect::from_min_max(
+                        rect.left_top(),
+                        egui::Pos2::new(rect.left() + x, rect.bottom()),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
                 painter.rect_filled(
-                    egui::Rect::from_min_max(egui::Pos2::new(rect.right() - x, rect.top()), rect.right_bottom()),
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.right() - x, rect.top()),
+                        rect.right_bottom(),
+                    ),
                     0.0,
                     egui::Color32::from_rgb(8, 10, 14),
                 );
@@ -16392,7 +16482,8 @@ impl EditorApp {
             painter.rect_stroke(
                 area,
                 0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+                egui::StrokeKind::Inside,
             );
         }
 
@@ -31887,15 +31978,15 @@ mod play_light_tests {
 
     #[test]
     fn game_area_rect_16_9_centered() {
-        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(16.0/9.0));
-        assert!((w-1920.0).abs() < 1e-3);
-        assert!((h-1080.0).abs() < 1e-3);
-        let (x2, y2, w2, h2) = game_area_rect(1280.0, 720.0, Some(16.0/9.0));
-        assert!((w2-1280.0).abs() < 1e-3);
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(16.0 / 9.0));
+        assert!((w - 1920.0).abs() < 1e-3);
+        assert!((h - 1080.0).abs() < 1e-3);
+        let (x2, y2, w2, h2) = game_area_rect(1280.0, 720.0, Some(16.0 / 9.0));
+        assert!((w2 - 1280.0).abs() < 1e-3);
     }
     #[test]
     fn game_area_rect_20_18_letterbox() {
-        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(20.0/18.0));
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(20.0 / 18.0));
         // ratio 1.111 < 1.777 -> pillarbox (barras laterales)
         assert!(w < 1920.0);
         assert!(h == 1080.0);
@@ -31910,9 +32001,8 @@ mod play_light_tests {
     #[test]
     fn game_area_rect_free_full() {
         let (x, y, w, h) = game_area_rect(1920.0, 1080.0, None);
-        assert_eq!((x,y,w,h),(0.0,0.0,1920.0,1080.0));
+        assert_eq!((x, y, w, h), (0.0, 0.0, 1920.0, 1080.0));
     }
-
 
     /// Solo el Modo Play activo y sin pausa pide repintado continuo; en
     /// edición o en pausa (F6) la ventana queda en reposo.

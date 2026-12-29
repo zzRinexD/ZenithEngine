@@ -41,7 +41,7 @@ pub use pipeline::{
 };
 pub use renderer::{
     CapturedImage, DrawItem, FOV_Y, LightData, LightKind, Material, MaterialHandle, Mesh,
-    OutlineSpec, PickItem, RenderOutput, Renderer,
+    OutlineSpec, PickItem, RenderOutput, Renderer, SubMesh,
 };
 pub use shadow::{
     Aabb, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, SHADOW_PERSPECTIVE_NEAR,

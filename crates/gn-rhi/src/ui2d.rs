@@ -598,7 +598,10 @@ impl UiAtlas {
                 // Invertir eje Y local para mundo 3D (+Y arriba).
                 let glyph_center = Vec2::new(min.x + glyph_half.x, -(min.y + glyph_half.y));
                 let rotated_center = center + rotate_point(glyph_center, item.rotation);
-                eprintln!("rotated_center.y={} glyph_half.y={}", rotated_center.y, glyph_half.y);
+                eprintln!(
+                    "rotated_center.y={} glyph_half.y={}",
+                    rotated_center.y, glyph_half.y
+                );
                 let glyph_half_size = glyph_half;
                 let uv = glyph.rect.uv(self.size);
                 push_quad_3d(
@@ -1296,7 +1299,8 @@ mod tests {
             let scaled = font.as_scaled(PxScale::from(px_atlas as f32));
             (scaled.ascent(), scaled.descent())
         };
-        let expected_top = center_y - (text_vertical_offset(ascent, descent) + glyph.bearing[1]) * scale;
+        let expected_top =
+            center_y - (text_vertical_offset(ascent, descent) + glyph.bearing[1]) * scale;
         let expected_bottom = expected_top - glyph.rect.height as f32 * scale;
         assert!(
             (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,

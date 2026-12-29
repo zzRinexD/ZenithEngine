@@ -5141,7 +5141,7 @@ mod tests {
             Cancel,
             Search,
             ViewGrid,
-    CameraSpeed,
+            CameraSpeed,
             ViewList,
             IconSize,
             DropToImport,

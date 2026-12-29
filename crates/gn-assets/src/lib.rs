@@ -53,6 +53,14 @@ pub struct PrimitiveData {
     pub material: usize,
 }
 
+/// Sección de índices de una sub-malla agrupada por material (D155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubMesh {
+    pub index_offset: u32,
+    pub index_count: u32,
+    pub material_index: usize,
+}
+
 /// Nodo con TRS local, padre y primitivas (índices a `ModelData::primitives`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeData {
@@ -68,6 +76,7 @@ pub struct NodeData {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelData {
     pub primitives: Vec<PrimitiveData>,
+    pub sub_meshes: Vec<SubMesh>,
     pub materials: Vec<MaterialData>,
     pub images: Vec<ImageData>,
     pub nodes: Vec<NodeData>,
@@ -482,12 +491,19 @@ fn load_gltf_inner(
                 .collect();
             let normals: Vec<[f32; 3]> = normals
                 .iter()
-                .map(|n| normal_mat.transform_vector3(Vec3::from(*n)).normalize_or_zero().to_array())
+                .map(|n| {
+                    normal_mat
+                        .transform_vector3(Vec3::from(*n))
+                        .normalize_or_zero()
+                        .to_array()
+                })
                 .collect();
             let tangents: Vec<[f32; 4]> = tangents
                 .iter()
                 .map(|t| {
-                    let v = normal_mat.transform_vector3(Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
+                    let v = normal_mat
+                        .transform_vector3(Vec3::new(t[0], t[1], t[2]))
+                        .normalize_or_zero();
                     [v.x, v.y, v.z, t[3]]
                 })
                 .collect();
@@ -605,8 +621,19 @@ fn load_gltf_inner(
     }
 
     let images_decoded = images.len();
+    let mut sub_meshes: Vec<SubMesh> = Vec::with_capacity(primitives.len());
+    let mut _offset = 0u32;
+    for prim in &primitives {
+        sub_meshes.push(SubMesh {
+            index_offset: _offset,
+            index_count: prim.indices.len() as u32,
+            material_index: prim.material,
+        });
+        _offset += prim.indices.len() as u32;
+    }
     Ok(ModelData {
         primitives,
+        sub_meshes,
         materials,
         images,
         nodes: (0..node_count)
@@ -851,6 +878,11 @@ pub fn ztex_from_bytes(bytes: &[u8]) -> Result<CompressedTextureData, AssetError
         mips,
     })
 }
+
+/// Alias de compatibilidad (D155): malla importada con sub-mallas por material.
+pub type ImportedMesh = ModelData;
+/// Alias de compatibilidad (D155): material importado de glTF.
+pub type ImportedMaterial = MaterialData;
 
 #[cfg(test)]
 mod tests {
@@ -1506,6 +1538,40 @@ mod cache_tests {
         let path = temp_file("khr", gltf.as_bytes());
         let model = load_gltf(&path).unwrap();
         assert_eq!(model.primitives.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sub_meshes_material_index_differentiated() {
+        // glTF con 2 primitivas y 2 materiales distintos.
+        let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bin = Vec::new();
+        for p in positions {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        let uri = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1,0,0,1]}}}},{{"pbrMetallicRoughness":{{"baseColorFactor":[0,1,0,1]}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}},{{"attributes":{{"POSITION":0}},"material":1}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            bin.len()
+        );
+        let path = temp_file("submesh", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert!(
+            model.sub_meshes.len() >= 2,
+            "sub_meshes={:?}",
+            model.sub_meshes
+        );
+        assert_ne!(
+            model.sub_meshes[0].material_index, model.sub_meshes[1].material_index,
+            "material_index deben diferir"
+        );
         let _ = fs::remove_file(&path);
     }
 }
