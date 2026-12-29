@@ -15121,7 +15121,10 @@ impl EditorApp {
                 let mut logical_toggled = false;
                 let mut lighting_toggled = false;
                 let mut grid_toggled = false;
-                egui::Popup::menu(&gear).frame(frame).show(|ui| {
+                    egui::Popup::menu(&gear)
+                        .frame(frame)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
                     ui.set_width(200.0);
                     ui.label(
                         egui::RichText::new(i18n.t(TextKey::SectionSceneViewport).to_uppercase())
@@ -15153,15 +15156,16 @@ impl EditorApp {
                             .clicked();
                     ui.horizontal(|ui| {
                         ui.label(i18n.t(TextKey::CameraSpeed));
-                        if ui
-                            .add(
+                        let frame = egui::Frame::group(ui.style());
+                        let response = frame.show(ui, |ui| {
+                            ui.add(
                                 egui::DragValue::new(&mut camera_speed)
                                     .speed(0.5)
                                     .range(0.1..=10000.0)
                                     .suffix(" m/s"),
                             )
-                            .changed()
-                        {
+                        });
+                        if response.inner.changed() {
                             camera_speed_changed = true;
                         }
                     });
