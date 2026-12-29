@@ -439,6 +439,7 @@ impl UiAtlas {
                     anchor,
                     basis,
                     clip,
+                    0.0,
                 );
             }
             push_quad_3d(
@@ -456,6 +457,7 @@ impl UiAtlas {
                 anchor,
                 basis,
                 clip,
+                1.0,
             );
         } else {
             push_quad_3d(
@@ -473,6 +475,7 @@ impl UiAtlas {
                 anchor,
                 basis,
                 clip,
+                0.0,
             );
         }
         if item.text.is_empty() {
@@ -553,6 +556,7 @@ impl UiAtlas {
                     anchor,
                     basis,
                     clip,
+                    2.0,
                 );
             }
         }
@@ -863,18 +867,23 @@ fn push_quad_3d(
     anchor: [f32; 3],
     basis: Mat3,
     clip: Option<([f32; 2], [f32; 2])>,
+    depth_bias: f32,
 ) {
     let (u_axis, v_axis) = match plane {
         UiPlaneKind::Xy => (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
         UiPlaneKind::Xz => (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
         UiPlaneKind::Zy => (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
     };
+    let u_world = basis * u_axis;
+    let v_world = basis * v_axis;
+    let normal = u_world.cross(v_world).normalize_or_zero();
+    let normal_offset = normal * (depth_bias * 0.0005);
     let to_world = |p: Vec2| -> [f32; 3] {
         let world = basis * (u_axis * p.x + v_axis * p.y);
         [
-            anchor[0] + world.x,
-            anchor[1] + world.y,
-            anchor[2] + world.z,
+            anchor[0] + world.x + normal_offset.x,
+            anchor[1] + world.y + normal_offset.y,
+            anchor[2] + world.z + normal_offset.z,
         ]
     };
     let uv = uv.unwrap_or([0.0, 0.0, 1.0, 1.0]);
@@ -1233,9 +1242,33 @@ mod tests {
             (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
             "glifo 3D centrado: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
         );
+    }
+
+    /// El texto 3D queda desplazado hacia el frente respecto al fondo (sin Z-fighting).
+    #[test]
+    fn text_3d_is_offset_forward_from_background() {
+        let mut atlas = UiAtlas::without_font();
+        atlas.font = Some(
+            FontVec::try_from_vec(
+                include_bytes!("../../gn-editor/assets/fonts/Inter-Regular.ttf").to_vec(),
+            )
+            .expect("la fuente Inter embebida es un TTF válido"),
+        );
+        let item = Ui3dItem {
+            position: [0.0, 0.0],
+            size: [100.0, 50.0],
+            text: "H".into(),
+            font_size: 24.0,
+            ..Default::default()
+        };
+        let vertices = atlas.build_3d_vertices(&[item]);
+        // Fondo = primeros 6, texto = siguientes 6.
+        assert!(vertices.len() >= 12);
+        let bg_z: f32 = vertices[0].position[2];
+        let txt_z: f32 = vertices[6].position[2];
         assert!(
-            (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
-            "glifo 3D centrado: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
+            txt_z > bg_z,
+            "texto debe estar por delante del fondo: bg_z={bg_z} txt_z={txt_z}"
         );
     }
 
