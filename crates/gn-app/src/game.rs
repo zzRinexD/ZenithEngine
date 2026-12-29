@@ -718,7 +718,7 @@ impl GameSession {
         // enabled, clip_rect, prioridad de capa y más cercano), con los
         // mismos eventos y consumo que el PlayMode del editor.
         let incidental_hit = cursor.and_then(|p| gn_scene::hit_test_ui(&rects, p));
-        if incidental_hit.is_none() {
+        if incidental_hit.is_none() && cursor.is_some() {
             let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
                 std::collections::HashMap::new();
             for (id, visual) in self.scripts.ui_visuals() {
@@ -733,9 +733,21 @@ impl GameSession {
                 let Some(global) = self.world.global_transform_of(cam_entity) else {
                     return;
                 };
-                let (_, rotation, translation) = global.to_scale_rotation_translation();
-                let origin = translation;
-                let dir = (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                let cursor_px = cursor.unwrap();
+                let camera = self.world.camera_of(cam_entity);
+                let (origin, dir) = if let Some(camera) = camera {
+                    camera.ray_from_cursor(
+                        gn_math::Vec2::from(cursor_px),
+                        self.world.ui_viewport(),
+                        &global,
+                    )
+                } else {
+                    let (_, rotation, translation) = global.to_scale_rotation_translation();
+                    (
+                        translation,
+                        (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero(),
+                    )
+                };
                 for entity in self.world.draw_order() {
                     let Some(ui) = self.world.ui_of(entity) else {
                         continue;
@@ -759,7 +771,7 @@ impl GameSession {
                         .unwrap_or_default()
                         .effective(ui.presence);
                     let Some(hit_pt) = gn_scene::ray_intersect_ui_plane(
-                        plane, origin, dir, g.anchor, g.rotation, g.size,
+                        plane, origin, dir, g.anchor, g.rotation, g.size, g.basis,
                     ) else {
                         continue;
                     };
@@ -1134,6 +1146,7 @@ impl GameSession {
                 order: order.get(&entity).copied().unwrap_or(0),
                 plane,
                 anchor: global.anchor.to_array(),
+                basis: global.basis,
                 clip_rect: clip,
                 background_color: visual.background_color,
                 border_color: visual.border_color,
@@ -1254,6 +1267,11 @@ impl GameSession {
                                 position: transform.position.to_array(),
                                 size: transform.size.to_array(),
                                 rotation: transform.rotation,
+                                plane: match transform.plane {
+                                    gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
+                                    gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
+                                    gn_scene::UiPlane::Zy => gn_script::UiPlane::Zy,
+                                },
                             }
                         }),
                         texture: None,
@@ -1577,6 +1595,27 @@ impl GameSession {
                                 plane,
                             },
                         );
+                    }
+                }
+                gn_script::HostCommand::SetTransform2DPlane { entity, plane } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.transform2d_of(entity);
+                        let plane = match plane {
+                            gn_script::UiPlane::Xy => gn_scene::UiPlane::Xy,
+                            gn_script::UiPlane::Xz => gn_scene::UiPlane::Xz,
+                            gn_script::UiPlane::Zy => gn_scene::UiPlane::Zy,
+                        };
+                        if let Some(current) = current {
+                            let _ = self.world.insert(
+                                entity,
+                                gn_scene::Transform2D {
+                                    position: current.position,
+                                    size: current.size,
+                                    rotation: current.rotation,
+                                    plane,
+                                },
+                            );
+                        }
                     }
                 }
                 gn_script::HostCommand::SetTextureMapping {
@@ -2088,6 +2127,7 @@ mod tests {
             "function on_click() text = 'clic' end",
         )
         .unwrap();
+        world.set_ui_viewport(4.0, 4.0);
         world.propagate();
         let mut session = GameSession::with_collision_meshes(
             dir.clone(),

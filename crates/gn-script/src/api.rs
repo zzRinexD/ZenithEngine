@@ -13,8 +13,8 @@ use mlua::{Lua, MultiValue, Table, Value};
 use crate::{
     CALL_INSTRUCTION_LIMIT, CallState, EntityState, HostCommand, LogLevel, MAX_ISOLATION,
     MAX_REACH, PendingMessage, ScriptHost, ScriptShared, ScriptValue, TextureMappingState,
-    Transform2DState, UiAlignment, UiAnchor, UiColor, UiDock, UiPresence, UiState, UiTransform,
-    UiVisual,
+    Transform2DState, UiAlignment, UiAnchor, UiColor, UiDock, UiPlane, UiPresence, UiState,
+    UiTransform, UiVisual,
 };
 
 /// Quita de los globales las librerías que un script de juego no necesita y
@@ -628,16 +628,14 @@ fn input_table(lua: &Lua, state: Rc<RefCell<CallState>>) -> mlua::Result<Table> 
     let position_state = state.clone();
     table.set(
         "mouse_position",
-        lua.create_function(move |lua, ()| {
-            match position_state.borrow().input.cursor {
-                Some(cursor) => {
-                    let table = lua.create_table()?;
-                    table.set("x", cursor[0])?;
-                    table.set("y", cursor[1])?;
-                    Ok(Value::Table(table))
-                }
-                None => Ok(Value::Nil),
+        lua.create_function(move |lua, ()| match position_state.borrow().input.cursor {
+            Some(cursor) => {
+                let table = lua.create_table()?;
+                table.set("x", cursor[0])?;
+                table.set("y", cursor[1])?;
+                Ok(Value::Table(table))
             }
+            None => Ok(Value::Nil),
         })?,
     )?;
     let button_state = state.clone();
@@ -2632,8 +2630,17 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                         .map(|transform| transform.rotation)
                         .unwrap_or(0.0) as f64,
                 )),
+                "plane" => {
+                    let plane = read_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.transform2d)
+                        .map(|transform| transform.plane)
+                        .unwrap_or_default();
+                    Ok(Value::String(lua.create_string(plane.as_str())?))
+                }
                 other => Err(mlua::Error::runtime(format!(
-                    "entity.transform2d no tiene el campo {other} (usa position, size o rotation)"
+                    "entity.transform2d no tiene el campo {other} (usa position, size, rotation o plane)"
                 ))),
             },
         )?,
@@ -2664,9 +2671,37 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                     field.write(&mut transform, values);
                 }
                 "rotation" => transform.rotation = value_as_f32(&value)?,
+                "plane" => {
+                    let text = match &value {
+                        Value::String(s) => s
+                            .to_str()
+                            .map_err(|err| mlua::Error::runtime(format!("{err}")))?
+                            .to_string(),
+                        _ => {
+                            return Err(mlua::Error::runtime(format!(
+                                "se esperaba un string para plane, llegó {}",
+                                value.type_name()
+                            )))
+                        }
+                    };
+                    let plane = UiPlane::parse(&text).ok_or_else(|| {
+                        mlua::Error::runtime(format!(
+                            "plano desconocido {text} (usa xy, xz o zy)"
+                        ))
+                    })?;
+                    transform.plane = plane;
+                    let mut state = write_state.borrow_mut();
+                    if let Some(entry) = state.entity_mut(entity) {
+                        entry.transform2d = Some(transform);
+                    }
+                    state
+                        .commands
+                        .push(HostCommand::SetTransform2DPlane { entity, plane });
+                    return Ok(());
+                }
                 other => {
                     return Err(mlua::Error::runtime(format!(
-                        "entity.transform2d no tiene el campo {other} (usa position, size o rotation)"
+                        "entity.transform2d no tiene el campo {other} (usa position, size, rotation o plane)"
                     )));
                 }
             }

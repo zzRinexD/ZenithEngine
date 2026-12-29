@@ -242,6 +242,11 @@ pub(crate) fn apply_ui_visual_transforms(world: &mut gn_scene::World, asset_sour
             position: current_transform.position.to_array(),
             size: current_transform.size.to_array(),
             rotation: current_transform.rotation,
+            plane: match current_transform.plane {
+                gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
+                gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
+                gn_scene::UiPlane::Zy => gn_script::UiPlane::Zy,
+            },
         };
         let next = visual.transform.merged(current);
         if next == current {
@@ -662,8 +667,7 @@ impl App for RuntimeApp {
         let mut snapshot = game::input_snapshot(&input.keys, &self.previous_keys, mouse_delta);
         // Estado real del cursor para los scripts (D135): solo bloqueado si
         // el juego lo pidió, la ventana tiene foco y el Viewport lo capturó.
-        snapshot.cursor_locked =
-            locked && self.focused && self.viewport_captured;
+        snapshot.cursor_locked = locked && self.focused && self.viewport_captured;
         snapshot.cursor_visible = self
             .session
             .as_ref()

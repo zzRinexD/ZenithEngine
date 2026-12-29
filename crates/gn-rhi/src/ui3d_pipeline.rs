@@ -10,6 +10,7 @@ use ash::vk;
 
 use crate::ui2d::UiTextAlignment;
 use crate::{Context, Result, RhiError};
+use gn_math::{Mat3, Vec3};
 
 /// Vértice de UI diegética 3D (formato del `ui3d.wgsl`).
 #[repr(C)]
@@ -235,6 +236,7 @@ impl Ui3dVertex {
         rotation: f32,
         plane: UiPlaneKind,
         anchor: [f32; 3],
+        basis: Mat3,
     ) -> Option<Self> {
         if size[0] <= 0.0 || size[1] <= 0.0 {
             return None;
@@ -244,17 +246,20 @@ impl Ui3dVertex {
             UiPlaneKind::Xz => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
             UiPlaneKind::Zy => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
         };
+        let u = Vec3::from(u_axis);
+        let v = Vec3::from(v_axis);
         // Rotacion inversa en el plano (mismo criterio que hit_test).
         let rad = -rotation.to_radians();
         let (c, s) = (rad.cos(), rad.sin());
         // Off = centro - esquina superior izquierda.
         let off = [size[0] * 0.5, size[1] * 0.5];
         let local = [c * off[0] - s * off[1], s * off[0] + c * off[1]];
-        // Esquina superior izquierda en el espacio del plano.
+        // Esquina superior izquierda en el espacio del plano, con la base del padre.
+        let plane_point = basis * (u * position[0] + v * position[1]);
         let base = [
-            anchor[0] + u_axis[0] * position[0] + v_axis[0] * position[1],
-            anchor[1] + u_axis[1] * position[0] + v_axis[1] * position[1],
-            anchor[2] + u_axis[2] * position[0] + v_axis[2] * position[1],
+            anchor[0] + plane_point.x,
+            anchor[1] + plane_point.y,
+            anchor[2] + plane_point.z,
         ];
         Some(Self {
             position: base,
@@ -291,6 +296,9 @@ pub struct Ui3dItem {
     pub plane: UiPlaneKind,
     /// Ancla 3D (traslación mundial del padre) como punto de origen del plano.
     pub anchor: [f32; 3],
+    /// Matriz lineal mundial del padre 3D (rotación + escala) aplicada a los
+    /// ejes del plano para que el panel gire y escale con su padre.
+    pub basis: Mat3,
     /// Rectángulo de recorte heredado de un padre con `clip_children`
     /// (min, max en coordenadas del plano). `None` = sin recorte (D134).
     pub clip_rect: Option<([f32; 2], [f32; 2])>,
@@ -319,6 +327,7 @@ impl Default for Ui3dItem {
             order: 0,
             plane: UiPlaneKind::Xy,
             anchor: [0.0; 3],
+            basis: Mat3::IDENTITY,
             clip_rect: None,
             background_color: [0.0; 4],
             border_color: [0.0; 4],
@@ -355,6 +364,7 @@ mod tests {
             0.0,
             UiPlaneKind::Xy,
             [5.0, 7.0, -3.0],
+            Mat3::IDENTITY,
         )
         .expect("tamaño positivo");
         // Esquina superior izquierda en el plano XY.
@@ -377,6 +387,7 @@ mod tests {
                 0.0,
                 UiPlaneKind::Xy,
                 [0.0, 0.0, 0.0],
+                Mat3::IDENTITY,
             )
             .is_none()
         );
@@ -390,6 +401,7 @@ mod tests {
             0.0,
             UiPlaneKind::Xz,
             [0.0, 5.0, 0.0],
+            Mat3::IDENTITY,
         )
         .expect("tamaño positivo");
         assert!((v.position[0] - 10.0).abs() < 1e-5);

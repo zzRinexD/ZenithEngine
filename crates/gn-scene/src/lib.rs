@@ -12,7 +12,7 @@
 use std::{any::TypeId, collections::HashMap, fmt};
 
 use gn_core::store::{Handle, MaterialTag, MeshTag};
-use gn_math::{Mat4, Quat, Vec2, Vec3, Vec4};
+use gn_math::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use hecs::Entity as HecsEntity;
 use serde::{Deserialize, Serialize};
 
@@ -331,6 +331,10 @@ pub struct GlobalTransform2D {
     pub anchor: Vec3,
     /// Tamaño resuelto tras aplicar `dock`/layout (D133).
     pub size: Vec2,
+    /// Matriz lineal mundial del padre 3D (rotación + escala) que se aplica
+    /// a los ejes del plano para que el panel gire y escale con su padre.
+    /// Identidad si no hay padre 3D (o si el padre es UI).
+    pub basis: Mat3,
 }
 
 impl Default for GlobalTransform2D {
@@ -340,6 +344,7 @@ impl Default for GlobalTransform2D {
             rotation: 0.0,
             anchor: Vec3::ZERO,
             size: Vec2::new(100.0, 40.0),
+            basis: Mat3::IDENTITY,
         }
     }
 }
@@ -747,6 +752,77 @@ impl CameraComponent {
             }
         };
         (view, projection)
+    }
+
+    /// Desproyecta un punto del cursor (píxeles físicos dentro del viewport)
+    /// al rayo mundial (origen en la posición de la cámara, dirección
+    /// normalizada) usando la inversa de `view_proj`. El viewport se da en
+    /// píxeles (`width`, `height`); `aspect = width/height`.
+    pub fn ray_from_screen(&self, cursor_px: Vec2, viewport_size: Vec2) -> (Vec3, Vec3) {
+        self.ray_from_screen_with_global(cursor_px, viewport_size, &Mat4::IDENTITY)
+    }
+
+    /// Variante que recibe la matriz global de la cámara (se usa para obtener
+    /// su traslación/rotación; la escala se ignora).
+    pub fn ray_from_screen_with_global(
+        &self,
+        cursor_px: Vec2,
+        viewport_size: Vec2,
+        camera_global: &Mat4,
+    ) -> (Vec3, Vec3) {
+        let width = viewport_size.x.max(1.0);
+        let height = viewport_size.y.max(1.0);
+        let aspect = width / height;
+        let global = if camera_global == &Mat4::IDENTITY {
+            camera_global
+        } else {
+            camera_global
+        };
+        let (view, projection) = self.view_and_projection(global, aspect);
+        let view_proj = projection * view;
+        let inv = view_proj.inverse();
+        let ndc_x = (cursor_px.x / width) * 2.0 - 1.0;
+        let ndc_y = 1.0 - 2.0 * (cursor_px.y / height);
+        // Punto cercano del rayo en NDC (reverse-Z: z=1 cerca).
+        let near = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = if near.w.abs() > 1e-8 {
+            near.truncate() / near.w
+        } else {
+            near.truncate()
+        };
+        let (_, _, translation) = global.to_scale_rotation_translation();
+        let dir = (near - translation).normalize_or_zero();
+        (translation, dir)
+    }
+
+    /// Alias de [`Self::ray_from_screen_with_global`].
+    pub fn ray_from_cursor(
+        &self,
+        cursor_px: Vec2,
+        viewport_size: Vec2,
+        camera_global: &Mat4,
+    ) -> (Vec3, Vec3) {
+        self.ray_from_screen_with_global(cursor_px, viewport_size, camera_global)
+    }
+
+    /// Alias de [`Self::ray_from_screen_with_global`].
+    pub fn screen_ray(
+        &self,
+        cursor_px: Vec2,
+        viewport_size: Vec2,
+        camera_global: &Mat4,
+    ) -> (Vec3, Vec3) {
+        self.ray_from_screen_with_global(cursor_px, viewport_size, camera_global)
+    }
+
+    /// Alias de [`Self::ray_from_screen_with_global`].
+    pub fn cursor_ray(
+        &self,
+        cursor_px: Vec2,
+        viewport_size: Vec2,
+        camera_global: &Mat4,
+    ) -> (Vec3, Vec3) {
+        self.ray_from_screen_with_global(cursor_px, viewport_size, camera_global)
     }
 }
 
@@ -1715,6 +1791,7 @@ impl World {
                     rotation: local.rotation,
                     anchor: Vec3::ZERO,
                     size: local.size,
+                    basis: Mat3::IDENTITY,
                 };
                 if let Some(parent) = parent {
                     if let Some(parent_global) = self.global_2d_of(parent.0) {
@@ -1730,6 +1807,8 @@ impl World {
                         next.rotation = parent_global.rotation + local.rotation;
                         next.anchor = parent_global.anchor;
                         next.size = resolved_size;
+                        // Hereda la base lineal (rotación/escala) del padre UI.
+                        next.basis = parent_global.basis;
                     } else if ui.is_some_and(|ui| ui.presence == UiPresence::Diegetic)
                         && let Some(parent_global) = self.global_of(parent.0)
                     {
@@ -1747,6 +1826,8 @@ impl World {
                         next.rotation = local.rotation;
                         next.anchor = parent_global.to_scale_rotation_translation().2;
                         next.size = resolved_size;
+                        // Hereda rotación y escala mundiales del padre 3D.
+                        next.basis = Mat3::from_mat4(parent_global);
                     } else {
                         let (resolved_pos, resolved_size) = resolve_ui_layout(
                             local.position,
@@ -3651,6 +3732,7 @@ mod editor_api_tests {
             rotation: 0.0,
             anchor: Vec3::ZERO,
             size: Vec2::new(100.0, 40.0),
+            basis: Mat3::IDENTITY,
         };
         assert_eq!(global.rect_center(), Vec2::new(60.0, 40.0));
         let rotated = GlobalTransform2D {
@@ -3811,23 +3893,32 @@ pub fn ray_intersect_ui_plane(
     anchor: Vec3,
     rotation_deg: f32,
     size: Vec2,
+    basis: Mat3,
 ) -> Option<Vec2> {
-    let n = plane.normal();
-    let denom = ray_dir.dot(n);
+    let (u_axis, v_axis) = plane.axes();
+    // Ejes y normal transformados por la base del padre 3D.
+    let u_world = basis * u_axis;
+    let v_world = basis * v_axis;
+    let normal = u_world.cross(v_world).normalize_or_zero();
+    if normal.length_squared() < 1e-12 {
+        return None;
+    }
+    let denom = ray_dir.dot(normal);
     if denom.abs() < 1e-6 {
         return None;
     }
-    let t = (anchor - ray_origin).dot(n) / denom;
+    let t = (anchor - ray_origin).dot(normal) / denom;
     if t < 0.0 {
         return None;
     }
     let hit = ray_origin + ray_dir * t;
-    let (u_axis, v_axis) = plane.axes();
+    // Coordenadas en el plano deshaciendo la base.
+    let local = basis.inverse() * (hit - anchor);
+    let du = local.dot(u_axis);
+    let dv = local.dot(v_axis);
     // Rotación inversa en el plano.
     let rad = -rotation_deg.to_radians();
     let (c, s) = (rad.cos(), rad.sin());
-    let du = (hit - anchor).dot(u_axis);
-    let dv = (hit - anchor).dot(v_axis);
     let u = c * du + s * dv;
     let v = -s * du + c * dv;
     if u < 0.0 || v < 0.0 || u > size.x || v > size.y {
@@ -3848,6 +3939,7 @@ mod diegetic_raycast_tests {
             Vec3::ZERO,
             0.0,
             Vec2::new(100.0, 50.0),
+            Mat3::IDENTITY,
         );
         assert!(hit.is_some());
         let h = hit.unwrap();
@@ -3863,6 +3955,7 @@ mod diegetic_raycast_tests {
             Vec3::ZERO,
             0.0,
             Vec2::new(100.0, 50.0),
+            Mat3::IDENTITY,
         );
         assert!(hit.is_none());
     }

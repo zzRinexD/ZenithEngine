@@ -480,7 +480,7 @@ impl PlayMode {
         // estamos en pausa, lanzar un rayo desde la cámara activa.
         if !self.paused {
             let incidental_hit = cursor.and_then(|p| gn_scene::hit_test_ui(&rects, p));
-            if incidental_hit.is_none() {
+            if incidental_hit.is_none() && cursor.is_some() {
                 // visuals
                 let mut visuals: std::collections::HashMap<gn_scene::Entity, gn_script::UiVisual> =
                     std::collections::HashMap::new();
@@ -500,9 +500,20 @@ impl PlayMode {
                     ) else {
                         return;
                     };
-                    let (_, rotation, translation) = global.to_scale_rotation_translation();
-                    let origin = translation;
-                    let dir = (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero();
+                    let cursor_px = cursor.unwrap();
+                    let (origin, dir) = if let Some(camera) = self.world.camera_of(cam_entity) {
+                        camera.ray_from_cursor(
+                            gn_math::Vec2::from(cursor_px),
+                            self.world.ui_viewport(),
+                            &global,
+                        )
+                    } else {
+                        let (_, rotation, translation) = global.to_scale_rotation_translation();
+                        (
+                            translation,
+                            (rotation * gn_math::Vec3::NEG_Z).normalize_or_zero(),
+                        )
+                    };
                     for entity in self.world.draw_order() {
                         let Some(ui) = self.world.ui_of(entity) else {
                             continue;
@@ -527,7 +538,7 @@ impl PlayMode {
                             .unwrap_or_default()
                             .effective(ui.presence);
                         let hit = gn_scene::ray_intersect_ui_plane(
-                            plane, origin, dir, g.anchor, g.rotation, g.size,
+                            plane, origin, dir, g.anchor, g.rotation, g.size, g.basis,
                         );
                         let Some(hit_pt) = hit else {
                             continue;
@@ -897,6 +908,7 @@ impl PlayMode {
                 order: order.get(&entity).copied().unwrap_or(0),
                 plane,
                 anchor: global.anchor.to_array(),
+                basis: global.basis,
                 clip_rect: clip,
                 background_color: visual.background_color,
                 border_color: visual.border_color,
@@ -1021,6 +1033,11 @@ impl PlayMode {
                                 position: transform.position.to_array(),
                                 size: transform.size.to_array(),
                                 rotation: transform.rotation,
+                                plane: match transform.plane {
+                                    gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
+                                    gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
+                                    gn_scene::UiPlane::Zy => gn_script::UiPlane::Zy,
+                                },
                             }
                         }),
                     }
@@ -1380,6 +1397,37 @@ impl PlayMode {
                                 plane,
                             },
                         );
+                    }
+                }
+                gn_script::HostCommand::SetTransform2DPlane { entity, plane } => {
+                    if let Some(entity) = self.entity_by_id(entity) {
+                        let current = self.world.transform2d_of(entity);
+                        let plane = match plane {
+                            gn_script::UiPlane::Xy => gn_scene::UiPlane::Xy,
+                            gn_script::UiPlane::Xz => gn_scene::UiPlane::Xz,
+                            gn_script::UiPlane::Zy => gn_scene::UiPlane::Zy,
+                        };
+                        if let Some(current) = current {
+                            let _ = self.world.insert(
+                                entity,
+                                gn_scene::Transform2D {
+                                    position: current.position,
+                                    size: current.size,
+                                    rotation: current.rotation,
+                                    plane,
+                                },
+                            );
+                        } else {
+                            let _ = self.world.insert(
+                                entity,
+                                gn_scene::Transform2D {
+                                    position: gn_math::Vec2::ZERO,
+                                    size: gn_math::Vec2::new(100.0, 40.0),
+                                    rotation: 0.0,
+                                    plane,
+                                },
+                            );
+                        }
                     }
                 }
                 gn_script::HostCommand::SetTextureMapping {
@@ -9231,7 +9279,11 @@ impl EditorApp {
     /// inspeccionar con la cámara libre (WASD, Espacio) no mueva al jugador.
     fn apply_play_input(&mut self, ctx: &egui::Context) {
         let camera_tab = self.central_tab == CentralTab::Camera;
-        let viewport = self.viewport_rect;
+        let viewport = if camera_tab {
+            self.game_view_rect.or(self.viewport_rect)
+        } else {
+            self.viewport_rect
+        };
         let Some(play) = &mut self.play else {
             return;
         };
@@ -9312,10 +9364,8 @@ impl EditorApp {
             snapshot.mouse_delta = [mouse_moved.0, mouse_moved.1];
         }
         // Visibilidad efectiva del cursor en PlayMode.
-        snapshot.cursor_visible = play_cursor_visible_for_snapshot(
-            captured_and_locked,
-            play.play_cursor_visible,
-        );
+        snapshot.cursor_visible =
+            play_cursor_visible_for_snapshot(captured_and_locked, play.play_cursor_visible);
 
         // Captura real del cursor en PlayMode: SOLO en la pestaña Cámara
         // (game_view_rect). En la pestaña Viewport se fuerza liberada.
@@ -9361,11 +9411,7 @@ impl EditorApp {
 
         let captured = self.play_viewport_captured;
         let locked = play_cursor_locked && captured;
-        let visible = if captured {
-            play_cursor_visible
-        } else {
-            true
-        };
+        let visible = if captured { play_cursor_visible } else { true };
         let (want_grab, want_visible) =
             cursor_effective(true, play.paused, locked, visible, nav_captured);
         let force_release = self.cursor_release_pending;
@@ -9618,9 +9664,7 @@ impl EditorApp {
     fn toggle_play(&mut self, ctx: &egui::Context) {
         if self.play.is_some() {
             self.stop_play();
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
-                egui::CursorGrab::None,
-            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 self.i18n.t(TextKey::AppTitle).to_string(),
@@ -14105,6 +14149,11 @@ impl EditorApp {
             position: current_transform.position.to_array(),
             size: current_transform.size.to_array(),
             rotation: current_transform.rotation,
+            plane: match current_transform.plane {
+                gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
+                gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
+                gn_scene::UiPlane::Zy => gn_script::UiPlane::Zy,
+            },
         };
         let next = visual.transform.merged(current);
         if next == current {
@@ -14252,6 +14301,7 @@ impl EditorApp {
                 order: index as u32,
                 plane,
                 anchor: global.anchor.to_array(),
+                basis: global.basis,
                 clip_rect: clip,
                 background_color: visual.background_color,
                 border_color: visual.border_color,
@@ -16520,10 +16570,10 @@ impl EditorApp {
             // game.quit() dentro de GameDitor: se para el Play y se vuelve a
             // la edición; la ventana del editor no se cierra.
             self.stop_play();
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorGrab(
-                egui::CursorGrab::None,
-            ));
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
                 self.i18n.t(TextKey::AppTitle).to_string(),
             ));

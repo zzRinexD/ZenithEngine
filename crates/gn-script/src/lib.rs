@@ -270,6 +270,34 @@ impl Default for UiState {
     }
 }
 
+/// Plano de dibujo de una UI tal como lo ve Lua (`"xy"`, `"xz"` o `"zy"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiPlane {
+    #[default]
+    Xy,
+    Xz,
+    Zy,
+}
+
+impl UiPlane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiPlane::Xy => "xy",
+            UiPlane::Xz => "xz",
+            UiPlane::Zy => "zy",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "xy" => Some(UiPlane::Xy),
+            "xz" => Some(UiPlane::Xz),
+            "zy" => Some(UiPlane::Zy),
+            _ => None,
+        }
+    }
+}
+
 /// Transform2D visible desde Lua: posición, tamaño y rotación en el plano.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform2DState {
@@ -277,6 +305,8 @@ pub struct Transform2DState {
     pub size: [f32; 2],
     /// Grados sobre la normal del plano.
     pub rotation: f32,
+    /// Plano de dibujo.
+    pub plane: UiPlane,
 }
 
 impl Default for Transform2DState {
@@ -285,6 +315,7 @@ impl Default for Transform2DState {
             position: [0.0; 2],
             size: [100.0, 40.0],
             rotation: 0.0,
+            plane: UiPlane::Xy,
         }
     }
 }
@@ -772,6 +803,8 @@ pub enum HostCommand {
         entity: u64,
         transform: Transform2DState,
     },
+    /// Fijar solo el plano de dibujo del Transform2D.
+    SetTransform2DPlane { entity: u64, plane: UiPlane },
     /// Fijar el mapeo de textura (wrap + UV).
     SetTextureMapping {
         entity: u64,

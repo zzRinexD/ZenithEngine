@@ -71,5 +71,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let tex = textureSample(atlas, atlas_sampler, input.uv);
         color = vec4f(color.rgb * tex.rgb, color.a * tex.a);
     }
+    if (color.a < 0.01) {
+        discard;
+    }
     return color;
 }

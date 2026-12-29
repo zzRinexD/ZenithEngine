@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::ui3d_pipeline::{Ui3dItem, Ui3dVertex, UiPlaneKind};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
-use gn_math::{Vec2, Vec3};
+use gn_math::{Mat3, Vec2, Vec3};
 
 /// Lado del atlas de UI en texels (RGBA8: 4096² = 64 MiB; 1024² = 4 MiB).
 pub const UI_ATLAS_SIZE: u32 = 1024;
@@ -408,6 +408,7 @@ impl UiAtlas {
         let center = top_left + rotate_point(half, item.rotation);
         let plane = item.plane;
         let anchor = item.anchor;
+        let basis = item.basis;
         let clip = item.clip_rect;
         let image = item
             .texture
@@ -433,6 +434,7 @@ impl UiAtlas {
                     0.0,
                     plane,
                     anchor,
+                    basis,
                     clip,
                 );
             }
@@ -449,6 +451,7 @@ impl UiAtlas {
                 1.0,
                 plane,
                 anchor,
+                basis,
                 clip,
             );
         } else {
@@ -465,13 +468,14 @@ impl UiAtlas {
                 0.0,
                 plane,
                 anchor,
+                basis,
                 clip,
             );
         }
         if item.text.is_empty() {
             return;
         }
-        self.push_text_3d(out, item, center, half, plane, anchor, clip);
+        self.push_text_3d(out, item, center, half, plane, anchor, basis, clip);
     }
 
     fn push_text_3d(
@@ -482,6 +486,7 @@ impl UiAtlas {
         half: Vec2,
         plane: UiPlaneKind,
         anchor: [f32; 3],
+        basis: Mat3,
         clip: Option<([f32; 2], [f32; 2])>,
     ) {
         let px = item.font_size.round().max(1.0) as u32;
@@ -526,6 +531,7 @@ impl UiAtlas {
                     1.0,
                     plane,
                     anchor,
+                    basis,
                     clip,
                 );
             }
@@ -835,6 +841,7 @@ fn push_quad_3d(
     mode: f32,
     plane: UiPlaneKind,
     anchor: [f32; 3],
+    basis: Mat3,
     clip: Option<([f32; 2], [f32; 2])>,
 ) {
     let (u_axis, v_axis) = match plane {
@@ -843,10 +850,11 @@ fn push_quad_3d(
         UiPlaneKind::Zy => (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
     };
     let to_world = |p: Vec2| -> [f32; 3] {
+        let world = basis * (u_axis * p.x + v_axis * p.y);
         [
-            anchor[0] + u_axis.x * p.x + v_axis.x * p.y,
-            anchor[1] + u_axis.y * p.x + v_axis.y * p.y,
-            anchor[2] + u_axis.z * p.x + v_axis.z * p.y,
+            anchor[0] + world.x,
+            anchor[1] + world.y,
+            anchor[2] + world.z,
         ]
     };
     let uv = uv.unwrap_or([0.0, 0.0, 1.0, 1.0]);
