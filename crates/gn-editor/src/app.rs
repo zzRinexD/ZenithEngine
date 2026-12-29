@@ -18880,6 +18880,7 @@ mod tests {
         };
         gn_assets::ModelData {
             primitives: vec![primitive(0.0), primitive(10.0)],
+            sub_meshes: Vec::new(),
             materials: Vec::new(),
             images: Vec::new(),
             nodes: Vec::new(),
