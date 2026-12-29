@@ -370,6 +370,17 @@ impl Project {
         self.persist_manifest()
     }
 
+    pub fn set_viewport_aspect_ratio(
+        &mut self,
+        ratio: gn_project::ViewportAspectRatio,
+    ) -> Result<(), ProjectError> {
+        if self.manifest.viewport_aspect_ratio == ratio {
+            return Ok(());
+        }
+        self.manifest.viewport_aspect_ratio = ratio;
+        self.persist_manifest()
+    }
+
     pub fn set_camera_speed(&mut self, speed: f32) -> Result<(), ProjectError> {
         if self.manifest.camera_speed == speed {
             return Ok(());

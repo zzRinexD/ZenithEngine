@@ -1325,7 +1325,7 @@ fn spanish(key: TextKey) -> &'static str {
         TextKey::Cancel => "Cancelar",
         TextKey::Search => "Buscar…",
         TextKey::ViewGrid => "Cuadrícula",
-        TextKey::CameraSpeed => "Speed",
+        TextKey::CameraSpeed => "Velocidad",
         TextKey::ViewList => "Lista",
         TextKey::IconSize => "Tamaño de iconos",
         TextKey::DropToImport => "Soltar para importar aquí",

@@ -5490,6 +5490,7 @@ pub struct EditorApp {
     show_lighting: bool,
     /// Mostrar la rejilla del mundo (D140).
     show_grid: bool,
+    viewport_aspect_ratio: gn_project::ViewportAspectRatio,
     /// Consola integrada (D141).
     console: crate::console::ConsoleState,
     /// Aristas locales por fuente de malla, para el contorno de los
@@ -8275,7 +8276,8 @@ impl EditorApp {
             show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
-            show_grid: true,
+             show_grid: true,
+             viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
             console: crate::console::ConsoleState::default(),
             collider_field_rects: Vec::new(),
             collider_reset_rect: None,
@@ -9924,6 +9926,7 @@ impl EditorApp {
                 self.show_logical_entities = project.manifest().show_logical_entities;
                 self.show_lighting = project.manifest().show_lighting;
                 self.show_grid = project.manifest().show_grid;
+                self.viewport_aspect_ratio = project.manifest().viewport_aspect_ratio;
                 self.nav.camera_speed = project.manifest().camera_speed;
                 self.project = Some(project);
                 self.attach_project_ipc(&root);
@@ -15062,6 +15065,7 @@ impl EditorApp {
         let mut persist_lighting = false;
          let mut persist_grid = false;
          let mut persist_camera_speed = false;
+         let mut persist_aspect = false;
         ui.horizontal(|ui| {
             // Barra de pestañas con desplazamiento horizontal (D136): el
             // ScrollArea horizontal limita el ancho al asignado entre
@@ -15219,6 +15223,33 @@ impl EditorApp {
                             camera_speed_changed = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Aspect ratio");
+                        let mut current = self.viewport_aspect_ratio;
+                        egui::ComboBox::from_id_salt("viewport_aspect")
+                            .selected_text(format!("{:?}", current))
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    gn_project::ViewportAspectRatio::Free,
+                                    gn_project::ViewportAspectRatio::Ratio16x9,
+                                    gn_project::ViewportAspectRatio::Ratio16x10,
+                                    gn_project::ViewportAspectRatio::Ratio21x9,
+                                    gn_project::ViewportAspectRatio::Ratio20x9,
+                                    gn_project::ViewportAspectRatio::Ratio20x18,
+                                    gn_project::ViewportAspectRatio::Ratio2x1,
+                                    gn_project::ViewportAspectRatio::Ratio4x3,
+                                ] {
+                                    if ui
+                                        .selectable_label(current == preset, format!("{:?}", preset))
+                                        .clicked()
+                                    {
+                                        current = preset;
+                                        self.viewport_aspect_ratio = preset;
+                                        persist_aspect = true;
+                                    }
+                                }
+                            });
+                    });
                 });
                 if toggled {
                     self.show_colliders = show;
@@ -15369,6 +15400,18 @@ impl EditorApp {
                     }
                 }
                 None => debug!("velocidad de cámara sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_aspect {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) =
+                        project.set_viewport_aspect_ratio(self.viewport_aspect_ratio)
+                    {
+                        error!("proyecto: no se pudo guardar la relación de aspecto: {err}");
+                    }
+                }
+                None => debug!("relación de aspecto sin proyecto: solo en memoria"),
             }
         }
         if self.central_tab == CentralTab::Camera {

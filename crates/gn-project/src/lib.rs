@@ -225,6 +225,47 @@ fn default_camera_speed() -> f32 {
     8.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ViewportAspectRatio {
+    Free,
+    Ratio16x9,
+    Ratio16x10,
+    Ratio21x9,
+    Ratio20x9,
+    Ratio20x18,
+    Ratio2x1,
+    Ratio4x3,
+    Custom(f32, f32),
+}
+
+impl ViewportAspectRatio {
+    pub fn ratio(&self) -> Option<f32> {
+        match self {
+            Self::Free => None,
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio16x10 => Some(16.0 / 10.0),
+            Self::Ratio21x9 => Some(21.0 / 9.0),
+            Self::Ratio20x9 => Some(20.0 / 9.0),
+            Self::Ratio20x18 => Some(20.0 / 18.0),
+            Self::Ratio2x1 => Some(2.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Custom(w, h) => {
+                if *w > 0.0 && *h > 0.0 {
+                    Some(*w / *h)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+impl Default for ViewportAspectRatio {
+    fn default() -> Self {
+        Self::Ratio16x9
+    }
+}
+
 /// Contenido del manifiesto `project.zenproj`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -262,7 +303,8 @@ pub struct ProjectManifest {
     /// rejilla del mundo?
     #[serde(default = "default_true")]
     pub show_grid: bool,
-    /// Velocidad de navegación de la cámara del Viewport (m/s).
+    #[serde(default)]
+    pub viewport_aspect_ratio: ViewportAspectRatio,
     #[serde(default = "default_camera_speed")]
     pub camera_speed: f32,
     /// Configuración del juego exportado (opcional: proyectos anteriores no
@@ -282,6 +324,7 @@ impl ProjectManifest {
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,
+            viewport_aspect_ratio: ViewportAspectRatio::Ratio16x9,
             camera_speed: 8.0,
             game: None,
         }

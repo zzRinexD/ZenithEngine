@@ -4082,3 +4082,7 @@ mod diegetic_raycast_tests {
         assert!(hit.is_none());
     }
 }
+
+/// Resolucion virtual fija para UI incidental (HUD 2D).
+pub const VIRTUAL_UI_WIDTH: f32 = 1000.0;
+pub const VIRTUAL_UI_HEIGHT: f32 = 1000.0;
