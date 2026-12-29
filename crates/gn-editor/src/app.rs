@@ -14708,10 +14708,11 @@ impl EditorApp {
             return (Vec::new(), Vec::new());
         };
         let (width, height) = self.viewport_size;
-        if let Some(play) = &mut self.play {
-            // D133: el layout 2D se resuelve contra el viewport actual.
-            play.world.set_ui_viewport(width as f32, height as f32);
-        }
+         if let Some(play) = &mut self.play {
+             // D133: el layout 2D se resuelve contra el viewport actual.
+             play.world.set_ui_viewport(width as f32, height as f32);
+             play.world.propagate_2d();
+         }
         let i18n = self.i18n;
         let items = self
             .play
@@ -14796,10 +14797,11 @@ impl EditorApp {
     /// así que arrancar el Modo Play no duplica memoria de video.
     fn render_play_view(&mut self, ctx: &egui::Context, width: u32, height: u32) {
         let i18n = self.i18n;
-        if let Some(play) = &mut self.play {
-            // D133: layout 2D resuelto contra el viewport actual.
-            play.world.set_ui_viewport(width as f32, height as f32);
-        }
+         if let Some(play) = &mut self.play {
+             // D133: layout 2D resuelto contra el viewport actual.
+             play.world.set_ui_viewport(width as f32, height as f32);
+             play.world.propagate_2d();
+         }
         let Some(play) = &self.play else {
             return;
         };

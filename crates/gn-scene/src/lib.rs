@@ -1775,7 +1775,7 @@ impl World {
     /// - Hijo de otra UI: hereda posición (rotada por el padre) y rotación.
     /// - Hijo diegético de una entidad 3D: hereda la posición mundial del
     ///   padre como anclaje y conserva su plano 2D.
-    fn propagate_2d(&mut self) {
+    pub fn propagate_2d(&mut self) {
         let passes = self.to_hecs.len() + 1;
         for _ in 0..passes {
             let mut updates: Vec<(HecsEntity, GlobalTransform2D)> = Vec::new();
