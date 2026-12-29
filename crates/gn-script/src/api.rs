@@ -1980,9 +1980,11 @@ fn color_table(lua: &Lua, color: UiColor) -> mlua::Result<Table> {
 }
 
 /// Lee un color de una tabla Lua: por claves (`{ r = ..., a = ... }`) o
-/// posicional (`{ 0.1, 0.2, 0.3, 0.4 }`), con 3 o 4 componentes. Lo ausente
-/// conserva `default`, cada canal se recorta a 0..1 y una tabla de tres
-/// componentes sin alfa es opaca.
+/// posicional (`{ 0.1, 0.2, 0.3, 0.4 }`), con 1 a 4 componentes. Lo ausente
+/// conserva `default` y cada canal se recorta a 0..1. Si se proporcionan
+/// canales RGB sin alfa y el resultado queda transparente por el default
+/// (`[0; 4]`), se fuerza alfa 1: una tabla RGB parcial de un fondo o borde
+/// es opaca por defecto, no invisible. Un alfa explícito (`a = 0`) manda.
 fn read_color(value: &Value, default: UiColor) -> mlua::Result<UiColor> {
     let Value::Table(table) = value else {
         return Err(mlua::Error::runtime(format!(
@@ -2004,17 +2006,26 @@ fn read_color(value: &Value, default: UiColor) -> mlua::Result<UiColor> {
             has_alpha |= index == 3;
         }
     }
-    if provided == 3 && !has_alpha {
+    if !has_alpha && provided > 0 && color[3] == 0.0 {
         color[3] = 1.0;
     }
     Ok(color)
 }
 
 fn color_from_env(env: &Table, name: &str, default: UiColor) -> UiColor {
-    env.get::<Value>(name)
-        .ok()
-        .and_then(|value| read_color(&value, default).ok())
-        .unwrap_or(default)
+    let value = match env.get::<Value>(name) {
+        Ok(Value::Nil) | Err(_) => return default,
+        Ok(value) => value,
+    };
+    match read_color(&value, default) {
+        Ok(color) => color,
+        Err(error) => {
+            gn_log::warn!(
+                "ui: {error} en la propiedad `{name}`; se usa el color por defecto {default:?} (corrige `{name}` a una tabla de color)"
+            );
+            default
+        }
+    }
 }
 
 fn text_from_env(env: &Table, name: &str) -> Option<String> {
@@ -2671,8 +2682,9 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
 mod tests {
     use super::*;
 
-    /// D129: los colores aceptan tabla posicional y por claves, con 3 o 4
-    /// componentes (3 = opaco) y parciales que conservan el resto.
+    /// D129: los colores aceptan tabla posicional y por claves, con 4
+    /// componentes (o 3 = opaco sobre transparente) y parciales que conservan
+    /// el resto.
     #[test]
     fn colors_accept_positional_and_keyed_tables() {
         let lua = Lua::new();
@@ -2690,14 +2702,172 @@ mod tests {
             [0.1, 0.2, 0.3, 0.4]
         );
         assert_eq!(
-            read_color(&eval("return { 1, 0, 0 }"), [0.0, 0.0, 0.0, 0.5]).unwrap(),
+            read_color(&eval("return { 1, 0, 0 }"), [0.0; 4]).unwrap(),
             [1.0, 0.0, 0.0, 1.0],
-            "tres componentes = opaco"
+            "tres componentes sobre transparente = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { 1, 0, 0 }"), [0.0, 0.0, 0.0, 0.5]).unwrap(),
+            [1.0, 0.0, 0.0, 0.5],
+            "un alfa previo distinto de cero se conserva"
         );
         assert_eq!(
             read_color(&eval("return { g = 0.5 }"), [0.1, 0.1, 0.1, 0.7]).unwrap(),
             [0.1, 0.5, 0.1, 0.7],
             "parcial conserva lo no dado"
+        );
+    }
+
+    /// D129: una tabla RGB parcial (1, 2 o 3 canales sin `a`) sobre un color
+    /// transparente por defecto sale opaca; `{ a = 0 }` explícito sigue
+    /// siendo transparente y `{}` no toca el default.
+    #[test]
+    fn partial_rgb_tables_default_to_opaque() {
+        let lua = Lua::new();
+        let eval = |source: &str| lua.load(source).eval::<Value>().unwrap();
+        let transparent = [0.0; 4];
+        assert_eq!(
+            read_color(&eval("return { r = 0.25 }"), transparent).unwrap(),
+            [0.25, 0.0, 0.0, 1.0],
+            "un canal RGB sin alfa sobre transparente = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { 0.25 }"), transparent).unwrap(),
+            [0.25, 0.0, 0.0, 1.0],
+            "un canal posicional sin alfa sobre transparente = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 1, g = 0.5 }"), transparent).unwrap(),
+            [1.0, 0.5, 0.0, 1.0],
+            "dos canales por clave sin alfa = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { 1, 0.5 }"), transparent).unwrap(),
+            [1.0, 0.5, 0.0, 1.0],
+            "dos canales posicionales sin alfa = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 1, g = 0.5, b = 0.25 }"), transparent).unwrap(),
+            [1.0, 0.5, 0.25, 1.0],
+            "tres canales por clave sin alfa = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { 1, 0.5, 0.25 }"), transparent).unwrap(),
+            [1.0, 0.5, 0.25, 1.0],
+            "tres canales posicionales sin alfa = opaco"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 1, g = 0.5, a = 0.5 }"), transparent).unwrap(),
+            [1.0, 0.5, 0.0, 0.5],
+            "alfa explícito 0.5 se respeta"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 1, a = 0 }"), transparent).unwrap(),
+            [1.0, 0.0, 0.0, 0.0],
+            "alfa explícito 0 se respeta"
+        );
+        assert_eq!(
+            read_color(&eval("return { 1, 0, 0, 0 }"), transparent).unwrap(),
+            [1.0, 0.0, 0.0, 0.0],
+            "alfa posicional explícito 0 se respeta"
+        );
+        assert_eq!(
+            read_color(&eval("return {}"), transparent).unwrap(),
+            transparent,
+            "tabla vacía conserva el default transparente"
+        );
+        assert_eq!(
+            read_color(&eval("return {}"), [0.1, 0.2, 0.3, 0.7]).unwrap(),
+            [0.1, 0.2, 0.3, 0.7],
+            "tabla vacía conserva el default con alfa"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 0.9 }"), [0.1, 0.2, 0.3, 0.5]).unwrap(),
+            [0.9, 0.2, 0.3, 0.5],
+            "parcial conserva un alfa previo distinto de cero"
+        );
+        assert_eq!(
+            read_color(&eval("return { r = 0.9 }"), [1.0, 1.0, 1.0, 1.0]).unwrap(),
+            [0.9, 1.0, 1.0, 1.0],
+            "parcial sobre default opaco sigue opaco"
+        );
+    }
+
+    /// Capturador de WARN con `with_default` + `Layer`, como en `gn-assets`.
+    fn captured_warns<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::fmt::Debug;
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        #[derive(Clone, Default)]
+        struct WarnCapture(Arc<Mutex<Vec<String>>>);
+
+        struct MsgVisitor(String);
+
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        impl<S: Subscriber> Layer<S> for WarnCapture {
+            fn on_event(&self, event: &Event, _ctx: Context<S>) {
+                if *event.metadata().level() == Level::WARN {
+                    let mut visitor = MsgVisitor(String::new());
+                    event.record(&mut visitor);
+                    self.0.lock().unwrap().push(visitor.0);
+                }
+            }
+        }
+
+        let capture = WarnCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let messages = capture.0.lock().unwrap().clone();
+        (value, messages)
+    }
+
+    /// D129: `color_from_env` avisa y conserva el default si el global no es
+    /// una tabla de color válida.
+    #[test]
+    fn color_from_env_warns_when_the_value_is_not_a_table() {
+        let lua = Lua::new();
+        let env = lua.create_table().unwrap();
+        env.set("background_color", "rojo").unwrap();
+        env.set("border_color", 7).unwrap();
+        let default = [0.1, 0.2, 0.3, 0.4];
+        let (background, warns) =
+            captured_warns(|| color_from_env(&env, "background_color", default));
+        assert_eq!(background, default, "un valor inválido usa el default");
+        assert_eq!(warns.len(), 1, "exactamente un WARN: {warns:?}");
+        assert!(
+            warns[0].contains("background_color"),
+            "el aviso nombra la propiedad: {}",
+            warns[0]
+        );
+        let (border, warns) = captured_warns(|| color_from_env(&env, "border_color", default));
+        assert_eq!(border, default);
+        assert_eq!(warns.len(), 1, "exactamente un WARN: {warns:?}");
+        assert!(warns[0].contains("border_color"), "{}", warns[0]);
+
+        // Un color válido no avisa.
+        env.set("tint_color", lua.create_table().unwrap()).unwrap();
+        let (tint, warns) = captured_warns(|| color_from_env(&env, "tint_color", [1.0; 4]));
+        assert_eq!(tint, [1.0; 4]);
+        assert!(
+            warns.is_empty(),
+            "sin aviso para una tabla válida: {warns:?}"
+        );
+
+        // Una propiedad ausente (nil) usa el default sin avisar.
+        let (color, warns) = captured_warns(|| color_from_env(&env, "color", default));
+        assert_eq!(color, default);
+        assert!(
+            warns.is_empty(),
+            "sin aviso para una propiedad ausente: {warns:?}"
         );
     }
 

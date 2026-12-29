@@ -2688,7 +2688,11 @@ mod tests {
         assert_eq!(*entity, 1);
         assert!(!visual.visible, "override del script");
         assert_eq!(visual.text, "Hola");
-        assert_eq!(visual.background_color, [1.0, 0.5, 0.0, 0.0]);
+        assert_eq!(
+            visual.background_color,
+            [1.0, 0.5, 0.0, 1.0],
+            "una tabla RGB parcial sin alfa es opaca por defecto (D129)"
+        );
         // Lo no declarado usa el default reservado.
         assert_eq!(visual.font_size, 18.0);
         assert_eq!(visual.alignment, UiAlignment::Left);
@@ -2748,7 +2752,11 @@ mod tests {
         let visual = &visuals[0].1;
         assert!(!visual.visible);
         assert_eq!(visual.layer, 4);
-        assert_eq!(visual.background_color[0], 0.25);
+        assert_eq!(
+            visual.background_color,
+            [0.25, 0.0, 0.0, 1.0],
+            "asignar solo r sobre un fondo nunca definido deja alfa opaco"
+        );
     }
 
     /// D128: los callbacks reservados de ratón se llaman por su evento.

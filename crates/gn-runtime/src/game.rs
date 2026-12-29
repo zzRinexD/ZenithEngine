@@ -878,6 +878,7 @@ impl GameSession {
                 continue;
             };
             let visual = visuals.get(&entity);
+            let clip_rect = self.world.ui_clip_rect(entity);
             rects.push(gn_scene::UiHitRect {
                 entity,
                 // La posición del Transform2D es la esquina superior
@@ -889,7 +890,7 @@ impl GameSession {
                 order: order.get(&entity).copied().unwrap_or(0),
                 visible: visual.map(|visual| visual.visible).unwrap_or(true),
                 enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
-                clip_rect: None,
+                clip_rect,
             });
         }
         rects
@@ -1280,12 +1281,17 @@ impl GameSession {
                 let visual = visuals.get(&entity).cloned().unwrap_or_default();
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+                let clip_rect = self
+                    .world
+                    .ui_clip_rect(entity)
+                    .map(|(min, max)| [min.x, min.y, max.x, max.y]);
                 Some(gn_rhi::UiItem {
                     position: global.rect_center().to_array(),
                     size: global.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),
                     order: order as u32,
+                    clip_rect,
                     background_color: visual.background_color,
                     border_color: visual.border_color,
                     border_width: visual.border_width,
@@ -2165,6 +2171,86 @@ mod tests {
         assert_eq!(
             visuals[0].1.text, "clic",
             "el click llega al script de la UI"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D134: en el runtime `clip_children` del padre llega a `UiHitRect` y a
+    /// `UiItem`; el hit-test ignora la parte del hijo fuera del recorte.
+    #[test]
+    fn ui_clip_children_propagates_to_hit_rects_and_render_items() {
+        let dir = temp_project("ui_clip");
+        let mut world = gn_scene::World::new();
+        let panel = world.spawn_empty();
+        world
+            .insert(
+                panel,
+                gn_scene::Ui {
+                    clip_children: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                panel,
+                gn_scene::Transform2D {
+                    position: Vec2::new(100.0, 100.0),
+                    size: Vec2::new(50.0, 50.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = world.spawn_empty();
+        world.insert(child, gn_scene::Ui::default()).unwrap();
+        world
+            .insert(
+                child,
+                gn_scene::Transform2D {
+                    position: Vec2::ZERO,
+                    size: Vec2::new(200.0, 100.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.set_parent(child, panel).unwrap();
+        world.propagate();
+        let session = GameSession::with_collision_meshes(
+            dir.clone(),
+            AssetSource::from_project_root(&dir),
+            world,
+            std::collections::HashMap::new(),
+        );
+
+        let rects = session.ui_hit_rects();
+        let child_rect = rects
+            .iter()
+            .find(|hit| hit.size == Vec2::new(200.0, 100.0))
+            .expect("hijo en UiHitRect");
+        assert_eq!(
+            child_rect.clip_rect,
+            Some((Vec2::new(100.0, 100.0), Vec2::new(150.0, 150.0)))
+        );
+        assert_eq!(
+            gn_scene::hit_test_ui(&rects, Vec2::new(120.0, 120.0)),
+            Some(child_rect.entity),
+            "dentro del recorte el hijo recibe el puntero"
+        );
+        assert_eq!(
+            gn_scene::hit_test_ui(&rects, Vec2::new(220.0, 180.0)),
+            None,
+            "fuera del recorte del padre el hijo no recibe el puntero"
+        );
+
+        let items = session.ui_render_items();
+        let child_item = items
+            .iter()
+            .find(|item| item.size == [200.0, 100.0])
+            .expect("hijo en los items de render");
+        assert_eq!(
+            child_item.clip_rect,
+            Some([100.0, 100.0, 150.0, 150.0]),
+            "el clip viaja al vértice 2D"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

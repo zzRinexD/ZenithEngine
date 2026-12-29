@@ -37,6 +37,10 @@ pub struct UiItem {
     pub layer: u32,
     /// Orden dentro de la capa (índice jerárquico de dibujo).
     pub order: u32,
+    /// Rectángulo de recorte heredado de un padre con `clip_children`, en
+    /// píxeles de la vista: `[min_x, min_y, max_x, max_y]` (mismo espacio que
+    /// `position`). `None` = sin recorte (D134).
+    pub clip_rect: Option<[f32; 4]>,
     pub background_color: [f32; 4],
     pub border_color: [f32; 4],
     pub border_width: f32,
@@ -60,6 +64,7 @@ impl Default for UiItem {
             rotation: 0.0,
             layer: 1,
             order: 0,
+            clip_rect: None,
             background_color: [0.0; 4],
             border_color: [0.0; 4],
             border_width: 0.0,
@@ -410,27 +415,59 @@ impl UiAtlas {
             .and_then(|key| self.images.get(key))
             .and_then(|rect| *rect);
         let uv = image.map(|rect| rect.uv(self.size));
-        let mode = if image.is_some() { 1.0 } else { 0.0 };
-        let color = if image.is_some() {
-            item.tint_color
+        if image.is_some() {
+            // Si hay imagen y color de fondo opaco, primero el fondo sólido
+            // (con su radio y borde) y encima la imagen teñida: un PNG con
+            // transparencia deja de verse translúcido contra la escena.
+            if item.background_color[3] > 0.0 {
+                push_quad_3d(
+                    out,
+                    center,
+                    half,
+                    item.rotation,
+                    item.background_color,
+                    item.border_color,
+                    item.corner_radius,
+                    item.border_width,
+                    None,
+                    0.0,
+                    plane,
+                    anchor,
+                    clip,
+                );
+            }
+            push_quad_3d(
+                out,
+                center,
+                half,
+                item.rotation,
+                item.tint_color,
+                item.border_color,
+                item.corner_radius,
+                item.border_width,
+                uv,
+                1.0,
+                plane,
+                anchor,
+                clip,
+            );
         } else {
-            item.background_color
-        };
-        push_quad_3d(
-            out,
-            center,
-            half,
-            item.rotation,
-            color,
-            item.border_color,
-            item.corner_radius,
-            item.border_width,
-            uv,
-            mode,
-            plane,
-            anchor,
-            clip,
-        );
+            push_quad_3d(
+                out,
+                center,
+                half,
+                item.rotation,
+                item.background_color,
+                item.border_color,
+                item.corner_radius,
+                item.border_width,
+                None,
+                0.0,
+                plane,
+                anchor,
+                clip,
+            );
+        }
         if item.text.is_empty() {
             return;
         }
@@ -511,6 +548,7 @@ impl UiAtlas {
     fn push_item(&mut self, out: &mut Vec<UiVertex>, item: &UiItem, width: u32, height: u32) {
         let half = Vec2::new(item.size[0].max(0.0) * 0.5, item.size[1].max(0.0) * 0.5);
         let center = Vec2::from(item.position);
+        let clip = item.clip_rect;
         // Fondo (o imagen del atlas).
         let image = item
             .texture
@@ -519,6 +557,27 @@ impl UiAtlas {
             .and_then(|rect| *rect);
         match image {
             Some(rect) => {
+                // Si hay imagen y color de fondo opaco, primero el fondo
+                // sólido (con su radio y borde) y encima la imagen teñida:
+                // un PNG con transparencia deja de verse translúcido contra
+                // la escena.
+                if item.background_color[3] > 0.0 {
+                    push_quad(
+                        out,
+                        center,
+                        half,
+                        item.rotation,
+                        item.background_color,
+                        item.border_color,
+                        item.corner_radius,
+                        item.border_width,
+                        None,
+                        0.0,
+                        clip,
+                        width,
+                        height,
+                    );
+                }
                 let uv = rect.uv(self.size);
                 push_quad(
                     out,
@@ -531,6 +590,7 @@ impl UiAtlas {
                     item.border_width,
                     Some(uv),
                     1.0,
+                    clip,
                     width,
                     height,
                 );
@@ -546,6 +606,7 @@ impl UiAtlas {
                 item.border_width,
                 None,
                 0.0,
+                clip,
                 width,
                 height,
             ),
@@ -604,6 +665,7 @@ impl UiAtlas {
                     0.0,
                     Some(uv),
                     1.0,
+                    item.clip_rect,
                     width,
                     height,
                 );
@@ -628,7 +690,14 @@ impl UiAtlas {
     }
 }
 
-/// Añade un quad (4 vértices, 2 triángulos) en NDC.
+/// Vértice de trabajo 2D: posición en píxeles de pantalla, posición local en
+/// el quad (para el SDF) y UV en el atlas.
+type Quad2dVertex = (Vec2, Vec2, [f32; 2]);
+
+/// Añade un quad en NDC (dos triángulos o abanico tras recortar). `clip` es
+/// `[min_x, min_y, max_x, max_y]` en píxeles de la vista (mismo espacio que
+/// `center`): el polígono y el texto se recortan contra ese AABB (D134). Si
+/// el quad queda fuera no emite vértices.
 #[allow(clippy::too_many_arguments)]
 fn push_quad(
     out: &mut Vec<UiVertex>,
@@ -641,6 +710,7 @@ fn push_quad(
     border_width: f32,
     uv: Option<[f32; 4]>,
     mode: f32,
+    clip: Option<[f32; 4]>,
     width: u32,
     height: u32,
 ) {
@@ -650,24 +720,101 @@ fn push_quad(
         (1.0, 1.0, 1.0, 1.0),
         (-1.0, 1.0, 0.0, 1.0),
     ];
-    let order = [0usize, 1, 2, 0, 2, 3];
     let uv = uv.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    for &index in &order {
-        let (x, y, u, v) = corners[index];
-        let local = Vec2::new(x * half.x, y * half.y);
-        let world = center + rotate_point(local, rotation);
-        out.push(UiVertex {
-            position: to_ndc(world, width, height),
-            uv: [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v],
-            color,
-            border_color,
-            local: local.to_array(),
-            half_size: half.to_array(),
-            corner_radius,
-            border_width,
-            mode,
-        });
+    let mut poly: Vec<Quad2dVertex> = corners
+        .iter()
+        .map(|&(x, y, u, v)| {
+            let local = Vec2::new(x * half.x, y * half.y);
+            let world = center + rotate_point(local, rotation);
+            let uv_point = [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v];
+            (world, local, uv_point)
+        })
+        .collect();
+    if let Some([min_x, min_y, max_x, max_y]) = clip {
+        // left, right, arriba (y >= min_y), abajo (y <= max_y).
+        poly = clip_quad_2d_edge(&poly, 0, min_x, true);
+        poly = clip_quad_2d_edge(&poly, 0, max_x, false);
+        poly = clip_quad_2d_edge(&poly, 1, min_y, true);
+        poly = clip_quad_2d_edge(&poly, 1, max_y, false);
     }
+    if poly.len() < 3 {
+        return;
+    }
+    for index in 1..poly.len() - 1 {
+        for vertex in [poly[0], poly[index], poly[index + 1]] {
+            out.push(UiVertex {
+                position: to_ndc(vertex.0, width, height),
+                uv: vertex.2,
+                color,
+                border_color,
+                local: vertex.1.to_array(),
+                half_size: half.to_array(),
+                corner_radius,
+                border_width,
+                mode,
+            });
+        }
+    }
+}
+
+/// Recorta un polígono 2D contra un lado del AABB (`axis` 0 = x, 1 = y).
+/// `keep_greater` indica si el interior es coordenada >= `boundary`.
+fn clip_quad_2d_edge(
+    poly: &[Quad2dVertex],
+    axis: usize,
+    boundary: f32,
+    keep_greater: bool,
+) -> Vec<Quad2dVertex> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let coordinate = |vertex: &Quad2dVertex| {
+        if axis == 0 { vertex.0.x } else { vertex.0.y }
+    };
+    let inside = |vertex: &Quad2dVertex| {
+        let value = coordinate(vertex);
+        if keep_greater {
+            value >= boundary
+        } else {
+            value <= boundary
+        }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let count = poly.len();
+    for index in 0..count {
+        let a = &poly[index];
+        let b = &poly[(index + 1) % count];
+        let a_in = inside(a);
+        let b_in = inside(b);
+        if a_in && b_in {
+            out.push(*b);
+        } else if a_in != b_in {
+            let a_coord = coordinate(a);
+            let b_coord = coordinate(b);
+            let delta = b_coord - a_coord;
+            let t = if delta.abs() > f32::EPSILON {
+                ((boundary - a_coord) / delta).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out.push(interp_quad_2d(a, b, t));
+            if !a_in {
+                out.push(*b);
+            }
+        }
+    }
+    out
+}
+
+fn interp_quad_2d(a: &Quad2dVertex, b: &Quad2dVertex, t: f32) -> Quad2dVertex {
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        [
+            a.2[0] + (b.2[0] - a.2[0]) * t,
+            a.2[1] + (b.2[1] - a.2[1]) * t,
+        ],
+    )
 }
 
 /// Añade un quad 3D diegético sobre un plano XY/XZ/ZY, con recorte
@@ -1154,6 +1301,7 @@ mod tests {
             0.0,
             Some([0.25, 0.1, 0.75, 0.3]),
             1.0,
+            None,
             100,
             100,
         );
@@ -1169,5 +1317,176 @@ mod tests {
         assert_eq!(bottom.uv[1], 0.3);
         // "a b": el avance del espacio (3) separa los dos glifos (5).
         assert_eq!(pen_positions(&[5.0, 3.0, 5.0]), vec![0.0, 5.0, 8.0]);
+    }
+
+    /// Con imagen cargada y `background_color` opaco se emite primero el quad
+    /// sólido de fondo (mode 0) y encima el de la imagen (mode 1) con
+    /// `tint_color`; con fondo transparente solo se dibuja la imagen.
+    #[test]
+    fn image_with_background_draws_solid_quad_under_the_texture() {
+        let mut atlas = UiAtlas::without_font();
+        let rgba = [255u8, 0, 0, 0].repeat(4);
+        assert!(atlas.add_image("assets/ui/icono.png", 2, 2, &rgba));
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 50.0],
+                size: [20.0, 20.0],
+                texture: Some("assets/ui/icono.png".into()),
+                background_color: [0.1, 0.2, 0.3, 1.0],
+                tint_color: [1.0, 1.0, 1.0, 0.5],
+                corner_radius: 4.0,
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert_eq!(vertices.len(), UI_VERTICES_PER_QUAD * 2);
+        let background = &vertices[..UI_VERTICES_PER_QUAD];
+        let image = &vertices[UI_VERTICES_PER_QUAD..];
+        assert!(
+            background
+                .iter()
+                .all(|vertex| vertex.mode == 0.0 && vertex.color == [0.1, 0.2, 0.3, 1.0]),
+            "el fondo sólido va primero y con background_color"
+        );
+        assert!(
+            background.iter().all(|vertex| vertex.corner_radius == 4.0),
+            "el fondo conserva las esquinas redondeadas"
+        );
+        assert!(
+            image
+                .iter()
+                .all(|vertex| vertex.mode == 1.0 && vertex.color == [1.0, 1.0, 1.0, 0.5]),
+            "la imagen va encima y usa tint_color"
+        );
+        assert!(image.iter().all(|vertex| vertex.corner_radius == 4.0));
+
+        let only_image = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 50.0],
+                size: [20.0, 20.0],
+                texture: Some("assets/ui/icono.png".into()),
+                background_color: [0.1, 0.2, 0.3, 0.0],
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert_eq!(
+            only_image.len(),
+            UI_VERTICES_PER_QUAD,
+            "con fondo transparente no se emite quad de fondo"
+        );
+        assert!(only_image.iter().all(|vertex| vertex.mode == 1.0));
+    }
+
+    /// El mismo criterio en el pase 3D diegético: fondo sólido debajo de la
+    /// imagen cuando `background_color` es opaco.
+    #[test]
+    fn image_with_background_draws_solid_quad_before_the_texture_in_3d() {
+        let mut atlas = UiAtlas::without_font();
+        let rgba = [255u8, 0, 0, 0].repeat(4);
+        assert!(atlas.add_image("assets/ui/icono.png", 2, 2, &rgba));
+        let item = Ui3dItem {
+            position: [0.0, 0.0],
+            size: [20.0, 20.0],
+            texture: Some("assets/ui/icono.png".into()),
+            background_color: [0.1, 0.2, 0.3, 1.0],
+            tint_color: [1.0, 1.0, 1.0, 0.5],
+            corner_radius: 4.0,
+            ..Default::default()
+        };
+        let vertices = atlas.build_3d_vertices(&[item]);
+        assert_eq!(vertices.len(), 12);
+        assert!(
+            vertices[..6]
+                .iter()
+                .all(|vertex| vertex.mode == 0.0 && vertex.color == [0.1, 0.2, 0.3, 1.0])
+        );
+        assert!(
+            vertices[6..]
+                .iter()
+                .all(|vertex| vertex.mode == 1.0 && vertex.color == [1.0, 1.0, 1.0, 0.5])
+        );
+    }
+
+    /// `clip_rect` en píxeles recorta el quad 2D: un cuadrado centrado en
+    /// (50,50) de 40x40 recortado a [40,60]x[40,60] deja vértices solo dentro
+    /// del recorte; totalmente fuera no emite nada.
+    #[test]
+    fn clip_rect_clips_the_2d_quad_geometry() {
+        let mut atlas = UiAtlas::without_font();
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 50.0],
+                size: [40.0, 40.0],
+                background_color: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: Some([40.0, 40.0, 60.0, 60.0]),
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert_eq!(vertices.len(), UI_VERTICES_PER_QUAD);
+        for vertex in &vertices {
+            let x = (vertex.position[0] + 1.0) * 0.5 * 100.0;
+            let y = (1.0 - vertex.position[1]) * 0.5 * 100.0;
+            let eps = 1e-3;
+            assert!(
+                x >= 40.0 - eps && x <= 60.0 + eps && y >= 40.0 - eps && y <= 60.0 + eps,
+                "vértice dentro del recorte: ({x}, {y})"
+            );
+        }
+
+        let outside = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 50.0],
+                size: [40.0, 40.0],
+                background_color: [1.0, 0.0, 0.0, 1.0],
+                clip_rect: Some([80.0, 80.0, 90.0, 90.0]),
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert!(outside.is_empty(), "fuera del recorte no hay vértices");
+    }
+
+    /// El recorte también se aplica a los glifos del texto: con el recorte en
+    /// la mitad izquierda, ningún vértice (quad de fondo ni glifos) lo cruza.
+    #[test]
+    fn clip_rect_clips_the_2d_text_glyphs() {
+        let mut atlas = UiAtlas::without_font();
+        atlas.font = Some(
+            FontVec::try_from_vec(
+                include_bytes!("../../gn-editor/assets/fonts/Inter-Regular.ttf").to_vec(),
+            )
+            .expect("la fuente Inter embebida es un TTF válido"),
+        );
+        let vertices = atlas.build_vertices(
+            &[UiItem {
+                position: [50.0, 50.0],
+                size: [100.0, 40.0],
+                background_color: [1.0, 0.0, 0.0, 1.0],
+                text: "HHHH".into(),
+                font_size: 32.0,
+                clip_rect: Some([0.0, 0.0, 50.0, 100.0]),
+                ..Default::default()
+            }],
+            100,
+            100,
+        );
+        assert!(
+            vertices.iter().any(|vertex| vertex.mode == 1.0),
+            "hay glifos dibujados dentro del recorte"
+        );
+        for vertex in &vertices {
+            let x = (vertex.position[0] + 1.0) * 0.5 * 100.0;
+            let y = (1.0 - vertex.position[1]) * 0.5 * 100.0;
+            assert!(
+                x <= 50.0 + 1e-3 && (0.0..=100.0).contains(&y),
+                "vértice (incluido texto) dentro del recorte: ({x}, {y})"
+            );
+        }
     }
 }

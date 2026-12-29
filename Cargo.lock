@@ -1305,6 +1305,8 @@ version = "0.9.0-beta"
 dependencies = [
  "gn-log",
  "mlua",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

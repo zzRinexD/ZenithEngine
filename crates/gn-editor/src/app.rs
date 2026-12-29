@@ -422,6 +422,7 @@ impl PlayMode {
                 continue;
             };
             let visual = visuals.get(&entity);
+            let clip_rect = self.world.ui_clip_rect(entity);
             rects.push(gn_scene::UiHitRect {
                 entity,
                 // `Transform2D.position` es la esquina superior izquierda; el
@@ -433,7 +434,7 @@ impl PlayMode {
                 order: order.get(&entity).copied().unwrap_or(0),
                 visible: visual.map(|visual| visual.visible).unwrap_or(true),
                 enabled: visual.map(|visual| visual.enabled).unwrap_or(true),
-                clip_rect: None,
+                clip_rect,
             });
         }
         rects
@@ -813,12 +814,17 @@ impl PlayMode {
                 let visual = visuals.get(&entity).cloned().unwrap_or_default();
                 let text =
                     i18n.resolve_text(&visual.text, visual.text_key.as_deref().unwrap_or_default());
+                let clip_rect = self
+                    .world
+                    .ui_clip_rect(entity)
+                    .map(|(min, max)| [min.x, min.y, max.x, max.y]);
                 Some(gn_rhi::UiItem {
                     position: global.rect_center().to_array(),
                     size: global.size.to_array(),
                     rotation: global.rotation,
                     layer: visual.layer.max(1),
                     order: order as u32,
+                    clip_rect,
                     background_color: visual.background_color,
                     border_color: visual.border_color,
                     border_width: visual.border_width,
@@ -14161,6 +14167,7 @@ impl EditorApp {
                 continue;
             };
             let layer = visual.layer.max(1);
+            let clip_rect = self.world.ui_clip_rect(entity);
             preview.push((
                 gn_scene::UiHitRect {
                     entity,
@@ -14173,7 +14180,7 @@ impl EditorApp {
                     order: index as u32,
                     visible: visual.visible,
                     enabled: visual.enabled,
-                    clip_rect: None,
+                    clip_rect,
                 },
                 visual,
             ));
@@ -14289,6 +14296,9 @@ impl EditorApp {
                     rotation: rect.rotation,
                     layer: rect.layer,
                     order: rect.order,
+                    clip_rect: rect
+                        .clip_rect
+                        .map(|(min, max)| [min.x, min.y, max.x, max.y]),
                     background_color: visual.background_color,
                     border_color: if selected_here {
                         [0.35, 0.6, 0.95, 1.0]
@@ -20162,6 +20172,101 @@ mod tests {
             app.ui_at(rect, pos, 1.0),
             Some(front),
             "a igual capa gana el dibujado después"
+        );
+    }
+
+    /// D134: `clip_children` del padre llega al `clip_rect` de los hijos en
+    /// la previsualización 2D, el hit-test de edición y los `UiHitRect`.
+    #[test]
+    fn ui_clip_children_propagates_to_preview_and_hit_rects() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        let panel = app.world.spawn_empty();
+        app.world
+            .insert(
+                panel,
+                gn_scene::Ui {
+                    clip_children: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world
+            .insert(
+                panel,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::new(100.0, 100.0),
+                    size: gn_math::Vec2::new(50.0, 50.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let child = app.world.spawn_empty();
+        app.world.insert(child, gn_scene::Ui::default()).unwrap();
+        app.world
+            .insert(
+                child,
+                gn_scene::Transform2D {
+                    position: gn_math::Vec2::ZERO,
+                    size: gn_math::Vec2::new(200.0, 100.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.world.set_parent(child, panel).unwrap();
+        app.world.propagate();
+
+        let items = app.ui_preview_items();
+        let child_item = items
+            .iter()
+            .find(|item| item.size == [200.0, 100.0])
+            .expect("hijo en la previsualización");
+        assert_eq!(
+            child_item.clip_rect,
+            Some([100.0, 100.0, 150.0, 150.0]),
+            "el hijo hereda el rectángulo del padre que recorta"
+        );
+        let panel_item = items
+            .iter()
+            .find(|item| item.size == [50.0, 50.0])
+            .expect("padre en la previsualización");
+        assert_eq!(
+            panel_item.clip_rect, None,
+            "el padre no se recorta a sí mismo"
+        );
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        assert_eq!(
+            app.ui_at(rect, egui::pos2(120.0, 120.0), 1.0),
+            Some(child),
+            "dentro del recorte el hijo recibe el puntero"
+        );
+        assert_eq!(
+            app.ui_at(rect, egui::pos2(220.0, 180.0), 1.0),
+            None,
+            "fuera del recorte del padre el hijo no recibe el puntero"
+        );
+
+        // En Play, el `UiHitRect` del hijo también lleva el recorte.
+        let scene = app.world.to_scene(None);
+        let mut play_world = gn_scene::World::from_scene(&scene).unwrap();
+        play_world.propagate();
+        let play = PlayMode::new(play_world);
+        let hit_rects = play.ui_hit_rects();
+        let child_rect = hit_rects
+            .iter()
+            .find(|hit| hit.size == gn_math::Vec2::new(200.0, 100.0))
+            .expect("hijo en UiHitRect de Play");
+        assert_eq!(
+            child_rect.clip_rect,
+            Some((
+                gn_math::Vec2::new(100.0, 100.0),
+                gn_math::Vec2::new(150.0, 150.0)
+            ))
+        );
+        assert_eq!(
+            gn_scene::hit_test_ui(&hit_rects, gn_math::Vec2::new(220.0, 180.0)),
+            None,
+            "fuera del recorte el hijo no recibe clics en Play"
         );
     }
 
