@@ -380,10 +380,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
         let ks = F;
         let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
-        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * attenuation * shadow;
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * attenuation * shadow * 3.14159265;
         Lo += (kd * albedo / 3.14159265 + spec) * radiance_light * ndotl;
     }
-    let ambient = camera.ambient_intensity.x * mix(vec3f(0.03, 0.03, 0.05), vec3f(0.5, 0.5, 0.5), N.y * 0.5 + 0.5) * albedo;
+    let ambient = camera.ambient_intensity.x * mix(vec3f(0.03, 0.03, 0.05), vec3f(0.5, 0.5, 0.5), N.y * 0.5 + 0.5) * albedo * 1.2;
     let emissive = textureSample(emissive_tex, samp, uv).rgb;
     let color = ambient + Lo + emissive;
     return vec4f(color, base.a);
