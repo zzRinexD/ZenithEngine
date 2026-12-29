@@ -9376,6 +9376,15 @@ impl EditorApp {
                 egui::CursorGrab::None
             }));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
+            // Recentrado continuo del cursor al centro del área de juego
+            // mientras está capturado (evita que el puntero invisible choque
+            // con los bordes en Windows).
+            if want_grab
+                && want_grab
+                && let Some(rect) = self.game_view_rect
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+            }
         }
 
         play.set_input(snapshot);
@@ -15647,6 +15656,15 @@ impl EditorApp {
                 egui::CursorGrab::None
             }));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(want_visible));
+            // Recentrado continuo del cursor al centro del área de juego
+            // mientras está capturado (evita que el puntero invisible choque
+            // con los bordes en Windows).
+            if self.play.is_some()
+                && want_grab
+                && let Some(rect) = self.game_view_rect
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+            }
         }
         if let Some(play) = &self.play {
             if !play.paused {
