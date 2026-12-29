@@ -12425,16 +12425,15 @@ impl EditorApp {
                 && transform.size.x < 10.0
                 && transform.size.y < 10.0
             {
-                let new_size = gn_math::Vec2::new(
-                    (transform.size.x * 100.0).max(140.0),
-                    (transform.size.y * 100.0).max(48.0),
-                );
                 let _ = self.world.insert(
                     entity,
                     gn_scene::Transform2D {
-                        position: gn_math::Vec2::new(24.0, 24.0),
+                        position: gn_math::Vec2::new(50.0, 50.0),
                         position_z: 0.0,
-                        size: new_size,
+                        size: gn_math::Vec2::new(
+                            (transform.size.x * 100.0).max(160.0),
+                            (transform.size.y * 100.0).max(60.0),
+                        ),
                         rotation: 0.0,
                         rotation_3d: [0.0; 3],
                         plane: transform.plane,
@@ -15226,21 +15225,27 @@ impl EditorApp {
                     ui.horizontal(|ui| {
                         ui.label("Aspect ratio");
                         let mut current = self.viewport_aspect_ratio;
-                        egui::ComboBox::from_id_salt("viewport_aspect")
-                            .selected_text(format!("{:?}", current))
+                        let labels = [
+                            (gn_project::ViewportAspectRatio::Free, "Libre"),
+                            (gn_project::ViewportAspectRatio::Ratio16x9, "16:9"),
+                            (gn_project::ViewportAspectRatio::Ratio16x10, "16:10"),
+                            (gn_project::ViewportAspectRatio::Ratio21x9, "21:9"),
+                            (gn_project::ViewportAspectRatio::Ratio20x9, "20:9"),
+                            (gn_project::ViewportAspectRatio::Ratio20x18, "20:18"),
+                            (gn_project::ViewportAspectRatio::Ratio2x1, "2:1"),
+                            (gn_project::ViewportAspectRatio::Ratio4x3, "4:3"),
+                        ];
+                        let selected_text = labels
+                            .iter()
+                            .find(|(p, _)| *p == current)
+                            .map(|(_, l)| *l)
+                            .unwrap_or("Personalizado");
+                        let combo = egui::ComboBox::from_id_salt("viewport_aspect")
+                            .selected_text(selected_text)
                             .show_ui(ui, |ui| {
-                                for preset in [
-                                    gn_project::ViewportAspectRatio::Free,
-                                    gn_project::ViewportAspectRatio::Ratio16x9,
-                                    gn_project::ViewportAspectRatio::Ratio16x10,
-                                    gn_project::ViewportAspectRatio::Ratio21x9,
-                                    gn_project::ViewportAspectRatio::Ratio20x9,
-                                    gn_project::ViewportAspectRatio::Ratio20x18,
-                                    gn_project::ViewportAspectRatio::Ratio2x1,
-                                    gn_project::ViewportAspectRatio::Ratio4x3,
-                                ] {
+                                for (preset, label) in labels {
                                     if ui
-                                        .selectable_label(current == preset, format!("{:?}", preset))
+                                        .selectable_label(current == preset, label)
                                         .clicked()
                                     {
                                         current = preset;
@@ -15249,6 +15254,10 @@ impl EditorApp {
                                     }
                                 }
                             });
+                        if combo.response.clicked() || combo.response.has_focus() {
+                            // keep popover open
+                        }
+                        let _ = combo;
                     });
                 });
                 if toggled {
