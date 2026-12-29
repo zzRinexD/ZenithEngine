@@ -6710,6 +6710,17 @@ impl EditorApp {
                     if changed.is_some() {
                         edited.size = size.into();
                     }
+                    if let Some(ui_comp) = self.world.ui_of(entity) {
+                        if ui_comp.presence == gn_scene::UiPresence::Incidental {
+                            let (vw, vh) = self.viewport_size;
+                            let (x, y) = (edited.position.x, edited.position.y);
+                            let offscreen = x < 0.0 || y < 0.0 || x > vw as f32 || y > vh as f32;
+                            if offscreen && ui.button("Centrar en pantalla").clicked() {
+                                edited.position = gn_math::Vec2::new(vw as f32 * 0.5, vh as f32 * 0.5);
+                                commit = true;
+                            }
+                        }
+                    }
                     // Los rects quedan expuestos para tests de interacción
                     // (igual que los campos del Transform 3D).
                     self.inspector_field_rects.extend(rects);
@@ -12399,6 +12410,31 @@ impl EditorApp {
                         rotation: 0.0,
                         rotation_3d: [0.0; 3],
                         plane: gn_scene::UiPlane::Xy,
+                    },
+                );
+            }
+            let switched_to_incidental = previous.is_some_and(|previous| {
+                previous.presence == gn_scene::UiPresence::Diegetic
+                    && ui.presence == gn_scene::UiPresence::Incidental
+            });
+            if switched_to_incidental
+                && let Some(transform) = self.world.transform2d_of(entity)
+                && transform.size.x < 10.0
+                && transform.size.y < 10.0
+            {
+                let new_size = gn_math::Vec2::new(
+                    (transform.size.x * 100.0).max(140.0),
+                    (transform.size.y * 100.0).max(48.0),
+                );
+                let _ = self.world.insert(
+                    entity,
+                    gn_scene::Transform2D {
+                        position: gn_math::Vec2::new(24.0, 24.0),
+                        position_z: 0.0,
+                        size: new_size,
+                        rotation: 0.0,
+                        rotation_3d: [0.0; 3],
+                        plane: transform.plane,
                     },
                 );
             }
