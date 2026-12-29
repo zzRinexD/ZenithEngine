@@ -9287,22 +9287,71 @@ impl EditorApp {
             let Some(texture) = world.texture_source_of(entity) else {
                 continue;
             };
-            let (gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path)) =
-                &texture
-            else {
-                continue;
-            };
-            let Some(mut renderer) = world.mesh_renderer_of(entity) else {
-                continue;
-            };
-            match self.texture_material(path, self.world.texture_mapping_of(entity)) {
-                Ok(material) => {
-                    renderer.material = material;
-                    world
-                        .insert(entity, renderer)
-                        .map_err(|error| error.to_string())?;
+            match &texture {
+                gn_scene::TextureSource::Model(path) => {
+                    // Importar todos los materiales PBR del modelo (D155).
+                    let absolute = match &self.project {
+                        Some(project) => project.absolute(std::path::Path::new(path)),
+                        None => std::path::PathBuf::from(path),
+                    };
+                    let Ok(model) = gn_assets::load_gltf_cached(&absolute, &mut self.image_cache)
+                    else {
+                        warn!("escena: modelo de textura {path}: no se pudo cargar");
+                        continue;
+                    };
+                    let Some(mesh_handle) = world.mesh_renderer_of(entity).map(|r| r.mesh) else {
+                        continue;
+                    };
+                    let Some(renderer) = self.renderer.as_mut() else {
+                        continue;
+                    };
+                    let mut materials = Vec::new();
+                    for material in &model.materials {
+                        let albedo = material.base_color_texture.map(|i| {
+                            let img = &model.images[i];
+                            (img.pixels.as_slice(), img.width, img.height)
+                        });
+                        let normal = material.normal_texture.map(|i| {
+                            let img = &model.images[i];
+                            (img.pixels.as_slice(), img.width, img.height)
+                        });
+                        let mr = material.metallic_roughness_texture.map(|i| {
+                            let img = &model.images[i];
+                            (img.pixels.as_slice(), img.width, img.height)
+                        });
+                        let emissive = material.emissive_texture.map(|i| {
+                            let img = &model.images[i];
+                            (img.pixels.as_slice(), img.width, img.height)
+                        });
+                        if let Ok(handle) = renderer.upload_material_pbr(
+                            material.base_color_factor,
+                            albedo,
+                            normal,
+                            mr,
+                            emissive,
+                            gn_rhi::TextureWrapMode::Repeat,
+                            [1.0, 1.0],
+                            [0.0, 0.0],
+                            0.0,
+                        ) {
+                            materials.push(handle);
+                        }
+                    }
+                    renderer.set_mesh_materials(mesh_handle, materials);
                 }
-                Err(err) => warn!("escena: textura de {path}: {err}"),
+                gn_scene::TextureSource::Image(path) => {
+                    let Some(mut renderer) = world.mesh_renderer_of(entity) else {
+                        continue;
+                    };
+                    match self.texture_material(path, self.world.texture_mapping_of(entity)) {
+                        Ok(material) => {
+                            renderer.material = material;
+                            let _ = world.insert(entity, renderer);
+                        }
+                        Err(err) => warn!("escena: textura de {path}: {err}"),
+                    }
+                }
+                _ => {}
             }
         }
         world.propagate();
@@ -11365,7 +11414,9 @@ impl EditorApp {
         };
         let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache)
             .map_err(|error| format!("no se pudo cargar el modelo {}: {error}", path.display()))?;
-        // Geometría unida + sub-mallas por material (D155).
+        // Geometría unida + sub-mallas por material (D155). Por defecto (sin
+        // "Importar desde modelo") la malla se sube SIN materiales para que se
+        // dibuje lisa; los materiales PBR se enlazan solo al importar.
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut uvs = Vec::new();
@@ -11385,59 +11436,13 @@ impl EditorApp {
             });
             index_offset += primitive.indices.len() as u32;
         }
-        // Sube todos los materiales del modelo.
-        let mut materials: Vec<gn_rhi::MaterialHandle> = Vec::new();
-        for material in &model.materials {
-            let albedo = material.base_color_texture.map(|i| {
-                let img = &model.images[i];
-                (img.pixels.as_slice(), img.width, img.height)
-            });
-            let normal = material.normal_texture.map(|i| {
-                let img = &model.images[i];
-                (img.pixels.as_slice(), img.width, img.height)
-            });
-            let mr = material.metallic_roughness_texture.map(|i| {
-                let img = &model.images[i];
-                (img.pixels.as_slice(), img.width, img.height)
-            });
-            let emissive = material.emissive_texture.map(|i| {
-                let img = &model.images[i];
-                (img.pixels.as_slice(), img.width, img.height)
-            });
-            let handle = self
-                .renderer
-                .as_mut()
-                .ok_or_else(|| {
-                    "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
-                })?
-                .upload_material_pbr(
-                    material.base_color_factor,
-                    albedo,
-                    normal,
-                    mr,
-                    emissive,
-                    gn_rhi::TextureWrapMode::Repeat,
-                    [1.0, 1.0],
-                    [0.0, 0.0],
-                    0.0,
-                )
-                .map_err(|error| error.to_string())?;
-            materials.push(handle);
-        }
         let handle = self
             .renderer
             .as_mut()
             .ok_or_else(|| {
                 "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
             })?
-            .upload_mesh_with_submeshes(
-                &positions,
-                &normals,
-                &uvs,
-                &indices,
-                &sub_meshes,
-                &materials,
-            )
+            .upload_mesh_with_submeshes(&positions, &normals, &uvs, &indices, &sub_meshes, &[])
             .map_err(|error| error.to_string())?
             .cast::<MeshTag>();
         self.model_cache

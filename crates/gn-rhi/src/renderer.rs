@@ -1629,6 +1629,14 @@ impl Renderer {
         self.pbr_enabled
     }
 
+    /// Asocia materiales PBR a una malla ya subida (D155).
+    pub fn set_mesh_materials(&mut self, mesh: Handle<Mesh>, materials: Vec<MaterialHandle>) {
+        let mesh = mesh.cast::<GpuMesh>();
+        if let Some(gpu_mesh) = self.meshes.get_mut(&mesh) {
+            gpu_mesh.materials = materials;
+        }
+    }
+
     pub fn upload_mesh(
         &mut self,
         positions: &[[f32; 3]],
