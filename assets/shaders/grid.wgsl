@@ -125,12 +125,12 @@ fn fs_main(input: VSOut) -> FSOut {
     let wz = max(fwidth(world.z), 1e-5);
     let w = vec2f(wx, wz);
 
-    // Desvanecimiento por distancia y altura de cámara.
-    let dist = length(world - camera.camera_pos.xyz);
+    // Desvanecimiento solo por altura vertical de la cámara (horizonte infinito).
     let cam_height = abs(camera.camera_pos.y);
-    let fade_end = clamp(max(cam_height * 2.0, 200.0), 200.0, 500.0);
-    let fade_start = fade_end * 0.4;
-    let fade = 1.0 - smoothstep(fade_start, fade_end, dist);
+    let fade = 1.0 - smoothstep(60.0, 220.0, cam_height);
+    if (cam_height >= 220.0) {
+        discard;
+    }
 
     // De grueso a fino: cada nivel aporta sus líneas y su tinte por separado.
     let coarse = level(world.xz, w, 100.0, 0.38, vec3f(0.75));
