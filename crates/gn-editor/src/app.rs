@@ -5112,6 +5112,8 @@ pub struct EditorApp {
     cursor_grabbed: bool,
     /// Último estado de visibilidad del cursor enviado a la ventana (D135).
     cursor_visible_last: bool,
+    /// Fuerza el reenvío de los comandos de liberación del cursor.
+    cursor_release_pending: bool,
     /// Pestaña activa cuya vista hay que desplazar la barra (D137): se
     /// activa al cambiar de pestaña y se consume en un solo frame para que
     /// el scrollbar del usuario no rebote hacia la activa.
@@ -8029,6 +8031,7 @@ impl EditorApp {
             texture_size: (0, 0),
             cursor_grabbed: false,
             cursor_visible_last: true,
+            cursor_release_pending: false,
             scroll_tab_into_view: false,
             last_scrolled_tab: None,
             window_had_focus: false,
@@ -9359,9 +9362,14 @@ impl EditorApp {
         };
         let (want_grab, want_visible) =
             cursor_effective(true, play.paused, locked, visible, nav_captured);
-        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
+        let force_release = self.cursor_release_pending;
+        if want_grab != self.cursor_grabbed
+            || want_visible != self.cursor_visible_last
+            || force_release
+        {
             self.cursor_grabbed = want_grab;
             self.cursor_visible_last = want_visible;
+            self.cursor_release_pending = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
                 egui::CursorGrab::Locked
             } else {
@@ -9581,6 +9589,12 @@ impl EditorApp {
             self.console.exit_play_mode();
             info!("play: modo detenido");
         }
+        // Liberación total del cursor: nunca dejarlo atrapado/oculto.
+        self.play_viewport_captured = false;
+        self.nav.release_all();
+        self.cursor_grabbed = true;
+        self.cursor_visible_last = false;
+        self.cursor_release_pending = true;
     }
 
     /// Alterna el Modo Play desde el botón o F5: al arrancar, la ventana
@@ -9589,6 +9603,10 @@ impl EditorApp {
     fn toggle_play(&mut self, ctx: &egui::Context) {
         if self.play.is_some() {
             self.stop_play();
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                egui::CursorGrab::None,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                 self.i18n.t(TextKey::AppTitle).to_string(),
             ));
@@ -15615,9 +15633,14 @@ impl EditorApp {
             }
             None => cursor_effective(false, false, false, true, nav_captured),
         };
-        if want_grab != self.cursor_grabbed || want_visible != self.cursor_visible_last {
+        let force_release = self.cursor_release_pending;
+        if want_grab != self.cursor_grabbed
+            || want_visible != self.cursor_visible_last
+            || force_release
+        {
             self.cursor_grabbed = want_grab;
             self.cursor_visible_last = want_visible;
+            self.cursor_release_pending = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if want_grab {
                 egui::CursorGrab::Locked
             } else {
@@ -16469,6 +16492,10 @@ impl EditorApp {
             // game.quit() dentro de GameDitor: se para el Play y se vuelve a
             // la edición; la ventana del editor no se cierra.
             self.stop_play();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                egui::CursorGrab::None,
+            ));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
                 self.i18n.t(TextKey::AppTitle).to_string(),
             ));
@@ -29830,6 +29857,23 @@ end
             !app.play_viewport_captured,
             "Viewport no captura el cursor del juego"
         );
+    }
+
+    #[test]
+    fn stop_play_releases_cursor() {
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        assert!(app.start_play(), "la escena demo tiene cámara");
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        app.play.as_mut().unwrap().play_cursor_locked = true;
+        app.play_viewport_captured = true;
+        app.cursor_grabbed = true;
+        app.cursor_visible_last = false;
+        app.stop_play();
+        let _ = viewport_frame(&ctx, &mut app, Vec::new(), 0.016);
+        assert!(!app.play_viewport_captured);
+        assert!(!app.cursor_grabbed);
+        assert!(app.cursor_visible_last);
     }
 
     #[test]
