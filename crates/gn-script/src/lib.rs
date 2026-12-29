@@ -507,6 +507,7 @@ pub struct UiVisual {
     pub visible: bool,
     pub enabled: bool,
     pub layer: u32,
+    pub layer_set: bool,
     pub presence: UiPresence,
     pub background_color: UiColor,
     pub border_color: UiColor,
@@ -541,6 +542,7 @@ impl Default for UiVisual {
             visible: true,
             enabled: true,
             layer: 1,
+            layer_set: false,
             presence: UiPresence::Incidental,
             background_color: [0.0; 4],
             border_color: [0.0; 4],
@@ -1815,6 +1817,7 @@ mod tests {
                         position: [10.0, 20.0],
                         size: [100.0, 40.0],
                         rotation: 15.0,
+                        plane: crate::UiPlane::Xy,
                     }),
                     texture: Some(crate::TextureMappingState {
                         wrap_mode: "repeat".into(),

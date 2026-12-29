@@ -563,7 +563,11 @@ impl PlayMode {
                         if t < 0.0 {
                             continue;
                         }
-                        let layer = visual.map(|v| v.layer).unwrap_or(ui.layer);
+                        let layer = visual
+                            .filter(|v| v.layer_set)
+                            .map(|v| v.layer)
+                            .unwrap_or(ui.layer)
+                            .max(1);
                         if best_entity.is_none()
                             || layer > best_layer
                             || (layer == best_layer && t < best_dist)
@@ -833,7 +837,12 @@ impl PlayMode {
                     position: global.rect_center().to_array(),
                     size: global.size.to_array(),
                     rotation: global.rotation,
-                    layer: visual.layer.max(1),
+                    layer: if visual.layer_set {
+                    visual.layer
+                } else {
+                    ui.layer
+                }
+                .max(1),
                     order: order as u32,
                     clip_rect,
                     background_color: visual.background_color,
@@ -904,7 +913,12 @@ impl PlayMode {
                 position: global.position.to_array(),
                 size: global.size.to_array(),
                 rotation: global.rotation,
-                layer: visual.layer.max(1),
+                layer: if visual.layer_set {
+                    visual.layer
+                } else {
+                    ui.layer
+                }
+                .max(1),
                 order: order.get(&entity).copied().unwrap_or(0),
                 plane,
                 anchor: global.anchor.to_array(),
@@ -1008,8 +1022,30 @@ impl PlayMode {
                                 gn_scene::UiPresence::Diegetic => gn_script::UiPresence::Diegetic,
                             },
                             layer: ui.layer,
-                            visible: true,
-                            enabled: true,
+                            visible: self
+                                .scripts
+                                .ui_visuals()
+                                .iter()
+                                .find_map(|(id, visual)| {
+                                    if self.entity_by_id(*id) == Some(entity) {
+                                        Some(visual.visible)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(true),
+                            enabled: self
+                                .scripts
+                                .ui_visuals()
+                                .iter()
+                                .find_map(|(id, visual)| {
+                                    if self.entity_by_id(*id) == Some(entity) {
+                                        Some(visual.enabled)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(true),
                             focused: self.focused_ui == Some(entity),
                             tab_stop: ui.tab_stop,
                             tab_index: ui.tab_index,
@@ -1356,13 +1392,15 @@ impl PlayMode {
                 gn_script::HostCommand::SetUiLayer { entity, layer } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 layer: layer.max(gn_scene::Ui::MIN_LAYER),
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.layer: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetUiPresence { entity, presence } => {
@@ -1372,13 +1410,15 @@ impl PlayMode {
                             gn_script::UiPresence::Incidental => gn_scene::UiPresence::Incidental,
                             gn_script::UiPresence::Diegetic => gn_scene::UiPresence::Diegetic,
                         };
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 presence,
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.presence: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetTransform2D { entity, transform } => {
@@ -1388,7 +1428,7 @@ impl PlayMode {
                             .transform2d_of(entity)
                             .map(|transform| transform.plane)
                             .unwrap_or(gn_scene::UiPlane::Xy);
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Transform2D {
                                 position: gn_math::Vec2::from(transform.position),
@@ -1396,7 +1436,9 @@ impl PlayMode {
                                 rotation: transform.rotation,
                                 plane,
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Transform2D: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetTransform2DPlane { entity, plane } => {
@@ -1408,7 +1450,7 @@ impl PlayMode {
                             gn_script::UiPlane::Zy => gn_scene::UiPlane::Zy,
                         };
                         if let Some(current) = current {
-                            let _ = self.world.insert(
+                            if let Err(err) = self.world.insert(
                                 entity,
                                 gn_scene::Transform2D {
                                     position: current.position,
@@ -1416,9 +1458,11 @@ impl PlayMode {
                                     rotation: current.rotation,
                                     plane,
                                 },
-                            );
+                            ) {
+                                warn!("editor: no se pudo aplicar Transform2D.plane: {err}");
+                            }
                         } else {
-                            let _ = self.world.insert(
+                            if let Err(err) = self.world.insert(
                                 entity,
                                 gn_scene::Transform2D {
                                     position: gn_math::Vec2::ZERO,
@@ -1426,7 +1470,9 @@ impl PlayMode {
                                     rotation: 0.0,
                                     plane,
                                 },
-                            );
+                            ) {
+                                warn!("editor: no se pudo aplicar Transform2D.plane: {err}");
+                            }
                         }
                     }
                 }
@@ -1456,13 +1502,15 @@ impl PlayMode {
                 gn_script::HostCommand::SetUiAnchor { entity, anchor } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 anchor: gn_scene::UiAnchor(gn_math::Vec2::new(anchor.x, anchor.y)),
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.anchor: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetUiDock { entity, dock } => {
@@ -1476,31 +1524,37 @@ impl PlayMode {
                             gn_script::UiDock::Right => gn_scene::UiDock::Right,
                             gn_script::UiDock::Fill => gn_scene::UiDock::Fill,
                         };
-                        let _ = self.world.insert(entity, gn_scene::Ui { dock, ..current });
+                        if let Err(err) = self.world.insert(entity, gn_scene::Ui { dock, ..current }) {
+                            warn!("editor: no se pudo aplicar Ui.dock: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetUiTabStop { entity, tab_stop } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 tab_stop,
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.tab_stop: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetUiTabIndex { entity, tab_index } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 tab_index,
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.tab_index: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetUiClipChildren {
@@ -1509,13 +1563,15 @@ impl PlayMode {
                 } => {
                     if let Some(entity) = self.entity_by_id(entity) {
                         let current = self.world.ui_of(entity).unwrap_or_default();
-                        let _ = self.world.insert(
+                        if let Err(err) = self.world.insert(
                             entity,
                             gn_scene::Ui {
                                 clip_children,
                                 ..current
                             },
-                        );
+                        ) {
+                            warn!("editor: no se pudo aplicar Ui.clip_children: {err}");
+                        }
                     }
                 }
                 gn_script::HostCommand::SetCursorLocked { locked } => {
@@ -9561,35 +9617,26 @@ impl EditorApp {
                     .collect();
                 // La UI arranca con su capa y presencia reales (D128).
                 if let Some(ui) = world.ui_of(entity) {
-                    vars.insert(
-                        "layer".into(),
-                        gn_script::ScriptValue::Number(f64::from(ui.layer)),
-                    );
-                    vars.insert(
-                        "presence".into(),
-                        gn_script::ScriptValue::String(
+                    vars.entry("layer".into())
+                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.layer)));
+                    vars.entry("presence".into())
+                        .or_insert(gn_script::ScriptValue::String(
                             match ui.presence {
                                 gn_scene::UiPresence::Incidental => "incidental",
                                 gn_scene::UiPresence::Diegetic => "diegetic",
                             }
                             .into(),
-                        ),
-                    );
+                        ));
                     if let Some(name) = ui.anchor.name() {
-                        vars.insert("anchor".into(), gn_script::ScriptValue::String(name.into()));
+                        vars.entry("anchor".into())
+                            .or_insert(gn_script::ScriptValue::String(name.into()));
                     }
-                    vars.insert(
-                        "dock".into(),
-                        gn_script::ScriptValue::String(ui.dock.as_str().into()),
-                    );
-                    vars.insert(
-                        "tab_stop".into(),
-                        gn_script::ScriptValue::Boolean(ui.tab_stop),
-                    );
-                    vars.insert(
-                        "tab_index".into(),
-                        gn_script::ScriptValue::Number(f64::from(ui.tab_index)),
-                    );
+                    vars.entry("dock".into())
+                        .or_insert(gn_script::ScriptValue::String(ui.dock.as_str().into()));
+                    vars.entry("tab_stop".into())
+                        .or_insert(gn_script::ScriptValue::Boolean(ui.tab_stop));
+                    vars.entry("tab_index".into())
+                        .or_insert(gn_script::ScriptValue::Number(f64::from(ui.tab_index)));
                 }
                 manager.add(gn_script::ScriptSpec {
                     entity: u64::from(entity.index()),
@@ -14215,7 +14262,12 @@ impl EditorApp {
             let Some(global) = self.world.global_transform2d_of(entity) else {
                 continue;
             };
-            let layer = visual.layer.max(1);
+            let layer = if visual.layer_set {
+                visual.layer
+            } else {
+                ui.layer
+            }
+            .max(1);
             let clip_rect = self.world.ui_clip_rect(entity);
             preview.push((
                 gn_scene::UiHitRect {
@@ -14297,7 +14349,12 @@ impl EditorApp {
                 position: global.position.to_array(),
                 size: global.size.to_array(),
                 rotation: global.rotation,
-                layer: visual.layer.max(1),
+                layer: if visual.layer_set {
+                    visual.layer
+                } else {
+                    ui.layer
+                }
+                .max(1),
                 order: index as u32,
                 plane,
                 anchor: global.anchor.to_array(),

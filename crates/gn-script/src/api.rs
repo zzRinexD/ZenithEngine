@@ -2205,6 +2205,7 @@ pub(crate) fn read_ui_visual(env: &Table) -> Option<UiVisual> {
     }
     if let Ok(value) = env.get::<i64>("layer") {
         visual.layer = value.max(1) as u32;
+        visual.layer_set = true;
     }
     if let Ok(Some(presence)) = env.get::<Option<String>>("presence")
         && let Some(presence) = UiPresence::parse(&presence)

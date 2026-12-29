@@ -1124,3 +1124,11 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Unidades de mouse_delta**: pixeles fisicos en ambos (runtime via DeviceEvent::MouseMotion; editor escalando los deltas de egui por pixels_per_point).
 - **input.mouse_position()**: nueva API que devuelve {x, y} en pixeles fisicos o nil si el cursor esta fuera de la ventana.
 - **Tests**: gn-script, gn-platform, gn-runtime y gn-editor pasan; maquina de estados de foco/clic/re-captura cubierta.
+
+## D152 (unificar prioridad de layer/visible/enabled entre Inspector, edicion y runtime, 2026-12-29): implementado
+
+- **Layer unificado**: si un script asigna entity.ui.layer explicitamente (layer_set), prevalece ese valor; en caso contrario (o sin script) prevalece Ui.layer del componente (Inspector), eliminando el fallback fijo a 1. Aplicado en ui_hit_rects, ui_preview, ui_render_items y ui3d_items de gn-editor, gn-runtime y gn-app.
+- **visible/enabled reales**: EntityState.ui.visible/enabled se rellenan desde ui_visuals en lugar de 	rue fijo, para que otra_entidad.ui.visible refleje el estado real.
+- **Vars de PlayMode**: gn-editor usa .or_insert(...) igual que gn-runtime para no pisar variables declaradas en Lua.
+- **Logging**: los comandos UI registran warn! si world.insert falla (p. ej. aplicar propiedades UI sobre una entidad 3D).
+- **Tests**: capa del Inspector ordena entidades UI sin script; otra_entidad.ui.visible refleja alse cuando esta oculta.

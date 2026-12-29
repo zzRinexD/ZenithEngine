@@ -135,3 +135,5 @@ Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require
 - Fallback Confined con recentrado cuando Locked no esta soportado.
 - input.mouse_position() expuesto a scripts (pixeles fisicos o nil).
 - input.is_cursor_locked()/is_cursor_visible() reflejan el estado real.
+
+- D152 implementado: unificacion de prioridad de layer/visible/enabled y logging de comandos UI.
