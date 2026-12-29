@@ -192,6 +192,7 @@ pub fn package_game(
     manifest.game = Some(GameConfig {
         window,
         scene: config.start_scene.clone(),
+        pbr_enabled: true,
     });
     let manifest_out = output_dir.join("game.zenproj");
     let manifest_json = manifest.to_json().map_err(|e| {

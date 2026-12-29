@@ -67,7 +67,7 @@ impl GameWindowMode {
 }
 
 /// Configuración del juego exportado: cómo arranca el runtime standalone.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameConfig {
     /// Modo de ventana inicial.
     #[serde(default)]
@@ -76,6 +76,23 @@ pub struct GameConfig {
     /// usa la primera escena encontrada en `scenes/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    /// Renderizado PBR Cook-Torrance GGX activo (D155).
+    #[serde(default = "default_pbr_enabled")]
+    pub pbr_enabled: bool,
+}
+
+fn default_pbr_enabled() -> bool {
+    true
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            window: GameWindowMode::default(),
+            scene: None,
+            pbr_enabled: true,
+        }
+    }
 }
 
 /// Modo de arranque de la ventana del juego compilado (zen.config).
@@ -414,6 +431,7 @@ mod tests {
         manifest.game = Some(GameConfig {
             window: GameWindowMode::Fullscreen,
             scene: Some("scenes/inicio.zen".into()),
+            pbr_enabled: true,
         });
         let json = manifest.to_json().expect("serializa");
         let loaded = ProjectManifest::from_json(&json).expect("carga");
@@ -518,6 +536,7 @@ mod tests {
             game: Some(GameConfig {
                 window: GameWindowMode::Window1920x1080,
                 scene: Some("scenes/main.zen".into()),
+                pbr_enabled: true,
             }),
         };
         fs::write(dir.join(PROJECT_MANIFEST), manifest.to_json().unwrap()).unwrap();

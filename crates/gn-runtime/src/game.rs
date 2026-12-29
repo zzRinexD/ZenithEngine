@@ -40,6 +40,7 @@ impl GameProject {
             return GameConfig {
                 window,
                 scene: cfg.start_scene.clone(),
+                pbr_enabled: true,
             };
         }
         self.manifest.game.clone().unwrap_or_default()
