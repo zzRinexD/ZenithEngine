@@ -838,11 +838,11 @@ impl PlayMode {
                     size: global.size.to_array(),
                     rotation: global.rotation,
                     layer: if visual.layer_set {
-                    visual.layer
-                } else {
-                    ui.layer
-                }
-                .max(1),
+                        visual.layer
+                    } else {
+                        ui.layer
+                    }
+                    .max(1),
                     order: order as u32,
                     clip_rect,
                     background_color: visual.background_color,
@@ -1532,7 +1532,9 @@ impl PlayMode {
                             gn_script::UiDock::Right => gn_scene::UiDock::Right,
                             gn_script::UiDock::Fill => gn_scene::UiDock::Fill,
                         };
-                        if let Err(err) = self.world.insert(entity, gn_scene::Ui { dock, ..current }) {
+                        if let Err(err) =
+                            self.world.insert(entity, gn_scene::Ui { dock, ..current })
+                        {
                             warn!("editor: no se pudo aplicar Ui.dock: {err}");
                         }
                     }
@@ -12707,6 +12709,9 @@ impl EditorApp {
             position: Some(transform.position.to_array()),
             size: Some(transform.size.to_array()),
             rotation: Some(transform.rotation),
+            position_3d: Some([transform.position.x, transform.position.y, transform.position_z]),
+            size_3d: Some(transform.size.to_array()),
+            rotation_3d: Some(transform.rotation_3d),
         };
         let paths: Vec<String> = self
             .world
@@ -13865,7 +13870,11 @@ impl EditorApp {
             .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
             && self.world.transform2d_of(entity).is_some();
         let changed = if diegetic {
-            crate::inspector::set_diegetic_global_rotation(&mut self.world, entity, global_rotation)?
+            crate::inspector::set_diegetic_global_rotation(
+                &mut self.world,
+                entity,
+                global_rotation,
+            )?
         } else {
             crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?
         };
@@ -13903,13 +13912,17 @@ impl EditorApp {
             let Some(origin) = self.gizmo_entity_origin(entity) else {
                 return Vec::new();
             };
-            let Some(axes) = self.gizmo_axes(entity) else {
-                return Vec::new();
+            let global = match self.world.global_transform2d_of(entity) {
+                Some(g) => g,
+                None => return Vec::new(),
             };
+            let u = global.basis.x_axis;
+            let v = global.basis.y_axis;
+            let dirs_list = [u, v];
             let mut out = Vec::new();
             for axis in 0..2 {
                 let mut dirs = [gn_math::Vec3::ZERO; 3];
-                dirs[axis] = axes[axis];
+                dirs[axis] = dirs_list[axis];
                 if let Some(s) = view.segments_along(origin, dirs).into_iter().next() {
                     out.push(crate::gizmo::AxisSegment {
                         axis,
@@ -14388,7 +14401,33 @@ impl EditorApp {
                 gn_scene::UiPlane::Zy => gn_script::UiPlane::Zy,
             },
         };
-        let next = visual.transform.merged(current);
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic);
+        let mut next = current;
+        if diegetic {
+            if let Some(position) = visual.transform.position_3d {
+                next.position = [position[0], position[1]];
+                next.position_z = position[2];
+            }
+            if let Some(size) = visual.transform.size_3d {
+                next.size = size;
+            }
+            if let Some(rotation) = visual.transform.rotation_3d {
+                next.rotation_3d = rotation;
+            }
+        } else {
+            if let Some(position) = visual.transform.position {
+                next.position = position;
+            }
+            if let Some(size) = visual.transform.size {
+                next.size = size;
+            }
+            if let Some(rotation) = visual.transform.rotation {
+                next.rotation = rotation;
+            }
+        }
         if next == current {
             return;
         }
@@ -14443,7 +14482,11 @@ impl EditorApp {
             let dragging = self
                 .gizmo2d_drag
                 .as_ref()
-                .is_some_and(|drag| drag.entity == entity);
+                .is_some_and(|drag| drag.entity == entity)
+                || self
+                    .gizmo_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.entity() == entity);
             if !dragging {
                 self.apply_visual_transform(entity, &visual);
             }
@@ -14507,7 +14550,11 @@ impl EditorApp {
             let dragging = self
                 .gizmo2d_drag
                 .as_ref()
-                .is_some_and(|drag| drag.entity == entity);
+                .is_some_and(|drag| drag.entity == entity)
+                || self
+                    .gizmo_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.entity() == entity);
             if !dragging {
                 self.apply_visual_transform(entity, &visual);
             }
@@ -15661,11 +15708,10 @@ impl EditorApp {
                     };
                     handle
                         .and_then(|handle| {
-                            let diegetic = self
-                                .world
-                                .ui_of(entity)
-                                .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
-                                && self.world.transform2d_of(entity).is_some();
+                            let diegetic =
+                                self.world.ui_of(entity).is_some_and(|ui| {
+                                    ui.presence == gn_scene::UiPresence::Diegetic
+                                }) && self.world.transform2d_of(entity).is_some();
                             let start_scale = if diegetic {
                                 self.world
                                     .transform2d_of(entity)
@@ -15825,9 +15871,11 @@ impl EditorApp {
                     let after_components =
                         crate::history::EntityComponents::of(&self.world, drag.entity());
                     let id = self.stable_id_for(drag.entity());
-                    if let Some(command) =
-                        crate::history::Command::set_components(id, before_components, after_components)
-                        && self.history.push(command)
+                    if let Some(command) = crate::history::Command::set_components(
+                        id,
+                        before_components,
+                        after_components,
+                    ) && self.history.push(command)
                     {
                         info!(
                             "gizmo 3D diegético: {} actualizado ({} para deshacer)",

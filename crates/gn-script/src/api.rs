@@ -2164,6 +2164,28 @@ fn read_declared_vec2(table: &Table, first: &[&str], second: &[&str]) -> Option<
     Some([values[0]?, values[1]?])
 }
 
+fn read_declared_vec3(table: &Table, aliases: &[&[&str]]) -> Option<[f32; 3]> {
+    // aliases: one slice of aliases per component (x,y,z)
+    let mut values: [Option<f32>; 3] = [None, None, None];
+    for (index, alias_list) in aliases.iter().enumerate() {
+        let mut value = None;
+        for alias in *alias_list {
+            if let Some(v) = table_f32(table, alias) {
+                value = Some(v);
+                break;
+            }
+        }
+        if value.is_none() {
+            if let Some(v) = table_index_f32(table, index + 1) {
+                value = Some(v);
+            }
+        }
+        let component = value?;
+        values[index] = Some(component);
+    }
+    Some([values[0]?, values[1]?, values[2]?])
+}
+
 /// Lee el transform declarativo (`position`, `size`, `rotation`) de los
 /// globales del entorno. Solo acepta tablas para position/size y un
 /// número para rotation; cualquier otro tipo se ignora (sin el campo).
@@ -2185,6 +2207,21 @@ pub(crate) fn read_ui_transform(env: &Table) -> UiTransform {
             .filter(|rotation| rotation.is_finite())
         {
             transform.rotation = Some(rotation);
+        }
+    }
+    if let Ok(Value::Table(table)) = env.get::<Value>("position_3d") {
+        if let Some(vec) = read_declared_vec3(&table, &[&["x"], &["y"], &["z"]]) {
+            transform.position_3d = Some(vec);
+        }
+    }
+    if let Ok(Value::Table(table)) = env.get::<Value>("size_3d") {
+        if let Some(vec) = read_declared_vec2(&table, &["w", "width", "x"], &["h", "height", "y"]) {
+            transform.size_3d = Some(vec);
+        }
+    }
+    if let Ok(Value::Table(table)) = env.get::<Value>("rotation_3d") {
+        if let Some(vec) = read_declared_vec3(&table, &[&["x"], &["y"], &["z"]]) {
+            transform.rotation_3d = Some(vec);
         }
     }
     transform

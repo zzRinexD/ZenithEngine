@@ -825,6 +825,7 @@ mod tests {
             position,
             size,
             rotation,
+            ..Default::default()
         }
     }
 

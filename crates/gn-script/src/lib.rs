@@ -338,12 +338,23 @@ pub struct UiTransform {
     pub size: Option<[f32; 2]>,
     /// Rotación en grados.
     pub rotation: Option<f32>,
+    /// Posición 3D explícita (metros) para UI diegética: `[x, y, z]`.
+    pub position_3d: Option<[f32; 3]>,
+    /// Tamaño 3D explícito (metros) para UI diegética: `[w, h]`.
+    pub size_3d: Option<[f32; 2]>,
+    /// Rotación 3D explícita (grados Euler) para UI diegética: `[rx, ry, rz]`.
+    pub rotation_3d: Option<[f32; 3]>,
 }
 
 impl UiTransform {
     /// ¿Declara algún campo (position, size o rotation)?
     pub fn is_empty(&self) -> bool {
-        self.position.is_none() && self.size.is_none() && self.rotation.is_none()
+        self.position.is_none()
+            && self.size.is_none()
+            && self.rotation.is_none()
+            && self.position_3d.is_none()
+            && self.size_3d.is_none()
+            && self.rotation_3d.is_none()
     }
 
     /// Devuelve solo los campos que cambiaron respecto a `previous`: los
@@ -2983,6 +2994,7 @@ mod tests {
                 position: Some([150.0, 90.0]),
                 size: Some([300.0, 80.0]),
                 rotation: Some(45.0),
+                ..Default::default()
             }
         );
 
@@ -3004,6 +3016,7 @@ mod tests {
                 position: Some([150.0, 90.0]),
                 size: Some([300.0, 80.0]),
                 rotation: None,
+                ..Default::default()
             }
         );
     }
@@ -3101,11 +3114,13 @@ mod tests {
             position: Some([1.0, 2.0]),
             size: None,
             rotation: Some(10.0),
+            ..Default::default()
         };
         let current = UiTransform {
             position: None,
             size: None,
             rotation: Some(20.0),
+            ..Default::default()
         };
         let changes = current.changes_from(&previous);
         assert!(changes.position.is_none(), "position anulado no emite");

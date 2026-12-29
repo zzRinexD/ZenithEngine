@@ -173,7 +173,11 @@ pub fn diegetic_anchor_of(world: &World, entity: Entity) -> Option<Vec3> {
 /// `None` si no tiene `Transform2D`.
 pub fn diegetic_global_rotation_of(world: &World, entity: Entity) -> Option<Quat> {
     let transform = world.transform2d_of(entity)?;
-    let local = quat_from_degrees(transform.rotation_3d);
+    let local = if transform.rotation_3d == [0.0; 3] {
+        Quat::from_rotation_z(transform.rotation.to_radians())
+    } else {
+        quat_from_degrees(transform.rotation_3d)
+    };
     let parent_rotation = world
         .parent_of(entity)
         .and_then(|parent| world.global_transform_of(parent))
@@ -195,9 +199,7 @@ pub fn set_diegetic_global_position(
             return Err(EditError::InvalidValue(component));
         }
     }
-    let mut transform = world
-        .transform2d_of(entity)
-        .ok_or(EditError::StaleEntity)?;
+    let mut transform = world.transform2d_of(entity).ok_or(EditError::StaleEntity)?;
     let parent_global = world
         .parent_of(entity)
         .and_then(|parent| world.global_transform_of(parent));
@@ -214,44 +216,34 @@ pub fn set_diegetic_global_position(
     if transform == before {
         return Ok(false);
     }
-    world
-        .insert(entity, transform)
-        .map_err(|err| match err {
-            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
-                EditError::StaleEntity
-            }
-            SceneError::Malformed(_) => EditError::StaleEntity,
-            SceneError::IncompatibleSpatial => EditError::Incompatible,
-        })?;
+    world.insert(entity, transform).map_err(|err| match err {
+        SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+            EditError::StaleEntity
+        }
+        SceneError::Malformed(_) => EditError::StaleEntity,
+        SceneError::IncompatibleSpatial => EditError::Incompatible,
+    })?;
     Ok(true)
 }
 
 /// Pone el tamaño (ancho, alto en metros) de una entidad UI diegética.
-pub fn set_diegetic_size(
-    world: &mut World,
-    entity: Entity,
-    size: Vec2,
-) -> Result<bool, EditError> {
+pub fn set_diegetic_size(world: &mut World, entity: Entity, size: Vec2) -> Result<bool, EditError> {
     if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
         return Err(EditError::InvalidValue(size.x));
     }
-    let mut transform = world
-        .transform2d_of(entity)
-        .ok_or(EditError::StaleEntity)?;
+    let mut transform = world.transform2d_of(entity).ok_or(EditError::StaleEntity)?;
     let before = transform;
     transform.size = size;
     if transform == before {
         return Ok(false);
     }
-    world
-        .insert(entity, transform)
-        .map_err(|err| match err {
-            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
-                EditError::StaleEntity
-            }
-            SceneError::Malformed(_) => EditError::StaleEntity,
-            SceneError::IncompatibleSpatial => EditError::Incompatible,
-        })?;
+    world.insert(entity, transform).map_err(|err| match err {
+        SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+            EditError::StaleEntity
+        }
+        SceneError::Malformed(_) => EditError::StaleEntity,
+        SceneError::IncompatibleSpatial => EditError::Incompatible,
+    })?;
     Ok(true)
 }
 
@@ -275,9 +267,7 @@ pub fn set_diegetic_global_rotation(
     if global_rotation.length_squared() < 1e-12 {
         return Err(EditError::InvalidValue(global_rotation.x));
     }
-    let mut transform = world
-        .transform2d_of(entity)
-        .ok_or(EditError::StaleEntity)?;
+    let mut transform = world.transform2d_of(entity).ok_or(EditError::StaleEntity)?;
     let parent_rotation = world
         .parent_of(entity)
         .and_then(|parent| world.global_transform_of(parent))
@@ -290,18 +280,15 @@ pub fn set_diegetic_global_rotation(
     if transform == before {
         return Ok(false);
     }
-    world
-        .insert(entity, transform)
-        .map_err(|err| match err {
-            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
-                EditError::StaleEntity
-            }
-            SceneError::Malformed(_) => EditError::StaleEntity,
-            SceneError::IncompatibleSpatial => EditError::Incompatible,
-        })?;
+    world.insert(entity, transform).map_err(|err| match err {
+        SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+            EditError::StaleEntity
+        }
+        SceneError::Malformed(_) => EditError::StaleEntity,
+        SceneError::IncompatibleSpatial => EditError::Incompatible,
+    })?;
     Ok(true)
 }
-
 
 /// reescribiendo su rotación local: `local = inversa(rotación global del
 /// padre) · global` (identidad en raíces). Es la operación del arrastre
