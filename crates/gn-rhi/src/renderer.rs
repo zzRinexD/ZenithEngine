@@ -299,6 +299,15 @@ pub struct GpuMaterial {
     /// Handle fuerte: mantiene viva la textura mientras el material exista.
     #[allow(dead_code)]
     texture: Handle<Texture>,
+    /// Textura normal (handle fuerte).
+    #[allow(dead_code)]
+    normal_texture: Handle<Texture>,
+    /// Textura metallic/roughness (handle fuerte).
+    #[allow(dead_code)]
+    mr_texture: Handle<Texture>,
+    /// Textura emissive (handle fuerte).
+    #[allow(dead_code)]
+    emissive_texture: Handle<Texture>,
 }
 
 /// Renderer del cubo con depth reverse-Z.
@@ -407,6 +416,8 @@ pub struct Renderer {
     needs_recreate: bool,
     old_retired: bool,
     no_helpers: bool,
+    /// Interruptor PBR en vivo (D155).
+    pbr_enabled: bool,
     no_grid: bool,
     no_vsync: bool,
     near: f32,
@@ -1171,6 +1182,9 @@ impl Renderer {
                     uv_offset: [0.0, 0.0],
                     uv_rotation: 0.0,
                     texture: default_texture.clone(),
+                    normal_texture: normal_texture.clone(),
+                    mr_texture: white_texture.clone(),
+                    emissive_texture: black_texture.clone(),
                 },
                 0,
             )
@@ -1252,6 +1266,7 @@ impl Renderer {
             needs_recreate: false,
             old_retired: false,
             no_helpers,
+            pbr_enabled: true,
             no_grid,
             no_vsync,
             near: NEAR,
@@ -1605,6 +1620,15 @@ impl Renderer {
     }
 
     /// Sube una malla (pos+normal+uv, índices u32) y devuelve su handle fuerte.
+    /// Activa o desactiva el sombreado PBR en vivo (D155).
+    pub fn set_pbr_enabled(&mut self, enabled: bool) {
+        self.pbr_enabled = enabled;
+    }
+
+    pub fn pbr_enabled(&self) -> bool {
+        self.pbr_enabled
+    }
+
     pub fn upload_mesh(
         &mut self,
         positions: &[[f32; 3]],
@@ -1916,6 +1940,127 @@ impl Renderer {
                     uv_offset,
                     uv_rotation,
                     texture,
+                    normal_texture: self.normal_texture.clone(),
+                    mr_texture: self.white_texture.clone(),
+                    emissive_texture: self.black_texture.clone(),
+                },
+                self.frame_counter,
+            )
+            .cast::<Material>();
+        self.log_resource_stats("carga", 0, 0, 0);
+        Ok(handle)
+    }
+
+    /// Sube un material completo (albedo + normal + metallic_roughness + emissive)
+    /// (D155) y devuelve su handle fuerte.
+    pub fn upload_material_pbr(
+        &mut self,
+        color: [f32; 4],
+        albedo: Option<(&[u8], u32, u32)>,
+        normal: Option<(&[u8], u32, u32)>,
+        metallic_roughness: Option<(&[u8], u32, u32)>,
+        emissive: Option<(&[u8], u32, u32)>,
+        wrap_mode: TextureWrapMode,
+        uv_tiling: [f32; 2],
+        uv_offset: [f32; 2],
+        uv_rotation: f32,
+    ) -> Result<MaterialHandle> {
+        let albedo_handle = match albedo {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.white_texture.clone(),
+        };
+        let normal_handle = match normal {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.normal_texture.clone(),
+        };
+        let mr_handle = match metallic_roughness {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.white_texture.clone(),
+        };
+        let emissive_handle = match emissive {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.black_texture.clone(),
+        };
+        let albedo_view = self.textures.get(&albedo_handle).expect("albedo").view;
+        let normal_view = self.textures.get(&normal_handle).expect("normal").view;
+        let mr_view = self.textures.get(&mr_handle).expect("mr").view;
+        let emissive_view = self.textures.get(&emissive_handle).expect("emissive").view;
+        let set_layouts = [self.pipeline.material_layout];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&set_layouts);
+        let set = unsafe { self.ctx.device.allocate_descriptor_sets(&allocate)?[0] };
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(albedo_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler = match wrap_mode {
+            TextureWrapMode::Repeat => self.sampler,
+            TextureWrapMode::Clamp => self.sampler_clamp,
+        };
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let normal_info = vk::DescriptorImageInfo::default()
+            .image_view(normal_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default()
+            .image_view(mr_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default()
+            .image_view(emissive_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&normal_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&mr_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&emissive_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(4)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
+        unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+        let handle = self
+            .materials
+            .insert(
+                MaterialKey {
+                    texture: texture_key(
+                        albedo.map(|(r, _, _)| r).unwrap_or(&[255, 255, 255, 255]),
+                    ),
+                    color: color.map(f32::to_bits),
+                    wrap_mode,
+                },
+                GpuMaterial {
+                    set,
+                    color,
+                    wrap_mode,
+                    uv_tiling,
+                    uv_offset,
+                    uv_rotation,
+                    texture: albedo_handle,
+                    normal_texture: normal_handle,
+                    mr_texture: mr_handle,
+                    emissive_texture: emissive_handle,
                 },
                 self.frame_counter,
             )
@@ -2047,6 +2192,9 @@ impl Renderer {
                     uv_offset,
                     uv_rotation,
                     texture,
+                    normal_texture: self.normal_texture.clone(),
+                    mr_texture: self.white_texture.clone(),
+                    emissive_texture: self.black_texture.clone(),
                 },
                 self.frame_counter,
             )
@@ -4005,7 +4153,7 @@ impl Renderer {
                             material.uv_offset[1],
                         ],
                         uv_rotation: material.uv_rotation,
-                        pbr_enabled: 0,
+                        pbr_enabled: if self.pbr_enabled { 1 } else { 0 },
                         _padding: [0.0; 2],
                     };
                     let bytes: &[u8] = slice::from_raw_parts(

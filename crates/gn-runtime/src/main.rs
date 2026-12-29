@@ -534,7 +534,7 @@ impl App for RuntimeApp {
             }
         };
         // Sin rejilla, sin ejes y sin helpers de editor.
-        let renderer = match Renderer::new(
+        let mut renderer = match Renderer::new(
             context.clone(),
             size.width,
             size.height,
@@ -549,6 +549,7 @@ impl App for RuntimeApp {
                 process::exit(1);
             }
         };
+        renderer.set_pbr_enabled(self.project.window_config().pbr_enabled);
         self.context = Some(context);
         self.renderer = Some(renderer);
         self.start_game();

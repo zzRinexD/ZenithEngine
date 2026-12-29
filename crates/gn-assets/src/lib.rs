@@ -531,6 +531,18 @@ fn load_gltf_inner(
         if let Some(img) = materials[m].base_color_texture {
             used_images.insert(img);
         }
+        if let Some(img) = materials[m].normal_texture {
+            used_images.insert(img);
+        }
+        if let Some(img) = materials[m].metallic_roughness_texture {
+            used_images.insert(img);
+        }
+        if let Some(img) = materials[m].occlusion_texture {
+            used_images.insert(img);
+        }
+        if let Some(img) = materials[m].emissive_texture {
+            used_images.insert(img);
+        }
     }
     let mut image_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut images: Vec<ImageData> = Vec::new();
@@ -561,6 +573,18 @@ fn load_gltf_inner(
     for material in &mut materials {
         if let Some(old) = material.base_color_texture {
             material.base_color_texture = image_map.get(&old).copied();
+        }
+        if let Some(old) = material.normal_texture {
+            material.normal_texture = image_map.get(&old).copied();
+        }
+        if let Some(old) = material.metallic_roughness_texture {
+            material.metallic_roughness_texture = image_map.get(&old).copied();
+        }
+        if let Some(old) = material.occlusion_texture {
+            material.occlusion_texture = image_map.get(&old).copied();
+        }
+        if let Some(old) = material.emissive_texture {
+            material.emissive_texture = image_map.get(&old).copied();
         }
     }
 

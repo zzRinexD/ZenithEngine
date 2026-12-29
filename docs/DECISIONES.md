@@ -1149,3 +1149,6 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - Proyección project_virtual_ui_to_screen en gn-editor, gn-runtime, gn-app.
 - Lienzo virtual 1000x1000 para UI incidental; modo diegético en metros 3D.
 
+
+## D155 - PBR multi-material por sub-malla (2A/2B)
+- SubMesh por material en gn-assets y gn-rhi; upload de texturas PBR (albedo/normal/mr/emissive); interruptor PBR en vivo en Viewport.

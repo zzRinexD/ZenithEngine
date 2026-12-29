@@ -11388,7 +11388,19 @@ impl EditorApp {
         // Sube todos los materiales del modelo.
         let mut materials: Vec<gn_rhi::MaterialHandle> = Vec::new();
         for material in &model.materials {
-            let image = material.base_color_texture.map(|i| {
+            let albedo = material.base_color_texture.map(|i| {
+                let img = &model.images[i];
+                (img.pixels.as_slice(), img.width, img.height)
+            });
+            let normal = material.normal_texture.map(|i| {
+                let img = &model.images[i];
+                (img.pixels.as_slice(), img.width, img.height)
+            });
+            let mr = material.metallic_roughness_texture.map(|i| {
+                let img = &model.images[i];
+                (img.pixels.as_slice(), img.width, img.height)
+            });
+            let emissive = material.emissive_texture.map(|i| {
                 let img = &model.images[i];
                 (img.pixels.as_slice(), img.width, img.height)
             });
@@ -11398,9 +11410,12 @@ impl EditorApp {
                 .ok_or_else(|| {
                     "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
                 })?
-                .upload_material(
+                .upload_material_pbr(
                     material.base_color_factor,
-                    image,
+                    albedo,
+                    normal,
+                    mr,
+                    emissive,
                     gn_rhi::TextureWrapMode::Repeat,
                     [1.0, 1.0],
                     [0.0, 0.0],
@@ -15351,6 +15366,12 @@ impl EditorApp {
                 let mut logical_toggled = false;
                 let mut lighting_toggled = false;
                 let mut grid_toggled = false;
+                let mut pbr_toggled = false;
+                let mut pbr_enabled = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.pbr_enabled())
+                    .unwrap_or(true);
                 egui::Popup::menu(&gear)
                     .frame(frame)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -15390,6 +15411,12 @@ impl EditorApp {
                         grid_toggled =
                             settings_toggle_row(ui, &mut show_grid, i18n.t(TextKey::ViewGrid))
                                 .clicked();
+                        pbr_toggled = settings_toggle_row(
+                            ui,
+                            &mut pbr_enabled,
+                            i18n.t(TextKey::PbrRendering),
+                        )
+                        .clicked();
                         ui.horizontal(|ui| {
                             ui.label(i18n.t(TextKey::CameraSpeed));
                             let frame = egui::Frame::group(ui.style());
@@ -15484,6 +15511,12 @@ impl EditorApp {
                     self.show_grid = show_grid;
                     self.viewport_dirty = true;
                     persist_grid = true;
+                }
+                if pbr_toggled {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_pbr_enabled(pbr_enabled);
+                    }
+                    self.viewport_dirty = true;
                 }
                 if camera_speed_changed {
                     self.nav.camera_speed = camera_speed.clamp(0.1, 10000.0);
