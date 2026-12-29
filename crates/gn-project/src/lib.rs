@@ -221,8 +221,12 @@ fn default_true() -> bool {
     true
 }
 
+fn default_camera_speed() -> f32 {
+    8.0
+}
+
 /// Contenido del manifiesto `project.zenproj`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectManifest {
     /// Nombre visible del proyecto.
     pub name: String,
@@ -258,6 +262,9 @@ pub struct ProjectManifest {
     /// rejilla del mundo?
     #[serde(default = "default_true")]
     pub show_grid: bool,
+    /// Velocidad de navegación de la cámara del Viewport (m/s).
+    #[serde(default = "default_camera_speed")]
+    pub camera_speed: f32,
     /// Configuración del juego exportado (opcional: proyectos anteriores no
     /// la tienen y el runtime usa los valores por defecto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +282,7 @@ impl ProjectManifest {
             show_logical_entities: true,
             show_lighting: true,
             show_grid: true,
+            camera_speed: 8.0,
             game: None,
         }
     }

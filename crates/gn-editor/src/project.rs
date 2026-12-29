@@ -25,7 +25,7 @@ pub const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 pub const ASSET_DIRS: [&str; 4] = ["models", "textures", "scripts", "audio"];
 
 /// Error del proyecto: siempre con el motivo en texto.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProjectError {
     /// Fallo del sistema de archivos (texto con ruta y causa).
     Io(String),
@@ -78,7 +78,7 @@ impl ProjectFileKind {
 
 /// Una entrada del árbol del Explorador. `path` es relativa a la raíz
 /// del proyecto (la raíz misma es la cadena vacía).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectEntry {
     pub path: PathBuf,
     pub name: String,
@@ -189,7 +189,7 @@ pub fn is_lua_path(path: &Path) -> bool {
 }
 
 /// Proyecto abierto: la carpeta raíz y su manifiesto validado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Project {
     root: PathBuf,
     manifest: ProjectManifest,
@@ -367,6 +367,14 @@ impl Project {
             return Ok(());
         }
         self.manifest.show_grid = show;
+        self.persist_manifest()
+    }
+
+    pub fn set_camera_speed(&mut self, speed: f32) -> Result<(), ProjectError> {
+        if self.manifest.camera_speed == speed {
+            return Ok(());
+        }
+        self.manifest.camera_speed = speed;
         self.persist_manifest()
     }
 

@@ -25,13 +25,23 @@ pub struct NavEvent {
 }
 
 /// Estado de navegación sostenida entre frames.
-#[derive(Default)]
 pub struct ViewportNav {
     input: InputState,
     captured: bool,
-    /// Tras perder el foco de la ventana: no recapturar hasta ver el
-    /// botón derecho suelto (su suelta pudo ocurrir en otra ventana).
     awaiting_press: bool,
+    /// Velocidad base de navegación (m/s), editable desde el popover.
+    pub camera_speed: f32,
+}
+
+impl Default for ViewportNav {
+    fn default() -> Self {
+        Self {
+            input: InputState::default(),
+            captured: false,
+            awaiting_press: false,
+            camera_speed: 8.0,
+        }
+    }
 }
 
 impl ViewportNav {
@@ -76,6 +86,8 @@ impl ViewportNav {
         }
 
         let axes = movement_axes(&self.input.keys, self.captured);
+        // Sincroniza la velocidad base editable con la cámara.
+        camera.speed = self.camera_speed.clamp(0.1, 10000.0);
         let delta = if self.captured {
             event.pointer_delta
         } else {

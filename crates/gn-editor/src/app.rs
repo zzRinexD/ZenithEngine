@@ -9913,6 +9913,7 @@ impl EditorApp {
                 self.show_logical_entities = project.manifest().show_logical_entities;
                 self.show_lighting = project.manifest().show_lighting;
                 self.show_grid = project.manifest().show_grid;
+                self.nav.camera_speed = project.manifest().camera_speed;
                 self.project = Some(project);
                 self.attach_project_ipc(&root);
                 self.explorer = crate::explorer::ExplorerState::new();
@@ -15009,7 +15010,8 @@ impl EditorApp {
         let mut persist_play_ui = false;
         let mut persist_logical = false;
         let mut persist_lighting = false;
-        let mut persist_grid = false;
+         let mut persist_grid = false;
+         let mut persist_camera_speed = false;
         ui.horizontal(|ui| {
             // Barra de pestañas con desplazamiento horizontal (D136): el
             // ScrollArea horizontal limita el ancho al asignado entre
@@ -15111,6 +15113,8 @@ impl EditorApp {
                 let mut show_logical = self.show_logical_entities;
                 let mut show_lighting = self.show_lighting;
                 let mut show_grid = self.show_grid;
+                let mut camera_speed = self.nav.camera_speed;
+                let mut camera_speed_changed = false;
                 let mut toggled = false;
                 let mut ui_toggled = false;
                 let mut play_ui_toggled = false;
@@ -15147,6 +15151,20 @@ impl EditorApp {
                     grid_toggled =
                         settings_toggle_row(ui, &mut show_grid, i18n.t(TextKey::ViewGrid))
                             .clicked();
+                    ui.horizontal(|ui| {
+                        ui.label(i18n.t(TextKey::CameraSpeed));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut camera_speed)
+                                    .speed(0.5)
+                                    .range(0.1..=10000.0)
+                                    .suffix(" m/s"),
+                            )
+                            .changed()
+                        {
+                            camera_speed_changed = true;
+                        }
+                    });
                 });
                 if toggled {
                     self.show_colliders = show;
@@ -15176,6 +15194,10 @@ impl EditorApp {
                     self.show_grid = show_grid;
                     self.viewport_dirty = true;
                     persist_grid = true;
+                }
+                if camera_speed_changed {
+                    self.nav.camera_speed = camera_speed.clamp(0.1, 10000.0);
+                    persist_camera_speed = true;
                 }
             });
         });
@@ -15283,6 +15305,16 @@ impl EditorApp {
                     }
                 }
                 None => debug!("opción de rejilla sin proyecto: solo en memoria"),
+            }
+        }
+        if persist_camera_speed {
+            match &mut self.project {
+                Some(project) => {
+                    if let Err(err) = project.set_camera_speed(self.nav.camera_speed) {
+                        error!("proyecto: no se pudo guardar la velocidad de cámara: {err}");
+                    }
+                }
+                None => debug!("velocidad de cámara sin proyecto: solo en memoria"),
             }
         }
         if self.central_tab == CentralTab::Camera {
@@ -16649,6 +16681,39 @@ impl EditorApp {
                         egui::Key::S => self.transform_space = TransformSpace::Global,
                         egui::Key::D => self.transform_space = TransformSpace::Local,
                         _ => {}
+                    }
+                }
+            }
+            // Atajos de velocidad de cámara con Ctrl.
+            if pointer_over_viewport {
+                let ctrl = ctx.input(|i| i.modifiers.ctrl);
+                if ctrl {
+                    let mut changed = false;
+                    let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll > 0.0 {
+                        self.nav.camera_speed = (self.nav.camera_speed * 1.1).min(10000.0);
+                        changed = true;
+                    } else if scroll < 0.0 {
+                        self.nav.camera_speed = (self.nav.camera_speed / 1.1).max(0.1);
+                        changed = true;
+                    }
+                    for key in &pressed_keys {
+                        match key {
+                            egui::Key::Plus | egui::Key::Equals => {
+                                self.nav.camera_speed = (self.nav.camera_speed * 1.1).min(10000.0);
+                                changed = true;
+                            }
+                            egui::Key::Minus => {
+                                self.nav.camera_speed = (self.nav.camera_speed / 1.1).max(0.1);
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if changed {
+                        if let Some(project) = &mut self.project {
+                            let _ = project.set_camera_speed(self.nav.camera_speed);
+                        }
                     }
                 }
             }
