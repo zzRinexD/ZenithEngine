@@ -15329,43 +15329,53 @@ impl EditorApp {
                             camera_speed_changed = true;
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Aspect ratio");
-                        let mut current = self.viewport_aspect_ratio;
-                        let labels = [
-                            (gn_project::ViewportAspectRatio::Free, "Libre"),
-                            (gn_project::ViewportAspectRatio::Ratio16x9, "16:9"),
-                            (gn_project::ViewportAspectRatio::Ratio16x10, "16:10"),
-                            (gn_project::ViewportAspectRatio::Ratio21x9, "21:9"),
-                            (gn_project::ViewportAspectRatio::Ratio20x9, "20:9"),
-                            (gn_project::ViewportAspectRatio::Ratio20x18, "20:18"),
-                            (gn_project::ViewportAspectRatio::Ratio2x1, "2:1"),
-                            (gn_project::ViewportAspectRatio::Ratio4x3, "4:3"),
-                        ];
-                        let selected_text = labels
-                            .iter()
-                            .find(|(p, _)| *p == current)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Personalizado");
-                        let combo = egui::ComboBox::from_id_salt("viewport_aspect")
-                            .selected_text(selected_text)
-                            .show_ui(ui, |ui| {
-                                for (preset, label) in labels {
-                                    if ui
-                                        .selectable_label(current == preset, label)
-                                        .clicked()
-                                    {
-                                        current = preset;
-                                        self.viewport_aspect_ratio = preset;
-                                        persist_aspect = true;
-                                    }
-                                }
-                            });
-                        if combo.response.clicked() || combo.response.has_focus() {
-                            // keep popover open
+                    ui.label("Aspect ratio");
+                    let mut current = self.viewport_aspect_ratio;
+                    let presets = [
+                        (gn_project::ViewportAspectRatio::Free, "Libre"),
+                        (gn_project::ViewportAspectRatio::Ratio16x9, "16:9"),
+                        (gn_project::ViewportAspectRatio::Ratio16x10, "16:10"),
+                        (gn_project::ViewportAspectRatio::Ratio21x9, "21:9"),
+                        (gn_project::ViewportAspectRatio::Ratio20x9, "20:9"),
+                        (gn_project::ViewportAspectRatio::Ratio20x18, "20:18"),
+                        (gn_project::ViewportAspectRatio::Ratio2x1, "2:1"),
+                        (gn_project::ViewportAspectRatio::Ratio4x3, "4:3"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        for (preset, label) in presets {
+                            if ui.selectable_label(current == preset, label).clicked() {
+                                current = preset;
+                                self.viewport_aspect_ratio = preset;
+                                persist_aspect = true;
+                                self.viewport_dirty = true;
+                            }
                         }
-                        let _ = combo;
+                        let custom_active =
+                            matches!(self.viewport_aspect_ratio, gn_project::ViewportAspectRatio::Custom(_, _));
+                        if ui.selectable_label(custom_active, "Custom").clicked() && !custom_active {
+                            self.viewport_aspect_ratio = gn_project::ViewportAspectRatio::Custom(16.0, 9.0);
+                            current = self.viewport_aspect_ratio;
+                            persist_aspect = true;
+                            self.viewport_dirty = true;
+                        }
                     });
+                    if let gn_project::ViewportAspectRatio::Custom(w, h) =
+                        &mut self.viewport_aspect_ratio
+                    {
+                        ui.horizontal(|ui| {
+                            let r1 = ui.add(
+                                egui::DragValue::new(w).speed(1.0).range(1.0..=10000.0),
+                            );
+                            ui.label(":");
+                            let r2 = ui.add(
+                                egui::DragValue::new(h).speed(1.0).range(1.0..=10000.0),
+                            );
+                            if r1.changed() || r2.changed() {
+                                persist_aspect = true;
+                                self.viewport_dirty = true;
+                            }
+                        });
+                    }
                 });
                 if toggled {
                     self.show_colliders = show;
@@ -16189,7 +16199,13 @@ impl EditorApp {
             self.gizmo2d_drag = Some(Gizmo2DDrag {
                 entity,
                 handle,
-                start_pointer: point,
+                start_pointer: {
+                    let (vw, vh) = (rect.width() * ppp, rect.height() * ppp);
+                    let area = game_area_rect(vw, vh, self.viewport_aspect_ratio.ratio());
+                    let sx = area.2 / 1000.0;
+                    let sy = area.3 / 1000.0;
+                    gn_math::Vec2::new((point.x - area.0) / sx, (point.y - area.1) / sy)
+                },
                 start_transform,
                 before: crate::history::EntityComponents::of(&self.world, entity),
             });
@@ -16199,7 +16215,16 @@ impl EditorApp {
         }
         if let Some(drag) = self.gizmo2d_drag.clone() {
             if let (Some(point), Some(gizmo_rect)) = (pointer_ui, gizmo2d_rect) {
-                self.apply_gizmo2d_drag(&drag, point, gizmo_rect.center);
+                let (vw, vh) = (rect.width() * ppp, rect.height() * ppp);
+                let area = game_area_rect(vw, vh, self.viewport_aspect_ratio.ratio());
+                let sx = area.2 / 1000.0;
+                let sy = area.3 / 1000.0;
+                let point_v = gn_math::Vec2::new((point.x - area.0) / sx, (point.y - area.1) / sy);
+                let center_v = gn_math::Vec2::new(
+                    (gizmo_rect.center.x - area.0) / sx,
+                    (gizmo_rect.center.y - area.1) / sy,
+                );
+                self.apply_gizmo2d_drag(&drag, point_v, center_v);
             }
             if primary_released {
                 self.finish_gizmo2d_drag();
