@@ -12,6 +12,7 @@ gn-math.workspace = true
 gltf.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tga"] }
 base64 = "0.22"
+texpresso = "2.0.2"
 
 [dev-dependencies]
 tracing = "0.1"
