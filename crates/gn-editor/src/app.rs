@@ -14845,6 +14845,11 @@ impl EditorApp {
                 ui3d_texture_keys.push(key.clone());
             }
         }
+        if let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone()) {
+            for key in &ui3d_texture_keys {
+                self.ensure_ui_texture(key, &asset_root);
+            }
+        }
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -14932,6 +14937,13 @@ impl EditorApp {
                 && !ui3d_texture_keys.contains(key)
             {
                 ui3d_texture_keys.push(key.clone());
+            }
+        }
+        if playing
+            && let Some(asset_root) = self.play.as_ref().map(|play| play.asset_root.clone())
+        {
+            for key in &ui3d_texture_keys {
+                self.ensure_ui_texture(key, &asset_root);
             }
         }
         let snapshot_items: Vec<DrawItem>;
