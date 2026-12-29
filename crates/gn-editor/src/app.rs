@@ -5533,6 +5533,33 @@ pub struct EditorApp {
     exit_after_frames: Option<u64>,
 }
 
+/// Calcula el sub-rectangulo centrado (x, y, w, h) dentro del viewport
+/// para la relacion de aspecto elegida. Si ratio es None (Free), ocupa todo.
+pub fn game_area_rect(viewport_w: f32, viewport_h: f32, aspect: Option<f32>) -> (f32, f32, f32, f32) {
+    let (vw, vh) = (viewport_w, viewport_h);
+    let Some(r) = aspect else {
+        return (0.0, 0.0, vw, vh);
+    };
+    let viewport_ratio = vw / vh.max(1e-6);
+    if (r - viewport_ratio).abs() < 1e-6 {
+        return (0.0, 0.0, vw, vh);
+    }
+    if r > viewport_ratio {
+        // letterbox: barras superior/inferior
+        let w = vw;
+        let h = w / r;
+        let y = (vh - h) * 0.5;
+        (0.0, y, w, h)
+    } else {
+        // pillarbox: barras laterales
+        let h = vh;
+        let w = h * r;
+        let x = (vw - w) * 0.5;
+        (x, 0.0, w, h)
+    }
+}
+
+
 impl EditorApp {
     /// Empieza a renombrar `entity` en la Jerarquía (doble click o F2):
     /// la fila pasa a un campo de texto con el nombre actual y todo
@@ -31709,6 +31736,35 @@ end
 #[cfg(test)]
 mod play_light_tests {
     use super::*;
+
+    #[test]
+    fn game_area_rect_16_9_centered() {
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(16.0/9.0));
+        assert!((w-1920.0).abs() < 1e-3);
+        assert!((h-1080.0).abs() < 1e-3);
+        let (x2, y2, w2, h2) = game_area_rect(1280.0, 720.0, Some(16.0/9.0));
+        assert!((w2-1280.0).abs() < 1e-3);
+    }
+    #[test]
+    fn game_area_rect_20_18_letterbox() {
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(20.0/18.0));
+        // ratio 1.111 < 1.777 -> pillarbox (barras laterales)
+        assert!(w < 1920.0);
+        assert!(h == 1080.0);
+    }
+    #[test]
+    fn game_area_rect_2_1_pillarbox() {
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, Some(2.0));
+        // ratio 2.0 > 1.777 -> letterbox (barras sup/inf)
+        assert!(h < 1080.0);
+        assert!(w == 1920.0);
+    }
+    #[test]
+    fn game_area_rect_free_full() {
+        let (x, y, w, h) = game_area_rect(1920.0, 1080.0, None);
+        assert_eq!((x,y,w,h),(0.0,0.0,1920.0,1080.0));
+    }
+
 
     /// Solo el Modo Play activo y sin pausa pide repintado continuo; en
     /// edición o en pausa (F6) la ventana queda en reposo.
