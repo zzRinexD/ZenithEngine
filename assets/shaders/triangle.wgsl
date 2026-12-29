@@ -300,7 +300,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl); }
                 else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl); }
             }
-            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow * attenuation;
+            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * ndotl * shadow * attenuation;
         }
         let lit = base.rgb * radiance;
         let result = mix(base.rgb, lit, enabled);
@@ -380,7 +380,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
         let ks = F;
         let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
-        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * attenuation * shadow * 3.14159265;
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * attenuation * shadow * 3.14159265;
         Lo += (kd * albedo / 3.14159265 + spec) * radiance_light * ndotl;
     }
     let ambient = camera.ambient_intensity.x * mix(vec3f(0.03, 0.03, 0.05), vec3f(0.5, 0.5, 0.5), N.y * 0.5 + 0.5) * albedo * 1.2;
@@ -388,3 +388,4 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let color = ambient + Lo + emissive;
     return vec4f(color, base.a);
 }
+
