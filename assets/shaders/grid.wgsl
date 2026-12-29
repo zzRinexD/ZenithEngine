@@ -118,17 +118,26 @@ fn fs_main(input: VSOut) -> FSOut {
 
     // Profundidad real del punto del plano (reverse-Z: z/w en [0,1]).
     let clip = camera.view_proj * vec4f(world, 1.0);
-    out.depth = clip.z / clip.w;
+    out.depth = max(clip.z / clip.w - 1e-6, 0.0);
 
     // Derivadas una sola vez: ancho de un píxel en unidades de mundo.
     let wx = max(fwidth(world.x), 1e-5);
     let wz = max(fwidth(world.z), 1e-5);
     let w = vec2f(wx, wz);
 
+    // Desvanecimiento por distancia y altura de cámara.
+    let dist = length(world - camera.camera_pos.xyz);
+    let cam_height = abs(camera.camera_pos.y);
+    let fade_end = clamp(max(cam_height * 2.0, 200.0), 200.0, 500.0);
+    let fade_start = fade_end * 0.4;
+    let fade = 1.0 - smoothstep(fade_start, fade_end, dist);
+
     // De grueso a fino: cada nivel aporta sus líneas y su tinte por separado.
     let coarse = level(world.xz, w, 100.0, 0.38, vec3f(0.75));
     let major = level(world.xz, w, 10.0, 0.45, vec3f(0.65));
-    let minor = level(world.xz, w, 1.0, 0.28, vec3f(0.45));
+    let minor_raw = level(world.xz, w, 1.0, 0.28, vec3f(0.45));
+    let minor_atten = 1.0 - smoothstep(0.3, 0.7, max(wx, wz));
+    let minor = Level(minor_raw.color, minor_raw.line * minor_atten, minor_raw.tint * minor_atten);
 
     // Línea más fuerte de cualquier nivel y tinte más fuerte de cualquier
     // nivel. Componer la línea SOBRE el tinte (no elegir un único nivel) es
@@ -155,7 +164,7 @@ fn fs_main(input: VSOut) -> FSOut {
         tint_color = minor.color;
     }
 
-    let alpha = line + tint * (1.0 - line);
+    let alpha = (line + tint * (1.0 - line)) * fade;
     var result = vec4f(
         (line_color * line + tint_color * tint * (1.0 - line)) / max(alpha, 1e-4),
         alpha,
@@ -170,7 +179,7 @@ fn fs_main(input: VSOut) -> FSOut {
     if (abs(world.x) < wx) {
         result = vec4f(0.2, 0.2, 1.0, 0.9);
     }
-    if (result.a <= 0.001) {
+    if (result.a <= 0.005) {
         discard;
     }
     out.color = result;
