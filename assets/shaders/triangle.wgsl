@@ -54,8 +54,11 @@ struct Camera {
 @group(0) @binding(3) var shadow_map1: texture_depth_2d;
 @group(0) @binding(4) var shadow_map2: texture_depth_2d;
 @group(0) @binding(5) var shadow_map3: texture_depth_2d;
-@group(1) @binding(0) var albedo: texture_2d<f32>;
-@group(1) @binding(1) var samp: sampler;
+@group(1) @binding(0) var albedo_tex: texture_2d<f32>;
+@group(1) @binding(1) var normal_tex: texture_2d<f32>;
+@group(1) @binding(2) var mr_tex: texture_2d<f32>;
+@group(1) @binding(3) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(4) var samp: sampler;
 
 // Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
 // se multiplica por la huella r*spread en texels, sin rotación por píxel.
@@ -83,7 +86,8 @@ struct Push {
     color: vec4f,
     uv_transform: vec4f,
     uv_rotation: f32,
-    _padding: array<f32, 3>,
+    pbr_enabled: u32,
+    _padding: array<f32, 2>,
 }
 
 var<immediate> push: Push;
@@ -214,6 +218,27 @@ fn shadow_factor(
     return sum / taps;
 }
 
+fn d_ggx(ndoth: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * denom * denom + 1e-7);
+}
+
+fn f_schlick(cos_theta: f32, f0: vec3f) -> vec3f {
+    return f0 + (vec3f(1.0) - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+fn g_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return ndotv / (ndotv * (1.0 - k) + k + 1e-7);
+}
+
+fn g_smith(ndotl: f32, ndotv: f32, roughness: f32) -> f32 {
+    return g_schlick_ggx(ndotl, roughness) * g_schlick_ggx(ndotv, roughness);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let angle = push.uv_rotation * 0.017453292519943295;
@@ -224,20 +249,83 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     uv = uv + vec2f(0.5, 0.5);
     let tiling = max(push.uv_transform.xy, vec2f(0.001, 0.001));
     uv = uv * tiling + push.uv_transform.zw;
-    let base = textureSample(albedo, samp, uv) * push.color;
-    let n = normalize(input.normal);
+    let base = textureSample(albedo_tex, samp, uv) * push.color;
 
-    // 4e (D105): las luces se suman; el ambiente se suma una sola vez
-    // (radiance arranca en él) y NO se sombrea. Con una sola luz la
-    // aritmética es la misma de antes: ambient + color*intensidad*
-    // NdotL*shadow, término a término.
-    let enabled = camera.ambient_intensity.z;
+    if (push.pbr_enabled == 0u) {
+        let n = normalize(input.normal);
+        let enabled = camera.ambient_intensity.z;
+        let light_count = i32(camera.ambient_intensity.y);
+        var radiance = vec3f(camera.ambient_intensity.x);
+        for (var li = 0; li < light_count; li = li + 1) {
+            let kind = i32(camera.lights_pos[li].w);
+            let axis = normalize(camera.lights_dir[li].xyz);
+            var l = -axis;
+            var attenuation = 1.0;
+            if (kind != 0) {
+                var to_light = camera.lights_pos[li].xyz - input.world_pos;
+                if (kind == 3) {
+                    let area_axis = axis;
+                    let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(area_axis.y) > 0.999);
+                    let right = normalize(cross(up_ref, area_axis));
+                    let up = cross(area_axis, right);
+                    let half_size = max(camera.lights_params[li].w, 0.0) * 0.5;
+                    let rel = input.world_pos - camera.lights_pos[li].xyz;
+                    let closest = camera.lights_pos[li].xyz
+                        + right * clamp(dot(rel, right), -half_size, half_size)
+                        + up * clamp(dot(rel, up), -half_size, half_size);
+                    to_light = closest - input.world_pos;
+                }
+                let dist = length(to_light);
+                l = to_light / max(dist, 1e-4);
+                let range = max(camera.lights_params[li].x, 1e-4);
+                let ratio = clamp(dist / range, 0.0, 1.0);
+                let window = 1.0 - ratio * ratio;
+                attenuation = window * window / (dist * dist + 1.0);
+                if (kind == 2) {
+                    let cos_angle = dot(-l, axis);
+                    let inner = camera.lights_params[li].y;
+                    let outer = camera.lights_params[li].z;
+                    let t = clamp((cos_angle - outer) / max(inner - outer, 1e-4), 0.0, 1.0);
+                    attenuation *= t * t * (3.0 - 2.0 * t);
+                }
+            }
+            let ndotl = max(0.0, dot(n, l));
+            var shadow = 1.0;
+            let slot = i32(camera.lights_dir[li].w);
+            if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x != 0.0) {
+                let params = camera.shadow_params[slot];
+                let m = camera.light_view_projs[slot];
+                if (slot == 0) { shadow = shadow_factor(shadow_map0, m, params, input.world_pos, n, ndotl); }
+                else if (slot == 1) { shadow = shadow_factor(shadow_map1, m, params, input.world_pos, n, ndotl); }
+                else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl); }
+                else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl); }
+            }
+            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow * attenuation;
+        }
+        let lit = base.rgb * radiance;
+        let result = mix(base.rgb, lit, enabled);
+        return vec4f(result, base.a);
+    }
+
+    // PBR Cook-Torrance GGX.
+    let albedo = base.rgb;
+    let mr = textureSample(mr_tex, samp, uv);
+    let metallic = mr.b;
+    let roughness = max(mr.g, 0.04);
+    let n_sample = textureSample(normal_tex, samp, uv).rgb * 2.0 - 1.0;
+    let N0 = normalize(input.normal);
+    let dp1 = dpdx(input.world_pos);
+    let dp2 = dpdy(input.world_pos);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let T = normalize(dp1 * duv2.y - dp2 * duv1.y);
+    let B = normalize(cross(N0, T));
+    let TBN = mat3x3f(T, B, N0);
+    let N = normalize(TBN * n_sample);
+    let V = normalize(camera.camera_pos.xyz - input.world_pos);
     let light_count = i32(camera.ambient_intensity.y);
-    var radiance = vec3f(camera.ambient_intensity.x);
+    var Lo = vec3f(0.0);
     for (var li = 0; li < light_count; li = li + 1) {
-        // Tipo de luz en lights_pos.w: 0 direccional, 1 punto, 2 foco,
-        // 3 área. La direccional conserva la aritmética clásica
-        // (sin atenuación) para no mover los goldens.
         let kind = i32(camera.lights_pos[li].w);
         let axis = normalize(camera.lights_dir[li].xyz);
         var l = -axis;
@@ -245,19 +333,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         if (kind != 0) {
             var to_light = camera.lights_pos[li].xyz - input.world_pos;
             if (kind == 3) {
-                // Área cuadrada: punto representativo (el más cercano del
-                // cuadrado, en el plano perpendicular a la normal de
-                // emisión `axis`, el -Z mundial de la entidad). La matriz
-                // de su sombra usa la misma normal y orientación.
                 let area_axis = axis;
-                // Mismo up auxiliar que `light_view_proj_area`: X cuando la
-                // normal es casi vertical para que el cuadrado coincida con
-                // el de la matriz de sombra.
-                let up_ref = select(
-                    vec3f(0.0, 1.0, 0.0),
-                    vec3f(1.0, 0.0, 0.0),
-                    abs(area_axis.y) > 0.999,
-                );
+                let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(area_axis.y) > 0.999);
                 let right = normalize(cross(up_ref, area_axis));
                 let up = cross(area_axis, right);
                 let half_size = max(camera.lights_params[li].w, 0.0) * 0.5;
@@ -269,15 +346,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             }
             let dist = length(to_light);
             l = to_light / max(dist, 1e-4);
-            // Atenuación inversa al cuadrado con ventana suave que llega
-            // a cero en el rango.
             let range = max(camera.lights_params[li].x, 1e-4);
             let ratio = clamp(dist / range, 0.0, 1.0);
             let window = 1.0 - ratio * ratio;
             attenuation = window * window / (dist * dist + 1.0);
             if (kind == 2) {
-                // Cono del foco: 1 dentro del ángulo interior y 0 fuera
-                // del exterior (rampa suave entre ambos cosenos).
                 let cos_angle = dot(-l, axis);
                 let inner = camera.lights_params[li].y;
                 let outer = camera.lights_params[li].z;
@@ -285,31 +358,33 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 attenuation *= t * t * (3.0 - 2.0 * t);
             }
         }
-        let ndotl = max(0.0, dot(n, l));
-
-        // Sombra (D75/D76, 4e revisión): cada luz con slot muestrea
-        // SU mapa con el mismo PCF; las demás van con shadow = 1.
+        let ndotl = max(dot(N, l), 0.0);
         var shadow = 1.0;
         let slot = i32(camera.lights_dir[li].w);
-        // Sin aporte de esta luz (ndotl = 0) el término es cero con
-        // cualquier sombra: no muestrear su mapa sale idéntico.
         if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x != 0.0) {
             let params = camera.shadow_params[slot];
             let m = camera.light_view_projs[slot];
-            if (slot == 0) {
-                shadow = shadow_factor(shadow_map0, m, params, input.world_pos, n, ndotl);
-            } else if (slot == 1) {
-                shadow = shadow_factor(shadow_map1, m, params, input.world_pos, n, ndotl);
-            } else if (slot == 2) {
-                shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl);
-            } else {
-                shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl);
-            }
+            if (slot == 0) { shadow = shadow_factor(shadow_map0, m, params, input.world_pos, N, ndotl); }
+            else if (slot == 1) { shadow = shadow_factor(shadow_map1, m, params, input.world_pos, N, ndotl); }
+            else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, N, ndotl); }
+            else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, N, ndotl); }
         }
-        radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow * attenuation;
+        let H = normalize(V + l);
+        let NdotH = max(dot(N, H), 0.0);
+        let VdotH = max(dot(V, H), 0.0);
+        let NdotV = max(dot(N, V), 0.0);
+        let F0 = mix(vec3f(0.04), albedo, metallic);
+        let D = d_ggx(NdotH, roughness);
+        let F = f_schlick(VdotH, F0);
+        let G = g_smith(ndotl, NdotV, roughness);
+        let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
+        let ks = F;
+        let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * attenuation * shadow;
+        Lo += (kd * albedo / 3.14159265 + spec) * radiance_light * ndotl;
     }
-
-    let lit = base.rgb * radiance;
-    let result = mix(base.rgb, lit, enabled);
-    return vec4f(result, base.a);
+    let ambient = camera.ambient_intensity.x * mix(vec3f(0.03, 0.03, 0.05), vec3f(0.5, 0.5, 0.5), N.y * 0.5 + 0.5) * albedo;
+    let emissive = textureSample(emissive_tex, samp, uv).rgb;
+    let color = ambient + Lo + emissive;
+    return vec4f(color, base.a);
 }

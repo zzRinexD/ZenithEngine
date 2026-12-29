@@ -12,6 +12,12 @@ pub enum CompressedTextureFormat {
     Bc3Srgb,
     /// BC7: 16 bytes por bloque 4x4, alta calidad con alpha.
     Bc7Srgb,
+    /// BC1 lineal (UNORM): para normal/MR/occlusion (sin gamma sRGB).
+    Bc1Unorm,
+    /// BC3 lineal (UNORM): para normal/MR/occlusion con alpha.
+    Bc3Unorm,
+    /// BC7 lineal (UNORM): alta calidad lineal.
+    Bc7Unorm,
 }
 
 /// Un nivel de mipmap comprimido.

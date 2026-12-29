@@ -26,7 +26,8 @@ pub struct PushConstants {
     /// [tiling_x, tiling_y, offset_x, offset_y].
     pub uv_transform: [f32; 4],
     pub uv_rotation: f32,
-    pub _padding: [f32; 3],
+    pub pbr_enabled: u32,
+    pub _padding: [f32; 2],
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -460,7 +461,7 @@ impl CubePipeline {
             unsafe { device.create_descriptor_set_layout(&descriptor_info, None)? };
 
         // Set 1: material. Naga WGSL no expresa combined image sampler, así que
-        // usamos SAMPLED_IMAGE (binding 0) + SAMPLER (binding 1) en el mismo set.
+        // usamos SAMPLED_IMAGE (bindings 0-3) + SAMPLER (binding 4) en el mismo set.
         let material_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -469,6 +470,21 @@ impl CubePipeline {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),

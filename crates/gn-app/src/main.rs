@@ -1462,7 +1462,7 @@ pub fn spawn_model(
                     },
                 )
                 .ok();
-            world.set_parent(child, node_entities[i]).ok();
+            // Geometría ya horneada en espacio de mundo: sin padre TRS.
         }
     }
     world.propagate();

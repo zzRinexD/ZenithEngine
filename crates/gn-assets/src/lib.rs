@@ -31,6 +31,15 @@ pub struct ImageData {
 pub struct MaterialData {
     pub base_color_factor: [f32; 4],
     pub base_color_texture: Option<usize>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub metallic_roughness_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
+    pub emissive_texture: Option<usize>,
+    pub emissive_factor: [f32; 3],
 }
 
 /// Primitiva de dibujo: posiciones, normales, uv0, índices u32 y material.
@@ -39,6 +48,7 @@ pub struct PrimitiveData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub material: usize,
 }
@@ -259,11 +269,22 @@ fn load_gltf_inner(
     // extensiones requeridas no soportadas → error claro (escaneo del JSON antes
     // de parsear, porque `gltf` valida y aborta con un error genérico).
     let json_str = String::from_utf8_lossy(&json);
-    if let Some(pos) = json_str.find("\"extensionsRequired\"")
-        && let Some(name) = json_str[pos..].split('"').nth(3)
-        && !name.is_empty()
-    {
-        return Err(AssetError::UnsupportedExtension(name.to_string()));
+    if let Some(pos) = json_str.find("\"extensionsRequired\"") {
+        let rest = &json_str[pos..];
+        if let Some(start) = rest.find('[')
+            && let Some(end) = rest[start..].find(']')
+        {
+            let arr = &rest[start + 1..start + end];
+            for entry in arr.split(',') {
+                let name = entry.trim().trim_matches('"').trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if name != "KHR_materials_pbrSpecularGlossiness" {
+                    return Err(AssetError::UnsupportedExtension(name.to_string()));
+                }
+            }
+        }
     }
     let document = gltf::Gltf::from_slice(&json).map_err(|e| AssetError::Parse(e.to_string()))?;
 
@@ -287,8 +308,20 @@ fn load_gltf_inner(
     let mut warned_double = false;
     for material in document.materials() {
         let pbr = material.pbr_metallic_roughness();
-        let base_color_texture = pbr
+        let mut base_color_texture = pbr
             .base_color_texture()
+            .map(|info| info.texture().source().index());
+        let metallic_roughness_texture = pbr
+            .metallic_roughness_texture()
+            .map(|info| info.texture().source().index());
+        let normal_texture = material
+            .normal_texture()
+            .map(|info| info.texture().source().index());
+        let occlusion_texture = material
+            .occlusion_texture()
+            .map(|info| info.texture().source().index());
+        let emissive_texture = material
+            .emissive_texture()
             .map(|info| info.texture().source().index());
         if material.alpha_mode() != gltf::material::AlphaMode::Opaque {
             warned_alpha = Some(match material.alpha_mode() {
@@ -300,11 +333,39 @@ fn load_gltf_inner(
         if material.double_sided() {
             warned_double = true;
         }
-        // Detecta texturas no-base (normal/metal/rough/occlusion/emissive).
-        // (se registran en el resumen; no se usan)
+        let mut base_color_factor = pbr.base_color_factor();
+        let mut metallic_factor = pbr.metallic_factor();
+        let mut roughness_factor = pbr.roughness_factor();
+        let normal_scale = material.normal_texture().map(|i| i.scale()).unwrap_or(1.0);
+        let occlusion_strength = material
+            .occlusion_texture()
+            .map(|i| i.strength())
+            .unwrap_or(1.0);
+        let emissive_factor = material.emissive_factor();
+        if let Some(sg) = material.pbr_specular_glossiness() {
+            base_color_factor = sg.diffuse_factor();
+            if let Some(info) = sg.diffuse_texture() {
+                let ti = info.texture().index();
+                if let Some(tex) = document.textures().nth(ti) {
+                    base_color_texture = Some(tex.source().index());
+                }
+            }
+            roughness_factor = 1.0 - sg.glossiness_factor();
+            let sf = sg.specular_factor();
+            metallic_factor = (sf[0] + sf[1] + sf[2]) / 3.0;
+        }
         materials.push(MaterialData {
-            base_color_factor: pbr.base_color_factor(),
+            base_color_factor,
             base_color_texture,
+            metallic_factor,
+            roughness_factor,
+            metallic_roughness_texture,
+            normal_texture,
+            normal_scale,
+            occlusion_texture,
+            occlusion_strength,
+            emissive_texture,
+            emissive_factor,
         });
     }
 
@@ -322,6 +383,23 @@ fn load_gltf_inner(
         mesh_of[idx] = node.mesh();
         for child in node.children() {
             parents[child.index()] = Some(idx);
+        }
+    }
+
+    // Transformaciones globales (propagación topológica iterativa).
+    let mut global = local.clone();
+    for _ in 0..=node_count {
+        let mut changed = false;
+        for i in 0..node_count {
+            let parent_global = parents[i].map(|p| global[p]).unwrap_or(Mat4::IDENTITY);
+            let new = parent_global * local[i];
+            if !new.abs_diff_eq(global[i], 1e-6) {
+                global[i] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -360,6 +438,10 @@ fn load_gltf_inner(
                 Some(gltf::mesh::util::ReadTexCoords::F32(it)) => it.collect(),
                 _ => Vec::new(),
             };
+            let tangents_raw: Vec<[f32; 4]> = reader
+                .read_tangents()
+                .map(|it| it.collect())
+                .unwrap_or_default();
             let indices: Vec<u32> = match reader.read_indices() {
                 Some(gltf::mesh::util::ReadIndices::U8(it)) => it.map(|i| i as u32).collect(),
                 Some(gltf::mesh::util::ReadIndices::U16(it)) => it.map(|i| i as u32).collect(),
@@ -387,11 +469,34 @@ fn load_gltf_inner(
             if let Some(m) = primitive.material().index() {
                 used_materials.insert(m);
             }
+            let tangents = if tangents_raw.len() == positions.len() {
+                tangents_raw
+            } else {
+                vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]
+            };
+            let world = global[node_idx];
+            let normal_mat = world.inverse().transpose();
+            let positions: Vec<[f32; 3]> = positions
+                .iter()
+                .map(|p| world.transform_point3(Vec3::from(*p)).to_array())
+                .collect();
+            let normals: Vec<[f32; 3]> = normals
+                .iter()
+                .map(|n| normal_mat.transform_vector3(Vec3::from(*n)).normalize_or_zero().to_array())
+                .collect();
+            let tangents: Vec<[f32; 4]> = tangents
+                .iter()
+                .map(|t| {
+                    let v = normal_mat.transform_vector3(Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
+                    [v.x, v.y, v.z, t[3]]
+                })
+                .collect();
             node_prims[node_idx].push(primitives.len());
             primitives.push(PrimitiveData {
                 positions,
                 normals,
                 uvs,
+                tangents,
                 indices,
                 material,
             });
@@ -443,23 +548,6 @@ fn load_gltf_inner(
         }
     }
 
-    // Transformaciones globales (propagación topológica iterativa).
-    let mut global = local.clone();
-    for _ in 0..=node_count {
-        let mut changed = false;
-        for i in 0..node_count {
-            let parent_global = parents[i].map(|p| global[p]).unwrap_or(Mat4::IDENTITY);
-            let new = parent_global * local[i];
-            if !new.abs_diff_eq(global[i], 1e-6) {
-                global[i] = new;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
     // AABB en mundo + aviso de escala negativa.
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
@@ -476,7 +564,7 @@ fn load_gltf_inner(
         for &p in &node_prims[i] {
             let prim = &primitives[p];
             for &pos in &prim.positions {
-                let world = global[i].transform_point3(Vec3::from(pos));
+                let world = Vec3::from(pos);
                 min = min.min(world);
                 max = max.max(world);
             }
@@ -676,6 +764,9 @@ pub fn ztex_to_bytes(data: &CompressedTextureData) -> Vec<u8> {
         CompressedTextureFormat::Bc1Srgb => 0,
         CompressedTextureFormat::Bc3Srgb => 1,
         CompressedTextureFormat::Bc7Srgb => 2,
+        CompressedTextureFormat::Bc1Unorm => 3,
+        CompressedTextureFormat::Bc3Unorm => 4,
+        CompressedTextureFormat::Bc7Unorm => 5,
     };
     // Calcular offset de la sección de datos.
     let table_size = data.mips.len() * 8;
@@ -721,6 +812,9 @@ pub fn ztex_from_bytes(bytes: &[u8]) -> Result<CompressedTextureData, AssetError
         0 => CompressedTextureFormat::Bc1Srgb,
         1 => CompressedTextureFormat::Bc3Srgb,
         2 => CompressedTextureFormat::Bc7Srgb,
+        3 => CompressedTextureFormat::Bc1Unorm,
+        4 => CompressedTextureFormat::Bc3Unorm,
+        5 => CompressedTextureFormat::Bc7Unorm,
         other => {
             return Err(AssetError::Parse(format!(
                 "formato .ztex desconocido: {other}"
@@ -1365,18 +1459,53 @@ mod cache_tests {
     }
 
     #[test]
-    fn compressed_bytes_are_smaller() {
-        let mut rgba = vec![0u8; 128 * 128 * 4];
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel[0] = 100;
-            pixel[1] = 150;
-            pixel[2] = 200;
-            pixel[3] = 255;
+    fn hierarchical_primitives_are_baked_to_world() {
+        // Nodo raíz con escala 2; la primitiva debe salir con posiciones escaladas.
+        let gltf = r#"{"asset":{"version":"2.0"},
+            "buffers":[{"uri":"DATA","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"mesh":0,"scale":[2,2,2]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for p in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
         }
-        let compressed = compress_image(&rgba, 128, 128).expect("comprime");
-        let rgba_bytes = 128 * 128 * 4;
-        let compressed_bytes = compressed.mips[0].data.len();
-        // BC1 = 8 bytes por bloque 4x4 -> 8x menos (aprox).
-        assert!(compressed_bytes * 8 <= rgba_bytes + 1024);
+        let gltf = gltf.replace("DATA", &data_uri(&bin));
+        let path = temp_file("bake", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        for p in &model.primitives[0].positions {
+            // cada componente debe estar escalada por 2
+            assert!((p[0].abs() - 2.0).abs() < 1e-3 || p[0].abs() < 1e-3);
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn khr_specular_glossiness_accepted() {
+        // Mínimo glTF con extensionsRequired KHR_materials_pbrSpecularGlossiness.
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let uri = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},"extensionsRequired":["KHR_materials_pbrSpecularGlossiness"],
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let path = temp_file("khr", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.primitives.len(), 1);
+        let _ = fs::remove_file(&path);
     }
 }

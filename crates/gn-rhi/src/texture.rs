@@ -359,11 +359,14 @@ pub fn create_texture_compressed(
             "la GPU no soporta textureCompressionBC".into(),
         ));
     }
-    let format = match data.format {
-        CompressedTextureFormat::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
-        CompressedTextureFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
-        CompressedTextureFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
-    };
+let format = match data.format {
+    CompressedTextureFormat::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+    CompressedTextureFormat::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+    CompressedTextureFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
+    CompressedTextureFormat::Bc1Unorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+    CompressedTextureFormat::Bc3Unorm => vk::Format::BC3_UNORM_BLOCK,
+    CompressedTextureFormat::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
+};
     let mip_levels = data.mips.len() as u32;
     if mip_levels == 0 {
         return Err(RhiError::MissingRequirement("sin mipmaps".into()));

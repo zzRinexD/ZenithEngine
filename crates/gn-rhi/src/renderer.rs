@@ -335,6 +335,8 @@ pub struct Renderer {
     #[allow(dead_code)]
     default_texture: Handle<Texture>,
     white_texture: Handle<Texture>,
+normal_texture: Handle<Texture>,
+black_texture: Handle<Texture>,
     /// Claves ya avisadas: un aviso por handle inválido y tipo.
     warned_invalid: HashSet<(&'static str, u32, u32)>,
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
@@ -782,7 +784,7 @@ impl Renderer {
             // Una imagen de sombras por slot y frame en vuelo (4e revisión).
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32),
+                .descriptor_count(4 * MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(MAX_MATERIALS + FRAMES_IN_FLIGHT as u32),
@@ -994,6 +996,30 @@ impl Renderer {
             )?,
             0,
         );
+        let normal_texture = textures.insert(
+            texture_key(&[128, 128, 255, 255]),
+            create_texture(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                &[128, 128, 255, 255],
+                vk::Format::R8G8B8A8_SRGB,
+            )?,
+            0,
+        );
+        let black_texture = textures.insert(
+            texture_key(&[0, 0, 0, 255]),
+            create_texture(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                &[0, 0, 0, 255],
+                vk::Format::R8G8B8A8_SRGB,
+            )?,
+            0,
+        );
         let anisotropy = ctx.anisotropy_supported && ctx.anisotropy_enabled;
         // Un único sampler para todas las texturas: max_lod cubre la textura
         // máxima que admite el cargador (8192 px/lado -> 14 niveles,
@@ -1023,6 +1049,12 @@ impl Renderer {
                     .view,
             )
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let normal_view = textures.get(&normal_texture).expect("normal fallback").view;
+        let white_view = textures.get(&white_texture).expect("white fallback").view;
+        let black_view = textures.get(&black_texture).expect("black fallback").view;
+        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let material_writes = [
             vk::WriteDescriptorSet::default()
@@ -1035,6 +1067,27 @@ impl Renderer {
             vk::WriteDescriptorSet::default()
                 .dst_set(material_set)
                 .dst_binding(1)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&normal_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(2)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&mr_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(3)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&emissive_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(4)
                 .dst_array_element(0)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -1139,6 +1192,8 @@ impl Renderer {
             default_material,
             default_texture,
             white_texture,
+            normal_texture,
+            black_texture,
             warned_invalid: HashSet::new(),
             frame_counter: 0,
             sampler,
@@ -1696,6 +1751,12 @@ impl Renderer {
             TextureWrapMode::Clamp => self.sampler_clamp,
         };
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let normal_view = self.textures.get(&self.normal_texture).expect("normal fallback").view;
+        let white_view = self.textures.get(&self.white_texture).expect("white fallback").view;
+        let black_view = self.textures.get(&self.black_texture).expect("black fallback").view;
+        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1706,6 +1767,24 @@ impl Renderer {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&normal_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&mr_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&emissive_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(4)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
@@ -1786,6 +1865,12 @@ impl Renderer {
             TextureWrapMode::Clamp => self.sampler_clamp,
         };
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let normal_view = self.textures.get(&self.normal_texture).expect("normal fallback").view;
+        let white_view = self.textures.get(&self.white_texture).expect("white fallback").view;
+        let black_view = self.textures.get(&self.black_texture).expect("black fallback").view;
+        let normal_info = vk::DescriptorImageInfo::default().image_view(normal_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let mr_info = vk::DescriptorImageInfo::default().image_view(white_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let emissive_info = vk::DescriptorImageInfo::default().image_view(black_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1796,6 +1881,24 @@ impl Renderer {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&normal_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&mr_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&emissive_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(4)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
@@ -3065,7 +3168,8 @@ impl Renderer {
                     ],
                     uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
-                    _padding: [0.0; 3],
+                    pbr_enabled: 0,
+                    _padding: [0.0; 2],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -3342,7 +3446,8 @@ impl Renderer {
                     ],
                     uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
-                    _padding: [0.0; 3],
+                    pbr_enabled: 0,
+                    _padding: [0.0; 2],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -3732,7 +3837,8 @@ impl Renderer {
                         material.uv_offset[1],
                     ],
                     uv_rotation: material.uv_rotation,
-                    _padding: [0.0; 3],
+                    pbr_enabled: 0,
+                    _padding: [0.0; 2],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,

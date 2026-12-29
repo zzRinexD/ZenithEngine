@@ -59,7 +59,7 @@ rodio = { version = "0.23", default-features = false, features = [
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 
 # Carga de glTF en CPU (gn-assets). Sin features por defecto; solo import + imágenes.
-gltf = { version = "1", default-features = false, features = ["names", "utils", "extensions"] }
+gltf = { version = "1", default-features = false, features = ["names", "utils", "extensions", "KHR_materials_pbrSpecularGlossiness"] }
 
 # Serialización de escenas (formato de archivo versionado del editor)
 serde = { version = "1", features = ["derive"] }

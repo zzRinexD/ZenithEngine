@@ -91,6 +91,22 @@ impl CameraUniform {
     pub const OFFSET_SHADOW_PCF: usize = offset_of!(Self, shadow_pcf);
 }
 
+/// Uniform de material para el bind group PBR (D155).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MaterialUniform {
+    pub base_color_factor: [f32; 4],
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub pbr_enabled: u32,
+}
+
+impl MaterialUniform {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+}
 #[cfg(test)]
 mod tests {
     use super::*;
