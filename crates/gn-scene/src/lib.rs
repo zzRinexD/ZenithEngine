@@ -1803,9 +1803,7 @@ impl World {
                 // D153: el posicionamiento 3D nativo solo aplica cuando el
                 // padre es 3D (o no hay padre). Un hijo diegético de un padre
                 // 2D sigue la jerarquía 2D clásica.
-                let parent_is_2d = parent
-                    .and_then(|p| self.global_2d_of(p.0))
-                    .is_some();
+                let parent_is_2d = parent.and_then(|p| self.global_2d_of(p.0)).is_some();
                 let diegetic_3d = is_diegetic && !parent_is_2d;
                 if diegetic_3d {
                     let local_pos = Vec3::new(local.position.x, local.position.y, local.position_z);
@@ -2125,6 +2123,14 @@ impl World {
     /// recortador. `None` si ningún ancestro recorta. Se calcula a partir
     /// de las `GlobalTransform2D` ya propagadas.
     pub fn ui_clip_rect(&self, entity: Entity) -> Option<(Vec2, Vec2)> {
+        // UI diegética: los rectángulos de recorte de los ancestros se
+        // expresan en sus propios planos; se transforman al plano del hijo.
+        let is_diegetic = self
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == UiPresence::Diegetic);
+        if is_diegetic {
+            return self.ui_clip_rect_diegetic(entity);
+        }
         let mut result: Option<(Vec2, Vec2)> = None;
         let mut current = entity;
         let mut ancestors: Vec<Entity> = Vec::new();
@@ -2161,6 +2167,68 @@ impl World {
             result = Some(match result {
                 None => (min, max),
                 Some((prev_min, prev_max)) => (prev_min.max(min), prev_max.min(max)),
+            });
+        }
+        result
+    }
+
+    /// Clip rect para UI diegética: transforma el rectángulo de cada ancestro
+    /// con `clip_children` desde su plano al plano del hijo.
+    pub fn ui_clip_rect_diegetic(&self, entity: Entity) -> Option<(Vec2, Vec2)> {
+        let plane_of = |e: Entity| {
+            self.transform2d_of(e)
+                .map(|t| t.plane)
+                .unwrap_or(UiPlane::Xy)
+        };
+        let axes_of = |plane: UiPlane| plane.axes();
+        let eg = self.global_transform2d_of(entity)?;
+        let e_plane = plane_of(entity);
+        let (eu, ev) = axes_of(e_plane);
+        let mut result: Option<(Vec2, Vec2)> = None;
+        let mut current = entity;
+        let mut ancestors: Vec<Entity> = Vec::new();
+        while let Some(parent) = self.parent_of(current) {
+            ancestors.push(parent);
+            current = parent;
+        }
+        for ancestor in ancestors.iter().rev() {
+            let Some(anc_ui) = self.ui_of(*ancestor) else {
+                continue;
+            };
+            if !anc_ui.clip_children {
+                continue;
+            }
+            // Solo ancestros diegéticos son transformables; los incidentales
+            // no aportan clip en el espacio del plano hijo.
+            let anc_diegetic = anc_ui.presence == UiPresence::Diegetic;
+            if !anc_diegetic {
+                continue;
+            }
+            let Some(ag) = self.global_transform2d_of(*ancestor) else {
+                continue;
+            };
+            let a_plane = plane_of(*ancestor);
+            let (au, av) = axes_of(a_plane);
+            // Esquinas del rectángulo del ancestro (origen sup-izq → 0..size).
+            let corners = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(ag.size.x, 0.0),
+                Vec2::new(ag.size.x, ag.size.y),
+                Vec2::new(0.0, ag.size.y),
+            ];
+            let mut min = Vec2::splat(f32::INFINITY);
+            let mut max = Vec2::splat(f32::NEG_INFINITY);
+            for corner in corners {
+                let world = ag.anchor + ag.basis * (au * corner.x + av * corner.y);
+                let local = eg.basis.inverse() * (world - eg.anchor);
+                let u = local.dot(eu);
+                let v = local.dot(ev);
+                min = min.min(Vec2::new(u, v));
+                max = max.max(Vec2::new(u, v));
+            }
+            result = Some(match result {
+                None => (min, max),
+                Some((pmin, pmax)) => (pmin.max(min), pmax.min(max)),
             });
         }
         result
@@ -3964,6 +4032,41 @@ mod diegetic_raycast_tests {
         let h = hit.unwrap();
         assert!((h.x - 50.0).abs() < 1e-3);
         assert!((h.y - 25.0).abs() < 1e-3);
+    }
+    #[test]
+    fn ray_hits_rotated_panel_45deg() {
+        // Panel rotado 45° en el plano XY vía basis (rotation_3d).
+        let basis = Mat3::from_rotation_z(45.0_f32.to_radians());
+        let size = Vec2::new(100.0, 50.0);
+        // Rayo vertical sobre el centro del panel rotado (anchor 0,0).
+        let hit = ray_intersect_ui_plane(
+            UiPlane::Xy,
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ZERO,
+            0.0,
+            size,
+            basis,
+        );
+        assert!(
+            hit.is_some(),
+            "el rayo debe golpear el centro del panel rotado"
+        );
+    }
+    #[test]
+    fn ray_hits_rotated_panel_90deg_via_rotation_deg() {
+        let size = Vec2::new(100.0, 50.0);
+        // Rotación en el plano (rotation_deg) 90°.
+        let hit = ray_intersect_ui_plane(
+            UiPlane::Xy,
+            Vec3::new(25.0, -25.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ZERO,
+            90.0,
+            size,
+            Mat3::IDENTITY,
+        );
+        assert!(hit.is_some(), "el rayo debe golpear el panel rotado 90°");
     }
     #[test]
     fn ray_misses_outside_rect() {

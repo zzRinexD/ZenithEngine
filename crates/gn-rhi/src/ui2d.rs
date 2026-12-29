@@ -11,6 +11,9 @@ use crate::ui3d_pipeline::{Ui3dItem, Ui3dVertex, UiPlaneKind};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use gn_math::{Mat3, Vec2, Vec3};
 
+/// Unidades de diseño por metro en UI diegética 3D (100 px = 1 m).
+pub const UI3D_UNITS_PER_METER: f32 = 100.0;
+
 /// Lado del atlas de UI en texels (RGBA8: 4096² = 64 MiB; 1024² = 4 MiB).
 pub const UI_ATLAS_SIZE: u32 = 1024;
 
@@ -421,22 +424,22 @@ impl UiAtlas {
             // (con su radio y borde) y encima la imagen teñida: un PNG con
             // transparencia deja de verse translúcido contra la escena.
             if item.background_color[3] > 0.0 {
-        push_quad_3d(
-            out,
-            center,
-            half,
-            item.rotation,
-            item.background_color,
-            item.border_color,
-            item.corner_radius / 100.0,
-            item.border_width / 100.0,
-            None,
-            0.0,
-            plane,
-            anchor,
-            basis,
-            clip,
-        );
+                push_quad_3d(
+                    out,
+                    center,
+                    half,
+                    item.rotation,
+                    item.background_color,
+                    item.border_color,
+                    item.corner_radius / UI3D_UNITS_PER_METER,
+                    item.border_width / UI3D_UNITS_PER_METER,
+                    None,
+                    0.0,
+                    plane,
+                    anchor,
+                    basis,
+                    clip,
+                );
             }
             push_quad_3d(
                 out,
@@ -491,7 +494,7 @@ impl UiAtlas {
     ) {
         // Rasterizado a alta resolución para texto 3D nítido.
         let px_atlas = ((item.font_size * 3.0).max(48.0)) as u32;
-        let design_font = item.font_size / 100.0;
+        let design_font = item.font_size / UI3D_UNITS_PER_METER;
         let scale = if px_atlas > 0 {
             design_font / px_atlas as f32
         } else {
@@ -532,6 +535,7 @@ impl UiAtlas {
                 // Invertir eje Y local para mundo 3D (+Y arriba).
                 let glyph_center = Vec2::new(min.x + glyph_half.x, -(min.y + glyph_half.y));
                 let rotated_center = center + rotate_point(glyph_center, item.rotation);
+                eprintln!("rotated_center.y={} glyph_half.y={}", rotated_center.y, glyph_half.y);
                 let glyph_half_size = glyph_half;
                 let uv = glyph.rect.uv(self.size);
                 push_quad_3d(
@@ -591,10 +595,10 @@ impl UiAtlas {
                         item.rotation,
                         item.background_color,
                         item.border_color,
-                item.corner_radius,
-                item.border_width,
-                None,
-                0.0,
+                        item.corner_radius,
+                        item.border_width,
+                        None,
+                        0.0,
                         clip,
                         width,
                         height,
@@ -1197,6 +1201,8 @@ mod tests {
             .expect("la fuente Inter embebida es un TTF válido"),
         );
         let px = 48u32;
+        let px_atlas = ((px as f32 * 3.0).max(48.0)) as u32;
+        let scale = (px as f32 / UI3D_UNITS_PER_METER) / px_atlas as f32;
         let center_y = 100.0_f32;
         let item = Ui3dItem {
             position: [0.0, 40.0],
@@ -1206,7 +1212,7 @@ mod tests {
             alignment: UiTextAlignment::Center,
             ..Default::default()
         };
-        let glyph = atlas.glyph('H', px).expect("glifo H de Inter");
+        let glyph = atlas.glyph('H', px_atlas).expect("glifo H de Inter");
         let vertices = atlas.build_3d_vertices(&[item]);
         // Fondo (6) + glifo (6) en el plano XY con ancla cero.
         assert_eq!(vertices.len(), 6 * 2);
@@ -1214,16 +1220,19 @@ mod tests {
             .iter()
             .map(|vertex| vertex.position[1])
             .collect();
-        let top = ys.iter().copied().fold(f32::MAX, f32::min);
-        let bottom = ys.iter().copied().fold(f32::MIN, f32::max);
+        let top = ys.iter().copied().fold(f32::MIN, f32::max);
+        let bottom = ys.iter().copied().fold(f32::MAX, f32::min);
         let (ascent, descent) = {
             let font = atlas.font.as_ref().expect("fuente Inter");
-            let scaled = font.as_scaled(PxScale::from(px as f32));
+            let scaled = font.as_scaled(PxScale::from(px_atlas as f32));
             (scaled.ascent(), scaled.descent())
         };
-        let expected_top =
-            center_y + text_vertical_offset(ascent, descent) + glyph.bearing[1] - 0.5;
-        let expected_bottom = expected_top + glyph.rect.height as f32 + 1.0;
+        let expected_top = center_y - (text_vertical_offset(ascent, descent) + glyph.bearing[1]) * scale;
+        let expected_bottom = expected_top - glyph.rect.height as f32 * scale;
+        assert!(
+            (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
+            "glifo 3D centrado: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
+        );
         assert!(
             (top - expected_top).abs() < 1e-3 && (bottom - expected_bottom).abs() < 1e-3,
             "glifo 3D centrado: [{top}, {bottom}] vs [{expected_top}, {expected_bottom}]"
