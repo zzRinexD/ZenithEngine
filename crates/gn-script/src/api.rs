@@ -2516,6 +2516,98 @@ impl Transform2DField {
     }
 }
 
+/// Campo con forma de vector 3D del Transform2D diegético.
+#[derive(Debug, Clone, Copy)]
+enum Transform2DVec3Field {
+    Position3D,
+    Rotation3D,
+}
+
+impl Transform2DVec3Field {
+    fn read(self, transform: &Transform2DState) -> [f32; 3] {
+        match self {
+            Transform2DVec3Field::Position3D => [
+                transform.position[0],
+                transform.position[1],
+                transform.position_z,
+            ],
+            Transform2DVec3Field::Rotation3D => transform.rotation_3d,
+        }
+    }
+
+    fn write(self, transform: &mut Transform2DState, values: [f32; 3]) {
+        match self {
+            Transform2DVec3Field::Position3D => {
+                transform.position = [values[0], values[1]];
+                transform.position_z = values[2];
+            }
+            Transform2DVec3Field::Rotation3D => transform.rotation_3d = values,
+        }
+    }
+}
+
+/// Proxy `{x, y, z}` de position_3d/rotation_3d de Transform2D.
+fn vec3_transform_proxy(
+    lua: &Lua,
+    state: Rc<RefCell<CallState>>,
+    entity: u64,
+    field: Transform2DVec3Field,
+) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let metatable = lua.create_table()?;
+    let index_state = state.clone();
+    metatable.set(
+        "__index",
+        lua.create_function(move |_, (_this, axis): (Table, String)| {
+            let index = match axis.as_str() {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "el vector 3D no tiene el eje {other} (usa x, y o z)"
+                    )));
+                }
+            };
+            let value = index_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.transform2d)
+                .map(|transform| field.read(&transform)[index])
+                .unwrap_or(0.0);
+            Ok(Value::Number(f64::from(value)))
+        })?,
+    )?;
+    let newindex_state = state;
+    metatable.set(
+        "__newindex",
+        lua.create_function(move |_, (_this, axis, value): (Table, String, f32)| {
+            let index = match axis.as_str() {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "el vector 3D no tiene el eje {other} (usa x, y o z)"
+                    )));
+                }
+            };
+            let mut transform = newindex_state
+                .borrow()
+                .entity(entity)
+                .and_then(|e| e.transform2d)
+                .unwrap_or_default();
+            let mut values = field.read(&transform);
+            values[index] = value;
+            field.write(&mut transform, values);
+            write_transform2d(&newindex_state, entity, transform);
+            Ok(())
+        })?,
+    )?;
+    table.set_metatable(Some(metatable))?;
+    Ok(table)
+}
+
 /// Aplica un Transform2D nuevo a la foto de la llamada y pide al anfitrión
 /// que lo escriba en el mundo.
 fn write_transform2d(state: &Rc<RefCell<CallState>>, entity: u64, transform: Transform2DState) {
@@ -2542,6 +2634,21 @@ fn read_partial_vec2(value: &Value) -> mlua::Result<[Option<f32>; 2]> {
     ])
 }
 
+/// Lee una tabla parcial `{x, y, z}` de un vector 3D.
+fn read_partial_vec3(value: &Value) -> mlua::Result<[Option<f32>; 3]> {
+    let Value::Table(table) = value else {
+        return Err(mlua::Error::runtime(format!(
+            "se esperaba un vector {{x, y, z}}, llegó {}",
+            value.type_name()
+        )));
+    };
+    Ok([
+        table.get::<Option<f32>>("x")?,
+        table.get::<Option<f32>>("y")?,
+        table.get::<Option<f32>>("z")?,
+    ])
+}
+
 /// Proxy `{ x, y }` de position/size de Transform2D.
 fn vec2_proxy(
     lua: &Lua,
@@ -2556,8 +2663,9 @@ fn vec2_proxy(
         "__index",
         lua.create_function(move |_, (_this, axis): (Table, String)| {
             let index = match axis.as_str() {
-                "x" => 0,
-                "y" => 1,
+                "x" => Some(0),
+                "y" => Some(1),
+                "z" if matches!(field, Transform2DField::Position) => None,
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "el vector 2D no tiene el eje {other} (usa x o y)"
@@ -2568,7 +2676,10 @@ fn vec2_proxy(
                 .borrow()
                 .entity(entity)
                 .and_then(|e| e.transform2d)
-                .map(|transform| field.read(&transform)[index])
+                .map(|transform| match index {
+                    Some(index) => field.read(&transform)[index],
+                    None => transform.position_z,
+                })
                 .unwrap_or(0.0);
             Ok(Value::Number(f64::from(value)))
         })?,
@@ -2580,6 +2691,16 @@ fn vec2_proxy(
             let index = match axis.as_str() {
                 "x" => 0,
                 "y" => 1,
+                "z" if matches!(field, Transform2DField::Position) => {
+                    let mut transform = newindex_state
+                        .borrow()
+                        .entity(entity)
+                        .and_then(|e| e.transform2d)
+                        .unwrap_or_default();
+                    transform.position_z = value;
+                    write_transform2d(&newindex_state, entity, transform);
+                    return Ok(());
+                }
                 other => {
                     return Err(mlua::Error::runtime(format!(
                         "el vector 2D no tiene el eje {other} (usa x o y)"
@@ -2623,6 +2744,18 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                     entity,
                     Transform2DField::Size,
                 )?)),
+                "position_3d" => Ok(Value::Table(vec3_transform_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    Transform2DVec3Field::Position3D,
+                )?)),
+                "rotation_3d" => Ok(Value::Table(vec3_transform_proxy(
+                    lua,
+                    read_state.clone(),
+                    entity,
+                    Transform2DVec3Field::Rotation3D,
+                )?)),
                 "rotation" => Ok(Value::Number(
                     read_state
                         .borrow()
@@ -2641,7 +2774,7 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                     Ok(Value::String(lua.create_string(plane.as_str())?))
                 }
                 other => Err(mlua::Error::runtime(format!(
-                    "entity.transform2d no tiene el campo {other} (usa position, size, rotation o plane)"
+                    "entity.transform2d no tiene el campo {other} (usa position, position_3d, size, rotation, rotation_3d o plane)"
                 ))),
             },
         )?,
@@ -2672,6 +2805,21 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                     field.write(&mut transform, values);
                 }
                 "rotation" => transform.rotation = value_as_f32(&value)?,
+                "position_3d" | "rotation_3d" => {
+                    let partial = read_partial_vec3(&value)?;
+                    let field = if key == "position_3d" {
+                        Transform2DVec3Field::Position3D
+                    } else {
+                        Transform2DVec3Field::Rotation3D
+                    };
+                    let mut values = field.read(&transform);
+                    for (axis, value) in partial.iter().enumerate() {
+                        if let Some(value) = value {
+                            values[axis] = *value;
+                        }
+                    }
+                    field.write(&mut transform, values);
+                }
                 "plane" => {
                     let text = match &value {
                         Value::String(s) => s
@@ -2702,7 +2850,7 @@ fn transform2d_table(lua: &Lua, state: Rc<RefCell<CallState>>, entity: u64) -> m
                 }
                 other => {
                     return Err(mlua::Error::runtime(format!(
-                        "entity.transform2d no tiene el campo {other} (usa position, size, rotation o plane)"
+                        "entity.transform2d no tiene el campo {other} (usa position, position_3d, size, rotation, rotation_3d o plane)"
                     )));
                 }
             }

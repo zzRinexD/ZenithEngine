@@ -302,9 +302,13 @@ impl UiPlane {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform2DState {
     pub position: [f32; 2],
+    /// Componente Z de la posición (metros) para UI diegética.
+    pub position_z: f32,
     pub size: [f32; 2],
-    /// Grados sobre la normal del plano.
+    /// Grados sobre la normal del plano (UI incidental).
     pub rotation: f32,
+    /// Rotación 3D en grados Euler (rx, ry, rz) para UI diegética.
+    pub rotation_3d: [f32; 3],
     /// Plano de dibujo.
     pub plane: UiPlane,
 }
@@ -313,8 +317,10 @@ impl Default for Transform2DState {
     fn default() -> Self {
         Self {
             position: [0.0; 2],
+            position_z: 0.0,
             size: [100.0, 40.0],
             rotation: 0.0,
+            rotation_3d: [0.0; 3],
             plane: UiPlane::Xy,
         }
     }
@@ -1815,8 +1821,10 @@ mod tests {
                     }),
                     transform2d: Some(crate::Transform2DState {
                         position: [10.0, 20.0],
+                        position_z: 0.0,
                         size: [100.0, 40.0],
                         rotation: 15.0,
+                        rotation_3d: [0.0; 3],
                         plane: crate::UiPlane::Xy,
                     }),
                     texture: Some(crate::TextureMappingState {

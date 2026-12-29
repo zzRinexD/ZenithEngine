@@ -611,10 +611,14 @@ fn default_ui_size() -> [f32; 2] {
 pub struct Transform2DFile {
     #[serde(default)]
     pub position: [f32; 2],
+    #[serde(default)]
+    pub position_z: f32,
     #[serde(default = "default_ui_size")]
     pub size: [f32; 2],
     #[serde(default)]
     pub rotation: f32,
+    #[serde(default)]
+    pub rotation_3d: [f32; 3],
     #[serde(default)]
     pub plane: UiPlaneFile,
 }
@@ -709,8 +713,10 @@ impl From<Transform2D> for Transform2DFile {
     fn from(transform: Transform2D) -> Self {
         Self {
             position: transform.position.to_array(),
+            position_z: transform.position_z,
             size: transform.size.to_array(),
             rotation: transform.rotation,
+            rotation_3d: transform.rotation_3d,
             plane: match transform.plane {
                 UiPlane::Xy => UiPlaneFile::Xy,
                 UiPlane::Xz => UiPlaneFile::Xz,
@@ -726,6 +732,8 @@ impl From<Transform2DFile> for Transform2D {
             position: transform.position.into(),
             size: transform.size.into(),
             rotation: transform.rotation,
+            position_z: transform.position_z,
+            rotation_3d: transform.rotation_3d,
             plane: match transform.plane {
                 UiPlaneFile::Xy => UiPlane::Xy,
                 UiPlaneFile::Xz => UiPlane::Xz,
@@ -1493,7 +1501,7 @@ mod tests {
                 parent_inverse: None,
                 mesh: None,
                 texture: None,
-                    texture_mapping: None,
+                texture_mapping: None,
                 camera: None,
                 light: None,
                 collider: None,
@@ -1521,7 +1529,7 @@ mod tests {
             parent_inverse: None,
             mesh: None,
             texture: None,
-                    texture_mapping: None,
+            texture_mapping: None,
             camera: None,
             light: None,
             collider: None,
@@ -1808,8 +1816,8 @@ mod tests {
         world.set_parent(ui, anchor).unwrap();
         world.propagate();
         let global = world.global_transform2d_of(ui).unwrap();
-        assert_eq!(global.anchor, Vec3::new(4.0, 5.0, 6.0));
-        assert_eq!(global.position, Vec2::new(1.0, 2.0));
+        assert_eq!(global.anchor, Vec3::new(5.0, 7.0, 6.0));
+        assert_eq!(global.position, Vec2::ZERO);
 
         let json = world.to_scene(None).to_json().unwrap();
         let loaded = World::from_scene(&SceneFile::from_json(&json).unwrap()).unwrap();
@@ -1819,7 +1827,7 @@ mod tests {
             .find(|entity| loaded.ui_of(*entity).is_some())
             .expect("la UI vuelve");
         let global = loaded.global_transform2d_of(ui).unwrap();
-        assert_eq!(global.anchor, Vec3::new(4.0, 5.0, 6.0));
+        assert_eq!(global.anchor, Vec3::new(5.0, 7.0, 6.0));
         assert_eq!(loaded.transform2d_of(ui).unwrap().plane, UiPlane::Zy);
     }
 

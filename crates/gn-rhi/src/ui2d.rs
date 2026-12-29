@@ -421,22 +421,22 @@ impl UiAtlas {
             // (con su radio y borde) y encima la imagen teñida: un PNG con
             // transparencia deja de verse translúcido contra la escena.
             if item.background_color[3] > 0.0 {
-                push_quad_3d(
-                    out,
-                    center,
-                    half,
-                    item.rotation,
-                    item.background_color,
-                    item.border_color,
-                    item.corner_radius,
-                    item.border_width,
-                    None,
-                    0.0,
-                    plane,
-                    anchor,
-                    basis,
-                    clip,
-                );
+        push_quad_3d(
+            out,
+            center,
+            half,
+            item.rotation,
+            item.background_color,
+            item.border_color,
+            item.corner_radius / 100.0,
+            item.border_width / 100.0,
+            None,
+            0.0,
+            plane,
+            anchor,
+            basis,
+            clip,
+        );
             }
             push_quad_3d(
                 out,
@@ -445,8 +445,8 @@ impl UiAtlas {
                 item.rotation,
                 item.tint_color,
                 item.border_color,
-                item.corner_radius,
-                item.border_width,
+                item.corner_radius / 100.0,
+                item.border_width / 100.0,
                 uv,
                 1.0,
                 plane,
@@ -462,8 +462,8 @@ impl UiAtlas {
                 item.rotation,
                 item.background_color,
                 item.border_color,
-                item.corner_radius,
-                item.border_width,
+                item.corner_radius / 100.0,
+                item.border_width / 100.0,
                 None,
                 0.0,
                 plane,
@@ -489,10 +489,22 @@ impl UiAtlas {
         basis: Mat3,
         clip: Option<([f32; 2], [f32; 2])>,
     ) {
-        let px = item.font_size.round().max(1.0) as u32;
+        // Rasterizado a alta resolución para texto 3D nítido.
+        let px_atlas = ((item.font_size * 3.0).max(48.0)) as u32;
+        let design_font = item.font_size / 100.0;
+        let scale = if px_atlas > 0 {
+            design_font / px_atlas as f32
+        } else {
+            1.0
+        };
+        let px = px_atlas.max(1);
         let Some((total, advances, ascent, descent)) = self.text_metrics(&item.text, px) else {
             return;
         };
+        let total = total * scale;
+        let advances: Vec<f32> = advances.iter().map(|a| a * scale).collect();
+        let ascent = ascent * scale;
+        let descent = descent * scale;
         let baseline = text_vertical_offset(ascent, descent);
         let start = text_start_x(
             match item.alignment {
@@ -509,14 +521,18 @@ impl UiAtlas {
                 continue;
             };
             if glyph.rect.width > 0 && glyph.rect.height > 0 {
-                let min = Vec2::new(start + pen + glyph.bearing[0], baseline + glyph.bearing[1]);
-                let glyph_half = Vec2::new(
-                    glyph.rect.width as f32 * 0.5,
-                    glyph.rect.height as f32 * 0.5,
+                let min = Vec2::new(
+                    (start + pen + glyph.bearing[0] * scale),
+                    (baseline + glyph.bearing[1] * scale),
                 );
-                let glyph_center = min + glyph_half;
+                let glyph_half = Vec2::new(
+                    glyph.rect.width as f32 * scale * 0.5,
+                    glyph.rect.height as f32 * scale * 0.5,
+                );
+                // Invertir eje Y local para mundo 3D (+Y arriba).
+                let glyph_center = Vec2::new(min.x + glyph_half.x, -(min.y + glyph_half.y));
                 let rotated_center = center + rotate_point(glyph_center, item.rotation);
-                let glyph_half_size = glyph_half + Vec2::new(0.5, 0.5);
+                let glyph_half_size = glyph_half;
                 let uv = glyph.rect.uv(self.size);
                 push_quad_3d(
                     out,
@@ -575,10 +591,10 @@ impl UiAtlas {
                         item.rotation,
                         item.background_color,
                         item.border_color,
-                        item.corner_radius,
-                        item.border_width,
-                        None,
-                        0.0,
+                item.corner_radius,
+                item.border_width,
+                None,
+                0.0,
                         clip,
                         width,
                         height,
@@ -868,7 +884,7 @@ fn push_quad_3d(
     let mut poly: Vec<(Vec2, Vec2, [f32; 2])> = corners_local
         .iter()
         .map(|&(sx, sy, u, v)| {
-            let local = Vec2::new(sx * half.x, sy * half.y);
+            let local = Vec2::new(sx * half.x, -sy * half.y);
             let plane_point = center + rotate_point(local, rotation);
             let uv_pt = [uv[0] + (uv[2] - uv[0]) * u, uv[1] + (uv[3] - uv[1]) * v];
             (plane_point, local, uv_pt)

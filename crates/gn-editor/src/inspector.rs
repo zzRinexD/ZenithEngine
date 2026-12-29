@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use gn_math::{EulerRot, Mat4, Quat, Vec3};
+use gn_math::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use gn_scene::{Entity, SceneError, Transform, World};
 
 /// Error al intentar editar la posición de una entidad.
@@ -161,7 +161,148 @@ pub fn set_global_position(
     })
 }
 
-/// Pone la orientación **global** de `entity` a `global_rotation`
+/// Origen mundial del gizmo para una entidad UI diegética: el ancla 3D
+/// calculado por `propagate_2d` (posición local + `position_z` rotados por
+/// el padre 3D). Es donde se ancla el gizmo 3D nativo de D153.
+pub fn diegetic_anchor_of(world: &World, entity: Entity) -> Option<Vec3> {
+    world.global_transform2d_of(entity).map(|g| g.anchor)
+}
+
+/// Rotación global (cuaternión) de una entidad UI diegética, derivada de
+/// su `rotation_3d` local combinada con la rotación global del padre 3D.
+/// `None` si no tiene `Transform2D`.
+pub fn diegetic_global_rotation_of(world: &World, entity: Entity) -> Option<Quat> {
+    let transform = world.transform2d_of(entity)?;
+    let local = quat_from_degrees(transform.rotation_3d);
+    let parent_rotation = world
+        .parent_of(entity)
+        .and_then(|parent| world.global_transform_of(parent))
+        .map(|global| global.to_scale_rotation_translation().1)
+        .unwrap_or(Quat::IDENTITY);
+    Some((parent_rotation * local).normalize())
+}
+
+/// Pone el ancla **global** de una entidad UI diegética a `target`
+/// reescribiendo su `Transform2D` local (`position`, `position_z`):
+/// `local = inversa(padre 3D) · target`. Propaga las globales 2D.
+pub fn set_diegetic_global_position(
+    world: &mut World,
+    entity: Entity,
+    target: Vec3,
+) -> Result<bool, EditError> {
+    for component in [target.x, target.y, target.z] {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    let mut transform = world
+        .transform2d_of(entity)
+        .ok_or(EditError::StaleEntity)?;
+    let parent_global = world
+        .parent_of(entity)
+        .and_then(|parent| world.global_transform_of(parent));
+    let local = match parent_global {
+        Some(parent) => parent.inverse().transform_point3(target),
+        None => target,
+    };
+    if !local.is_finite() {
+        return Err(EditError::InvalidValue(target.x));
+    }
+    let before = transform;
+    transform.position = Vec2::new(local.x, local.y);
+    transform.position_z = local.z;
+    if transform == before {
+        return Ok(false);
+    }
+    world
+        .insert(entity, transform)
+        .map_err(|err| match err {
+            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+                EditError::StaleEntity
+            }
+            SceneError::Malformed(_) => EditError::StaleEntity,
+            SceneError::IncompatibleSpatial => EditError::Incompatible,
+        })?;
+    Ok(true)
+}
+
+/// Pone el tamaño (ancho, alto en metros) de una entidad UI diegética.
+pub fn set_diegetic_size(
+    world: &mut World,
+    entity: Entity,
+    size: Vec2,
+) -> Result<bool, EditError> {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return Err(EditError::InvalidValue(size.x));
+    }
+    let mut transform = world
+        .transform2d_of(entity)
+        .ok_or(EditError::StaleEntity)?;
+    let before = transform;
+    transform.size = size;
+    if transform == before {
+        return Ok(false);
+    }
+    world
+        .insert(entity, transform)
+        .map_err(|err| match err {
+            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+                EditError::StaleEntity
+            }
+            SceneError::Malformed(_) => EditError::StaleEntity,
+            SceneError::IncompatibleSpatial => EditError::Incompatible,
+        })?;
+    Ok(true)
+}
+
+/// reescribiendo su `rotation_3d` local (en grados, orden YXZ), combinando
+/// con la rotación global del padre 3D. Propaga las globales 2D.
+pub fn set_diegetic_global_rotation(
+    world: &mut World,
+    entity: Entity,
+    global_rotation: Quat,
+) -> Result<bool, EditError> {
+    for component in [
+        global_rotation.x,
+        global_rotation.y,
+        global_rotation.z,
+        global_rotation.w,
+    ] {
+        if !component.is_finite() {
+            return Err(EditError::InvalidValue(component));
+        }
+    }
+    if global_rotation.length_squared() < 1e-12 {
+        return Err(EditError::InvalidValue(global_rotation.x));
+    }
+    let mut transform = world
+        .transform2d_of(entity)
+        .ok_or(EditError::StaleEntity)?;
+    let parent_rotation = world
+        .parent_of(entity)
+        .and_then(|parent| world.global_transform_of(parent))
+        .map(|global| global.to_scale_rotation_translation().1)
+        .unwrap_or(Quat::IDENTITY);
+    let local = (parent_rotation.inverse() * global_rotation.normalize()).normalize();
+    let angles = quat_to_degrees(local);
+    let before = transform;
+    transform.rotation_3d = angles;
+    if transform == before {
+        return Ok(false);
+    }
+    world
+        .insert(entity, transform)
+        .map_err(|err| match err {
+            SceneError::MissingEntity | SceneError::StaleEntity | SceneError::Cycle => {
+                EditError::StaleEntity
+            }
+            SceneError::Malformed(_) => EditError::StaleEntity,
+            SceneError::IncompatibleSpatial => EditError::Incompatible,
+        })?;
+    Ok(true)
+}
+
+
 /// reescribiendo su rotación local: `local = inversa(rotación global del
 /// padre) · global` (identidad en raíces). Es la operación del arrastre
 /// del gizmo de Rotar (5c etapa 2, D98): el arrastre gira en cuaterniones

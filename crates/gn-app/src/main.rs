@@ -887,7 +887,14 @@ impl DemoApp {
                     let img = &model.images[i];
                     (img.pixels.as_slice(), img.width, img.height)
                 });
-                match renderer.upload_material(material.base_color_factor, image, gn_rhi::TextureWrapMode::Repeat, [1.0, 1.0], [0.0, 0.0], 0.0) {
+                match renderer.upload_material(
+                    material.base_color_factor,
+                    image,
+                    gn_rhi::TextureWrapMode::Repeat,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    0.0,
+                ) {
                     Ok(handle) => materials.push(handle),
                     Err(err) => {
                         error!("no se pudo subir el material: {err}");
@@ -938,7 +945,14 @@ impl DemoApp {
                 (img.pixels.as_slice(), img.width, img.height)
             });
             if renderer
-                .upload_material(material.base_color_factor, image, gn_rhi::TextureWrapMode::Repeat, [1.0, 1.0], [0.0, 0.0], 0.0)
+                .upload_material(
+                    material.base_color_factor,
+                    image,
+                    gn_rhi::TextureWrapMode::Repeat,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    0.0,
+                )
                 .is_ok()
             {
                 count += 1;

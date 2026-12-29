@@ -1067,8 +1067,10 @@ impl PlayMode {
                         transform2d: self.world.transform2d_of(entity).map(|transform| {
                             gn_script::Transform2DState {
                                 position: transform.position.to_array(),
+                                position_z: transform.position_z,
                                 size: transform.size.to_array(),
                                 rotation: transform.rotation,
+                                rotation_3d: transform.rotation_3d,
                                 plane: match transform.plane {
                                     gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
                                     gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
@@ -1432,8 +1434,10 @@ impl PlayMode {
                             entity,
                             gn_scene::Transform2D {
                                 position: gn_math::Vec2::from(transform.position),
+                                position_z: transform.position_z,
                                 size: gn_math::Vec2::from(transform.size),
                                 rotation: transform.rotation,
+                                rotation_3d: transform.rotation_3d,
                                 plane,
                             },
                         ) {
@@ -1454,8 +1458,10 @@ impl PlayMode {
                                 entity,
                                 gn_scene::Transform2D {
                                     position: current.position,
+                                    position_z: current.position_z,
                                     size: current.size,
                                     rotation: current.rotation,
+                                    rotation_3d: current.rotation_3d,
                                     plane,
                                 },
                             ) {
@@ -1466,8 +1472,10 @@ impl PlayMode {
                                 entity,
                                 gn_scene::Transform2D {
                                     position: gn_math::Vec2::ZERO,
+                                    position_z: 0.0,
                                     size: gn_math::Vec2::new(100.0, 40.0),
                                     rotation: 0.0,
+                                    rotation_3d: [0.0; 3],
                                     plane,
                                 },
                             ) {
@@ -5282,6 +5290,9 @@ pub struct EditorApp {
         gn_scene::Transform,
         Vec<(gn_scene::Entity, gn_scene::Transform, Option<gn_math::Mat4>)>,
     )>,
+    /// D153: foto de componentes al agarrar el gizmo 3D sobre una entidad
+    /// UI diegética (para undo/redo con EntityComponents).
+    gizmo_drag_before_components: Option<crate::history::EntityComponents>,
     /// Globales de los hijos al empezar el arrastre del gizmo: la
     /// compensación se ancla ahí para que el error de descomposición
     /// (cizalladura) no se acumule frame a frame.
@@ -6585,27 +6596,100 @@ impl EditorApp {
                 None,
                 removable,
                 |ui| {
-                    let mut position = edited.position.to_array();
-                    let mut size = edited.size.to_array();
+                    let diegetic = presence == gn_scene::UiPresence::Diegetic;
                     let mut rects = Vec::new();
-                    let (changed, started, ended) = vec2_edit_row(
-                        ui,
-                        i18n,
-                        TextKey::Position,
-                        [TextKey::AxisX, TextKey::AxisY],
-                        &mut position,
-                        &mut rects,
-                    );
-                    if started && self.inspector_2d_before.is_none() {
-                        self.inspector_2d_before = Some((
-                            entity,
-                            crate::history::EntityComponents::of(&self.world, entity),
-                        ));
+                    let mark_started = |app: &mut Self| {
+                        if app.inspector_2d_before.is_none() {
+                            app.inspector_2d_before = Some((
+                                entity,
+                                crate::history::EntityComponents::of(&app.world, entity),
+                            ));
+                        }
+                    };
+                    if diegetic {
+                        let layout = row_group_layout(
+                            ui,
+                            i18n,
+                            &[TextKey::Position, TextKey::Rotation],
+                            None,
+                            egui::FontId::proportional(INSPECTOR_ROW_FONT),
+                        );
+                        let mut position_3d =
+                            [edited.position.x, edited.position.y, edited.position_z];
+                        let (changed, started, ended) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Position,
+                            [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
+                            &mut position_3d,
+                            &mut rects,
+                            layout,
+                        );
+                        if started {
+                            mark_started(self);
+                        }
+                        if ended && self.inspector_2d_before.is_some() {
+                            self.inspector_2d_end_pending = true;
+                        }
+                        commit |= changed.is_some() || ended;
+                        if changed.is_some() {
+                            edited.position = gn_math::Vec2::new(position_3d[0], position_3d[1]);
+                            edited.position_z = position_3d[2];
+                        }
+                        let mut rotation_3d = edited.rotation_3d;
+                        let (changed, started, ended) = vec3_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Rotation,
+                            [TextKey::AxisX, TextKey::AxisY, TextKey::AxisZ],
+                            &mut rotation_3d,
+                            &mut rects,
+                            layout,
+                        );
+                        if started {
+                            mark_started(self);
+                        }
+                        if ended && self.inspector_2d_before.is_some() {
+                            self.inspector_2d_end_pending = true;
+                        }
+                        commit |= changed.is_some() || ended;
+                        if changed.is_some() {
+                            edited.rotation_3d = rotation_3d;
+                        }
+                    } else {
+                        let mut position = edited.position.to_array();
+                        let (changed, started, ended) = vec2_edit_row(
+                            ui,
+                            i18n,
+                            TextKey::Position,
+                            [TextKey::AxisX, TextKey::AxisY],
+                            &mut position,
+                            &mut rects,
+                        );
+                        if started {
+                            mark_started(self);
+                        }
+                        if ended && self.inspector_2d_before.is_some() {
+                            self.inspector_2d_end_pending = true;
+                        }
+                        commit |= changed.is_some() || ended;
+                        if changed.is_some() {
+                            edited.position = position.into();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(i18n.t(TextKey::Rotation));
+                            let (changed, started, ended) =
+                                scalar_field(ui, &mut edited.rotation, 56.0, &mut rects);
+                            if started {
+                                mark_started(self);
+                            }
+                            if ended && self.inspector_2d_before.is_some() {
+                                self.inspector_2d_end_pending = true;
+                            }
+                            commit |= changed || ended;
+                        });
                     }
-                    if ended && self.inspector_2d_before.is_some() {
-                        self.inspector_2d_end_pending = true;
-                    }
-                    commit |= changed.is_some() || ended;
+                    let mut size = edited.size.to_array();
                     let (changed, started, ended) = vec2_edit_row(
                         ui,
                         i18n,
@@ -6614,63 +6698,19 @@ impl EditorApp {
                         &mut size,
                         &mut rects,
                     );
-                    if started && self.inspector_2d_before.is_none() {
-                        self.inspector_2d_before = Some((
-                            entity,
-                            crate::history::EntityComponents::of(&self.world, entity),
-                        ));
+                    if started {
+                        mark_started(self);
                     }
                     if ended && self.inspector_2d_before.is_some() {
                         self.inspector_2d_end_pending = true;
                     }
                     commit |= changed.is_some() || ended;
-                    ui.horizontal(|ui| {
-                        ui.label(i18n.t(TextKey::Rotation));
-                        let (changed, started, ended) =
-                            scalar_field(ui, &mut edited.rotation, 56.0, &mut rects);
-                        if started && self.inspector_2d_before.is_none() {
-                            self.inspector_2d_before = Some((
-                                entity,
-                                crate::history::EntityComponents::of(&self.world, entity),
-                            ));
-                        }
-                        if ended && self.inspector_2d_before.is_some() {
-                            self.inspector_2d_end_pending = true;
-                        }
-                        commit |= changed || ended;
-                    });
-                    ui.add_enabled_ui(presence == gn_scene::UiPresence::Diegetic, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(i18n.t(TextKey::UiPlane));
-                            egui::ComboBox::from_id_salt("ui_plane")
-                                .selected_text(match edited.plane {
-                                    gn_scene::UiPlane::Xy => i18n.t(TextKey::UiPlaneXy),
-                                    gn_scene::UiPlane::Xz => i18n.t(TextKey::UiPlaneXz),
-                                    gn_scene::UiPlane::Zy => i18n.t(TextKey::UiPlaneZy),
-                                })
-                                .show_ui(ui, |ui| {
-                                    for (plane, key) in [
-                                        (gn_scene::UiPlane::Xy, TextKey::UiPlaneXy),
-                                        (gn_scene::UiPlane::Xz, TextKey::UiPlaneXz),
-                                        (gn_scene::UiPlane::Zy, TextKey::UiPlaneZy),
-                                    ] {
-                                        if ui
-                                            .selectable_label(edited.plane == plane, i18n.t(key))
-                                            .clicked()
-                                            && edited.plane != plane
-                                        {
-                                            edited.plane = plane;
-                                            commit = true;
-                                        }
-                                    }
-                                });
-                        });
-                    });
+                    if changed.is_some() {
+                        edited.size = size.into();
+                    }
                     // Los rects quedan expuestos para tests de interacción
                     // (igual que los campos del Transform 3D).
                     self.inspector_field_rects.extend(rects);
-                    edited.position = position.into();
-                    edited.size = size.into();
                     commit.then_some(edited)
                 },
             );
@@ -8159,6 +8199,7 @@ impl EditorApp {
             gizmo2d_drag: None,
             gizmo_drag: None,
             gizmo_drag_before: None,
+            gizmo_drag_before_components: None,
             gizmo_children_global: Vec::new(),
             history: crate::history::History::new(),
             registry,
@@ -12332,9 +12373,32 @@ impl EditorApp {
         entity: gn_scene::Entity,
         ui: gn_scene::Ui,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = self.world.ui_of(entity) != Some(ui);
+        let previous = self.world.ui_of(entity);
+        let changed = previous != Some(ui);
         if changed {
             let _ = self.world.insert(entity, ui);
+            // Al pasar de incidental a diegética, un tamaño en píxeles se
+            // normaliza a metros para no aparecer gigante en el mundo 3D.
+            let switched_to_diegetic = previous.is_some_and(|previous| {
+                previous.presence == gn_scene::UiPresence::Incidental
+                    && ui.presence == gn_scene::UiPresence::Diegetic
+            });
+            if switched_to_diegetic
+                && let Some(transform) = self.world.transform2d_of(entity)
+                && (transform.size.x > 20.0 || transform.size.y > 20.0)
+            {
+                let _ = self.world.insert(
+                    entity,
+                    gn_scene::Transform2D {
+                        position: gn_math::Vec2::new(0.0, 1.5),
+                        position_z: 0.0,
+                        size: gn_math::Vec2::new(1.6, 0.9),
+                        rotation: 0.0,
+                        rotation_3d: [0.0; 3],
+                        plane: gn_scene::UiPlane::Xy,
+                    },
+                );
+            }
             self.refresh_after_transform_edit(true);
         }
         Ok(changed)
@@ -13553,10 +13617,22 @@ impl EditorApp {
         entity: gn_scene::Entity,
         target: gn_math::Vec3,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = crate::inspector::set_global_position(&mut self.world, entity, target)?;
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        let changed = if diegetic {
+            crate::inspector::set_diegetic_global_position(&mut self.world, entity, target)?
+        } else {
+            crate::inspector::set_global_position(&mut self.world, entity, target)?
+        };
         if changed {
-            let affected = self.position_affects_texture(entity);
-            self.refresh_after_transform_edit(affected);
+            if diegetic {
+                self.viewport_dirty = true;
+            }
+            let affected = self.draws_in_texture(entity);
+            self.refresh_after_transform_edit(affected || diegetic);
         }
         Ok(changed)
     }
@@ -13569,7 +13645,13 @@ impl EditorApp {
         entity: gn_scene::Entity,
         apply: impl FnOnce(&mut Self) -> Result<bool, crate::inspector::EditError>,
     ) -> Result<bool, crate::inspector::EditError> {
-        let keep = self.transform_space == TransformSpace::Local
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        let keep = !diegetic
+            && self.transform_space == TransformSpace::Local
             && !self.world.children(entity).is_empty();
         if !keep {
             return apply(self);
@@ -13590,16 +13672,18 @@ impl EditorApp {
                 .collect();
         }
         let changed = apply(self)?;
-        let current = self
-            .world
-            .transform_of(entity)
-            .ok_or(crate::inspector::EditError::StaleEntity)?;
-        crate::inspector::set_local_transform_keeping_globals(
-            &mut self.world,
-            entity,
-            current,
-            &mut self.gizmo_children_global,
-        )?;
+        if keep {
+            let current = self
+                .world
+                .transform_of(entity)
+                .ok_or(crate::inspector::EditError::StaleEntity)?;
+            crate::inspector::set_local_transform_keeping_globals(
+                &mut self.world,
+                entity,
+                current,
+                &mut self.gizmo_children_global,
+            )?;
+        }
         // La aplicación del gizmo ya refrescó con el estado intermedio
         // (padre movido, hijos aún no compensados): sin este segundo
         // refresco el hijo se dibujaría un frame desplazado y volvería
@@ -13632,6 +13716,17 @@ impl EditorApp {
             return None;
         }
         let entity = self.selection.selected()?;
+        // D153: una entidad UI diegética (con Transform2D y presencia
+        // Diegetic) también muestra el gizmo 3D nativo anclado en su
+        // ancla 3D, con Mover y Rotar (sin Escalar).
+        if let Some(ui) = self.world.ui_of(entity) {
+            if ui.presence == gn_scene::UiPresence::Diegetic
+                && self.world.transform2d_of(entity).is_some()
+                && crate::inspector::diegetic_anchor_of(&self.world, entity).is_some()
+            {
+                return Some(entity);
+            }
+        }
         if self.world.mesh_renderer_of(entity).is_none()
             && self.world.light_of(entity).is_none()
             && self.world.camera_of(entity).is_none()
@@ -13653,10 +13748,20 @@ impl EditorApp {
     fn scale_tool_allowed(&self) -> bool {
         match self.selection.selected() {
             None => true,
-            Some(entity) => self
-                .world
-                .transform_properties(entity)
-                .is_none_or(|props| props.scale),
+            Some(entity) => {
+                // D153: el gizmo diegético no escala.
+                if self
+                    .world
+                    .ui_of(entity)
+                    .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+                    && self.world.transform2d_of(entity).is_some()
+                {
+                    return true;
+                }
+                self.world
+                    .transform_properties(entity)
+                    .is_none_or(|props| props.scale)
+            }
         }
     }
 
@@ -13680,10 +13785,36 @@ impl EditorApp {
     /// mundo en Global; en Local, los ejes locales girados por la
     /// rotación global de la entidad. `None` si no se pueden calcular.
     fn gizmo_axes(&self, entity: gn_scene::Entity) -> Option<[gn_math::Vec3; 3]> {
-        if self.transform_space == TransformSpace::Local {
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        if diegetic {
+            if self.transform_space == TransformSpace::Local {
+                crate::inspector::diegetic_global_rotation_of(&self.world, entity)
+                    .and_then(crate::gizmo::rotation_axes)
+            } else {
+                Some(crate::gizmo::GizmoView::world_axes())
+            }
+        } else if self.transform_space == TransformSpace::Local {
             crate::gizmo::local_rotation_axes(&self.world, entity)
         } else {
             Some(crate::gizmo::GizmoView::world_axes())
+        }
+    }
+
+    /// Origen mundial del gizmo para una entidad (3D o diegética UI).
+    fn gizmo_entity_origin(&self, entity: gn_scene::Entity) -> Option<gn_math::Vec3> {
+        if self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some()
+        {
+            crate::inspector::diegetic_anchor_of(&self.world, entity)
+        } else {
+            crate::inspector::global_position_of(&self.world, entity)
         }
     }
 
@@ -13695,7 +13826,7 @@ impl EditorApp {
         let Some(entity) = self.gizmo_origin() else {
             return Vec::new();
         };
-        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+        let Some(origin) = self.gizmo_entity_origin(entity) else {
             return Vec::new();
         };
         let Some(axes) = self.gizmo_axes(entity) else {
@@ -13712,7 +13843,7 @@ impl EditorApp {
         let Some(entity) = self.gizmo_origin() else {
             return Vec::new();
         };
-        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+        let Some(origin) = self.gizmo_entity_origin(entity) else {
             return Vec::new();
         };
         let Some(axes) = self.gizmo_axes(entity) else {
@@ -13728,11 +13859,22 @@ impl EditorApp {
         entity: gn_scene::Entity,
         global_rotation: gn_math::Quat,
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed =
-            crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?;
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        let changed = if diegetic {
+            crate::inspector::set_diegetic_global_rotation(&mut self.world, entity, global_rotation)?
+        } else {
+            crate::inspector::set_global_rotation(&mut self.world, entity, global_rotation)?
+        };
         if changed {
+            if diegetic {
+                self.viewport_dirty = true;
+            }
             let affected = self.rotation_affects_texture(entity);
-            self.refresh_after_transform_edit(affected);
+            self.refresh_after_transform_edit(affected || diegetic);
         }
         Ok(changed)
     }
@@ -13752,6 +13894,32 @@ impl EditorApp {
         let Some(entity) = self.gizmo_origin() else {
             return Vec::new();
         };
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        if diegetic {
+            let Some(origin) = self.gizmo_entity_origin(entity) else {
+                return Vec::new();
+            };
+            let Some(axes) = self.gizmo_axes(entity) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for axis in 0..2 {
+                let mut dirs = [gn_math::Vec3::ZERO; 3];
+                dirs[axis] = axes[axis];
+                if let Some(s) = view.segments_along(origin, dirs).into_iter().next() {
+                    out.push(crate::gizmo::AxisSegment {
+                        axis,
+                        from: s.from,
+                        to: s.to,
+                    });
+                }
+            }
+            return out;
+        }
         // 5e: sin escala en sus propiedades (la luz) no hay manijas,
         // aunque la herramienta activa sea Escalar.
         if !self
@@ -13761,7 +13929,7 @@ impl EditorApp {
         {
             return Vec::new();
         }
-        let Some(origin) = crate::inspector::global_position_of(&self.world, entity) else {
+        let Some(origin) = self.gizmo_entity_origin(entity) else {
             return Vec::new();
         };
         let Some(axes) = crate::gizmo::local_axes_global(&self.world, entity) else {
@@ -13777,10 +13945,26 @@ impl EditorApp {
         entity: gn_scene::Entity,
         scales: [f32; 3],
     ) -> Result<bool, crate::inspector::EditError> {
-        let changed = crate::inspector::set_scale_components(&mut self.world, entity, scales)?;
+        let diegetic = self
+            .world
+            .ui_of(entity)
+            .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+            && self.world.transform2d_of(entity).is_some();
+        let changed = if diegetic {
+            crate::inspector::set_diegetic_size(
+                &mut self.world,
+                entity,
+                gn_math::Vec2::new(scales[0], scales[1]),
+            )?
+        } else {
+            crate::inspector::set_scale_components(&mut self.world, entity, scales)?
+        };
         if changed {
+            if diegetic {
+                self.viewport_dirty = true;
+            }
             let affected = self.draws_in_texture(entity);
-            self.refresh_after_transform_edit(affected);
+            self.refresh_after_transform_edit(affected || diegetic);
         }
         Ok(changed)
     }
@@ -14194,8 +14378,10 @@ impl EditorApp {
         };
         let current = gn_script::Transform2DState {
             position: current_transform.position.to_array(),
+            position_z: current_transform.position_z,
             size: current_transform.size.to_array(),
             rotation: current_transform.rotation,
+            rotation_3d: current_transform.rotation_3d,
             plane: match current_transform.plane {
                 gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
                 gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
@@ -14210,8 +14396,10 @@ impl EditorApp {
             entity,
             gn_scene::Transform2D {
                 position: gn_math::Vec2::from(next.position),
+                position_z: next.position_z,
                 size: gn_math::Vec2::from(next.size),
                 rotation: next.rotation,
+                rotation_3d: next.rotation_3d,
                 plane: current_transform.plane,
             },
         );
@@ -15415,7 +15603,7 @@ impl EditorApp {
             && !pointer_on_other_layer
             && let (Some(hover), Some(pos), Some(entity)) =
                 (self.gizmo_hover, pointer_pos, self.selection.selected())
-            && let Some(origin) = crate::inspector::global_position_of(&self.world, entity)
+            && let Some(origin) = self.gizmo_entity_origin(entity)
             && let Some(drag) = (match self.tool {
                 crate::gizmo::GizmoTool::Move => match hover {
                     crate::gizmo::GizmoHover::Axis(axis) => self
@@ -15439,8 +15627,16 @@ impl EditorApp {
                         .gizmo_axes(entity)
                         .and_then(|axes| axes.get(axis).copied())
                         .and_then(|dir| {
-                            let start_rotation =
-                                crate::inspector::global_rotation_of(&self.world, entity)?;
+                            let start_rotation = if self
+                                .world
+                                .ui_of(entity)
+                                .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+                                && self.world.transform2d_of(entity).is_some()
+                            {
+                                crate::inspector::diegetic_global_rotation_of(&self.world, entity)?
+                            } else {
+                                crate::inspector::global_rotation_of(&self.world, entity)?
+                            };
                             crate::gizmo::RotateDrag::begin_along(
                                 entity,
                                 axis,
@@ -15465,23 +15661,36 @@ impl EditorApp {
                     };
                     handle
                         .and_then(|handle| {
-                            crate::inspector::scale_of(&self.world, entity).and_then(
-                                |start_scale| {
-                                    crate::gizmo::local_axes_global(&self.world, entity).and_then(
-                                        |axes| {
-                                            crate::gizmo::ScaleDrag::begin(
-                                                entity,
-                                                handle,
-                                                origin,
-                                                axes,
-                                                start_scale,
-                                                &view,
-                                                gn_math::Vec2::new(pos.x, pos.y),
-                                            )
-                                        },
+                            let diegetic = self
+                                .world
+                                .ui_of(entity)
+                                .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+                                && self.world.transform2d_of(entity).is_some();
+                            let start_scale = if diegetic {
+                                self.world
+                                    .transform2d_of(entity)
+                                    .map(|t| [t.size.x, t.size.y, 1.0])
+                            } else {
+                                crate::inspector::scale_of(&self.world, entity)
+                            };
+                            let axes = if diegetic {
+                                self.gizmo_axes(entity)
+                            } else {
+                                crate::gizmo::local_axes_global(&self.world, entity)
+                            };
+                            start_scale.and_then(|start_scale| {
+                                axes.and_then(|axes| {
+                                    crate::gizmo::ScaleDrag::begin(
+                                        entity,
+                                        handle,
+                                        origin,
+                                        axes,
+                                        start_scale,
+                                        &view,
+                                        gn_math::Vec2::new(pos.x, pos.y),
                                     )
-                                },
-                            )
+                                })
+                            })
                         })
                         .map(crate::gizmo::GizmoDrag::Scale)
                 }
@@ -15522,6 +15731,17 @@ impl EditorApp {
                 .world
                 .transform_of(entity)
                 .map(|before| (before, children));
+            let diegetic_drag = self
+                .world
+                .ui_of(entity)
+                .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
+                && self.world.transform2d_of(entity).is_some();
+            if diegetic_drag {
+                self.gizmo_drag_before_components =
+                    Some(crate::history::EntityComponents::of(&self.world, entity));
+            } else {
+                self.gizmo_drag_before_components = None;
+            }
             started_drag = true;
             ctx.request_repaint();
         }
@@ -15601,6 +15821,21 @@ impl EditorApp {
                         children_before,
                     );
                 }
+                if let Some(before_components) = self.gizmo_drag_before_components.take() {
+                    let after_components =
+                        crate::history::EntityComponents::of(&self.world, drag.entity());
+                    let id = self.stable_id_for(drag.entity());
+                    if let Some(command) =
+                        crate::history::Command::set_components(id, before_components, after_components)
+                        && self.history.push(command)
+                    {
+                        info!(
+                            "gizmo 3D diegético: {} actualizado ({} para deshacer)",
+                            self.world.name_of(drag.entity()).unwrap_or_default(),
+                            self.history.undo_len()
+                        );
+                    }
+                }
                 self.gizmo_children_global.clear();
             }
         }
@@ -15621,6 +15856,10 @@ impl EditorApp {
             && let Some(entity) = self.selection.selected()
             && self.world.ui_of(entity).is_some()
             && self.world.transform2d_of(entity).is_some()
+            && !self
+                .world
+                .ui_of(entity)
+                .is_some_and(|ui| ui.presence == gn_scene::UiPresence::Diegetic)
         {
             let global = self.world.global_transform2d_of(entity).unwrap_or_default();
             Some(crate::gizmo::Gizmo2DRect {

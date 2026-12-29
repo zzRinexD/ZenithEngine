@@ -137,3 +137,4 @@ Phase 2 (RTL Languages - Postponed): Arabic and right-to-left languages (require
 - input.is_cursor_locked()/is_cursor_visible() reflejan el estado real.
 
 - D152 implementado: unificacion de prioridad de layer/visible/enabled y logging de comandos UI.
+- D153 implementado: posicion 3D (XYZ), rotacion 3D (XYZ) y gizmos 3D nativos para UI diegetica.

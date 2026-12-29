@@ -855,6 +855,15 @@ pub fn local_axes_global(world: &gn_scene::World, entity: Entity) -> Option<[Vec
     Some(axes)
 }
 
+/// Direcciones globales de los ejes locales girados por una rotación
+/// global (`Quat`), sin el sesgo de escala del padre.
+pub fn rotation_axes(rotation: Quat) -> Option<[Vec3; 3]> {
+    let axes = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
+    axes.iter()
+        .all(|axis| axis.is_finite() && axis.length_squared() > 1e-12)
+        .then_some(axes)
+}
+
 /// Direcciones globales de los ejes locales girados por la **rotación
 /// global** de la entidad (sin el sesgo de escala del padre): las de
 /// Mover y Rotar en el espacio Local (D149). `None` si no hay global o
@@ -864,10 +873,7 @@ pub fn local_rotation_axes(world: &gn_scene::World, entity: Entity) -> Option<[V
         .global_transform_of(entity)?
         .to_scale_rotation_translation()
         .1;
-    let axes = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
-    axes.iter()
-        .all(|axis| axis.is_finite() && axis.length_squared() > 1e-12)
-        .then_some(axes)
+    rotation_axes(rotation)
 }
 
 /// Un arrastre completo de la herramienta Escalar (etapa 3, D99): foto

@@ -240,8 +240,10 @@ pub(crate) fn apply_ui_visual_transforms(world: &mut gn_scene::World, asset_sour
         }
         let current = gn_script::Transform2DState {
             position: current_transform.position.to_array(),
+            position_z: current_transform.position_z,
             size: current_transform.size.to_array(),
             rotation: current_transform.rotation,
+            rotation_3d: current_transform.rotation_3d,
             plane: match current_transform.plane {
                 gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
                 gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
@@ -256,8 +258,10 @@ pub(crate) fn apply_ui_visual_transforms(world: &mut gn_scene::World, asset_sour
             entity,
             gn_scene::Transform2D {
                 position: gn_math::Vec2::from(next.position),
+                position_z: next.position_z,
                 size: gn_math::Vec2::from(next.size),
                 rotation: next.rotation,
+                rotation_3d: next.rotation_3d,
                 plane: current_transform.plane,
             },
         );

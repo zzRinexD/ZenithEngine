@@ -299,10 +299,14 @@ impl Default for Ui {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform2D {
     pub position: Vec2,
+    /// Componente Z de la posición (metros) para UI diegética.
+    pub position_z: f32,
     /// Tamaño del rectángulo en unidades 2D.
     pub size: Vec2,
-    /// Rotación en grados sobre el eje normal al plano.
+    /// Rotación en grados sobre el eje normal al plano (UI incidental).
     pub rotation: f32,
+    /// Rotación 3D en grados Euler (rx, ry, rz) para UI diegética.
+    pub rotation_3d: [f32; 3],
     pub plane: UiPlane,
 }
 
@@ -310,8 +314,10 @@ impl Default for Transform2D {
     fn default() -> Self {
         Self {
             position: Vec2::ZERO,
+            position_z: 0.0,
             size: Vec2::new(100.0, 40.0),
             rotation: 0.0,
+            rotation_3d: [0.0; 3],
             plane: UiPlane::Xy,
         }
     }
@@ -1793,7 +1799,39 @@ impl World {
                     size: local.size,
                     basis: Mat3::IDENTITY,
                 };
-                if let Some(parent) = parent {
+                let is_diegetic = ui.is_some_and(|u| u.presence == UiPresence::Diegetic);
+                // D153: el posicionamiento 3D nativo solo aplica cuando el
+                // padre es 3D (o no hay padre). Un hijo diegético de un padre
+                // 2D sigue la jerarquía 2D clásica.
+                let parent_is_2d = parent
+                    .and_then(|p| self.global_2d_of(p.0))
+                    .is_some();
+                let diegetic_3d = is_diegetic && !parent_is_2d;
+                if diegetic_3d {
+                    let local_pos = Vec3::new(local.position.x, local.position.y, local.position_z);
+                    let (rx, ry, rz) = (
+                        local.rotation_3d[0].to_radians(),
+                        local.rotation_3d[1].to_radians(),
+                        local.rotation_3d[2].to_radians(),
+                    );
+                    let rot_quat = if local.rotation_3d == [0.0; 3] {
+                        Quat::from_rotation_z(local.rotation.to_radians())
+                    } else {
+                        Quat::from_euler(gn_math::EulerRot::YXZ, ry, rx, rz)
+                    };
+                    let parent_global = parent.and_then(|p| self.global_of(p.0));
+                    let world_pos = parent_global
+                        .map(|pg| pg.transform_point3(local_pos))
+                        .unwrap_or(local_pos);
+                    let parent_basis = parent_global
+                        .map(|pg| Mat3::from_mat4(pg))
+                        .unwrap_or(Mat3::IDENTITY);
+                    next.position = Vec2::ZERO;
+                    next.rotation = 0.0;
+                    next.anchor = world_pos;
+                    next.size = local.size;
+                    next.basis = parent_basis * Mat3::from_quat(rot_quat);
+                } else if let Some(parent) = parent {
                     if let Some(parent_global) = self.global_2d_of(parent.0) {
                         let (resolved_pos, resolved_size) = resolve_ui_layout(
                             local.position,
@@ -1809,25 +1847,6 @@ impl World {
                         next.size = resolved_size;
                         // Hereda la base lineal (rotación/escala) del padre UI.
                         next.basis = parent_global.basis;
-                    } else if ui.is_some_and(|ui| ui.presence == UiPresence::Diegetic)
-                        && let Some(parent_global) = self.global_of(parent.0)
-                    {
-                        // Anclaje diegético a una entidad 3D: la posición 2D se
-                        // resuelve contra el viewport (si está configurado) y el
-                        // ancla 3D es la posición mundial del padre.
-                        let (resolved_pos, resolved_size) = resolve_ui_layout(
-                            local.position,
-                            local.size,
-                            layout_anchor,
-                            dock,
-                            self.ui_viewport,
-                        );
-                        next.position = resolved_pos;
-                        next.rotation = local.rotation;
-                        next.anchor = parent_global.to_scale_rotation_translation().2;
-                        next.size = resolved_size;
-                        // Hereda rotación y escala mundiales del padre 3D.
-                        next.basis = Mat3::from_mat4(parent_global);
                     } else {
                         let (resolved_pos, resolved_size) = resolve_ui_layout(
                             local.position,

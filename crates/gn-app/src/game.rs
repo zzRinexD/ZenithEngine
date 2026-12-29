@@ -1301,8 +1301,10 @@ impl GameSession {
                         transform2d: self.world.transform2d_of(entity).map(|transform| {
                             gn_script::Transform2DState {
                                 position: transform.position.to_array(),
+                                position_z: transform.position_z,
                                 size: transform.size.to_array(),
                                 rotation: transform.rotation,
+                                rotation_3d: transform.rotation_3d,
                                 plane: match transform.plane {
                                     gn_scene::UiPlane::Xy => gn_script::UiPlane::Xy,
                                     gn_scene::UiPlane::Xz => gn_script::UiPlane::Xz,
@@ -1630,8 +1632,10 @@ impl GameSession {
                             entity,
                             gn_scene::Transform2D {
                                 position: gn_math::Vec2::from(transform.position),
+                                position_z: transform.position_z,
                                 size: gn_math::Vec2::from(transform.size),
                                 rotation: transform.rotation,
+                                rotation_3d: transform.rotation_3d,
                                 plane,
                             },
                         ) {
@@ -1652,8 +1656,10 @@ impl GameSession {
                                 entity,
                                 gn_scene::Transform2D {
                                     position: current.position,
+                                    position_z: current.position_z,
                                     size: current.size,
                                     rotation: current.rotation,
+                                    rotation_3d: current.rotation_3d,
                                     plane,
                                 },
                             ) {
@@ -2160,9 +2166,11 @@ mod tests {
                 ui,
                 gn_scene::Transform2D {
                     position: gn_math::Vec2::new(-100.0, -100.0),
+                    position_z: 0.0,
                     size: gn_math::Vec2::new(200.0, 200.0),
                     plane: gn_scene::UiPlane::Xy,
                     rotation: 0.0,
+                    rotation_3d: [0.0; 3],
                 },
             )
             .unwrap();
