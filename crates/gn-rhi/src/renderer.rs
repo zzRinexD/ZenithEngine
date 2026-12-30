@@ -18,11 +18,12 @@ use crate::{
     PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
     SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem, Ui3dPipeline,
     Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
-    clip_per_world_depth, composite_pipeline::CompositePush, create_depth, create_depth_with_usage,
-    create_sampler, create_shadow_sampler, create_texture, create_texture_compressed, cube_indices,
-    cube_vertices, destroy_depth, destroy_texture, grid_and_gizmo_vertices, light_view_proj_area,
-    light_view_proj_spot, line_vertices_bytes, mip_level_count, perspective_clip_scale,
-    procedural_pixels, texel_world_size, ui_vertices_bytes,
+    clip_per_world_depth, composite_pipeline::CompositePush, create_cubemap, create_depth,
+    create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture,
+    create_texture_compressed, cube_indices, cube_vertices, destroy_depth, destroy_texture,
+    grid_and_gizmo_vertices, light_view_proj_area, light_view_proj_spot, line_vertices_bytes,
+    mip_level_count, perspective_clip_scale, procedural_pixels, texel_world_size,
+    ui_vertices_bytes,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -308,6 +309,12 @@ pub struct GpuMaterial {
     /// Textura emissive (handle fuerte).
     #[allow(dead_code)]
     emissive_texture: Handle<Texture>,
+    /// Fuerza de oclusión ambiente.
+    #[allow(dead_code)]
+    occlusion_strength: f32,
+    /// Textura de oclusión ambiente (handle fuerte).
+    #[allow(dead_code)]
+    ao_texture: Handle<Texture>,
 }
 
 /// Renderer del cubo con depth reverse-Z.
@@ -359,6 +366,12 @@ pub struct Renderer {
     white_texture: Handle<Texture>,
     normal_texture: Handle<Texture>,
     black_texture: Handle<Texture>,
+    /// Infraestructura IBL (B.1).
+    ibl_layout: vk::DescriptorSetLayout,
+    ibl_set: vk::DescriptorSet,
+    ibl_sampler: vk::Sampler,
+    brdf_lut: Handle<Texture>,
+    fallback_cubemap: Handle<Texture>,
     /// Claves ya avisadas: un aviso por handle inválido y tipo.
     warned_invalid: HashSet<(&'static str, u32, u32)>,
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
@@ -809,14 +822,21 @@ impl Renderer {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(
-                    4 * MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32,
+                    5 * MAX_MATERIALS + (FRAMES_IN_FLIGHT * MAX_SHADOW_LIGHTS) as u32,
                 ),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(MAX_MATERIALS + FRAMES_IN_FLIGHT as u32),
+            // IBL set (B.1): 3 sampled images + 1 sampler.
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(3),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets((FRAMES_IN_FLIGHT as u32) + MAX_MATERIALS)
+            .max_sets((FRAMES_IN_FLIGHT as u32) + MAX_MATERIALS + 1)
             .pool_sizes(&pool_sizes)
             // Necesario para liberar sets de materiales recogidos (3c.5).
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
@@ -837,6 +857,14 @@ impl Renderer {
             .set_layouts(&material_layouts);
         // SAFETY: pool y layout vivos; se pide un set.
         let material_set = unsafe { ctx.device.allocate_descriptor_sets(&material_allocate)?[0] };
+
+        // Set 2: IBL.
+        let ibl_layouts = [pipeline.ibl_layout];
+        let ibl_allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&ibl_layouts);
+        let ibl_set = unsafe { ctx.device.allocate_descriptor_sets(&ibl_allocate)?[0] };
+        assert!(ibl_set != vk::DescriptorSet::null());
 
         // Set de composición del contorno (D87/D92): escena + máscara +
         // depth, sin sampler (texelFetch), en un pool propio para no comer
@@ -1046,6 +1074,112 @@ impl Renderer {
             )?,
             0,
         );
+        // IBL (B.1): sampler clamp-to-edge linear.
+        let ibl_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .anisotropy_enable(false)
+            .max_anisotropy(1.0)
+            .mip_lod_bias(0.0)
+            .min_lod(0.0)
+            .max_lod(0.0);
+        let ibl_sampler = unsafe { ctx.device.create_sampler(&ibl_sampler_info, None)? };
+        assert!(ibl_sampler != vk::Sampler::null());
+
+        // Fallback cubemap 1x1 por cara (gris/azul suave).
+        let face_color = [180u8, 190, 210, 255];
+        let faces = [&face_color[..]; 6];
+        let fallback_cubemap = textures.insert(
+            TextureKey {
+                hash: content_hash(&face_color),
+                srgb: false,
+            },
+            create_cubemap(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                faces,
+                vk::Format::R8G8B8A8_UNORM,
+            )?,
+            0,
+        );
+
+        // BRDF LUT procedural 128x128.
+        let mut brdf_pixels = Vec::with_capacity(128 * 128 * 4);
+        for y in 0..128u32 {
+            for x in 0..128u32 {
+                let u = x as f32 / 127.0;
+                let v = y as f32 / 127.0;
+                brdf_pixels.push((u * 255.0) as u8);
+                brdf_pixels.push((v * 255.0) as u8);
+                brdf_pixels.push(0);
+                brdf_pixels.push(255);
+            }
+        }
+        let brdf_lut = textures.insert(
+            TextureKey {
+                hash: content_hash(&brdf_pixels),
+                srgb: false,
+            },
+            create_texture(
+                &ctx,
+                &mut allocator,
+                128,
+                128,
+                &brdf_pixels,
+                vk::Format::R8G8B8A8_UNORM,
+            )?,
+            0,
+        );
+
+        let fallback_view = textures
+            .get(&fallback_cubemap)
+            .expect("fallback cubemap")
+            .view;
+        let brdf_view = textures.get(&brdf_lut).expect("brdf lut").view;
+        let ibl_image_info = vk::DescriptorImageInfo::default()
+            .image_view(fallback_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let ibl_prefilter_info = vk::DescriptorImageInfo::default()
+            .image_view(fallback_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let ibl_brdf_info = vk::DescriptorImageInfo::default()
+            .image_view(brdf_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let ibl_sampler_image_info = vk::DescriptorImageInfo::default().sampler(ibl_sampler);
+        let ibl_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(ibl_set)
+                .dst_binding(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ibl_image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ibl_set)
+                .dst_binding(1)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ibl_prefilter_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ibl_set)
+                .dst_binding(2)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ibl_brdf_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ibl_set)
+                .dst_binding(3)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&ibl_sampler_image_info)),
+        ];
+        unsafe { ctx.device.update_descriptor_sets(&ibl_writes, &[]) };
+
         let anisotropy = ctx.anisotropy_supported && ctx.anisotropy_enabled;
         // Un único sampler para todas las texturas: max_lod cubre la textura
         // máxima que admite el cargador (8192 px/lado -> 14 niveles,
@@ -1087,6 +1221,9 @@ impl Renderer {
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let white_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let material_writes = [
             vk::WriteDescriptorSet::default()
@@ -1124,6 +1261,13 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(5)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&white_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { ctx.device.update_descriptor_sets(&material_writes, &[]) };
@@ -1185,6 +1329,8 @@ impl Renderer {
                     normal_texture: normal_texture.clone(),
                     mr_texture: white_texture.clone(),
                     emissive_texture: black_texture.clone(),
+                    occlusion_strength: 1.0,
+                    ao_texture: white_texture.clone(),
                 },
                 0,
             )
@@ -1195,6 +1341,8 @@ impl Renderer {
             meshes.stats().retired,
             allocator.allocated_bytes()
         );
+
+        let ibl_layout_handle = pipeline.ibl_layout;
 
         Ok(Self {
             ctx,
@@ -1231,6 +1379,11 @@ impl Renderer {
             white_texture,
             normal_texture,
             black_texture,
+            ibl_layout: ibl_layout_handle,
+            ibl_set,
+            ibl_sampler,
+            brdf_lut,
+            fallback_cubemap,
             warned_invalid: HashSet::new(),
             frame_counter: 0,
             sampler,
@@ -1902,6 +2055,9 @@ impl Renderer {
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let white_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1933,6 +2089,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(5)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&white_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -1951,6 +2113,8 @@ impl Renderer {
                     normal_texture: self.normal_texture.clone(),
                     mr_texture: self.white_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
+                    occlusion_strength: 1.0,
+                    ao_texture: self.white_texture.clone(),
                 },
                 self.frame_counter,
             )
@@ -1968,6 +2132,8 @@ impl Renderer {
         normal: Option<(&[u8], u32, u32)>,
         metallic_roughness: Option<(&[u8], u32, u32)>,
         emissive: Option<(&[u8], u32, u32)>,
+        occlusion: Option<(&[u8], u32, u32)>,
+        occlusion_strength: f32,
         wrap_mode: TextureWrapMode,
         uv_tiling: [f32; 2],
         uv_offset: [f32; 2],
@@ -1989,10 +2155,15 @@ impl Renderer {
             Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
             None => self.black_texture.clone(),
         };
+        let occlusion_handle = match occlusion {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.white_texture.clone(),
+        };
         let albedo_view = self.textures.get(&albedo_handle).expect("albedo").view;
         let normal_view = self.textures.get(&normal_handle).expect("normal").view;
         let mr_view = self.textures.get(&mr_handle).expect("mr").view;
         let emissive_view = self.textures.get(&emissive_handle).expect("emissive").view;
+        let ao_view = self.textures.get(&occlusion_handle).expect("ao").view;
         let set_layouts = [self.pipeline.material_layout];
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
@@ -2015,6 +2186,9 @@ impl Renderer {
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(emissive_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let ao_info = vk::DescriptorImageInfo::default()
+            .image_view(ao_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2046,6 +2220,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(5)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ao_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2069,6 +2249,8 @@ impl Renderer {
                     normal_texture: normal_handle,
                     mr_texture: mr_handle,
                     emissive_texture: emissive_handle,
+                    occlusion_strength,
+                    ao_texture: occlusion_handle,
                 },
                 self.frame_counter,
             )
@@ -2155,6 +2337,9 @@ impl Renderer {
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let white_info = vk::DescriptorImageInfo::default()
+            .image_view(white_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2186,6 +2371,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(slice::from_ref(&sampler_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(5)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&white_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2203,6 +2394,8 @@ impl Renderer {
                     normal_texture: self.normal_texture.clone(),
                     mr_texture: self.white_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
+                    occlusion_strength: 1.0,
+                    ao_texture: self.white_texture.clone(),
                 },
                 self.frame_counter,
             )
@@ -2470,6 +2663,8 @@ impl Renderer {
                 if self.lights.is_empty() { 0.0 } else { 1.0 },
                 shadow_count,
             ],
+            ambient_sky: [0.86, 0.92, 1.0, 0.0], // cielo azul suave (lineal)
+            ambient_ground: [0.32, 0.30, 0.27, 0.0], // suelo cálido (lineal)
             light_view_projs,
             // Por slot: x=clip por mundo (0 apaga el muestreo de ese
             // slot), y=bias base, z=bias de pendiente, w=texel en mundo.
@@ -3470,7 +3665,8 @@ impl Renderer {
                     uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
                     pbr_enabled: 0,
-                    _padding: [0.0; 2],
+                    occlusion_strength: 0.0,
+                    _padding: 0.0,
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -3748,7 +3944,8 @@ impl Renderer {
                     uv_transform: [1.0, 1.0, 0.0, 0.0],
                     uv_rotation: 0.0,
                     pbr_enabled: 0,
-                    _padding: [0.0; 2],
+                    occlusion_strength: 0.0,
+                    _padding: 0.0,
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4162,7 +4359,8 @@ impl Renderer {
                         ],
                         uv_rotation: material.uv_rotation,
                         pbr_enabled: if self.pbr_enabled { 1 } else { 0 },
-                        _padding: [0.0; 2],
+                        occlusion_strength: material.occlusion_strength,
+                        _padding: 0.0,
                     };
                     let bytes: &[u8] = slice::from_raw_parts(
                         &push as *const PushConstants as *const u8,
@@ -4181,6 +4379,14 @@ impl Renderer {
                         self.pipeline.layout,
                         1,
                         slice::from_ref(&material.set),
+                        &[],
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipeline.layout,
+                        2,
+                        slice::from_ref(&self.ibl_set),
                         &[],
                     );
                     device.cmd_bind_vertex_buffers(
@@ -4949,6 +5155,7 @@ impl Drop for Renderer {
             // Orden: sampler → texturas → depth → buffers → descriptor pool → pipeline → allocator → device.
             device.destroy_sampler(self.sampler, None);
             device.destroy_sampler(self.sampler_clamp, None);
+            device.destroy_sampler(self.ibl_sampler, None);
             let material_sets: Vec<vk::DescriptorSet> = leftover_materials
                 .iter()
                 .map(|material| material.set)
@@ -5440,17 +5647,6 @@ mod offscreen_tests {
     use super::{DrawItem, LightData, LightKind, Renderer};
     use crate::{Context, UiItem};
 
-    fn srgb_8bit(linear: f32) -> u8 {
-        // Misma codificación IEC 61966-2-1 que gn-app/src/pixel.rs.
-        let linear = linear.clamp(0.0, 1.0);
-        let srgb = if linear <= 0.0031308 {
-            linear * 12.92
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        (srgb * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
-    }
-
     fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let index = ((y * width + x) * 4) as usize;
         [
@@ -5462,7 +5658,8 @@ mod offscreen_tests {
     }
 
     /// D80: el viewport del editor dibuja sin ventana ni swapchain y lee la
-    /// imagen de vuelta: esquina = color de clear, centro = cubo tapándolo.
+    /// imagen de vuelta: esquina = fondo procedural del cielo (background.wgsl),
+    /// centro = cubo tapándolo.
     #[test]
     fn offscreen_render_shows_cube_over_clear_color() {
         gn_log::init();
@@ -5487,12 +5684,14 @@ mod offscreen_tests {
         assert_eq!((image.width, image.height), (64, 64));
         assert_eq!(image.rgba.len(), 64 * 64 * 4);
 
-        let expected_clear = [srgb_8bit(0.39), srgb_8bit(0.58), srgb_8bit(0.93), 255];
+        // Esquina superior izquierda: cielo del gradiente procedural
+        // (#4E79AB..#9AA0A2) en sRGB; ya no es el color de clear antiguo.
+        let expected_background = [143, 153, 164, 255];
         let corner = pixel(&image.rgba, 64, 2, 2);
         for channel in 0..3 {
             assert!(
-                corner[channel].abs_diff(expected_clear[channel]) <= 2,
-                "esquina={corner:?} esperaba ~= {expected_clear:?}"
+                corner[channel].abs_diff(expected_background[channel]) <= 2,
+                "esquina={corner:?} esperaba ~= {expected_background:?}"
             );
         }
         assert!(
@@ -5505,10 +5704,11 @@ mod offscreen_tests {
             "el readback offscreen fuerza alfa opaco (D82: la rejilla deja alfa 0)"
         );
         let center = pixel(&image.rgba, 64, 32, 32);
-        let differs = (0..3).any(|channel| center[channel].abs_diff(expected_clear[channel]) > 2);
+        let differs =
+            (0..3).any(|channel| center[channel].abs_diff(expected_background[channel]) > 2);
         assert!(
             differs,
-            "el centro debe ser el cubo y no el fondo: centro={center:?} fondo={expected_clear:?}"
+            "el centro debe ser el cubo y no el fondo: centro={center:?} fondo={expected_background:?}"
         );
         gn_log::assert_clean("test offscreen_render_shows_cube_over_clear_color");
     }

@@ -33,11 +33,11 @@ pub struct GpuLight {
 /// Layout std140: view@0, proj@64, view_proj@128, camera_pos@192,
 /// lights_dir@208 (8 vec4, w=slot de sombra o -1), lights_color@336
 /// (8 vec4, w=intensidad), lights_pos@464 (8 vec4, w=tipo de luz),
-/// lights_params@592 (8 vec4), ambient_intensity@720,
-/// light_view_projs@736 (4 mat4, una por luz con sombra),
-/// shadow_params@992 (4 vec4: clip por mundo o escala negativa de
+/// lights_params@592 (8 vec4), ambient_intensity@720, ambient_sky@736,
+/// ambient_ground@752, light_view_projs@768 (4 mat4, una por luz con
+/// sombra), shadow_params@1024 (4 vec4: clip por mundo o escala negativa de
 /// perspectiva, bias base, bias de pendiente y texel en mundo, por slot),
-/// shadow_pcf@1056, size 1072.
+/// shadow_pcf@1088, size 1104.
 /// (4e: el UBO era de 352 B con una sola luz y una sola matriz;
 /// ver D105.)
 #[repr(C)]
@@ -63,6 +63,11 @@ pub struct CameraUniform {
     /// z=iluminación habilitada (1 si hay luces), w=número de luces
     /// con sombra asignadas (informativo; el shader decide por slot).
     pub ambient_intensity: [f32; 4],
+    /// Color lineal del hemisferio cielo (xyz) para el ambiente hemisférico;
+    /// w reservado.
+    pub ambient_sky: [f32; 4],
+    /// Color lineal del hemisferio suelo (xyz); w reservado.
+    pub ambient_ground: [f32; 4],
     /// Vista-proyección ortográfica de cada luz con sombra, por slot
     /// (D75/D105); identidad en los slots sin uso.
     pub light_view_projs: [[f32; 16]; MAX_SHADOW_LIGHTS],
@@ -86,6 +91,8 @@ impl CameraUniform {
     pub const OFFSET_LIGHT_POS: usize = offset_of!(Self, lights_pos);
     pub const OFFSET_LIGHT_PARAMS: usize = offset_of!(Self, lights_params);
     pub const OFFSET_AMBIENT_INTENSITY: usize = offset_of!(Self, ambient_intensity);
+    pub const OFFSET_AMBIENT_SKY: usize = offset_of!(Self, ambient_sky);
+    pub const OFFSET_AMBIENT_GROUND: usize = offset_of!(Self, ambient_ground);
     pub const OFFSET_LIGHT_VIEW_PROJ: usize = offset_of!(Self, light_view_projs);
     pub const OFFSET_SHADOW_PARAMS: usize = offset_of!(Self, shadow_params);
     pub const OFFSET_SHADOW_PCF: usize = offset_of!(Self, shadow_pcf);
@@ -115,7 +122,7 @@ mod tests {
     fn std140_layout_matches_shader() {
         // 4e (D105) + tipos de luz: los arrays desplazan lo que va detrás;
         // el orden y el tamaño son el contrato con triangle.wgsl.
-        assert_eq!(CameraUniform::SIZE, 1072);
+        assert_eq!(CameraUniform::SIZE, 1104);
         assert_eq!(CameraUniform::OFFSET_VIEW, 0);
         assert_eq!(CameraUniform::OFFSET_PROJ, 64);
         assert_eq!(CameraUniform::OFFSET_VIEW_PROJ, 128);
@@ -125,9 +132,11 @@ mod tests {
         assert_eq!(CameraUniform::OFFSET_LIGHT_POS, 464);
         assert_eq!(CameraUniform::OFFSET_LIGHT_PARAMS, 592);
         assert_eq!(CameraUniform::OFFSET_AMBIENT_INTENSITY, 720);
-        assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 736);
-        assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 992);
-        assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 1056);
+        assert_eq!(CameraUniform::OFFSET_AMBIENT_SKY, 736);
+        assert_eq!(CameraUniform::OFFSET_AMBIENT_GROUND, 752);
+        assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 768);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 1024);
+        assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 1088);
         for offset in [
             CameraUniform::OFFSET_VIEW,
             CameraUniform::OFFSET_PROJ,
@@ -138,6 +147,8 @@ mod tests {
             CameraUniform::OFFSET_LIGHT_POS,
             CameraUniform::OFFSET_LIGHT_PARAMS,
             CameraUniform::OFFSET_AMBIENT_INTENSITY,
+            CameraUniform::OFFSET_AMBIENT_SKY,
+            CameraUniform::OFFSET_AMBIENT_GROUND,
             CameraUniform::OFFSET_LIGHT_VIEW_PROJ,
             CameraUniform::OFFSET_SHADOW_PARAMS,
             CameraUniform::OFFSET_SHADOW_PCF,

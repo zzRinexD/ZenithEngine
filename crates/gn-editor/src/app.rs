@@ -9323,12 +9323,18 @@ impl EditorApp {
                             let img = &model.images[i];
                             (img.pixels.as_slice(), img.width, img.height)
                         });
+                        let occlusion = material.occlusion_texture.map(|i| {
+                            let img = &model.images[i];
+                            (img.pixels.as_slice(), img.width, img.height)
+                        });
                         if let Ok(handle) = renderer.upload_material_pbr(
                             material.base_color_factor,
                             albedo,
                             normal,
                             mr,
                             emissive,
+                            occlusion,
+                            material.occlusion_strength,
                             gn_rhi::TextureWrapMode::Repeat,
                             [1.0, 1.0],
                             [0.0, 0.0],

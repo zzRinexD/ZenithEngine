@@ -637,6 +637,189 @@ pub fn procedural_pixels(size: u32) -> Vec<u8> {
     pixels
 }
 
+/// Crea un cubemap (6 caras) RGBA8 con staging por capa. mip_levels=1.
+pub fn create_cubemap(
+    ctx: &Context,
+    allocator: &mut GpuAllocator,
+    width: u32,
+    height: u32,
+    faces: [&[u8]; 6],
+    format: vk::Format,
+) -> Result<Texture> {
+    let layer_size = (width * height * 4) as u64;
+    let total_bytes = layer_size * 6;
+
+    let image_info = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(6)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+
+    let image = unsafe { ctx.device.create_image(&image_info, None)? };
+    let requirements = unsafe { ctx.device.get_image_memory_requirements(image) };
+    let allocation = allocator.allocate_image(requirements)?;
+    unsafe {
+        ctx.device
+            .bind_image_memory(image, allocation.memory(), allocation.offset())?
+    };
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::CUBE)
+        .format(format)
+        .components(vk::ComponentMapping::default())
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(6),
+        );
+    let view = unsafe { ctx.device.create_image_view(&view_info, None)? };
+
+    // Staging con las 6 caras concatenadas.
+    let mut staging = allocator.create_buffer(
+        total_bytes.max(1),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        gpu_allocator::MemoryLocation::CpuToGpu,
+    )?;
+    let mut off = 0u64;
+    for face in &faces {
+        allocator.write_bytes_at(&mut staging, off, face)?;
+        off += face.len() as u64;
+    }
+
+    unsafe {
+        let pool_info =
+            vk::CommandPoolCreateInfo::default().queue_family_index(ctx.queue_family_index);
+        let pool = ctx.device.create_command_pool(&pool_info, None)?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffer = ctx.device.allocate_command_buffers(&allocate)?[0];
+        ctx.device.begin_command_buffer(
+            command_buffer,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )?;
+
+        let to_transfer = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(6),
+            );
+        ctx.device.cmd_pipeline_barrier2(
+            command_buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_transfer)),
+        );
+
+        let mut buffer_offset = 0u64;
+        for layer in 0..6u32 {
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(buffer_offset)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(layer)
+                        .layer_count(1),
+                )
+                .image_offset(vk::Offset3D::default())
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            ctx.device.cmd_copy_buffer_to_image(
+                command_buffer,
+                staging.buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                slice::from_ref(&copy),
+            );
+            buffer_offset += layer_size;
+        }
+
+        let to_read = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(6),
+            );
+        ctx.device.cmd_pipeline_barrier2(
+            command_buffer,
+            &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_read)),
+        );
+
+        ctx.device.end_command_buffer(command_buffer)?;
+        let fence = ctx
+            .device
+            .create_fence(&vk::FenceCreateInfo::default(), None)?;
+        ctx.device.queue_submit(
+            ctx.queue,
+            slice::from_ref(
+                &vk::SubmitInfo::default().command_buffers(slice::from_ref(&command_buffer)),
+            ),
+            fence,
+        )?;
+        ctx.device
+            .wait_for_fences(slice::from_ref(&fence), true, u64::MAX)?;
+        ctx.device.destroy_fence(fence, None);
+        ctx.device.destroy_command_pool(pool, None);
+    }
+    allocator.destroy_buffer(staging)?;
+
+    Ok(Texture {
+        image,
+        view,
+        format,
+        width,
+        height,
+        mip_levels: 1,
+        allocation,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

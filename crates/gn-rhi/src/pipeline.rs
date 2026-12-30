@@ -27,7 +27,8 @@ pub struct PushConstants {
     pub uv_transform: [f32; 4],
     pub uv_rotation: f32,
     pub pbr_enabled: u32,
-    pub _padding: [f32; 2],
+    pub occlusion_strength: f32,
+    pub _padding: f32,
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -290,6 +291,7 @@ pub struct CubePipeline {
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) descriptor_layout: vk::DescriptorSetLayout,
     pub(crate) material_layout: vk::DescriptorSetLayout,
+    pub(crate) ibl_layout: vk::DescriptorSetLayout,
 }
 
 fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -488,13 +490,44 @@ impl CubePipeline {
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let material_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings);
         // SAFETY: estructura válida; el binding apunta a una variable viva.
         let material_layout = unsafe { device.create_descriptor_set_layout(&material_info, None)? };
 
-        let layouts = [descriptor_layout, material_layout];
+        // Set 2: IBL.
+        let ibl_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let ibl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ibl_bindings);
+        let ibl_layout = unsafe { device.create_descriptor_set_layout(&ibl_info, None)? };
+
+        let layouts = [descriptor_layout, material_layout, ibl_layout];
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .push_constant_ranges(slice::from_ref(&push_range))
             .set_layouts(&layouts);
@@ -545,6 +578,7 @@ impl CubePipeline {
             layout,
             descriptor_layout,
             material_layout,
+            ibl_layout,
         })
     }
 
@@ -557,6 +591,7 @@ impl CubePipeline {
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.material_layout, None);
+            device.destroy_descriptor_set_layout(self.ibl_layout, None);
             device.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }

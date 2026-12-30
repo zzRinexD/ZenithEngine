@@ -1,6 +1,8 @@
 // Cubo texturizado con Lambert de hasta 8 luces (direccional, punto,
 // foco y área; 4e, D105): cada luz marcada proyecta su propia sombra
-// (D75, máx. 4).
+// (D75, máx. 4). La rama PBR (Cook-Torrance GGX) usa ambiente
+// hemisférico + especular aproximado (trasplante #1 de Prowl); los
+// bindings del set 2 (IBL) se conservan para cuando existan datos reales.
 // Cámara, luces y sombras en UBO (set 0), material en set 1. UV
 // origen arriba-izquierda (D37). El pase principal es reverse-Z;
 // los mapas de sombras usan profundidad normal, son independientes.
@@ -36,6 +38,10 @@ struct Camera {
     // x=ambiente (una sola vez), y=número de luces, z=habilitada,
     // w=número de luces con sombra asignadas.
     ambient_intensity: vec4f,
+    // Ambiente hemisférico (trasplante #1, de Prowl): colores lineales de
+    // cielo y suelo. La fuerza sigue en ambient_intensity.x.
+    ambient_sky: vec4f,
+    ambient_ground: vec4f,
     // Una matriz de luz por slot de sombra (4e revisión).
     light_view_projs: array<mat4x4f, 4>,
     // Por slot: x=clip por mundo en ortográfica o -far/(far-near) en
@@ -59,6 +65,11 @@ struct Camera {
 @group(1) @binding(2) var mr_tex: texture_2d<f32>;
 @group(1) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(4) var samp: sampler;
+@group(1) @binding(5) var ao_tex: texture_2d<f32>;
+@group(2) @binding(0) var irradiance_tex: texture_cube<f32>;
+@group(2) @binding(1) var prefiltered_tex: texture_cube<f32>;
+@group(2) @binding(2) var brdf_lut_tex: texture_2d<f32>;
+@group(2) @binding(3) var ibl_sampler: sampler;
 
 // Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
 // se multiplica por la huella r*spread en texels, sin rotación por píxel.
@@ -87,7 +98,8 @@ struct Push {
     uv_transform: vec4f,
     uv_rotation: f32,
     pbr_enabled: u32,
-    _padding: array<f32, 2>,
+    occlusion_strength: f32,
+    _padding: f32,
 }
 
 var<immediate> push: Push;
@@ -219,7 +231,7 @@ fn shadow_factor(
 }
 
 fn d_ggx(ndoth: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
+    let a = clamp(roughness * roughness, 0.001, 1.0);
     let a2 = a * a;
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / (3.14159265 * denom * denom + 1e-7);
@@ -227,6 +239,17 @@ fn d_ggx(ndoth: f32, roughness: f32) -> f32 {
 
 fn f_schlick(cos_theta: f32, f0: vec3f) -> vec3f {
     return f0 + (vec3f(1.0) - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, F0: vec3f, roughness: f32) -> vec3f {
+    let f = clamp(1.0 - cos_theta, 0.0, 1.0);
+    return F0 + (max(vec3f(1.0 - roughness), F0) - F0) * pow(f, 5.0);
+}
+
+// Prowl Lighting.glsl:710-719 — ambiente hemisférico en lineal.
+fn ambient_hemisphere(n: vec3f, sky: vec3f, ground: vec3f) -> vec3f {
+    let up_dot = dot(n, vec3f(0.0, 1.0, 0.0));
+    return mix(ground, sky, up_dot * 0.5 + 0.5);
 }
 
 fn g_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
@@ -318,10 +341,26 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let dp2 = dpdy(input.world_pos);
     let duv1 = dpdx(uv);
     let duv2 = dpdy(uv);
-    let T = normalize(dp1 * duv2.y - dp2 * duv1.y);
-    let B = normalize(cross(N0, T));
-    let TBN = mat3x3f(T, B, N0);
-    let N = normalize(TBN * n_sample);
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    var N: vec3f = N0;
+    if (abs(det) >= 1e-8) {
+        var T = dp1 * duv2.y - dp2 * duv1.y;
+        // Gram-Schmidt: ortonormalizar T contra N0.
+        T = T - N0 * dot(N0, T);
+        let tlen = length(T);
+        if (tlen > 1e-8 && !(T.x != T.x || T.y != T.y || T.z != T.z)) {
+            T = T / tlen;
+            let B = normalize(cross(N0, T));
+            if (!(B.x != B.x || B.y != B.y || B.z != B.z) && length(B) > 1e-8) {
+                let TBN = mat3x3f(T, B, N0);
+                let n_tangent = TBN * n_sample;
+                let nlen = length(n_tangent);
+                if (nlen > 1e-8 && !(n_tangent.x != n_tangent.x || n_tangent.y != n_tangent.y || n_tangent.z != n_tangent.z)) {
+                    N = n_tangent / nlen;
+                }
+            }
+        }
+    }
     let V = normalize(camera.camera_pos.xyz - input.world_pos);
     let light_count = i32(camera.ambient_intensity.y);
     var Lo = vec3f(0.0);
@@ -380,12 +419,32 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
         let ks = F;
         let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
-        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * attenuation * shadow * 3.14159265;
-        Lo += (kd * albedo / 3.14159265 + spec) * radiance_light * ndotl;
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * attenuation * shadow;
+        Lo += (kd * albedo + spec) * radiance_light * ndotl;
     }
-    let ambient = camera.ambient_intensity.x * mix(vec3f(0.03, 0.03, 0.05), vec3f(0.5, 0.5, 0.5), N.y * 0.5 + 0.5) * albedo * 1.2;
     let emissive = textureSample(emissive_tex, samp, uv).rgb;
-    let color = ambient + Lo + emissive;
-    return vec4f(color, base.a);
+    let ao_sample = textureSample(ao_tex, samp, uv);
+    let ao = mix(1.0, ao_sample.r, push.occlusion_strength);
+    // Ambiente (trasplante #1, de Prowl StandardSurface.glsl:115-133):
+    // hemisférico según la normal + especular aproximado con Fresnel
+    // dependiente de la rugosidad. Sustituye al IBL de marcador (cubemap
+    // 1x1 + BRDF LUT falsa) hasta que existan irradiancia/prefiltrado reales.
+    let ambient_light = ambient_hemisphere(N, camera.ambient_sky.rgb, camera.ambient_ground.rgb)
+        * camera.ambient_intensity.x * ao;
+    let diffuse_color = albedo * (1.0 - metallic);
+    let ambient_diffuse = ambient_light * diffuse_color;
+    let F0_env = mix(vec3f(0.04), albedo, metallic);
+    let NdotV_env = max(dot(N, V), 0.0);
+    let F_env = fresnel_schlick_roughness(NdotV_env, F0_env, roughness);
+    let spec_occlusion = 1.0 - roughness * roughness;
+    let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
+    let color = Lo + ambient_diffuse + ambient_specular + emissive;
+    let toned = aces_tonemap(color);
+    return vec4f(toned, base.a);
+}
+
+fn aces_tonemap(x: vec3f) -> vec3f {
+    let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
+    return clamp((x*(a*x+b))/(x*(c*x+d)+e), vec3f(0.0), vec3f(1.0));
 }
 
