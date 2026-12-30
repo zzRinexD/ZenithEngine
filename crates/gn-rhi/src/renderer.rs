@@ -222,10 +222,23 @@ fn cube_mesh_key() -> MeshKey {
         hash: content_hash(&bytes),
     }
 }
+/// Píxel del fallback metallic/roughness: dieléctrico (B=metallic 0) y
+/// rugoso (G=roughness 0.8). Va en UNORM porque son datos, no color.
+const DEFAULT_MR_PIXEL: [u8; 4] = [0, 204, 0, 255];
+
 fn texture_key(rgba: &[u8]) -> TextureKey {
     TextureKey {
         hash: content_hash(rgba),
         srgb: true,
+    }
+}
+
+/// Clave para texturas de datos (normal, MR, AO, emisiva): mismos bytes que
+/// `texture_key` pero en espacio lineal (`srgb: false`) para no chocar en caché.
+fn linear_texture_key(rgba: &[u8]) -> TextureKey {
+    TextureKey {
+        hash: content_hash(rgba),
+        srgb: false,
     }
 }
 /// Tipos de marcador expuestos a `gn-scene` (D55): los handles son fuerte y
@@ -364,8 +377,12 @@ pub struct Renderer {
     #[allow(dead_code)]
     default_texture: Handle<Texture>,
     white_texture: Handle<Texture>,
+    /// Blanco lineal 1x1 (UNORM) para AO por defecto: dato, no color.
+    white_linear_texture: Handle<Texture>,
     normal_texture: Handle<Texture>,
     black_texture: Handle<Texture>,
+    /// MR por defecto dieléctrico (UNORM): G=0.8 rugosidad, B=0 metallic.
+    default_mr_texture: Handle<Texture>,
     /// Infraestructura IBL (B.1).
     ibl_layout: vk::DescriptorSetLayout,
     ibl_set: vk::DescriptorSet,
@@ -1038,6 +1055,7 @@ impl Renderer {
             )?,
             0,
         );
+        // Blanco sRGB 1x1: fallback de albedo (color).
         let white_texture = textures.insert(
             texture_key(&[255, 255, 255, 255]),
             create_texture(
@@ -1050,27 +1068,56 @@ impl Renderer {
             )?,
             0,
         );
+        // Fallbacks de datos: UNORM para que el shader reciba los valores
+        // tal cual (sin conversión sRGB) y con clave lineal para no colisionar
+        // en caché con texturas de color de los mismos bytes.
+        let white_linear_texture = textures.insert(
+            linear_texture_key(&[255, 255, 255, 255]),
+            create_texture(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                &[255, 255, 255, 255],
+                vk::Format::R8G8B8A8_UNORM,
+            )?,
+            0,
+        );
         let normal_texture = textures.insert(
-            texture_key(&[128, 128, 255, 255]),
+            linear_texture_key(&[128, 128, 255, 255]),
             create_texture(
                 &ctx,
                 &mut allocator,
                 1,
                 1,
                 &[128, 128, 255, 255],
-                vk::Format::R8G8B8A8_SRGB,
+                vk::Format::R8G8B8A8_UNORM,
             )?,
             0,
         );
         let black_texture = textures.insert(
-            texture_key(&[0, 0, 0, 255]),
+            linear_texture_key(&[0, 0, 0, 255]),
             create_texture(
                 &ctx,
                 &mut allocator,
                 1,
                 1,
                 &[0, 0, 0, 255],
-                vk::Format::R8G8B8A8_SRGB,
+                vk::Format::R8G8B8A8_UNORM,
+            )?,
+            0,
+        );
+        // MR por defecto dieléctrico: metallic=0 evita que el cubo se vea
+        // casi negro por reflejar todo el entorno como metal.
+        let default_mr_texture = textures.insert(
+            linear_texture_key(&DEFAULT_MR_PIXEL),
+            create_texture(
+                &ctx,
+                &mut allocator,
+                1,
+                1,
+                &DEFAULT_MR_PIXEL,
+                vk::Format::R8G8B8A8_UNORM,
             )?,
             0,
         );
@@ -1210,19 +1257,23 @@ impl Renderer {
             )
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let normal_view = textures.get(&normal_texture).expect("normal fallback").view;
-        let white_view = textures.get(&white_texture).expect("white fallback").view;
+        let default_mr_view = textures.get(&default_mr_texture).expect("mr fallback").view;
+        let white_linear_view = textures
+            .get(&white_linear_texture)
+            .expect("white linear fallback")
+            .view;
         let black_view = textures.get(&black_texture).expect("black fallback").view;
         let normal_info = vk::DescriptorImageInfo::default()
             .image_view(normal_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let mr_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+            .image_view(default_mr_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let white_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+        let ao_info = vk::DescriptorImageInfo::default()
+            .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let material_writes = [
@@ -1267,7 +1318,7 @@ impl Renderer {
                 .dst_array_element(0)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(slice::from_ref(&white_info)),
+                .image_info(slice::from_ref(&ao_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { ctx.device.update_descriptor_sets(&material_writes, &[]) };
@@ -1327,10 +1378,10 @@ impl Renderer {
                     uv_rotation: 0.0,
                     texture: default_texture.clone(),
                     normal_texture: normal_texture.clone(),
-                    mr_texture: white_texture.clone(),
+                    mr_texture: default_mr_texture.clone(),
                     emissive_texture: black_texture.clone(),
                     occlusion_strength: 1.0,
-                    ao_texture: white_texture.clone(),
+                    ao_texture: white_linear_texture.clone(),
                 },
                 0,
             )
@@ -1377,8 +1428,10 @@ impl Renderer {
             default_material,
             default_texture,
             white_texture,
+            white_linear_texture,
             normal_texture,
             black_texture,
+            default_mr_texture,
             ibl_layout: ibl_layout_handle,
             ibl_set,
             ibl_sampler,
@@ -1927,26 +1980,53 @@ impl Renderer {
         Ok(handle)
     }
 
-    /// Sube una textura RGBA8 (con mipmaps) y devuelve su handle fuerte.
+    /// Sube una textura RGBA8 de color (sRGB, con mipmaps) y devuelve su
+    /// handle fuerte. Para mapas de datos (normal, MR, AO, emisiva) usa
+    /// `upload_texture_linear`.
     pub fn upload_texture(
         &mut self,
         rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Result<Handle<Texture>> {
-        let key = texture_key(rgba);
+        self.upload_texture_with_color_space(rgba, width, height, true)
+    }
+
+    /// Sube una textura RGBA8 de datos en espacio lineal (UNORM, con mipmaps)
+    /// y devuelve su handle fuerte. Los datos (normales, metallic/roughness,
+    /// oclusión, emisiva) no deben decodificarse como sRGB: el shader espera
+    /// los valores lineales tal cual.
+    pub fn upload_texture_linear(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Handle<Texture>> {
+        self.upload_texture_with_color_space(rgba, width, height, false)
+    }
+
+    fn upload_texture_with_color_space(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        srgb: bool,
+    ) -> Result<Handle<Texture>> {
+        let key = if srgb {
+            texture_key(rgba)
+        } else {
+            linear_texture_key(rgba)
+        };
         if let Some(handle) = self.textures.hit(&key) {
             self.log_resource_stats("carga", 0, 0, 0);
             return Ok(handle);
         }
-        let texture = create_texture(
-            &self.ctx,
-            &mut self.allocator,
-            width,
-            height,
-            rgba,
-            vk::Format::R8G8B8A8_SRGB,
-        )?;
+        let format = if srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let texture = create_texture(&self.ctx, &mut self.allocator, width, height, rgba, format)?;
         let handle = self.textures.insert(key, texture, self.frame_counter);
         self.log_resource_stats("carga", 0, 0, 0);
         Ok(handle)
@@ -2036,10 +2116,15 @@ impl Renderer {
             .get(&self.normal_texture)
             .expect("normal fallback")
             .view;
-        let white_view = self
+        let default_mr_view = self
             .textures
-            .get(&self.white_texture)
-            .expect("white fallback")
+            .get(&self.default_mr_texture)
+            .expect("mr fallback")
+            .view;
+        let white_linear_view = self
+            .textures
+            .get(&self.white_linear_texture)
+            .expect("white linear fallback")
             .view;
         let black_view = self
             .textures
@@ -2050,13 +2135,13 @@ impl Renderer {
             .image_view(normal_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let mr_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+            .image_view(default_mr_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let white_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+        let ao_info = vk::DescriptorImageInfo::default()
+            .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -2094,7 +2179,7 @@ impl Renderer {
                 .dst_binding(5)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(slice::from_ref(&white_info)),
+                .image_info(slice::from_ref(&ao_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -2111,10 +2196,10 @@ impl Renderer {
                     uv_rotation,
                     texture,
                     normal_texture: self.normal_texture.clone(),
-                    mr_texture: self.white_texture.clone(),
+                    mr_texture: self.default_mr_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
-                    ao_texture: self.white_texture.clone(),
+                    ao_texture: self.white_linear_texture.clone(),
                 },
                 self.frame_counter,
             )
@@ -2139,25 +2224,28 @@ impl Renderer {
         uv_offset: [f32; 2],
         uv_rotation: f32,
     ) -> Result<MaterialHandle> {
+        // Albedo es color: sRGB. Normal, MR, emisiva y oclusión son datos
+        // (vectores/coeficientes), así que siempre van en UNORM lineal; si se
+        // decodificaran como sRGB el shader recibiría valores sesgados.
         let albedo_handle = match albedo {
             Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
             None => self.white_texture.clone(),
         };
         let normal_handle = match normal {
-            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
             None => self.normal_texture.clone(),
         };
         let mr_handle = match metallic_roughness {
-            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
-            None => self.white_texture.clone(),
+            Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
+            None => self.default_mr_texture.clone(),
         };
         let emissive_handle = match emissive {
-            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
             None => self.black_texture.clone(),
         };
         let occlusion_handle = match occlusion {
-            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
-            None => self.white_texture.clone(),
+            Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
+            None => self.white_linear_texture.clone(),
         };
         let albedo_view = self.textures.get(&albedo_handle).expect("albedo").view;
         let normal_view = self.textures.get(&normal_handle).expect("normal").view;
@@ -2318,10 +2406,15 @@ impl Renderer {
             .get(&self.normal_texture)
             .expect("normal fallback")
             .view;
-        let white_view = self
+        let default_mr_view = self
             .textures
-            .get(&self.white_texture)
-            .expect("white fallback")
+            .get(&self.default_mr_texture)
+            .expect("mr fallback")
+            .view;
+        let white_linear_view = self
+            .textures
+            .get(&self.white_linear_texture)
+            .expect("white linear fallback")
             .view;
         let black_view = self
             .textures
@@ -2332,13 +2425,13 @@ impl Renderer {
             .image_view(normal_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let mr_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+            .image_view(default_mr_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let emissive_info = vk::DescriptorImageInfo::default()
             .image_view(black_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let white_info = vk::DescriptorImageInfo::default()
-            .image_view(white_view)
+        let ao_info = vk::DescriptorImageInfo::default()
+            .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -2376,7 +2469,7 @@ impl Renderer {
                 .dst_binding(5)
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(slice::from_ref(&white_info)),
+                .image_info(slice::from_ref(&ao_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2392,10 +2485,10 @@ impl Renderer {
                     uv_rotation,
                     texture,
                     normal_texture: self.normal_texture.clone(),
-                    mr_texture: self.white_texture.clone(),
+                    mr_texture: self.default_mr_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
-                    ao_texture: self.white_texture.clone(),
+                    ao_texture: self.white_linear_texture.clone(),
                 },
                 self.frame_counter,
             )
@@ -5634,6 +5727,31 @@ mod swapchain_tests {
     #[test]
     fn zero_extent_never_recreates() {
         assert!(!should_recreate_swapchain((1280, 720), (0, 0), true));
+    }
+}
+
+/// Claves de caché de texturas (trasplante #2): color y dato con los mismos
+/// bytes no deben compartir entrada ni formato.
+#[cfg(test)]
+mod texture_key_tests {
+    use super::{DEFAULT_MR_PIXEL, linear_texture_key, texture_key};
+
+    #[test]
+    fn color_and_data_keys_differ_only_in_color_space() {
+        let rgba = [128u8, 128, 255, 255];
+        let color = texture_key(&rgba);
+        let data = linear_texture_key(&rgba);
+        assert_ne!(color, data, "color sRGB y dato UNORM no comparten clave");
+        assert_eq!(color.hash, data.hash, "el hash de contenido es el mismo");
+        assert!(color.srgb, "albedo se carga como sRGB");
+        assert!(!data.srgb, "normal/MR/AO/emisiva se cargan como UNORM");
+    }
+
+    #[test]
+    fn default_mr_pixel_is_rough_dielectric() {
+        assert_eq!(DEFAULT_MR_PIXEL[2], 0, "B=metallic 0: dieléctrico");
+        assert_eq!(DEFAULT_MR_PIXEL[1], 204, "G=roughness 0.8");
+        assert_eq!(DEFAULT_MR_PIXEL, [0, 204, 0, 255]);
     }
 }
 
