@@ -99,7 +99,11 @@ struct Push {
     uv_rotation: f32,
     pbr_enabled: u32,
     occlusion_strength: f32,
-    _padding: f32,
+    alpha_mode: u32,
+    alpha_cutoff: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
 var<immediate> push: Push;
@@ -273,6 +277,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let tiling = max(push.uv_transform.xy, vec2f(0.001, 0.001));
     uv = uv * tiling + push.uv_transform.zw;
     let base = textureSample(albedo_tex, samp, uv) * push.color;
+    // MASK: descarta los texels por debajo del umbral antes de iluminar.
+    if (push.alpha_mode == 1u && base.a < push.alpha_cutoff) {
+        discard;
+    }
 
     if (push.pbr_enabled == 0u) {
         let n = normalize(input.normal);

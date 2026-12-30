@@ -26,6 +26,15 @@ pub struct ImageData {
     pub pixels: Vec<u8>,
 }
 
+/// Modo de alfa de un material glTF (`alphaMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MaterialAlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
 /// Material base (sin PBR): factor de color + textura base opcional.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterialData {
@@ -40,6 +49,8 @@ pub struct MaterialData {
     pub occlusion_strength: f32,
     pub emissive_texture: Option<usize>,
     pub emissive_factor: [f32; 3],
+    pub alpha_mode: MaterialAlphaMode,
+    pub alpha_cutoff: f32,
 }
 
 /// Primitiva de dibujo: posiciones, normales, uv0, índices u32 y material.
@@ -313,7 +324,6 @@ fn load_gltf_inner(
 
     // Materiales.
     let mut materials = Vec::new();
-    let mut warned_alpha: Option<&'static str> = None;
     let mut warned_double = false;
     for material in document.materials() {
         let pbr = material.pbr_metallic_roughness();
@@ -332,13 +342,12 @@ fn load_gltf_inner(
         let emissive_texture = material
             .emissive_texture()
             .map(|info| info.texture().source().index());
-        if material.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            warned_alpha = Some(match material.alpha_mode() {
-                gltf::material::AlphaMode::Mask => "MASK",
-                gltf::material::AlphaMode::Blend => "BLEND",
-                _ => "OPAQUE",
-            });
-        }
+        let alpha_mode = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => MaterialAlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => MaterialAlphaMode::Mask,
+            gltf::material::AlphaMode::Blend => MaterialAlphaMode::Blend,
+        };
+        let alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
         if material.double_sided() {
             warned_double = true;
         }
@@ -375,6 +384,8 @@ fn load_gltf_inner(
             occlusion_strength,
             emissive_texture,
             emissive_factor,
+            alpha_mode,
+            alpha_cutoff,
         });
     }
 
@@ -627,9 +638,6 @@ fn load_gltf_inner(
     }
     if warned_vertex_color {
         notes.push("vertex color (COLOR_0)".into());
-    }
-    if let Some(mode) = warned_alpha {
-        notes.push(format!("alphaMode={mode}"));
     }
     if warned_double {
         notes.push("doubleSided".into());
@@ -1365,8 +1373,9 @@ mod tests {
 
     #[test]
     fn ignored_features_load_with_single_summary() {
-        // Animación + cámara + vertex color + alphaMode BLEND: un único aviso
-        // resumido (se registra) y el modelo carga.
+        // Animación + cámara + vertex color: un único aviso resumido (se
+        // registra) y el modelo carga. alphaMode BLEND ya se soporta y no
+        // debe aparecer en el aviso.
         let gltf = r#"{"asset":{"version":"2.0"},
             "buffers":[{"uri":"DATA","byteLength":36}],
             "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
@@ -1386,14 +1395,97 @@ mod tests {
         let path = temp_file("ignored", gltf.as_bytes());
         let (model, warns) = captured_warns(|| load_gltf(&path).unwrap());
         assert_eq!(model.primitives.len(), 1);
+        assert_eq!(
+            model.materials[0].alpha_mode,
+            MaterialAlphaMode::Blend,
+            "alphaMode BLEND debe parsearse al campo"
+        );
         assert_eq!(warns.len(), 1, "exactamente 1 WARN resumido: {warns:?}");
-        for feature in ["animación", "cámara", "vertex color", "alphaMode=BLEND"] {
+        for feature in ["animación", "cámara", "vertex color"] {
             assert!(
                 warns[0].contains(feature),
                 "el WARN debe mencionar '{feature}': {}",
                 warns[0]
             );
         }
+        assert!(
+            !warns[0].contains("alphaMode"),
+            "alphaMode ya no se ignora: {}",
+            warns[0]
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// glTF mínimo de un triángulo con un material asignado a la primitiva.
+    fn tri_gltf_with_materials(materials: &str) -> String {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let uri = data_uri(&bin);
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[
+              {{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}},
+              {{"buffer":0,"byteOffset":36,"byteLength":6,"target":34963}}
+            ],
+            "accessors":[
+              {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}},
+              {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}
+            ],
+            "materials":{materials},
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        )
+    }
+
+    #[test]
+    fn material_alpha_mode_opaque_by_default() {
+        let gltf = tri_gltf_with_materials(r#"[{"pbrMetallicRoughness":{}}]"#);
+        let path = temp_file("alpha_opaque", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.materials.len(), 1);
+        assert_eq!(model.materials[0].alpha_mode, MaterialAlphaMode::Opaque);
+        assert_eq!(model.materials[0].alpha_cutoff, 0.5);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn material_alpha_mode_mask_default_cutoff() {
+        let gltf = tri_gltf_with_materials(r#"[{"alphaMode":"MASK"}]"#);
+        let path = temp_file("alpha_mask_default", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.materials.len(), 1);
+        assert_eq!(model.materials[0].alpha_mode, MaterialAlphaMode::Mask);
+        assert_eq!(model.materials[0].alpha_cutoff, 0.5);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn material_alpha_mode_mask_explicit_cutoff() {
+        let gltf = tri_gltf_with_materials(r#"[{"alphaMode":"MASK","alphaCutoff":0.25}]"#);
+        let path = temp_file("alpha_mask_cutoff", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.materials.len(), 1);
+        assert_eq!(model.materials[0].alpha_mode, MaterialAlphaMode::Mask);
+        assert_eq!(model.materials[0].alpha_cutoff, 0.25);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn material_alpha_mode_blend() {
+        let gltf = tri_gltf_with_materials(r#"[{"alphaMode":"BLEND"}]"#);
+        let path = temp_file("alpha_blend", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.materials.len(), 1);
+        assert_eq!(model.materials[0].alpha_mode, MaterialAlphaMode::Blend);
         let _ = fs::remove_file(&path);
     }
 }

@@ -883,9 +883,15 @@ impl DemoApp {
                     let img = &model.images[i];
                     (img.pixels.as_slice(), img.width, img.height)
                 });
-                match renderer.upload_material(
+                match renderer.upload_material_with_alpha(
                     material.base_color_factor,
                     image,
+                    match material.alpha_mode {
+                        gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
+                        gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
+                        gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
+                    },
+                    material.alpha_cutoff,
                     gn_rhi::TextureWrapMode::Repeat,
                     [1.0, 1.0],
                     [0.0, 0.0],
@@ -941,9 +947,15 @@ impl DemoApp {
                 (img.pixels.as_slice(), img.width, img.height)
             });
             if renderer
-                .upload_material(
+                .upload_material_with_alpha(
                     material.base_color_factor,
                     image,
+                    match material.alpha_mode {
+                        gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
+                        gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
+                        gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
+                    },
+                    material.alpha_cutoff,
                     gn_rhi::TextureWrapMode::Repeat,
                     [1.0, 1.0],
                     [0.0, 0.0],

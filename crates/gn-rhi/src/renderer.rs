@@ -195,11 +195,24 @@ struct MeshKey {
 
 use crate::TextureWrapMode;
 
+/// Modo de alfa de un material en GPU. Coincide en valor con el `alpha_mode`
+/// que recibe el shader por push constants (0 opaco, 1 máscara, 2 mezcla).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AlphaMode {
+    #[default]
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MaterialKey {
     texture: TextureKey,
     color: [u32; 4],
     wrap_mode: TextureWrapMode,
+    alpha_mode: AlphaMode,
+    alpha_cutoff_bits: u32,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -310,6 +323,10 @@ pub struct GpuMaterial {
     uv_tiling: [f32; 2],
     uv_offset: [f32; 2],
     uv_rotation: f32,
+    /// Modo de alfa (opaco, máscara con corte o mezcla transparente).
+    alpha_mode: AlphaMode,
+    /// Umbral de `discard` para `AlphaMode::Mask`.
+    alpha_cutoff: f32,
     /// Handle fuerte: mantiene viva la textura mientras el material exista.
     #[allow(dead_code)]
     texture: Handle<Texture>,
@@ -593,6 +610,7 @@ fn shadow_fingerprint(
     valid_items: &[(bool, bool)],
     bounds: Option<&Aabb>,
     light_matrix: Mat4,
+    shadow_flags: &[u8],
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -622,6 +640,8 @@ fn shadow_fingerprint(
             value.to_bits().hash(&mut hasher);
         }
     }
+    // 1 = la sub-malla proyecta sombra (Opaque/Mask), 0 = Blend omitida.
+    shadow_flags.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1368,6 +1388,8 @@ impl Renderer {
                         1.0f32.to_bits(),
                     ],
                     wrap_mode: TextureWrapMode::Repeat,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff_bits: 0.5f32.to_bits(),
                 },
                 GpuMaterial {
                     set: material_set,
@@ -1376,6 +1398,8 @@ impl Renderer {
                     uv_tiling: [1.0, 1.0],
                     uv_offset: [0.0, 0.0],
                     uv_rotation: 0.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
                     texture: default_texture.clone(),
                     normal_texture: normal_texture.clone(),
                     mr_texture: default_mr_texture.clone(),
@@ -2070,6 +2094,32 @@ impl Renderer {
         uv_offset: [f32; 2],
         uv_rotation: f32,
     ) -> Result<MaterialHandle> {
+        self.upload_material_with_alpha(
+            color,
+            image,
+            AlphaMode::Opaque,
+            0.5,
+            wrap_mode,
+            uv_tiling,
+            uv_offset,
+            uv_rotation,
+        )
+    }
+
+    /// Sube un material con modo de alfa explícito (opaco, máscara o mezcla)
+    /// y umbral de corte para `Mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_material_with_alpha(
+        &mut self,
+        color: [f32; 4],
+        image: Option<(&[u8], u32, u32)>,
+        alpha_mode: AlphaMode,
+        alpha_cutoff: f32,
+        wrap_mode: TextureWrapMode,
+        uv_tiling: [f32; 2],
+        uv_offset: [f32; 2],
+        uv_rotation: f32,
+    ) -> Result<MaterialHandle> {
         let texture_key_value = match image {
             Some((rgba, _, _)) => texture_key(rgba),
             None => texture_key(&[255, 255, 255, 255]),
@@ -2078,6 +2128,8 @@ impl Renderer {
             texture: texture_key_value,
             color: color.map(f32::to_bits),
             wrap_mode,
+            alpha_mode,
+            alpha_cutoff_bits: alpha_cutoff.to_bits(),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2194,6 +2246,8 @@ impl Renderer {
                     uv_tiling,
                     uv_offset,
                     uv_rotation,
+                    alpha_mode,
+                    alpha_cutoff,
                     texture,
                     normal_texture: self.normal_texture.clone(),
                     mr_texture: self.default_mr_texture.clone(),
@@ -2210,6 +2264,7 @@ impl Renderer {
 
     /// Sube un material completo (albedo + normal + metallic_roughness + emissive)
     /// (D155) y devuelve su handle fuerte.
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_material_pbr(
         &mut self,
         color: [f32; 4],
@@ -2223,6 +2278,8 @@ impl Renderer {
         uv_tiling: [f32; 2],
         uv_offset: [f32; 2],
         uv_rotation: f32,
+        alpha_mode: AlphaMode,
+        alpha_cutoff: f32,
     ) -> Result<MaterialHandle> {
         // Albedo es color: sRGB. Normal, MR, emisiva y oclusión son datos
         // (vectores/coeficientes), así que siempre van en UNORM lineal; si se
@@ -2325,6 +2382,8 @@ impl Renderer {
                     ),
                     color: color.map(f32::to_bits),
                     wrap_mode,
+                    alpha_mode,
+                    alpha_cutoff_bits: alpha_cutoff.to_bits(),
                 },
                 GpuMaterial {
                     set,
@@ -2333,6 +2392,8 @@ impl Renderer {
                     uv_tiling,
                     uv_offset,
                     uv_rotation,
+                    alpha_mode,
+                    alpha_cutoff,
                     texture: albedo_handle,
                     normal_texture: normal_handle,
                     mr_texture: mr_handle,
@@ -2372,6 +2433,8 @@ impl Renderer {
             texture: texture_key_value,
             color: color.map(f32::to_bits),
             wrap_mode,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff_bits: 0.5f32.to_bits(),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2483,6 +2546,8 @@ impl Renderer {
                     uv_tiling,
                     uv_offset,
                     uv_rotation,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
                     texture,
                     normal_texture: self.normal_texture.clone(),
                     mr_texture: self.default_mr_texture.clone(),
@@ -2627,6 +2692,44 @@ impl Renderer {
         // 4e revisión (D105): cada luz marcada con slot tiene su
         // propia matriz de luz (misma caja de escena, su dirección) y
         // sus propios parámetros de bias; sin slots no hay pases.
+        // `shadow_flags` indica por sub-malla si proyecta sombra (1) o es
+        // vidrio Blend omitido (0), para que cambiar el modo de alfa
+        // invalide la caché del mapa.
+        let mut shadow_flags: Vec<u8> = Vec::new();
+        for (item, (mesh_ok, _)) in draw_items.iter().zip(valid_items.iter()) {
+            if !mesh_ok {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get_by_key(&item.mesh) else {
+                continue;
+            };
+            let use_mesh_materials = !mesh.materials.is_empty();
+            if mesh.sub_meshes.is_empty() {
+                let alpha_mode = self
+                    .materials
+                    .get_by_key(&item.material)
+                    .map(|material| material.alpha_mode)
+                    .unwrap_or(AlphaMode::Opaque);
+                shadow_flags.push(u8::from(alpha_mode != AlphaMode::Blend));
+            } else {
+                for sub in &mesh.sub_meshes {
+                    let mat_handle = if use_mesh_materials {
+                        mesh.materials
+                            .get(sub.material_index)
+                            .cloned()
+                            .unwrap_or(item.material.clone())
+                    } else {
+                        item.material.clone()
+                    };
+                    let alpha_mode = self
+                        .materials
+                        .get_by_key(&mat_handle)
+                        .map(|material| material.alpha_mode)
+                        .unwrap_or(AlphaMode::Opaque);
+                    shadow_flags.push(u8::from(alpha_mode != AlphaMode::Blend));
+                }
+            }
+        }
         let (slots, _) = shadow_slots(&self.lights);
         let mut shadow_plans: Vec<ShadowSlotPlan> = Vec::new();
         let mut light_view_projs = [Mat4::IDENTITY.to_cols_array(); MAX_SHADOW_LIGHTS];
@@ -2688,8 +2791,13 @@ impl Renderer {
                 // Caché (4c.6 parcial): este slot/frame solo regraba
                 // si la huella (dirección + escena) cambió desde que
                 // se grabó su imagen actual.
-                let fingerprint =
-                    shadow_fingerprint(draw_items, valid_items, Some(&bounds), matrix);
+                let fingerprint = shadow_fingerprint(
+                    draw_items,
+                    valid_items,
+                    Some(&bounds),
+                    matrix,
+                    &shadow_flags,
+                );
                 let needs_record = self.shadow_cache[slot][frame] != Some(fingerprint);
                 shadow_plans.push(ShadowSlotPlan {
                     slot,
@@ -2922,6 +3030,7 @@ impl Renderer {
                 &shadow_lights,
                 row_pitch,
                 view_proj,
+                camera.position,
                 true,
                 draw_items,
                 &valid_items,
@@ -3217,6 +3326,7 @@ impl Renderer {
                 &shadow_lights,
                 row_pitch,
                 proj * view,
+                eye,
                 show_helpers,
                 draw_items,
                 &valid_items,
@@ -3759,7 +3869,9 @@ impl Renderer {
                     uv_rotation: 0.0,
                     pbr_enabled: 0,
                     occlusion_strength: 0.0,
-                    _padding: 0.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    _padding: [0.0; 3],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4038,7 +4150,9 @@ impl Renderer {
                     uv_rotation: 0.0,
                     pbr_enabled: 0,
                     occlusion_strength: 0.0,
-                    _padding: 0.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    _padding: [0.0; 3],
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4268,6 +4382,7 @@ impl Renderer {
         shadow_lights: &[(usize, Mat4)],
         row_pitch: u32,
         view_proj: Mat4,
+        eye: Vec3,
         show_helpers: bool,
         draw_items: &[DrawItem],
         valid_items: &[(bool, bool)],
@@ -4392,20 +4507,21 @@ impl Renderer {
             device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
             // Fondo del mundo primero (sin depth): la escena se dibuja encima.
             self.draw_background(command_buffer, self.descriptor_sets[frame]);
-            device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.pipeline,
-            );
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline.layout,
-                0,
-                slice::from_ref(&self.descriptor_sets[frame]),
-                &[],
-            );
-            for (item, (mesh_ok, material_ok)) in draw_items.iter().zip(valid_items.iter()) {
+            // Clasificación por modo de alfa: Opaque/Mask van al pipeline
+            // opaco (con escritura de profundidad); Blend va a la cola
+            // transparente que se dibuja después, ordenada de atrás hacia
+            // delante por sub-malla/draw call (sin OIT por triángulo).
+            struct PendingDraw {
+                item_index: usize,
+                sub: SubMesh,
+                material: Handle<Material>,
+                distance_sq: f32,
+            }
+            let mut opaque_draws: Vec<PendingDraw> = Vec::new();
+            let mut transparent_draws: Vec<PendingDraw> = Vec::new();
+            for (item_index, (item, (mesh_ok, material_ok))) in
+                draw_items.iter().zip(valid_items.iter()).enumerate()
+            {
                 if !mesh_ok {
                     continue;
                 }
@@ -4425,6 +4541,10 @@ impl Renderer {
                     mesh.sub_meshes.clone()
                 };
                 let use_mesh_materials = !mesh.materials.is_empty();
+                let center_world = item
+                    .model
+                    .transform_point3((mesh.bounds.min + mesh.bounds.max) * 0.5);
+                let distance_sq = (center_world - eye).length_squared();
                 for sub in subs {
                     if mesh.sub_meshes.is_empty() && !material_ok {
                         continue;
@@ -4437,71 +4557,121 @@ impl Renderer {
                     } else {
                         item.material.clone()
                     };
-                    let material = match self.materials.get_by_key(&mat_handle) {
-                        Some(material) => material,
-                        None => continue,
+                    let Some(material) = self.materials.get_by_key(&mat_handle) else {
+                        continue;
                     };
-                    let push = PushConstants {
-                        model: item.model,
-                        color: material.color,
-                        uv_transform: [
-                            material.uv_tiling[0],
-                            material.uv_tiling[1],
-                            material.uv_offset[0],
-                            material.uv_offset[1],
-                        ],
-                        uv_rotation: material.uv_rotation,
-                        pbr_enabled: if self.pbr_enabled { 1 } else { 0 },
-                        occlusion_strength: material.occlusion_strength,
-                        _padding: 0.0,
+                    let pending = PendingDraw {
+                        item_index,
+                        sub,
+                        material: mat_handle,
+                        distance_sq,
                     };
-                    let bytes: &[u8] = slice::from_raw_parts(
-                        &push as *const PushConstants as *const u8,
-                        std::mem::size_of::<PushConstants>(),
-                    );
-                    device.cmd_push_constants(
-                        command_buffer,
-                        self.pipeline.layout,
-                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        bytes,
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline.layout,
-                        1,
-                        slice::from_ref(&material.set),
-                        &[],
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipeline.layout,
-                        2,
-                        slice::from_ref(&self.ibl_set),
-                        &[],
-                    );
-                    device.cmd_bind_vertex_buffers(
-                        command_buffer,
-                        0,
-                        slice::from_ref(&mesh.vertex.buffer),
-                        &[0],
-                    );
-                    device.cmd_bind_index_buffer(
-                        command_buffer,
-                        mesh.index.buffer,
-                        0,
-                        vk::IndexType::UINT32,
-                    );
-                    device.cmd_draw_indexed(
-                        command_buffer,
-                        sub.index_count,
-                        1,
-                        sub.index_offset,
-                        0,
-                        0,
-                    );
+                    match material.alpha_mode {
+                        AlphaMode::Blend => transparent_draws.push(pending),
+                        AlphaMode::Opaque | AlphaMode::Mask => opaque_draws.push(pending),
+                    }
+                }
+            }
+
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline.layout,
+                0,
+                slice::from_ref(&self.descriptor_sets[frame]),
+                &[],
+            );
+            let draw_pending = |pending: &PendingDraw| -> Result<()> {
+                let item = &draw_items[pending.item_index];
+                let Some(mesh) = self.meshes.get_by_key(&item.mesh) else {
+                    return Ok(());
+                };
+                let Some(material) = self.materials.get_by_key(&pending.material) else {
+                    return Ok(());
+                };
+                let push = PushConstants {
+                    model: item.model,
+                    color: material.color,
+                    uv_transform: [
+                        material.uv_tiling[0],
+                        material.uv_tiling[1],
+                        material.uv_offset[0],
+                        material.uv_offset[1],
+                    ],
+                    uv_rotation: material.uv_rotation,
+                    pbr_enabled: if self.pbr_enabled { 1 } else { 0 },
+                    occlusion_strength: material.occlusion_strength,
+                    alpha_mode: material.alpha_mode as u32,
+                    alpha_cutoff: material.alpha_cutoff,
+                    _padding: [0.0; 3],
+                };
+                let bytes: &[u8] = slice::from_raw_parts(
+                    &push as *const PushConstants as *const u8,
+                    std::mem::size_of::<PushConstants>(),
+                );
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.pipeline.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytes,
+                );
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.layout,
+                    1,
+                    slice::from_ref(&material.set),
+                    &[],
+                );
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.layout,
+                    2,
+                    slice::from_ref(&self.ibl_set),
+                    &[],
+                );
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    0,
+                    slice::from_ref(&mesh.vertex.buffer),
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    command_buffer,
+                    mesh.index.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                device.cmd_draw_indexed(
+                    command_buffer,
+                    pending.sub.index_count,
+                    1,
+                    pending.sub.index_offset,
+                    0,
+                    0,
+                );
+                Ok(())
+            };
+            for pending in &opaque_draws {
+                draw_pending(pending)?;
+            }
+            if !transparent_draws.is_empty() {
+                // Más lejos primero: cada capa se mezcla sobre lo ya dibujado.
+                transparent_draws.sort_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline.transparent_pipeline,
+                );
+                for pending in &transparent_draws {
+                    draw_pending(pending)?;
                 }
             }
 
@@ -4706,7 +4876,25 @@ impl Renderer {
                 } else {
                     mesh.sub_meshes.clone()
                 };
+                let use_mesh_materials = !mesh.materials.is_empty();
                 for sub in subs {
+                    // El vidrio (Blend) no proyecta sombra; Mask y Opaque sí.
+                    let mat_handle = if use_mesh_materials {
+                        mesh.materials
+                            .get(sub.material_index)
+                            .cloned()
+                            .unwrap_or(item.material.clone())
+                    } else {
+                        item.material.clone()
+                    };
+                    let alpha_mode = self
+                        .materials
+                        .get_by_key(&mat_handle)
+                        .map(|material| material.alpha_mode)
+                        .unwrap_or(AlphaMode::Opaque);
+                    if alpha_mode == AlphaMode::Blend {
+                        continue;
+                    }
                     let push = ShadowPush {
                         model: item.model,
                         light_view_proj,
@@ -5762,8 +5950,8 @@ mod offscreen_tests {
     use gn_core::Camera;
     use gn_math::{Mat4, Vec3};
 
-    use super::{DrawItem, LightData, LightKind, Renderer};
-    use crate::{Context, UiItem};
+    use super::{AlphaMode, DrawItem, LightData, LightKind, Renderer};
+    use crate::{Context, TextureWrapMode, UiItem};
 
     fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let index = ((y * width + x) * 4) as usize;
@@ -6179,6 +6367,313 @@ mod offscreen_tests {
         gn_log::assert_clean("test picking_paints_exact_id_color_at_center");
     }
 
+    /// Trasplante #3: un material `Blend` se mezcla sobre el objeto opaco de
+    /// detrás con `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA` en espacio lineal.
+    #[test]
+    fn alpha_blend_mixes_transparent_over_opaque() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        // Sin rejilla ni ejes: el tinte y el eje Z taparían la medida de color.
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, true, true)
+            .expect("renderer sin swapchain");
+        renderer.set_pbr_enabled(false);
+        renderer.set_lights(&[], 0.0);
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let cube = renderer.cube_mesh();
+        let green = renderer
+            .upload_material(
+                [0.0, 1.0, 0.0, 1.0],
+                None,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material verde");
+        let red_half = renderer
+            .upload_material_with_alpha(
+                [1.0, 0.0, 0.0, 0.5],
+                None,
+                AlphaMode::Blend,
+                0.5,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material transparente");
+        // Quad de una sola cara en XY (frente al fondo) para que la mezcla
+        // sea exactamente una capa; el cubo con cull NONE mezclaría sus dos
+        // caras y el resultado sería 0.75/0.25 en vez de 0.5/0.5.
+        let quad = renderer
+            .upload_mesh(
+                &[
+                    [-2.0, -2.0, 0.0],
+                    [2.0, -2.0, 0.0],
+                    [2.0, 2.0, 0.0],
+                    [-2.0, 2.0, 0.0],
+                ],
+                &[[0.0, 0.0, 1.0]; 4],
+                &[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+                &[0, 1, 2, 0, 2, 3],
+            )
+            .expect("quad del cristal");
+        let backdrop = DrawItem {
+            mesh: cube,
+            material: green,
+            model: Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0))
+                * Mat4::from_scale(Vec3::splat(4.0)),
+        };
+        let glass = DrawItem {
+            mesh: quad,
+            material: red_half,
+            model: Mat4::from_translation(Vec3::new(0.0, 0.45, 1.0)),
+        };
+        let opaque_only = renderer
+            .render_offscreen(64, 64, &camera, &[backdrop.clone()])
+            .expect("render del fondo opaco");
+        let blended = renderer
+            .render_offscreen(64, 64, &camera, &[backdrop, glass])
+            .expect("render con cristal");
+        let background = pixel(&opaque_only.rgba, 64, 32, 32);
+        let mixed = pixel(&blended.rgba, 64, 32, 32);
+        assert!(
+            background[1] > 240 && background[0] < 10 && background[2] < 10,
+            "el fondo opaco debe ser verde puro: {background:?}"
+        );
+        // Mezcla en lineal (framebuffer sRGB): 0.5*rojo + 0.5*verde =
+        // (0.5, 0.5, 0) -> sRGB ~188 en R y G, B ~0.
+        assert!(
+            (i32::from(mixed[0]) - 188).abs() <= 6
+                && (i32::from(mixed[1]) - 188).abs() <= 6
+                && mixed[2] < 10,
+            "mezcla alfa esperada ~(188,188,0), obtenida {mixed:?}"
+        );
+        gn_log::assert_clean("test alpha_blend_mixes_transparent_over_opaque");
+    }
+
+    /// Trasplante #3: `Mask` descarta los píxeles con alfa bajo el corte
+    /// (revelando el fondo) y conserva los que lo superan.
+    #[test]
+    fn alpha_mask_discards_below_cutoff_and_reveals_backdrop() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        // Sin rejilla ni ejes: el tinte y el eje Z taparían la medida de color.
+        let mut renderer = Renderer::new_headless(context.clone(), 64, 64, false, true, true)
+            .expect("renderer sin swapchain");
+        renderer.set_pbr_enabled(false);
+        renderer.set_lights(&[], 0.0);
+        let camera = Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3);
+        let cube = renderer.cube_mesh();
+        let green = renderer
+            .upload_material(
+                [0.0, 1.0, 0.0, 1.0],
+                None,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material verde");
+        let discarded = renderer
+            .upload_material_with_alpha(
+                [1.0, 0.0, 0.0, 0.2],
+                None,
+                AlphaMode::Mask,
+                0.5,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material máscara descartado");
+        let kept = renderer
+            .upload_material_with_alpha(
+                [1.0, 0.0, 0.0, 0.8],
+                None,
+                AlphaMode::Mask,
+                0.5,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material máscara conservado");
+        let backdrop = DrawItem {
+            mesh: cube.clone(),
+            material: green,
+            model: Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0))
+                * Mat4::from_scale(Vec3::splat(4.0)),
+        };
+        let mask_item = |material| DrawItem {
+            mesh: cube.clone(),
+            material,
+            model: Mat4::IDENTITY,
+        };
+        let backdrop_only = renderer
+            .render_offscreen(64, 64, &camera, &[backdrop.clone()])
+            .expect("render del fondo");
+        let with_discard = renderer
+            .render_offscreen(64, 64, &camera, &[backdrop.clone(), mask_item(discarded)])
+            .expect("render con máscara descartada");
+        let with_kept = renderer
+            .render_offscreen(64, 64, &camera, &[backdrop, mask_item(kept)])
+            .expect("render con máscara conservada");
+        let reference = pixel(&backdrop_only.rgba, 64, 32, 32);
+        let revealed = pixel(&with_discard.rgba, 64, 32, 32);
+        let visible = pixel(&with_kept.rgba, 64, 32, 32);
+        assert!(
+            reference[1] > 240 && reference[0] < 10,
+            "el fondo de referencia debe ser verde: {reference:?}"
+        );
+        assert_eq!(
+            revealed, reference,
+            "el alfa 0.2 < 0.5 debe descartarse y revelar el fondo"
+        );
+        assert!(
+            visible[0] > 240 && visible[1] < 10 && visible[2] < 10,
+            "el alfa 0.8 >= 0.5 debe dibujarse opaco en rojo: {visible:?}"
+        );
+        gn_log::assert_clean("test alpha_mask_discards_below_cutoff_and_reveals_backdrop");
+    }
+
+    /// Trasplante #3: un objeto `Blend` interpuesto entre la luz y el suelo
+    /// no proyecta sombra; el mismo objeto opaco sí la proyecta.
+    #[test]
+    fn blend_object_between_light_and_floor_casts_no_shadow() {
+        gn_log::init();
+        gn_log::reset_validation_errors();
+        let width = 128;
+        let height = 128;
+        let context = Arc::new(Context::new_headless().expect("contexto sin superficie"));
+        // Sin rejilla ni ejes: el tinte de la rejilla alteraría el brillo del receptor.
+        let mut renderer =
+            Renderer::new_headless(context.clone(), width, height, false, true, true)
+                .expect("renderer sin swapchain");
+        renderer.set_pbr_enabled(false);
+        renderer.set_lights(
+            &[LightData {
+                direction: [0.5, -1.0, 0.5],
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.5,
+                casts_shadow: true,
+                ..LightData::default()
+            }],
+            0.0,
+        );
+        renderer.set_shadows_enabled(true);
+        let camera = Camera::new(Vec3::new(0.0, 9.0, 3.0), 0.0, -1.2);
+        let view_proj = gn_core::reverse_z_perspective(super::FOV_Y, 1.0, 0.1) * camera.view();
+        let project = |point: Vec3| -> (u32, u32) {
+            let clip = view_proj * point.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            (
+                ((ndc.x * 0.5 + 0.5) * width as f32).round() as u32,
+                ((0.5 - ndc.y * 0.5) * height as f32).round() as u32,
+            )
+        };
+        let (px, py) = project(Vec3::new(0.5, 0.0, 0.5));
+        let cube = renderer.cube_mesh();
+        let floor_material = renderer
+            .upload_material(
+                [0.8, 0.8, 0.8, 1.0],
+                None,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material del suelo");
+        let opaque_material = renderer
+            .upload_material(
+                [1.0, 0.0, 0.0, 1.0],
+                None,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material opaco");
+        let blend_material = renderer
+            .upload_material_with_alpha(
+                [1.0, 0.0, 0.0, 0.5],
+                None,
+                AlphaMode::Blend,
+                0.5,
+                TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+            )
+            .expect("material de vidrio");
+        let floor = DrawItem {
+            mesh: cube.clone(),
+            material: floor_material,
+            model: Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0))
+                * Mat4::from_scale(Vec3::new(10.0, 1.0, 10.0)),
+        };
+        let blocker = |material| DrawItem {
+            mesh: cube.clone(),
+            material,
+            model: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        };
+        let brightness = |image: &crate::CapturedImage| -> u32 {
+            let p = pixel(&image.rgba, width, px, py);
+            u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+        };
+
+        let blend_shadow_on = renderer
+            .render_offscreen(
+                width,
+                height,
+                &camera,
+                &[floor.clone(), blocker(blend_material.clone())],
+            )
+            .expect("render con vidrio y sombras");
+        renderer.set_shadows_enabled(false);
+        let blend_shadow_off = renderer
+            .render_offscreen(
+                width,
+                height,
+                &camera,
+                &[floor.clone(), blocker(blend_material)],
+            )
+            .expect("render con vidrio sin sombras");
+        renderer.set_shadows_enabled(true);
+        let lit = brightness(&blend_shadow_on);
+        let unshadowed = brightness(&blend_shadow_off);
+        assert!(
+            lit > 300,
+            "el suelo debe estar iluminado en el receptor: brillo {lit}"
+        );
+        assert!(
+            lit.abs_diff(unshadowed) <= 3,
+            "el vidrio Blend no debe proyectar sombra: con sombra {lit}, sin sombra {unshadowed}"
+        );
+
+        let opaque_shadow_on = renderer
+            .render_offscreen(
+                width,
+                height,
+                &camera,
+                &[floor.clone(), blocker(opaque_material.clone())],
+            )
+            .expect("render con bloqueador opaco y sombras");
+        renderer.set_shadows_enabled(false);
+        let opaque_shadow_off = renderer
+            .render_offscreen(width, height, &camera, &[floor, blocker(opaque_material)])
+            .expect("render con bloqueador opaco sin sombras");
+        let shadowed = brightness(&opaque_shadow_on);
+        let control_lit = brightness(&opaque_shadow_off);
+        assert!(
+            shadowed * 4 < control_lit,
+            "el bloqueador opaco debe sombrear el receptor: con sombra {shadowed}, sin sombra {control_lit}"
+        );
+        gn_log::assert_clean("test blend_object_between_light_and_floor_casts_no_shadow");
+    }
+
     /// 4e revisión (caché 4c.6 parcial + mapas bajo demanda): con dos
     /// luces con sombra, mover solo la cámara NO repite pases (tras
     /// grabar ambos frames en vuelo); mover el objeto, mover una luz
@@ -6500,36 +6995,42 @@ mod multi_light_tests {
         };
         let items = vec![item(1, 0.0)];
         let valid = [(true, false)];
-        let base = shadow_fingerprint(&items, &valid, Some(&bounds), matrix);
+        let flags = [1u8];
+        let base = shadow_fingerprint(&items, &valid, Some(&bounds), matrix, &flags);
         assert_eq!(
-            shadow_fingerprint(&items, &valid, Some(&bounds), matrix),
+            shadow_fingerprint(&items, &valid, Some(&bounds), matrix, &flags),
             base,
             "mismos insumos, misma huella (reutilizar)"
         );
         assert_ne!(
-            shadow_fingerprint(&[item(1, 0.5)], &valid, Some(&bounds), matrix),
+            shadow_fingerprint(&[item(1, 0.5)], &valid, Some(&bounds), matrix, &flags),
             base,
             "mover un objeto que proyecta cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &valid, Some(&bounds), other_matrix),
+            shadow_fingerprint(&items, &valid, Some(&bounds), other_matrix, &flags),
             base,
             "cambiar la dirección de la luz cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&[item(2, 0.0)], &valid, Some(&bounds), matrix),
+            shadow_fingerprint(&[item(2, 0.0)], &valid, Some(&bounds), matrix, &flags),
             base,
             "cambiar la malla proyectada cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &[(false, false)], Some(&bounds), matrix),
+            shadow_fingerprint(&items, &[(false, false)], Some(&bounds), matrix, &flags),
             base,
             "perder la validez de la malla cambia la huella"
         );
         assert_ne!(
-            shadow_fingerprint(&items, &valid, None, matrix),
+            shadow_fingerprint(&items, &valid, None, matrix, &flags),
             base,
             "quitar la caja de la escena cambia la huella"
+        );
+        assert_ne!(
+            shadow_fingerprint(&items, &valid, Some(&bounds), matrix, &[0u8]),
+            base,
+            "pasar un objeto a Blend (sin sombra) cambia la huella"
         );
     }
 }

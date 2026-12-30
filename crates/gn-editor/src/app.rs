@@ -9339,6 +9339,12 @@ impl EditorApp {
                             [1.0, 1.0],
                             [0.0, 0.0],
                             0.0,
+                            match material.alpha_mode {
+                                gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
+                                gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
+                                gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
+                            },
+                            material.alpha_cutoff,
                         ) {
                             materials.push(handle);
                         }

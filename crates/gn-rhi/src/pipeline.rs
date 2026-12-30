@@ -16,7 +16,8 @@ pub struct Vertex {
     pub uv: [f32; 2],
 }
 
-/// Push constants: matriz de modelo (64 B) + factor de color RGBA (16 B) = 80 B.
+/// Push constants: matriz de modelo (64 B) + factor de color RGBA (16 B) +
+/// transformada UV (16 B) + parámetros de sombreado y alfa = 128 B.
 /// La cámara va al UBO (D20/2b).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +29,10 @@ pub struct PushConstants {
     pub uv_rotation: f32,
     pub pbr_enabled: u32,
     pub occlusion_strength: f32,
-    pub _padding: f32,
+    /// 0 = opaco, 1 = máscara (`discard` bajo `alpha_cutoff`), 2 = mezcla.
+    pub alpha_mode: u32,
+    pub alpha_cutoff: f32,
+    pub _padding: [f32; 3],
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -288,6 +292,9 @@ pub fn capsule_mesh(
 /// Pipeline + layout. El layout se destruye después del pipeline.
 pub struct CubePipeline {
     pub pipeline: vk::Pipeline,
+    /// Variante para materiales `AlphaMode::Blend`: depth test sin escritura,
+    /// sin culling y mezcla alfa estándar.
+    pub transparent_pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) descriptor_layout: vk::DescriptorSetLayout,
     pub(crate) material_layout: vk::DescriptorSetLayout,
@@ -553,21 +560,88 @@ impl CubePipeline {
             .render_pass(vk::RenderPass::null())
             .push_next(&mut rendering);
 
+        // Variante transparente (AlphaMode::Blend): mismos shaders, vertex
+        // input, multisample, dynamic state, layouts y formatos; depth test
+        // sin escritura (para no ocultar lo de detrás), sin culling (cristales
+        // de doble cara) y mezcla alfa estándar.
+        let rasterization_transparent = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(front_face)
+            .line_width(1.0);
+        let depth_stencil_transparent = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(false)
+            .depth_compare_op(vk::CompareOp::GREATER);
+        let color_attachment_transparent = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(
+                vk::ColorComponentFlags::R
+                    | vk::ColorComponentFlags::G
+                    | vk::ColorComponentFlags::B
+                    | vk::ColorComponentFlags::A,
+            )
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)];
+        let color_blend_transparent = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&color_attachment_transparent);
+        let mut rendering_transparent = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(slice::from_ref(&color_format));
+        if depth_format != vk::Format::UNDEFINED {
+            rendering_transparent = rendering_transparent.depth_attachment_format(depth_format);
+        }
+        let create_info_transparent = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .rasterization_state(&rasterization_transparent)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil_transparent)
+            .color_blend_state(&color_blend_transparent)
+            .dynamic_state(&dynamic)
+            .viewport_state(&viewport_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null())
+            .push_next(&mut rendering_transparent);
+
         // SAFETY: punteros a variables locales vivas; dynamic rendering.
-        let pipeline = unsafe {
-            device
-                .create_graphics_pipelines(
-                    vk::PipelineCache::null(),
-                    slice::from_ref(&create_info),
-                    None,
-                )
-                .map_err(|(_, result)| RhiError::Vulkan(result))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| RhiError::MissingRequirement("pipeline vacío".into()))?
+        let create_infos = [create_info, create_info_transparent];
+        let pipelines = unsafe {
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &create_infos, None)
+        };
+        let [pipeline, transparent_pipeline] = match pipelines {
+            Ok(pipelines) if pipelines.len() == 2 => [pipelines[0], pipelines[1]],
+            Ok(pipelines) => {
+                // SAFETY: pipelines recién creados por este dispositivo.
+                unsafe {
+                    for p in pipelines {
+                        device.destroy_pipeline(p, None);
+                    }
+                    device.destroy_shader_module(vertex_module, None);
+                    device.destroy_shader_module(fragment_module, None);
+                }
+                return Err(RhiError::MissingRequirement(
+                    "create_graphics_pipelines devolvió menos de dos pipelines".into(),
+                ));
+            }
+            Err((pipelines, result)) => {
+                // SAFETY: pipelines recién creados por este dispositivo.
+                unsafe {
+                    for p in pipelines {
+                        device.destroy_pipeline(p, None);
+                    }
+                    device.destroy_shader_module(vertex_module, None);
+                    device.destroy_shader_module(fragment_module, None);
+                }
+                return Err(RhiError::Vulkan(result));
+            }
         };
 
-        // SAFETY: el pipeline ya copió los módulos.
+        // SAFETY: los pipelines ya copiaron los módulos.
         unsafe {
             device.destroy_shader_module(vertex_module, None);
             device.destroy_shader_module(fragment_module, None);
@@ -575,6 +649,7 @@ impl CubePipeline {
 
         Ok(Self {
             pipeline,
+            transparent_pipeline,
             layout,
             descriptor_layout,
             material_layout,
@@ -588,6 +663,7 @@ impl CubePipeline {
     /// El dispositivo debe estar inactivo y el pipeline no puede estar en uso.
     pub unsafe fn destroy(&self, device: &ash::Device) {
         unsafe {
+            device.destroy_pipeline(self.transparent_pipeline, None);
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.material_layout, None);
@@ -600,6 +676,20 @@ impl CubePipeline {
 #[cfg(test)]
 mod plane_tests {
     use super::*;
+
+    #[test]
+    fn push_constants_is_128_bytes_with_shader_layout() {
+        assert_eq!(std::mem::size_of::<PushConstants>(), 128);
+        assert_eq!(std::mem::offset_of!(PushConstants, model), 0);
+        assert_eq!(std::mem::offset_of!(PushConstants, color), 64);
+        assert_eq!(std::mem::offset_of!(PushConstants, uv_transform), 80);
+        assert_eq!(std::mem::offset_of!(PushConstants, uv_rotation), 96);
+        assert_eq!(std::mem::offset_of!(PushConstants, pbr_enabled), 100);
+        assert_eq!(std::mem::offset_of!(PushConstants, occlusion_strength), 104);
+        assert_eq!(std::mem::offset_of!(PushConstants, alpha_mode), 108);
+        assert_eq!(std::mem::offset_of!(PushConstants, alpha_cutoff), 112);
+        assert_eq!(std::mem::offset_of!(PushConstants, _padding), 116);
+    }
 
     fn cross_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
