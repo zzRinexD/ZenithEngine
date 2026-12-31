@@ -8347,25 +8347,69 @@ impl EditorApp {
     /// en la imagen (su marcador es overlay de egui), y mover o
     /// escalar entidades sin malla tampoco dibuja nada nuevo.
     fn draws_in_texture(&self, entity: gn_scene::Entity) -> bool {
-        self.world.mesh_renderer_of(entity).is_some()
+        // Trasplante #4.2: mover/escalar un padre tambien mueve/escala a
+        // sus descendientes con malla, así que la imagen cambia si algún
+        // descendiente (o la propia entidad) tiene malla.
+        self.subtree_has_mesh(entity)
     }
 
     /// ¿Rotar esta entidad cambia la textura del Viewport (5e)? Si
     /// tiene malla (su silueta gira) o luz (su dirección
     /// cambia la iluminación y la sombra, como ya pasaba en 5d).
     fn rotation_affects_texture(&self, entity: gn_scene::Entity) -> bool {
-        self.world.mesh_renderer_of(entity).is_some() || self.world.light_of(entity).is_some()
+        // Trasplante #4.2: rotar un padre gira a sus descendientes (mallas
+        // y luces, cuya dirección cambia), así que la imagen cambia si algún
+        // descendiente (o la propia entidad) tiene malla o luz.
+        self.subtree_has_mesh(entity) || self.subtree_has_light(entity)
     }
 
     /// ¿Mover esta entidad cambia la textura del Viewport? Una malla se
     /// desplaza y una luz de punto, foco o área ilumina desde su posición;
     /// la direccional es infinita y no depende de dónde esté.
     fn position_affects_texture(&self, entity: gn_scene::Entity) -> bool {
-        self.draws_in_texture(entity)
-            || self
-                .world
-                .light_of(entity)
-                .is_some_and(|light| light.kind != gn_scene::LightKind::Directional)
+        // Trasplante #4.2: mover un padre desplaza a sus descendientes con
+        // malla o a luces no direccionales (punto, foco, área); la luz
+        // direccional no depende de su posición.
+        self.subtree_has_mesh(entity)
+            || self.subtree_has_non_directional_light(entity)
+    }
+
+    /// ¿Algún descendiente (o la propia entidad) tiene MeshRenderer?
+    fn subtree_has_mesh(&self, entity: gn_scene::Entity) -> bool {
+        if self.world.mesh_renderer_of(entity).is_some() {
+            return true;
+        }
+        self.world
+            .children(entity)
+            .into_iter()
+            .any(|child| self.subtree_has_mesh(child))
+    }
+
+    /// ¿Algún descendiente (o la propia entidad) tiene algún Light?
+    fn subtree_has_light(&self, entity: gn_scene::Entity) -> bool {
+        if self.world.light_of(entity).is_some() {
+            return true;
+        }
+        self.world
+            .children(entity)
+            .into_iter()
+            .any(|child| self.subtree_has_light(child))
+    }
+
+    /// ¿Algún descendiente (o la propia entidad) tiene una luz no
+    /// direccional (punto, foco o área)?
+    fn subtree_has_non_directional_light(&self, entity: gn_scene::Entity) -> bool {
+        if self
+            .world
+            .light_of(entity)
+            .is_some_and(|light| light.kind != gn_scene::LightKind::Directional)
+        {
+            return true;
+        }
+        self.world
+            .children(entity)
+            .into_iter()
+            .any(|child| self.subtree_has_non_directional_light(child))
     }
 
     /// Carpeta inicial de los diálogos de escena: la raíz del proyecto
@@ -16566,6 +16610,11 @@ impl EditorApp {
                 self.gizmo_children_global.clear();
             }
         }
+        // Trasplante #4.2: mientras se arrastra un gizmo, cada frame se
+        // repinta para que el Viewport siga al ratón en tiempo real.
+        if self.gizmo_drag.is_some() {
+            ctx.request_repaint();
+        }
 
         // ── Gizmo 2D de UI (D130) ─────────────────────────────────────
         // Solo en edición y con una entidad UI + Transform2D seleccionada:
@@ -17768,8 +17817,17 @@ impl EditorApp {
         if let Some((entity, edit)) = edit_request {
             // 5g: por la ruta que registra (arrastre = un comando,
             // tecleo confirmado = otro, Restablecer = otro).
-            if let Err(err) = self.apply_inspector_edit_recorded(entity, edit) {
-                error!("inspector: no se pudo aplicar la edición: {err}");
+            let changed = match self.apply_inspector_edit_recorded(entity, edit) {
+                Ok(changed) => changed,
+                Err(err) => {
+                    error!("inspector: no se pudo aplicar la edici�n: {err}");
+                    false
+                }
+            };
+            if changed {
+                // Trasplante #4.2: la edicion manual en el Inspector
+                // invalida el Viewport en el mismo frame.
+                ui.ctx().request_repaint();
             }
         }
         // Abrir un .lua pedido desde una tarjeta Script se hace aquí, ya
