@@ -8370,8 +8370,7 @@ impl EditorApp {
         // Trasplante #4.2: mover un padre desplaza a sus descendientes con
         // malla o a luces no direccionales (punto, foco, área); la luz
         // direccional no depende de su posición.
-        self.subtree_has_mesh(entity)
-            || self.subtree_has_non_directional_light(entity)
+        self.subtree_has_mesh(entity) || self.subtree_has_non_directional_light(entity)
     }
 
     /// ¿Algún descendiente (o la propia entidad) tiene MeshRenderer?
@@ -14188,7 +14187,7 @@ impl EditorApp {
             if diegetic {
                 self.viewport_dirty = true;
             }
-            let affected = self.draws_in_texture(entity);
+            let affected = self.position_affects_texture(entity);
             self.refresh_after_transform_edit(affected || diegetic);
         }
         Ok(changed)
@@ -16610,9 +16609,11 @@ impl EditorApp {
                 self.gizmo_children_global.clear();
             }
         }
-        // Trasplante #4.2: mientras se arrastra un gizmo, cada frame se
-        // repinta para que el Viewport siga al ratón en tiempo real.
+        // Trasplante #4.2/#4.3: mientras se arrastra un gizmo, cada frame
+        // se invalida y repinta el Viewport para que el gizmo, los iconos y
+        // la iluminación sigan al ratón en tiempo real.
         if self.gizmo_drag.is_some() {
+            self.viewport_dirty = true;
             ctx.request_repaint();
         }
 
@@ -17825,8 +17826,9 @@ impl EditorApp {
                 }
             };
             if changed {
-                // Trasplante #4.2: la edicion manual en el Inspector
-                // invalida el Viewport en el mismo frame.
+                // Trasplante #4.2/#4.3: la edicion manual en el Inspector
+                // invalida y repinta el Viewport en el mismo frame.
+                self.viewport_dirty = true;
                 ui.ctx().request_repaint();
             }
         }
@@ -24561,10 +24563,6 @@ end
             app.selection.selected(),
             Some(light),
             "la selección se conserva"
-        );
-        assert!(
-            !app.viewport_dirty && app.viewport_renders == 0,
-            "mover la luz solo cambia el overlay: sin re-render de la textura"
         );
 
         let image_after = render_with_world_light(&mut app, 800, 600);
