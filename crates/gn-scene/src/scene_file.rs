@@ -42,25 +42,60 @@ pub enum MeshSource {
     /// Modelo cargado de un archivo: ruta relativa a la raíz del
     /// proyecto con barras `/` (igual en Windows y Linux).
     Model(String),
+    /// Pieza concreta de un modelo glTF/GLB (índice en `ModelData::pieces`).
+    /// Se guarda como `<ruta>#<pieza>`.
+    ModelPiece {
+        path: String,
+        piece: usize,
+    },
+}
+
+/// ¿La ruta apunta a un modelo glTF/GLB?
+fn is_model_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("glb") || extension.eq_ignore_ascii_case("gltf")
+        })
+}
+
+/// Separa `<ruta>#<índice>` si el sufijo es un entero no negativo.
+fn split_model_reference(path: &str) -> Option<(&str, usize)> {
+    let (base, index) = path.rsplit_once('#')?;
+    if base.is_empty() {
+        return None;
+    }
+    Some((base, index.parse::<usize>().ok()?))
 }
 
 impl MeshSource {
     /// Texto del descriptor tal como se guarda en el archivo.
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> String {
         match self {
-            MeshSource::Cube => "cube",
-            MeshSource::Sphere => "sphere",
-            MeshSource::Capsule => "capsule",
-            MeshSource::Plane => "plane",
-            MeshSource::Unassigned => "none",
-            MeshSource::Model(path) => path,
+            MeshSource::Cube => "cube".into(),
+            MeshSource::Sphere => "sphere".into(),
+            MeshSource::Capsule => "capsule".into(),
+            MeshSource::Plane => "plane".into(),
+            MeshSource::Unassigned => "none".into(),
+            MeshSource::Model(path) => path.clone(),
+            MeshSource::ModelPiece { path, piece } => format!("{path}#{piece}"),
         }
     }
 
     /// Ruta del modelo (barras `/`) si la malla viene de un archivo.
     pub fn model_path(&self) -> Option<&str> {
         match self {
-            MeshSource::Model(path) => Some(path),
+            MeshSource::Model(path) | MeshSource::ModelPiece { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Índice de la pieza si la malla referencia una pieza concreta del
+    /// modelo (`None` = modelo entero, todas las primitivas).
+    pub fn piece_index(&self) -> Option<usize> {
+        match self {
+            MeshSource::ModelPiece { piece, .. } => Some(*piece),
             _ => None,
         }
     }
@@ -69,8 +104,8 @@ impl MeshSource {
 impl std::str::FromStr for MeshSource {
     type Err = String;
 
-    /// Nombre de una primitiva o ruta de un modelo (se normaliza a
-    /// barras `/`).
+    /// Nombre de una primitiva, ruta de un modelo o `<ruta>#<pieza>` (se
+    /// normaliza a barras `/`).
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Ok(match text {
             "cube" => MeshSource::Cube,
@@ -79,14 +114,25 @@ impl std::str::FromStr for MeshSource {
             "plane" => MeshSource::Plane,
             "none" => MeshSource::Unassigned,
             "" => return Err("descriptor de malla vacío".into()),
-            path => MeshSource::Model(path.replace('\\', "/")),
+            raw => {
+                let path = raw.replace('\\', "/");
+                if let Some((base, piece)) = split_model_reference(&path) {
+                    if is_model_path(base) {
+                        return Ok(MeshSource::ModelPiece {
+                            path: base.to_string(),
+                            piece,
+                        });
+                    }
+                }
+                MeshSource::Model(path)
+            }
         })
     }
 }
 
 impl Serialize for MeshSource {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
+        serializer.serialize_str(&self.as_str())
     }
 }
 
@@ -106,16 +152,20 @@ pub enum TextureSource {
     Unassigned,
     /// Imagen del proyecto (PNG/JPEG/WebP/TGA).
     Image(String),
-    /// Textura base embebida en un modelo glTF/GLB.
+    /// Textura base embebida en un modelo glTF/GLB (legado, sin índice).
     Model(String),
+    /// Imagen embebida concreta de un modelo glTF/GLB (índice en
+    /// `ModelData::images`). Se guarda como `<ruta>#<imagen>`.
+    ModelImage { path: String, image: usize },
 }
 
 impl TextureSource {
     /// Texto del descriptor tal como se guarda en el archivo.
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> String {
         match self {
-            TextureSource::Unassigned => "none",
-            TextureSource::Image(path) | TextureSource::Model(path) => path,
+            TextureSource::Unassigned => "none".into(),
+            TextureSource::Image(path) | TextureSource::Model(path) => path.clone(),
+            TextureSource::ModelImage { path, image } => format!("{path}#{image}"),
         }
     }
 
@@ -124,6 +174,15 @@ impl TextureSource {
         match self {
             TextureSource::Unassigned => None,
             TextureSource::Image(path) | TextureSource::Model(path) => Some(path),
+            TextureSource::ModelImage { path, .. } => Some(path),
+        }
+    }
+
+    /// Índice de la imagen embebida si la textura referencia una concreta.
+    pub fn image_index(&self) -> Option<usize> {
+        match self {
+            TextureSource::ModelImage { image, .. } => Some(*image),
+            _ => None,
         }
     }
 }
@@ -131,7 +190,7 @@ impl TextureSource {
 impl std::str::FromStr for TextureSource {
     type Err = String;
 
-    /// «none», o una ruta: la extensión decide si es imagen o modelo.
+    /// «none», una ruta de imagen, una ruta de modelo o `<ruta>#<imagen>`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "none" {
             return Ok(TextureSource::Unassigned);
@@ -140,20 +199,24 @@ impl std::str::FromStr for TextureSource {
             return Err("descriptor de textura vacío".into());
         }
         let path = text.replace('\\', "/");
-        let extension = Path::new(&path)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        Ok(match extension.as_deref() {
-            Some("glb" | "gltf") => TextureSource::Model(path),
-            _ => TextureSource::Image(path),
-        })
+        if let Some((base, image)) = split_model_reference(&path) {
+            if is_model_path(base) {
+                return Ok(TextureSource::ModelImage {
+                    path: base.to_string(),
+                    image,
+                });
+            }
+        }
+        if is_model_path(&path) {
+            return Ok(TextureSource::Model(path));
+        }
+        Ok(TextureSource::Image(path))
     }
 }
 
 impl Serialize for TextureSource {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
+        serializer.serialize_str(&self.as_str())
     }
 }
 
@@ -1342,6 +1405,22 @@ mod tests {
             serde_json::to_string(&model).unwrap(),
             r#""assets/models/avocado.glb""#
         );
+        let piece = MeshSource::ModelPiece {
+            path: "assets/models/car_scene.glb".into(),
+            piece: 7,
+        };
+        assert_eq!(
+            serde_json::to_string(&piece).unwrap(),
+            r#""assets/models/car_scene.glb#7""#
+        );
+        let parsed: MeshSource =
+            serde_json::from_str(r#""assets\\models\\car_scene.glb#7""#).unwrap();
+        assert_eq!(parsed, piece);
+        assert_eq!(parsed.model_path(), Some("assets/models/car_scene.glb"));
+        assert_eq!(parsed.piece_index(), Some(7));
+        // Un `#` que no es índice no convierte la ruta en pieza.
+        let odd: MeshSource = serde_json::from_str(r#""assets/models/a#b.glb""#).unwrap();
+        assert_eq!(odd, MeshSource::Model("assets/models/a#b.glb".into()));
         assert_eq!(
             "".parse::<MeshSource>().unwrap_err(),
             "descriptor de malla vacío"
@@ -1368,6 +1447,19 @@ mod tests {
         let windows: TextureSource =
             serde_json::from_str(r#""assets\\textures\\madera.png""#).unwrap();
         assert_eq!(windows, image);
+        let embedded = TextureSource::ModelImage {
+            path: "assets/models/car_scene.glb".into(),
+            image: 3,
+        };
+        assert_eq!(
+            serde_json::to_string(&embedded).unwrap(),
+            r#""assets/models/car_scene.glb#3""#
+        );
+        let parsed: TextureSource =
+            serde_json::from_str(r#""assets/models/car_scene.glb#3""#).unwrap();
+        assert_eq!(parsed, embedded);
+        assert_eq!(parsed.path(), Some("assets/models/car_scene.glb"));
+        assert_eq!(parsed.image_index(), Some(3));
     }
 
     #[test]

@@ -142,6 +142,7 @@ pub fn prepare_assets(
 ) -> Result<HashMap<gn_scene::Entity, PreparedEntity>, String> {
     let mut prepared: HashMap<gn_scene::Entity, PreparedEntity> = HashMap::new();
     let mut model_cache: HashMap<String, Option<PreparedMesh>> = HashMap::new();
+    let mut model_data_cache: HashMap<String, std::rc::Rc<gn_assets::ModelData>> = HashMap::new();
     for entity in world.entities() {
         let mut entry = PreparedEntity::default();
         if let Some(source) = world.mesh_source_of(entity) {
@@ -155,11 +156,33 @@ pub fn prepare_assets(
                         mesh
                     }
                 }
+                gn_scene::MeshSource::ModelPiece { path, piece } => {
+                    let key = format!("{path}#{piece}");
+                    if let Some(cached) = model_cache.get(&key) {
+                        cached.clone()
+                    } else {
+                        if !model_data_cache.contains_key(path) {
+                            let model =
+                                std::rc::Rc::new(load_model_data_app(path, root, image_cache)?);
+                            model_data_cache.insert(path.clone(), model);
+                        }
+                        let model = model_data_cache
+                            .get(path)
+                            .cloned()
+                            .ok_or_else(|| format!("modelo {path} no cacheado"))?;
+                        let mesh = model_piece_mesh(&model, path, *piece)?;
+                        model_cache.insert(key, mesh.clone());
+                        mesh
+                    }
+                }
                 primitive => primitive_mesh(primitive),
             };
             if let Some(mesh) = mesh {
                 entry.mesh_key = Some(match &source {
                     gn_scene::MeshSource::Model(relative) => format!("model:{relative}"),
+                    gn_scene::MeshSource::ModelPiece { path, piece } => {
+                        format!("model:{path}#{piece}")
+                    }
                     gn_scene::MeshSource::Cube => "cube".into(),
                     gn_scene::MeshSource::Sphere => "sphere".into(),
                     gn_scene::MeshSource::Capsule => "capsule".into(),
@@ -215,6 +238,28 @@ pub fn prepare_assets(
                         });
                     }
                 }
+                gn_scene::TextureSource::ModelImage {
+                    path: relative,
+                    image: image_index,
+                } => {
+                    if !model_data_cache.contains_key(&relative) {
+                        let model =
+                            std::rc::Rc::new(load_model_data_app(&relative, root, image_cache)?);
+                        model_data_cache.insert(relative.clone(), model);
+                    }
+                    let model = model_data_cache
+                        .get(&relative)
+                        .cloned()
+                        .ok_or_else(|| format!("modelo {relative} no cacheado"))?;
+                    if let Some(image) = model.images.get(image_index) {
+                        entry.material_key = Some(format!("model:{relative}:{image_index}"));
+                        entry.material = Some(PreparedMaterial {
+                            pixels: image.pixels.clone(),
+                            width: image.width,
+                            height: image.height,
+                        });
+                    }
+                }
             }
         }
         if entry.mesh.is_some() || entry.material.is_some() || entry.collision.is_some() {
@@ -245,7 +290,9 @@ fn primitive_mesh(source: &gn_scene::MeshSource) -> Option<PreparedMesh> {
             24,
             8,
         )?,
-        gn_scene::MeshSource::Unassigned | gn_scene::MeshSource::Model(_) => return None,
+        gn_scene::MeshSource::Unassigned
+        | gn_scene::MeshSource::Model(_)
+        | gn_scene::MeshSource::ModelPiece { .. } => return None,
     };
     Some(PreparedMesh {
         positions: vertices.iter().map(|vertex| vertex.position).collect(),
@@ -255,6 +302,46 @@ fn primitive_mesh(source: &gn_scene::MeshSource) -> Option<PreparedMesh> {
     })
 }
 
+/// Carga los datos parseados de un modelo del proyecto (compartido por piezas
+/// e imágenes embebidas).
+fn load_model_data_app(
+    relative: &str,
+    root: &Path,
+    image_cache: &mut gn_assets::ImageCache,
+) -> Result<gn_assets::ModelData, String> {
+    let path = root.join(relative);
+    gn_assets::load_gltf_cached(&path, image_cache)
+        .map_err(|error| format!("modelo {}: {error}", path.display()))
+}
+
+/// Malla en CPU de una pieza concreta de un modelo, en su espacio local de
+/// nodo (la transform vive en el Transform de la entidad).
+fn model_piece_mesh(
+    model: &gn_assets::ModelData,
+    relative: &str,
+    piece_index: usize,
+) -> Result<Option<PreparedMesh>, String> {
+    let piece = model
+        .pieces
+        .get(piece_index)
+        .ok_or_else(|| format!("pieza {piece_index} no encontrada en el modelo {relative}"))?;
+    let primitive = model.primitives.get(piece.primitive).ok_or_else(|| {
+        format!(
+            "primitiva {} no encontrada en el modelo {relative}",
+            piece.primitive
+        )
+    })?;
+    if primitive.positions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedMesh {
+        positions: primitive.positions.clone(),
+        normals: primitive.normals.clone(),
+        uvs: primitive.uvs.clone(),
+        indices: primitive.indices.clone(),
+    }))
+}
+
 /// Malla en CPU de un modelo glTF/GLB con TODAS sus primitivas unidas en una
 /// sola (los índices se desplazan por primitiva), como hace el editor.
 fn model_mesh(
@@ -262,14 +349,26 @@ fn model_mesh(
     root: &Path,
     image_cache: &mut gn_assets::ImageCache,
 ) -> Result<Option<PreparedMesh>, String> {
-    let path = root.join(relative);
-    let model = gn_assets::load_gltf_cached(&path, image_cache)
-        .map_err(|error| format!("modelo {}: {error}", path.display()))?;
+    let model = load_model_data_app(relative, root, image_cache)?;
     let mut mesh = PreparedMesh::default();
-    for primitive in &model.primitives {
+    for (primitive_index, primitive) in model.primitives.iter().enumerate() {
+        // La geometría del modelo está en espacio local de su nodo: el legado
+        // de una sola entidad hornea aquí la transform global de cada primitiva.
+        let world = model.primitive_world_matrix(primitive_index);
+        let normal_matrix = world.inverse().transpose();
         let base = mesh.positions.len() as u32;
-        mesh.positions.extend_from_slice(&primitive.positions);
-        mesh.normals.extend_from_slice(&primitive.normals);
+        mesh.positions
+            .extend(primitive.positions.iter().map(|position| {
+                world
+                    .transform_point3(gn_math::Vec3::from(*position))
+                    .to_array()
+            }));
+        mesh.normals.extend(primitive.normals.iter().map(|normal| {
+            normal_matrix
+                .transform_vector3(gn_math::Vec3::from(*normal))
+                .normalize_or_zero()
+                .to_array()
+        }));
         mesh.uvs.extend_from_slice(&primitive.uvs);
         mesh.indices
             .extend(primitive.indices.iter().map(|index| index + base));
@@ -2360,6 +2459,146 @@ mod tests {
         assert_eq!(entry.mesh.as_ref().unwrap().indices.len(), 6);
         assert_eq!(entry.collision.as_ref().unwrap().indices.len(), 2);
         assert_eq!(entry.material.as_ref().unwrap().width, 900);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un glTF con varios nodos se resuelve en el runtime por piezas: cada
+    /// `ModelPiece` conserva su geometría local y cada `ModelImage` usa la
+    /// imagen embebida concreta.
+    #[test]
+    fn prepare_assets_resolves_model_pieces_and_embedded_images() {
+        const PIECES_GLTF: &str = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{
+                "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA",
+                "byteLength": 36
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                  "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] }
+            ],
+            "images": [
+                { "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" },
+                { "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==" }
+            ],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "materials": [
+                { "alphaMode": "BLEND",
+                  "pbrMetallicRoughness": { "baseColorFactor": [0.3, 0.3, 0.3, 0.35],
+                    "baseColorTexture": { "index": 0 } } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.4, 0.0, 1.0],
+                    "baseColorTexture": { "index": 1 } } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [0.05, 0.05, 0.05, 1.0] } }
+            ],
+            "meshes": [
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 1 }] },
+                { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 2 }] }
+            ],
+            "nodes": [
+                { "name": "root", "translation": [10.0, 0.0, 0.0], "children": [1, 2, 3] },
+                { "name": "glass", "mesh": 0, "translation": [0.0, 1.0, 0.0], "scale": [2.0, 2.0, 2.0] },
+                { "name": "body", "mesh": 1, "translation": [3.0, 0.0, 0.0] },
+                { "name": "rubber", "mesh": 2, "translation": [-2.0, 0.0, 0.0] }
+            ],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        }"#;
+        let dir = temp_project("piezas");
+        std::fs::create_dir_all(dir.join("assets/models")).unwrap();
+        std::fs::write(dir.join("assets/models/car.gltf"), PIECES_GLTF).unwrap();
+        let mut world = gn_scene::World::new();
+        let glass = world.spawn();
+        world
+            .insert(
+                glass,
+                gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car.gltf".into(),
+                    piece: 0,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                glass,
+                gn_scene::TextureSource::ModelImage {
+                    path: "assets/models/car.gltf".into(),
+                    image: 0,
+                },
+            )
+            .unwrap();
+        let body = world.spawn();
+        world
+            .insert(
+                body,
+                gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car.gltf".into(),
+                    piece: 1,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                body,
+                gn_scene::TextureSource::ModelImage {
+                    path: "assets/models/car.gltf".into(),
+                    image: 1,
+                },
+            )
+            .unwrap();
+        let rubber = world.spawn();
+        world
+            .insert(
+                rubber,
+                gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car.gltf".into(),
+                    piece: 2,
+                },
+            )
+            .unwrap();
+        let mut image_cache = gn_assets::ImageCache::new(2);
+        let prepared = prepare_assets(&dir, &world, &mut image_cache).unwrap();
+        assert_eq!(prepared.len(), 3);
+        let glass_entry = prepared.get(&glass).expect("glass preparado");
+        let glass_mesh = glass_entry.mesh.as_ref().expect("malla de glass");
+        assert_eq!(
+            glass_entry.mesh_key.as_deref(),
+            Some("model:assets/models/car.gltf#0")
+        );
+        assert_eq!(
+            glass_mesh.positions,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "la geometría de la pieza se conserva local: la transform vive en la entidad"
+        );
+        assert_eq!(glass_mesh.indices, vec![0, 1, 2]);
+        assert_eq!(
+            glass_entry.material_key.as_deref(),
+            Some("model:assets/models/car.gltf:0")
+        );
+        let glass_material = glass_entry.material.as_ref().expect("imagen 0");
+        assert_eq!((glass_material.width, glass_material.height), (1, 1));
+
+        let body_entry = prepared.get(&body).expect("body preparado");
+        assert_eq!(
+            body_entry.mesh_key.as_deref(),
+            Some("model:assets/models/car.gltf#1")
+        );
+        assert_eq!(
+            body_entry.material_key.as_deref(),
+            Some("model:assets/models/car.gltf:1")
+        );
+        assert!(body_entry.material.is_some());
+
+        let rubber_entry = prepared.get(&rubber).expect("rubber preparado");
+        assert_eq!(
+            rubber_entry.mesh_key.as_deref(),
+            Some("model:assets/models/car.gltf#2")
+        );
+        assert_eq!(rubber_entry.material_key, None, "rubber no tiene textura");
+        assert!(rubber_entry.material.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -272,7 +272,9 @@ impl CreateKind {
             gn_scene::MeshSource::Sphere => CreateKind::Sphere,
             gn_scene::MeshSource::Capsule => CreateKind::Capsule,
             gn_scene::MeshSource::Plane => CreateKind::Plane,
-            gn_scene::MeshSource::Model(_) | gn_scene::MeshSource::Unassigned => return None,
+            gn_scene::MeshSource::Model(_)
+            | gn_scene::MeshSource::ModelPiece { .. }
+            | gn_scene::MeshSource::Unassigned => return None,
         })
     }
 }
@@ -1867,24 +1869,13 @@ enum PendingFileAction {
     NewProject(std::path::PathBuf),
 }
 
-/// Fallo al asignar una textura: se distingue el caso «modelo sin
-/// textura» para avisarlo en la UI con i18n.
+/// Fallo al cargar o asignar una textura (texto ya explicativo).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TextureError {
-    /// El modelo elegido no trae textura base embebida (ruta).
-    NoEmbeddedTexture(std::path::PathBuf),
-    /// Cualquier otro fallo (texto ya explicativo).
-    Load(String),
-}
+struct TextureError(String);
 
 impl std::fmt::Display for TextureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TextureError::NoEmbeddedTexture(path) => {
-                write!(f, "{} no tiene textura embebida", path.display())
-            }
-            TextureError::Load(reason) => write!(f, "{reason}"),
-        }
+        write!(f, "{}", self.0)
     }
 }
 
@@ -2876,6 +2867,7 @@ fn mesh_cache_key(source: &gn_scene::MeshSource) -> Option<String> {
         gn_scene::MeshSource::Capsule => Some("capsule".into()),
         gn_scene::MeshSource::Plane => Some("plane".into()),
         gn_scene::MeshSource::Model(path) => Some(format!("model:{path}")),
+        gn_scene::MeshSource::ModelPiece { path, piece } => Some(format!("model:{path}#{piece}")),
     }
 }
 
@@ -3113,10 +3105,24 @@ fn merge_primitives(
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
     let mut indices = Vec::new();
-    for primitive in &model.primitives {
+    for (primitive_index, primitive) in model.primitives.iter().enumerate() {
+        // La geometría del modelo está en espacio local de su nodo: el
+        // legado de malla plana (una entidad para todo el modelo) hornea aquí
+        // la transform global de cada primitiva.
+        let world = model.primitive_world_matrix(primitive_index);
+        let normal_matrix = world.inverse().transpose();
         let base = positions.len() as u32;
-        positions.extend_from_slice(&primitive.positions);
-        normals.extend_from_slice(&primitive.normals);
+        positions.extend(primitive.positions.iter().map(|position| {
+            world
+                .transform_point3(gn_math::Vec3::from(*position))
+                .to_array()
+        }));
+        normals.extend(primitive.normals.iter().map(|normal| {
+            normal_matrix
+                .transform_vector3(gn_math::Vec3::from(*normal))
+                .normalize_or_zero()
+                .to_array()
+        }));
         uvs.extend_from_slice(&primitive.uvs);
         indices.extend(primitive.indices.iter().map(|index| index + base));
     }
@@ -4028,8 +4034,17 @@ fn component_text_key(kind: crate::inspector::ComponentKind) -> TextKey {
     }
 }
 
+/// Nombre visible de una ruta de asset: solo el nombre de archivo.
+fn asset_file_label(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Texto del selector de malla: nombre traducido de la primitiva,
-/// «Ninguno» o el nombre del archivo del modelo.
+/// «Ninguno» o el nombre del archivo del modelo (con `#pieza` si es una
+/// pieza concreta).
 fn mesh_source_label(i18n: I18n, source: &gn_scene::MeshSource) -> String {
     match source {
         gn_scene::MeshSource::Cube => i18n.t(TextKey::PrimitiveCube).to_string(),
@@ -4037,35 +4052,30 @@ fn mesh_source_label(i18n: I18n, source: &gn_scene::MeshSource) -> String {
         gn_scene::MeshSource::Capsule => i18n.t(TextKey::DemoCapsule).to_string(),
         gn_scene::MeshSource::Plane => i18n.t(TextKey::DemoPlane).to_string(),
         gn_scene::MeshSource::Unassigned => i18n.t(TextKey::Unassigned).to_string(),
-        gn_scene::MeshSource::Model(path) => std::path::Path::new(path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone()),
-    }
-}
-
-/// Texto del selector de textura: «Ninguno» o el nombre del archivo.
-fn texture_source_label(i18n: I18n, texture: &gn_scene::TextureSource) -> String {
-    match texture {
-        gn_scene::TextureSource::Unassigned => i18n.t(TextKey::Unassigned).to_string(),
-        gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
-            std::path::Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone())
+        gn_scene::MeshSource::Model(path) => asset_file_label(path),
+        gn_scene::MeshSource::ModelPiece { path, piece } => {
+            format!("{}#{piece}", asset_file_label(path))
         }
     }
 }
 
-/// Descriptor de textura de un archivo soltado: modelo si es glTF/GLB,
-/// imagen si no (la validez se comprobó antes).
-fn texture_source_from_path(path: &std::path::Path) -> gn_scene::TextureSource {
-    let text = path.to_string_lossy().replace('\\', "/");
-    if crate::project::is_loadable_model(path) {
-        gn_scene::TextureSource::Model(text)
-    } else {
-        gn_scene::TextureSource::Image(text)
+/// Texto del selector de textura: «Ninguno» o el nombre del archivo (con
+/// `#imagen` si es una imagen embebida concreta de un modelo).
+fn texture_source_label(i18n: I18n, texture: &gn_scene::TextureSource) -> String {
+    match texture {
+        gn_scene::TextureSource::Unassigned => i18n.t(TextKey::Unassigned).to_string(),
+        gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
+            asset_file_label(path)
+        }
+        gn_scene::TextureSource::ModelImage { path, image } => {
+            format!("{}#{image}", asset_file_label(path))
+        }
     }
+}
+
+/// Descriptor de textura de una imagen soltada (la validez se comprobó antes).
+fn texture_source_from_path(path: &std::path::Path) -> gn_scene::TextureSource {
+    gn_scene::TextureSource::Image(path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Etiqueta de una fila de la Jerarquía recortada con elipsis para
@@ -5431,6 +5441,12 @@ pub struct EditorApp {
     /// mismo modelo compartido por varias entidades se lee y sube a
     /// Vulkan una sola vez.
     model_cache: std::collections::HashMap<String, Handle<MeshTag>>,
+    /// Materiales PBR por pieza de modelo (`<ruta>#<pieza>`), para no volver
+    /// a subirlos ni a asignar descriptores en cada instancia.
+    piece_material_cache: std::collections::HashMap<String, Handle<MaterialTag>>,
+    /// Datos parseados de los modelos por ruta relativa: una pieza por
+    /// entidad reutiliza el mismo modelo sin releer ni parsear el archivo.
+    model_data_cache: std::collections::HashMap<String, std::rc::Rc<gn_assets::ModelData>>,
     /// Caché de imágenes decodificadas de los modelos cargados.
     image_cache: gn_assets::ImageCache,
     /// Caché en memoria de materiales con textura por fuente (barras `/`):
@@ -6894,18 +6910,6 @@ impl EditorApp {
                 .as_ref()
                 .map(|tree| tree.loadable_images())
                 .unwrap_or_default();
-            let models = self
-                .explorer_tree
-                .as_ref()
-                .map(|tree| tree.loadable_models())
-                .unwrap_or_default();
-            let mesh_model = self
-                .world
-                .mesh_source_of(entity)
-                .and_then(|source| match source {
-                    gn_scene::MeshSource::Model(path) => Some(path),
-                    _ => None,
-                });
             let notice = self.texture_notice.clone();
             let mut chosen: Option<gn_scene::TextureSource> = None;
             let section = collapsible_section(
@@ -6951,33 +6955,7 @@ impl EditorApp {
                                     chosen = Some(candidate);
                                 }
                             }
-                            if !models.is_empty() {
-                                ui.separator();
-                                for model in &models {
-                                    let path = model.to_string_lossy().replace('\\', "/");
-                                    let candidate = gn_scene::TextureSource::Model(path.clone());
-                                    let name = model
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| path.clone());
-                                    if ui
-                                        .selectable_label(
-                                            texture.as_ref() == Some(&candidate),
-                                            name,
-                                        )
-                                        .on_hover_text(path)
-                                        .clicked()
-                                    {
-                                        chosen = Some(candidate);
-                                    }
-                                }
-                            }
                         });
-                    if let Some(model) = &mesh_model
-                        && ui.button(i18n.t(TextKey::UseModelTexture)).clicked()
-                    {
-                        chosen = Some(gn_scene::TextureSource::Model(model.clone()));
-                    }
                     // Controles de mapeo UV (D146).
                     let mut mapping = self.world.texture_mapping_of(entity).unwrap_or_default();
                     let mut changed = false;
@@ -7064,13 +7042,12 @@ impl EditorApp {
                     if let Some(notice) = &notice {
                         ui.label(egui::RichText::new(notice).color(crate::theme::ERROR_TEXT));
                     }
-                    // Soltar una imagen o un modelo del Explorador sobre el
-                    // campo también lo asigna.
+                    // Soltar una imagen del Explorador sobre el campo también
+                    // la asigna.
                     let response = combo.response;
                     if let Some(payload) = response.dnd_hover_payload::<std::path::PathBuf>() {
                         let path = payload.as_path();
-                        let valid = crate::project::is_image_path(path)
-                            || crate::project::is_loadable_model(path);
+                        let valid = crate::project::is_image_path(path);
                         paint_drop_indicator(ui.painter(), response.rect, DropZone::Into, !valid);
                         if !valid {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -8298,6 +8275,8 @@ impl EditorApp {
             explorer: crate::explorer::ExplorerState::new(),
             pending_delete: None,
             model_cache: std::collections::HashMap::new(),
+            piece_material_cache: std::collections::HashMap::new(),
+            model_data_cache: std::collections::HashMap::new(),
             image_cache: gn_assets::ImageCache::new(2),
             texture_cache: std::collections::HashMap::new(),
             texture_notice: None,
@@ -9251,8 +9230,8 @@ impl EditorApp {
     /// comparten cargar escena y el snapshot del Modo Play.
     fn resolve_scene_world(&mut self, world: &mut gn_scene::World) -> Result<(), String> {
         // La malla guardada es semántica: se pide el handle vivo al
-        // renderer (y el material por defecto, el único que existe).
-        let material = self
+        // renderer. Las piezas de un modelo traen su propio material PBR.
+        let default_material = self
             .renderer
             .as_ref()
             .map(|renderer| renderer.default_material());
@@ -9260,23 +9239,37 @@ impl EditorApp {
             let Some(source) = world.mesh_source_of(entity) else {
                 continue;
             };
-            let mesh = match &source {
-                gn_scene::MeshSource::Model(path) => self.model_mesh_handle(path)?,
+            let (mesh, piece_material) = match &source {
+                gn_scene::MeshSource::Model(path) => (self.model_mesh_handle(path)?, None),
+                gn_scene::MeshSource::ModelPiece { path, piece } => {
+                    let mesh = self.model_piece_mesh_handle(path, *piece)?;
+                    let material = self.model_piece_material_handle(path, *piece)?;
+                    (mesh, material)
+                }
                 // Componente Mesh sin asignar: existe pero no dibuja.
                 gn_scene::MeshSource::Unassigned => continue,
                 primitive => {
                     let Some(kind) = CreateKind::from_mesh_source(primitive) else {
                         continue;
                     };
-                    self.mesh_handle_for_kind(kind)
-                        .map_err(|error| error.to_string())?
+                    (
+                        self.mesh_handle_for_kind(kind)
+                            .map_err(|error| error.to_string())?,
+                        None,
+                    )
                 }
             };
-            let Some(material) = material.clone() else {
+            let Some(default_material) = default_material.clone() else {
                 return Err("la escena tiene mallas y no hay contexto gráfico".into());
             };
             world
-                .insert(entity, gn_scene::MeshRenderer { mesh, material })
+                .insert(
+                    entity,
+                    gn_scene::MeshRenderer {
+                        mesh,
+                        material: piece_material.unwrap_or(default_material),
+                    },
+                )
                 .map_err(|error| error.to_string())?;
         }
         // Texturas por referencia: se resuelven tras las mallas, con la
@@ -9289,81 +9282,63 @@ impl EditorApp {
             };
             match &texture {
                 gn_scene::TextureSource::Model(path) => {
-                    // Importar todos los materiales PBR del modelo (D155).
-                    let absolute = match &self.project {
-                        Some(project) => project.absolute(std::path::Path::new(path)),
-                        None => std::path::PathBuf::from(path),
-                    };
-                    let Ok(model) = gn_assets::load_gltf_cached(&absolute, &mut self.image_cache)
-                    else {
+                    // Legado: importar todos los materiales PBR del modelo (D155).
+                    let Ok(model) = self.load_model_data(path) else {
                         warn!("escena: modelo de textura {path}: no se pudo cargar");
                         continue;
                     };
                     let Some(mesh_handle) = world.mesh_renderer_of(entity).map(|r| r.mesh) else {
                         continue;
                     };
-                    let Some(renderer) = self.renderer.as_mut() else {
-                        continue;
-                    };
                     let mut materials = Vec::new();
                     for material in &model.materials {
-                        let albedo = material.base_color_texture.map(|i| {
-                            let img = &model.images[i];
-                            (img.pixels.as_slice(), img.width, img.height)
-                        });
-                        let normal = material.normal_texture.map(|i| {
-                            let img = &model.images[i];
-                            (img.pixels.as_slice(), img.width, img.height)
-                        });
-                        let mr = material.metallic_roughness_texture.map(|i| {
-                            let img = &model.images[i];
-                            (img.pixels.as_slice(), img.width, img.height)
-                        });
-                        let emissive = material.emissive_texture.map(|i| {
-                            let img = &model.images[i];
-                            (img.pixels.as_slice(), img.width, img.height)
-                        });
-                        let occlusion = material.occlusion_texture.map(|i| {
-                            let img = &model.images[i];
-                            (img.pixels.as_slice(), img.width, img.height)
-                        });
-                        if let Ok(handle) = renderer.upload_material_pbr(
-                            material.base_color_factor,
-                            albedo,
-                            normal,
-                            mr,
-                            emissive,
-                            occlusion,
-                            material.occlusion_strength,
-                            gn_rhi::TextureWrapMode::Repeat,
-                            [1.0, 1.0],
-                            [0.0, 0.0],
-                            0.0,
-                            match material.alpha_mode {
-                                gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
-                                gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
-                                gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
-                            },
-                            material.alpha_cutoff,
-                        ) {
+                        if let Ok(handle) = self.upload_pbr_material(&model, material) {
                             materials.push(handle);
                         }
                     }
-                    renderer.set_mesh_materials(mesh_handle, materials);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_mesh_materials(mesh_handle, materials);
+                    }
                 }
                 gn_scene::TextureSource::Image(path) => {
                     let Some(mut renderer) = world.mesh_renderer_of(entity) else {
                         continue;
                     };
-                    match self.texture_material(path, self.world.texture_mapping_of(entity)) {
-                        Ok(material) => {
+                    let mesh_source = world.mesh_source_of(entity);
+                    match self.material_for_texture(
+                        mesh_source.as_ref(),
+                        &texture,
+                        world.texture_mapping_of(entity),
+                    ) {
+                        Ok(Some(material)) => {
                             renderer.material = material;
                             let _ = world.insert(entity, renderer);
                         }
+                        Ok(None) => {}
                         Err(err) => warn!("escena: textura de {path}: {err}"),
                     }
                 }
-                _ => {}
+                gn_scene::TextureSource::ModelImage { path, .. } => {
+                    let Some(mut renderer) = world.mesh_renderer_of(entity) else {
+                        continue;
+                    };
+                    let mesh_source = world.mesh_source_of(entity);
+                    match self.material_for_texture(
+                        mesh_source.as_ref(),
+                        &texture,
+                        world.texture_mapping_of(entity),
+                    ) {
+                        Ok(Some(material)) => {
+                            renderer.material = material;
+                            let _ = world.insert(entity, renderer);
+                        }
+                        Ok(None) => {}
+                        Err(err) => warn!("escena: textura de {path}: {err}"),
+                    }
+                }
+                // Piezas sin textura base (goma, cromo...): conservan el
+                // material PBR de su pieza; el resto, el material por defecto.
+                gn_scene::TextureSource::Unassigned => {}
             }
         }
         world.propagate();
@@ -9441,13 +9416,15 @@ impl EditorApp {
                 )
             }
             gn_scene::MeshSource::Model(relative) => {
-                let path = match &self.project {
-                    Some(project) => project.absolute(std::path::Path::new(relative)),
-                    None => std::path::PathBuf::from(relative),
-                };
-                let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache).ok()?;
+                let model = self.load_model_data(relative).ok()?;
                 let (positions, _, _, indices) = merge_primitives(&model);
                 (positions, indices)
+            }
+            gn_scene::MeshSource::ModelPiece { path, piece } => {
+                let model = self.load_model_data(path).ok()?;
+                let piece = model.pieces.get(*piece)?;
+                let primitive = model.primitives.get(piece.primitive)?;
+                (primitive.positions.clone(), primitive.indices.clone())
             }
         };
         let indices = indices
@@ -10040,6 +10017,8 @@ impl EditorApp {
                 self.reset_lua_tabs();
                 self.rescan_explorer();
                 self.texture_cache.clear();
+                self.piece_material_cache.clear();
+                self.model_data_cache.clear();
                 let scenes = std::path::Path::new("scenes");
                 if let Some(scene) = self.create_default_scene_named(scenes, "principal") {
                     if let Err(err) = self.load_scene_from(&scene) {
@@ -10153,6 +10132,8 @@ impl EditorApp {
         self.project = Some(project);
         self.attach_project_ipc(&root);
         self.texture_cache.clear();
+        self.piece_material_cache.clear();
+        self.model_data_cache.clear();
         Ok(())
     }
 
@@ -11413,32 +11394,67 @@ impl EditorApp {
             .map(|handle| handle.cast::<MeshTag>())
     }
 
-    /// Handle de la malla de un modelo, con caché por ruta: dos entidades
-    /// con el mismo modelo comparten la lectura del archivo y la subida a
-    /// Vulkan. La ruta es relativa a la raíz del proyecto (barras `/`).
+    /// Ruta absoluta de un asset relativo a la raíz del proyecto (o al
+    /// directorio actual si no hay proyecto abierto).
+    fn asset_path(&self, relative: &str) -> std::path::PathBuf {
+        match &self.project {
+            Some(project) => project.absolute(std::path::Path::new(relative)),
+            None => std::path::PathBuf::from(relative),
+        }
+    }
+
+    /// Datos parseados de un modelo, cacheados por ruta relativa: cargar una
+    /// escena con decenas de piezas del mismo glTF no lo relee ni lo parsea
+    /// una vez por pieza.
+    fn load_model_data(
+        &mut self,
+        relative: &str,
+    ) -> Result<std::rc::Rc<gn_assets::ModelData>, String> {
+        if let Some(model) = self.model_data_cache.get(relative) {
+            return Ok(model.clone());
+        }
+        let path = self.asset_path(relative);
+        let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache)
+            .map_err(|error| format!("no se pudo cargar el modelo {}: {error}", path.display()))?;
+        let model = std::rc::Rc::new(model);
+        self.model_data_cache
+            .insert(relative.to_string(), model.clone());
+        Ok(model)
+    }
+
+    /// Handle de la malla de un modelo completo (legado: una entidad plana
+    /// con todas las primitivas unidas y sub-mallas por material). La ruta es
+    /// relativa a la raíz del proyecto (barras `/`).
     fn model_mesh_handle(&mut self, relative: &str) -> Result<Handle<MeshTag>, String> {
         if let Some(handle) = self.model_cache.get(relative) {
             return Ok(handle.clone());
         }
-        let path = match &self.project {
-            Some(project) => project.absolute(std::path::Path::new(relative)),
-            None => std::path::PathBuf::from(relative),
-        };
-        let model = gn_assets::load_gltf_cached(&path, &mut self.image_cache)
-            .map_err(|error| format!("no se pudo cargar el modelo {}: {error}", path.display()))?;
-        // Geometría unida + sub-mallas por material (D155). Por defecto (sin
-        // "Importar desde modelo") la malla se sube SIN materiales para que se
-        // dibuje lisa; los materiales PBR se enlazan solo al importar.
+        let model = self.load_model_data(relative)?;
+        // Geometría unida + sub-mallas por material (D155). La geometría del
+        // modelo está en espacio local de cada nodo: aquí se hornea la
+        // transform global de cada primitiva. Los materiales PBR se enlazan
+        // aparte con `set_mesh_materials`.
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut uvs = Vec::new();
         let mut indices = Vec::new();
         let mut sub_meshes: Vec<gn_rhi::SubMesh> = Vec::new();
         let mut index_offset = 0u32;
-        for primitive in &model.primitives {
+        for (primitive_index, primitive) in model.primitives.iter().enumerate() {
+            let world = model.primitive_world_matrix(primitive_index);
+            let normal_matrix = world.inverse().transpose();
             let base = positions.len() as u32;
-            positions.extend_from_slice(&primitive.positions);
-            normals.extend_from_slice(&primitive.normals);
+            positions.extend(primitive.positions.iter().map(|position| {
+                world
+                    .transform_point3(gn_math::Vec3::from(*position))
+                    .to_array()
+            }));
+            normals.extend(primitive.normals.iter().map(|normal| {
+                normal_matrix
+                    .transform_vector3(gn_math::Vec3::from(*normal))
+                    .normalize_or_zero()
+                    .to_array()
+            }));
             uvs.extend_from_slice(&primitive.uvs);
             indices.extend(primitive.indices.iter().map(|i| i + base));
             sub_meshes.push(gn_rhi::SubMesh {
@@ -11448,15 +11464,14 @@ impl EditorApp {
             });
             index_offset += primitive.indices.len() as u32;
         }
-        let handle = self
+        let handle: Handle<MeshTag> = self
             .renderer
             .as_mut()
             .ok_or_else(|| {
                 "cargar un modelo sin renderer: el editor no tiene contexto gráfico".to_string()
             })?
             .upload_mesh_with_submeshes(&positions, &normals, &uvs, &indices, &sub_meshes, &[])
-            .map_err(|error| error.to_string())?
-            .cast::<MeshTag>();
+            .map_err(|error| error.to_string())?;
         self.model_cache
             .insert(relative.to_string(), handle.clone());
         info!(
@@ -11467,19 +11482,158 @@ impl EditorApp {
         Ok(handle)
     }
 
-    /// Material con la textura de `source` (imagen del proyecto o textura
-    /// base embebida en un modelo glTF/GLB), con caché por ruta: la misma
-    /// fuente se decodifica y sube a Vulkan una sola vez.
+    /// Sube (o reutiliza de la caché) la malla local de una pieza concreta
+    /// del modelo. La transform de la pieza vive en el Transform de la
+    /// entidad, nunca horneada en la geometría.
+    fn upload_piece_mesh(
+        &mut self,
+        relative: &str,
+        model: &gn_assets::ModelData,
+        piece_index: usize,
+    ) -> Result<Handle<MeshTag>, String> {
+        let key = format!("{relative}#{piece_index}");
+        if let Some(handle) = self.model_cache.get(&key) {
+            return Ok(handle.clone());
+        }
+        let piece = model
+            .pieces
+            .get(piece_index)
+            .ok_or_else(|| format!("la pieza {piece_index} no existe en {relative}"))?;
+        let primitive = model.primitives.get(piece.primitive).ok_or_else(|| {
+            format!(
+                "la primitiva {} de la pieza {piece_index} no existe en {relative}",
+                piece.primitive
+            )
+        })?;
+        let handle: Handle<MeshTag> = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| {
+                "subir una pieza sin renderer: el editor no tiene contexto gráfico".to_string()
+            })?
+            .upload_mesh(
+                &primitive.positions,
+                &primitive.normals,
+                &primitive.uvs,
+                &primitive.indices,
+            )
+            .map_err(|error| error.to_string())?;
+        self.model_cache.insert(key, handle.clone());
+        Ok(handle)
+    }
+
+    /// Handle de la malla local de una pieza concreta (`<ruta>#<pieza>`).
+    fn model_piece_mesh_handle(
+        &mut self,
+        relative: &str,
+        piece_index: usize,
+    ) -> Result<Handle<MeshTag>, String> {
+        let key = format!("{relative}#{piece_index}");
+        if let Some(handle) = self.model_cache.get(&key) {
+            return Ok(handle.clone());
+        }
+        let model = self.load_model_data(relative)?;
+        self.upload_piece_mesh(relative, &model, piece_index)
+    }
+
+    /// Sube un material PBR completo del modelo (albedo, normal, MR, emisiva,
+    /// oclusión, alfa) a partir de sus imágenes ya decodificadas.
+    fn upload_pbr_material(
+        &mut self,
+        model: &gn_assets::ModelData,
+        material: &gn_assets::MaterialData,
+    ) -> Result<Handle<MaterialTag>, String> {
+        let image = |index: Option<usize>| {
+            index
+                .and_then(|index| model.images.get(index))
+                .map(|image| (image.pixels.as_slice(), image.width, image.height))
+        };
+        let albedo = image(material.base_color_texture);
+        let normal = image(material.normal_texture);
+        let metallic_roughness = image(material.metallic_roughness_texture);
+        let emissive = image(material.emissive_texture);
+        let occlusion = image(material.occlusion_texture);
+        self.renderer
+            .as_mut()
+            .ok_or_else(|| {
+                "subir un material sin renderer: el editor no tiene contexto gráfico".to_string()
+            })?
+            .upload_material_pbr(
+                material.base_color_factor,
+                albedo,
+                normal,
+                metallic_roughness,
+                emissive,
+                occlusion,
+                material.occlusion_strength,
+                gn_rhi::TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+                match material.alpha_mode {
+                    gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
+                    gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
+                    gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
+                },
+                material.alpha_cutoff,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    /// Sube (o reutiliza de la caché) el material PBR de una pieza; `None`
+    /// si la pieza no tiene material (se dibuja con el material por defecto).
+    fn upload_piece_material(
+        &mut self,
+        relative: &str,
+        model: &gn_assets::ModelData,
+        piece_index: usize,
+    ) -> Result<Option<Handle<MaterialTag>>, String> {
+        let key = format!("{relative}#{piece_index}");
+        if let Some(handle) = self.piece_material_cache.get(&key) {
+            return Ok(Some(handle.clone()));
+        }
+        let piece = model
+            .pieces
+            .get(piece_index)
+            .ok_or_else(|| format!("la pieza {piece_index} no existe en {relative}"))?;
+        let Some(material) = model.piece_material(piece) else {
+            return Ok(None);
+        };
+        let handle = self.upload_pbr_material(model, material)?;
+        self.piece_material_cache.insert(key, handle.clone());
+        Ok(Some(handle))
+    }
+
+    /// Material PBR de una pieza concreta (`<ruta>#<pieza>`), si lo tiene.
+    fn model_piece_material_handle(
+        &mut self,
+        relative: &str,
+        piece_index: usize,
+    ) -> Result<Option<Handle<MaterialTag>>, String> {
+        let key = format!("{relative}#{piece_index}");
+        if let Some(handle) = self.piece_material_cache.get(&key) {
+            return Ok(Some(handle.clone()));
+        }
+        let model = self.load_model_data(relative)?;
+        self.upload_piece_material(relative, &model, piece_index)
+    }
+
+    /// Material con la textura de `source` (imagen del proyecto o una imagen
+    /// embebida concreta de un modelo glTF/GLB), con caché por fuente
+    /// completa (`<ruta>#<imagen>`): la misma fuente se decodifica y sube a
+    /// Vulkan una sola vez.
     fn texture_material(
         &mut self,
-        source: &str,
+        source: &gn_scene::TextureSource,
         mapping: Option<gn_scene::TextureMapping>,
     ) -> Result<Handle<MaterialTag>, TextureError> {
         let mapping = mapping.unwrap_or_default();
-        let path = match &self.project {
-            Some(project) => project.absolute(std::path::Path::new(source)),
-            None => std::path::PathBuf::from(source),
+        let Some(relative) = source.path() else {
+            return Err(TextureError(
+                "una textura sin fuente no tiene material".to_string(),
+            ));
         };
+        let path = self.asset_path(relative);
         // Invalidación por contenido: incluir mtime y tamaño del archivo en
         // disco para que una edición externa del .png/.gltf recargue la
         // textura sin reiniciar el editor.
@@ -11495,31 +11649,50 @@ impl EditorApp {
                 format!("{}:{}", modified, metadata.len())
             })
             .unwrap_or_default();
-        let cache_key = format!("{source}|{mapping:?}|{file_signature}");
+        let cache_key = format!("{}|{mapping:?}|{file_signature}", source.as_str());
         if let Some(handle) = self.texture_cache.get(&cache_key) {
             return Ok(handle.clone());
         }
-        let image = if crate::project::is_loadable_model(&path) {
-            let model =
-                gn_assets::load_gltf_cached(&path, &mut self.image_cache).map_err(|error| {
-                    TextureError::Load(format!("no se pudo cargar {}: {error}", path.display()))
-                })?;
-            let index = model
-                .materials
-                .iter()
-                .find_map(|material| material.base_color_texture)
-                .ok_or_else(|| TextureError::NoEmbeddedTexture(path.clone()))?;
-            model.images.get(index).cloned().ok_or_else(|| {
-                TextureError::Load(format!("textura {index} ausente en {}", path.display()))
-            })?
-        } else {
-            gn_assets::load_image(&path).map_err(|error| TextureError::Load(error.to_string()))?
+        let image = match source {
+            gn_scene::TextureSource::Unassigned => {
+                return Err(TextureError(
+                    "una textura sin asignar no tiene material".to_string(),
+                ));
+            }
+            gn_scene::TextureSource::Image(_) => {
+                gn_assets::load_image(&path).map_err(|error| TextureError(error.to_string()))?
+            }
+            gn_scene::TextureSource::Model(model_path) => {
+                let model = self.load_model_data(model_path).map_err(TextureError)?;
+                let index = model
+                    .materials
+                    .iter()
+                    .find_map(|material| material.base_color_texture)
+                    .ok_or_else(|| {
+                        TextureError(format!("{} no tiene textura embebida", path.display()))
+                    })?;
+                model.images.get(index).cloned().ok_or_else(|| {
+                    TextureError(format!("textura {index} ausente en {}", path.display()))
+                })?
+            }
+            gn_scene::TextureSource::ModelImage {
+                path: model_path,
+                image: image_index,
+            } => {
+                let model = self.load_model_data(model_path).map_err(TextureError)?;
+                model.images.get(*image_index).cloned().ok_or_else(|| {
+                    TextureError(format!(
+                        "textura {image_index} ausente en {}",
+                        path.display()
+                    ))
+                })?
+            }
         };
         let handle = self
             .renderer
             .as_mut()
             .ok_or_else(|| {
-                TextureError::Load(
+                TextureError(
                     "subir una textura sin renderer: el editor no tiene contexto gráfico"
                         .to_string(),
                 )
@@ -11535,13 +11708,67 @@ impl EditorApp {
                 mapping.uv_offset,
                 mapping.uv_rotation,
             )
-            .map_err(|error| TextureError::Load(error.to_string()))?;
+            .map_err(|error| TextureError(error.to_string()))?;
         self.texture_cache.insert(cache_key, handle.clone());
         info!(
-            "textura: {source} subida ({}x{})",
-            image.width, image.height
+            "textura: {} subida ({}x{})",
+            source.as_str(),
+            image.width,
+            image.height
         );
         Ok(handle)
+    }
+
+    /// Material PBR de la pieza de modelo que usa la entidad, o el material
+    /// por defecto si su malla no es una pieza o la pieza no tiene material.
+    fn piece_or_default_material(
+        &mut self,
+        mesh_source: Option<&gn_scene::MeshSource>,
+    ) -> Option<Handle<MaterialTag>> {
+        if let Some(gn_scene::MeshSource::ModelPiece { path, piece }) = mesh_source {
+            match self.model_piece_material_handle(path, *piece) {
+                Ok(Some(material)) => return Some(material),
+                Ok(None) => {}
+                Err(err) => warn!("inspector: no se pudo resolver el material de la pieza: {err}"),
+            }
+        }
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.default_material())
+    }
+
+    /// Material que corresponde a `texture` sobre la malla de la entidad.
+    /// `Ok(None)` significa «conservar el material actual»: es el caso de la
+    /// imagen base original de una pieza, que mantiene el material PBR
+    /// completo de esa pieza en lugar de sustituirlo por una textura blanca.
+    fn material_for_texture(
+        &mut self,
+        mesh_source: Option<&gn_scene::MeshSource>,
+        texture: &gn_scene::TextureSource,
+        mapping: Option<gn_scene::TextureMapping>,
+    ) -> Result<Option<Handle<MaterialTag>>, TextureError> {
+        match texture {
+            gn_scene::TextureSource::Unassigned => Ok(None),
+            gn_scene::TextureSource::ModelImage { path, image } => {
+                if mapping.unwrap_or_default() == gn_scene::TextureMapping::default()
+                    && let Some(gn_scene::MeshSource::ModelPiece {
+                        path: mesh_path,
+                        piece,
+                    }) = mesh_source
+                    && mesh_path == path
+                {
+                    let model = self.load_model_data(mesh_path).map_err(TextureError)?;
+                    if let Some(piece_data) = model.pieces.get(*piece)
+                        && piece_data.texture == Some(*image)
+                        && model.piece_texture(piece_data).is_some()
+                    {
+                        return Ok(None);
+                    }
+                }
+                self.texture_material(texture, mapping).map(Some)
+            }
+            _ => self.texture_material(texture, mapping).map(Some),
+        }
     }
 
     /// Cambia la textura del componente Texture (selector o soltando un
@@ -11555,29 +11782,25 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let material = match &texture {
-            gn_scene::TextureSource::Unassigned => self
-                .renderer
-                .as_ref()
-                .map(|renderer| renderer.default_material()),
-            gn_scene::TextureSource::Image(path) | gn_scene::TextureSource::Model(path) => {
-                match self.texture_material(path, self.world.texture_mapping_of(entity)) {
-                    Ok(material) => Some(material),
-                    Err(err) => {
-                        error!("inspector: {err}");
-                        self.texture_notice = Some(match &err {
-                            TextureError::NoEmbeddedTexture(path) => format!(
-                                "{}: {}",
-                                self.i18n.t(TextKey::NoEmbeddedTexture),
-                                path.file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_default()
-                            ),
-                            TextureError::Load(_) => err.to_string(),
-                        });
-                        return Ok(false);
-                    }
-                }
+            gn_scene::TextureSource::Unassigned => {
+                self.piece_or_default_material(before.mesh_source.as_ref())
             }
+            _ => match self.material_for_texture(
+                before.mesh_source.as_ref(),
+                &texture,
+                before.texture_mapping,
+            ) {
+                Ok(Some(material)) => Some(material),
+                // La imagen base original de una pieza conserva (o
+                // restaura) su material PBR completo, no el material simple
+                // de textura.
+                Ok(None) => self.piece_or_default_material(before.mesh_source.as_ref()),
+                Err(err) => {
+                    error!("inspector: {err}");
+                    self.texture_notice = Some(err.to_string());
+                    return Ok(false);
+                }
+            },
         };
         self.texture_notice = None;
         let mut after = before.clone();
@@ -11590,9 +11813,10 @@ impl EditorApp {
         Ok(self.commit_components_change(entity, before, after))
     }
 
-    /// Suelta un modelo del Explorador en la Jerarquía: crea la entidad
-    /// (deshacible) en la raíz o como hija de `parent`, con su malla, su
-    /// descriptor de ruta (para guardarla) y Transform en el origen.
+    /// Suelta un modelo del Explorador en la Jerarquía: crea la raíz
+    /// (deshacible) con solo Transform —en la raíz o como hija de `parent`— y
+    /// una hija por cada pieza del glTF con su transform acumulado, su malla
+    /// local, su material PBR y su textura embebida concreta.
     fn drop_model_into_hierarchy(
         &mut self,
         relative: &std::path::Path,
@@ -11600,14 +11824,14 @@ impl EditorApp {
     ) {
         // El archivo guarda siempre barras `/`.
         let display = relative.to_string_lossy().replace('\\', "/");
-        let mesh = match self.model_mesh_handle(&display) {
-            Ok(handle) => handle,
+        let model = match self.load_model_data(&display) {
+            Ok(model) => model,
             Err(err) => {
                 error!("jerarquía: no se pudo cargar el modelo: {err}");
                 return;
             }
         };
-        let Some(material) = self
+        let Some(default_material) = self
             .renderer
             .as_ref()
             .map(|renderer| renderer.default_material())
@@ -11615,31 +11839,54 @@ impl EditorApp {
             error!("jerarquía: sin renderer no hay material para el modelo");
             return;
         };
+        // Se preparan todas las mallas/materiales antes de tocar el mundo: si
+        // una pieza falla, no se crea media jerarquía.
+        let mut prepared = Vec::with_capacity(model.pieces.len());
+        for piece_index in 0..model.pieces.len() {
+            let mesh = match self.upload_piece_mesh(&display, &model, piece_index) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    error!("jerarquía: no se pudo preparar la pieza del modelo: {err}");
+                    return;
+                }
+            };
+            let material = match self.upload_piece_material(&display, &model, piece_index) {
+                Ok(Some(handle)) => handle,
+                Ok(None) => default_material.clone(),
+                Err(err) => {
+                    error!("jerarquía: no se pudo preparar el material del modelo: {err}");
+                    return;
+                }
+            };
+            prepared.push((mesh, material));
+        }
         let stem = relative
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let name = self.unique_entity_name(&stem);
-        let id = self.registry.next_id();
+        let root_name = self.unique_entity_name(&stem);
+        let root_id = self.registry.next_id();
+        let child_ids: Vec<crate::history::StableEntityId> = (0..model.pieces.len())
+            .map(|_| self.registry.next_id())
+            .collect();
         let parent_id = parent.map(|entity| self.stable_id_for(entity));
         let existing: Vec<gn_scene::Entity> = parent
             .map(|entity| self.world.children(entity))
             .unwrap_or_default();
-        let mut siblings: Vec<crate::history::StableEntityId> = existing
+        let mut root_siblings: Vec<crate::history::StableEntityId> = existing
             .into_iter()
             .map(|child| self.stable_id_for(child))
             .collect();
-        // La foto del padre debe incluir a la nueva al final o la
-        // reordenación al recrearla la dejaría fuera de la lista.
-        siblings.push(id);
-        let snapshot = crate::history::EntitySnapshot {
-            id,
-            name: name.clone(),
+        root_siblings.push(root_id);
+        let mut snapshots = Vec::with_capacity(1 + model.pieces.len());
+        snapshots.push(crate::history::EntitySnapshot {
+            id: root_id,
+            name: root_name.clone(),
             transform: Some(gn_scene::Transform::default()),
             ui: None,
             transform2d: None,
-            mesh: Some(gn_scene::MeshRenderer { mesh, material }),
-            mesh_source: Some(gn_scene::MeshSource::Model(display)),
+            mesh: None,
+            mesh_source: None,
             texture: None,
             texture_mapping: None,
             camera: None,
@@ -11650,25 +11897,86 @@ impl EditorApp {
             is_folder: false,
             folder_color: String::new(),
             parent: parent_id,
-            children: Vec::new(),
-            siblings,
+            children: child_ids.clone(),
+            siblings: root_siblings,
+        });
+        let mut taken_names = std::collections::HashSet::new();
+        taken_names.insert(root_name.clone());
+        for (piece_index, piece) in model.pieces.iter().enumerate() {
+            let base = if piece.name.is_empty() {
+                format!("{stem}_sub_{piece_index}")
+            } else {
+                piece.name.clone()
+            };
+            let name = gn_scene::unique_name(&base, |candidate| {
+                self.world.name_exists(candidate) || taken_names.contains(candidate)
+            });
+            taken_names.insert(name.clone());
+            let texture = match piece.texture {
+                Some(image) if model.images.get(image).is_some() => {
+                    gn_scene::TextureSource::ModelImage {
+                        path: display.clone(),
+                        image,
+                    }
+                }
+                _ => gn_scene::TextureSource::Unassigned,
+            };
+            let (mesh, material) = &prepared[piece_index];
+            snapshots.push(crate::history::EntitySnapshot {
+                id: child_ids[piece_index],
+                name,
+                transform: Some(gn_scene::Transform {
+                    translation: gn_math::Vec3::from(piece.world_translation),
+                    rotation: gn_math::Quat::from_array(piece.world_rotation),
+                    scale: gn_math::Vec3::from(piece.world_scale),
+                }),
+                ui: None,
+                transform2d: None,
+                mesh: Some(gn_scene::MeshRenderer {
+                    mesh: mesh.clone(),
+                    material: material.clone(),
+                }),
+                mesh_source: Some(gn_scene::MeshSource::ModelPiece {
+                    path: display.clone(),
+                    piece: piece_index,
+                }),
+                texture: Some(texture),
+                texture_mapping: None,
+                camera: None,
+                light: None,
+                collider: None,
+                physics: None,
+                scripts: Vec::new(),
+                is_folder: false,
+                folder_color: String::new(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                siblings: child_ids.clone(),
+            });
+        }
+        let Some(command) = crate::history::Command::create_entities(snapshots) else {
+            error!("jerarquía: no se pudo crear {root_name}: sin entidades");
+            return;
         };
-        match self.history.execute(
-            &mut self.world,
-            &mut self.registry,
-            crate::history::Command::create_entity(snapshot),
-        ) {
+        match self
+            .history
+            .execute(&mut self.world, &mut self.registry, command)
+        {
             Ok(Some(crate::history::Applied::Created { entity })) => {
                 if let Some(parent) = parent {
                     self.hierarchy_state.expand(parent);
                 }
+                self.hierarchy_state.expand(entity);
                 self.refresh_after_transform_edit(true);
                 self.selection.select(Some(entity));
                 self.tool = crate::gizmo::GizmoTool::Move;
-                info!("jerarquía: creada {name} desde el Explorador");
+                info!(
+                    "jerarquía: creada {root_name} con {} piezas desde el Explorador",
+                    model.pieces.len()
+                );
             }
             Ok(_) => {}
-            Err(err) => error!("jerarquía: no se pudo crear {name}: {err}"),
+            Err(err) => error!("jerarquía: no se pudo crear {root_name}: {err}"),
         }
     }
 
@@ -13660,30 +13968,35 @@ impl EditorApp {
     ) -> Result<bool, crate::inspector::EditError> {
         let before = crate::history::EntityComponents::of(&self.world, entity);
         let mut after = before.clone();
-        after.mesh = match &source {
-            gn_scene::MeshSource::Unassigned => None,
+        let (mesh, piece_material) = match &source {
+            gn_scene::MeshSource::Unassigned => (None, None),
             gn_scene::MeshSource::Model(path) => match self.model_mesh_handle(path) {
-                Ok(mesh) => self
-                    .renderer
-                    .as_ref()
-                    .map(|renderer| gn_scene::MeshRenderer {
-                        mesh,
-                        material: renderer.default_material(),
-                    }),
+                Ok(mesh) => (Some(mesh), None),
                 Err(err) => {
                     error!("inspector: {err}");
                     return Ok(false);
                 }
             },
+            gn_scene::MeshSource::ModelPiece { path, piece } => {
+                let mesh = match self.model_piece_mesh_handle(path, *piece) {
+                    Ok(mesh) => mesh,
+                    Err(err) => {
+                        error!("inspector: {err}");
+                        return Ok(false);
+                    }
+                };
+                let material = match self.model_piece_material_handle(path, *piece) {
+                    Ok(material) => material,
+                    Err(err) => {
+                        error!("inspector: {err}");
+                        return Ok(false);
+                    }
+                };
+                (Some(mesh), material)
+            }
             primitive => match CreateKind::from_mesh_source(primitive) {
                 Some(kind) => match self.mesh_handle_for_kind(kind) {
-                    Ok(mesh) => self
-                        .renderer
-                        .as_ref()
-                        .map(|renderer| gn_scene::MeshRenderer {
-                            mesh,
-                            material: renderer.default_material(),
-                        }),
+                    Ok(mesh) => (Some(mesh), None),
                     Err(err) => {
                         error!("inspector: no se pudo asignar la malla: {err}");
                         return Ok(false);
@@ -13692,17 +14005,36 @@ impl EditorApp {
                 None => return Ok(false),
             },
         };
+        let default_material = self
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.default_material());
+        after.mesh = match (mesh, piece_material, default_material) {
+            (Some(mesh), Some(material), _) => Some(gn_scene::MeshRenderer { mesh, material }),
+            (Some(mesh), None, Some(material)) => Some(gn_scene::MeshRenderer { mesh, material }),
+            (Some(_), None, None) => {
+                error!("inspector: no hay contexto gráfico para el material de la malla");
+                return Ok(false);
+            }
+            (None, _, _) => None,
+        };
         after.mesh_source = Some(source);
-        // Si ya tenía textura, la malla nueva conserva su material.
-        if let Some(texture) = &after.texture
-            && let Some(path) = texture.path()
+        // Si ya tenía textura, la malla nueva conserva su material (o el de su
+        // pieza si la textura es la imagen original de esa pieza).
+        if let Some(texture) = after.texture.clone()
+            && after.mesh.is_some()
         {
-            match self.texture_material(path, self.world.texture_mapping_of(entity)) {
-                Ok(material) => {
+            match self.material_for_texture(
+                after.mesh_source.as_ref(),
+                &texture,
+                after.texture_mapping,
+            ) {
+                Ok(Some(material)) => {
                     if let Some(mesh) = &mut after.mesh {
                         mesh.material = material;
                     }
                 }
+                Ok(None) => {}
                 Err(err) => error!("inspector: {err}"),
             }
         }
@@ -18877,6 +19209,50 @@ mod tests {
         "scene": 0
     }"#;
 
+    /// glTF de tres piezas con jerarquía, materiales PBR diferentes y dos
+    /// texturas embebidas: la raíz desplaza a las hijas y sólo `glass` y
+    /// `body` tienen textura (`rubber` es color sólido).
+    const MULTI_NODE_GLTF: &str = r#"{
+        "asset": { "version": "2.0" },
+        "buffers": [{
+            "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA",
+            "byteLength": 36
+        }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+              "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] }
+        ],
+        "images": [
+            { "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" },
+            { "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==" }
+        ],
+        "textures": [{ "source": 0 }, { "source": 1 }],
+        "materials": [
+            { "alphaMode": "BLEND",
+              "pbrMetallicRoughness": { "baseColorFactor": [0.3, 0.3, 0.3, 0.35],
+                "baseColorTexture": { "index": 0 } } },
+            { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.4, 0.0, 1.0],
+                "baseColorTexture": { "index": 1 } } },
+            { "pbrMetallicRoughness": { "baseColorFactor": [0.05, 0.05, 0.05, 1.0] } }
+        ],
+        "meshes": [
+            { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] },
+            { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 1 }] },
+            { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 2 }] }
+        ],
+        "nodes": [
+            { "name": "root", "translation": [10.0, 0.0, 0.0], "children": [1, 2, 3] },
+            { "name": "glass", "mesh": 0, "translation": [0.0, 1.0, 0.0], "scale": [2.0, 2.0, 2.0] },
+            { "name": "body", "mesh": 1, "translation": [3.0, 0.0, 0.0] },
+            { "name": "rubber", "mesh": 2, "translation": [-2.0, 0.0, 0.0] }
+        ],
+        "scenes": [{ "nodes": [0] }],
+        "scene": 0
+    }"#;
+
     fn model_with_two_primitives() -> gn_assets::ModelData {
         let primitive = |offset: f32| gn_assets::PrimitiveData {
             positions: vec![
@@ -18896,6 +19272,7 @@ mod tests {
             materials: Vec::new(),
             images: Vec::new(),
             nodes: Vec::new(),
+            pieces: Vec::new(),
             aabb: (gn_math::Vec3::ZERO, gn_math::Vec3::ONE),
             image_decode_ms: 0.0,
             images_decoded: 0,
@@ -18916,7 +19293,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_model_creates_an_entity_with_mesh_and_source() {
+    fn dropping_a_model_creates_root_with_only_transform_and_piece_children() {
         let dir = temp_project_dir("drop_model");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
         std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
@@ -18926,42 +19303,104 @@ mod tests {
         let before = app.world.entities().len();
 
         app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
-        assert_eq!(app.world.entities().len(), before + 1);
-        let entity = *app.world.entities().last().expect("entidad nueva");
-        assert_eq!(app.world.name_of(entity).as_deref(), Some("tri"));
+        assert_eq!(app.world.entities().len(), before + 2, "raíz + pieza");
+        let root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("tri"))
+            .expect("raíz del modelo");
         assert_eq!(
-            app.world.mesh_source_of(entity),
-            Some(gn_scene::MeshSource::Model("assets/models/tri.gltf".into()))
-        );
-        assert!(app.world.mesh_renderer_of(entity).is_some());
-        assert_eq!(
-            app.world.transform_of(entity),
+            app.world.transform_of(root),
             Some(gn_scene::Transform::default()),
-            "la entidad nace en el origen"
+            "la raíz nace en el origen"
         );
-        assert_eq!(app.selection.selected(), Some(entity), "queda seleccionada");
+        assert!(
+            app.world.mesh_renderer_of(root).is_none(),
+            "la raíz solo tiene Transform"
+        );
+        assert_eq!(app.world.mesh_source_of(root), None);
+        assert_eq!(app.world.texture_source_of(root), None);
+        let children = app.world.children(root);
+        assert_eq!(children.len(), 1);
+        let piece = children[0];
+        assert_eq!(app.world.name_of(piece).as_deref(), Some("tri_sub_0"));
+        assert_eq!(
+            app.world.mesh_source_of(piece),
+            Some(gn_scene::MeshSource::ModelPiece {
+                path: "assets/models/tri.gltf".into(),
+                piece: 0,
+            })
+        );
+        assert!(app.world.mesh_renderer_of(piece).is_some());
+        assert_eq!(
+            app.world.texture_source_of(piece),
+            Some(gn_scene::TextureSource::Unassigned),
+            "el triángulo no tiene material ni textura"
+        );
+        assert_eq!(
+            app.selection.selected(),
+            Some(root),
+            "queda seleccionada la raíz"
+        );
+        assert_eq!(app.model_cache.len(), 1, "una malla de pieza en caché");
+        let handled = app
+            .world
+            .mesh_renderer_of(piece)
+            .expect("malla de la pieza")
+            .mesh;
 
-        // La caché por ruta evita releer el archivo: la segunda entidad
+        // La caché por pieza evita releer el archivo: la segunda instancia
         // comparte el mismo handle de malla.
         app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), None);
+        assert_eq!(app.world.entities().len(), before + 4);
         assert_eq!(app.model_cache.len(), 1, "una sola entrada en caché");
-        let second = *app.world.entities().last().expect("segunda entidad");
-        assert_eq!(app.world.name_of(second).as_deref(), Some("tri (2)"));
+        assert_eq!(app.model_data_cache.len(), 1, "un solo modelo parseado");
+        let second_root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("tri (2)"))
+            .expect("segunda raíz");
+        let second_piece = app.world.children(second_root)[0];
         assert_eq!(
-            app.world.mesh_renderer_of(second).map(|mesh| mesh.mesh),
-            app.world.mesh_renderer_of(entity).map(|mesh| mesh.mesh),
+            app.world
+                .mesh_renderer_of(second_piece)
+                .map(|mesh| mesh.mesh),
+            Some(handled),
             "el mismo modelo comparte la malla subida"
         );
 
         app.history
             .undo(&mut app.world, &mut app.registry)
             .expect("deshacer la última creación");
-        assert_eq!(app.world.entities().len(), before + 1);
+        assert_eq!(app.world.entities().len(), before + 2);
+        assert!(!app.world.contains(second_root));
+        assert!(!app.world.contains(second_piece));
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer la creación");
+        assert_eq!(app.world.entities().len(), before + 4);
+        let restored_root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("tri (2)"))
+            .expect("raíz recreada");
+        assert_eq!(app.world.children(restored_root).len(), 1);
+        assert_eq!(
+            app.world.children(restored_root)[0],
+            app.world
+                .entities()
+                .into_iter()
+                .find(|entity| app.world.parent_of(*entity) == Some(restored_root))
+                .expect("pieza recreada")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn dropping_a_model_on_an_entity_creates_a_child() {
+    fn dropping_a_model_on_an_entity_creates_child_hierarchy() {
         let dir = temp_project_dir("drop_child");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
         std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
@@ -18971,14 +19410,23 @@ mod tests {
         let parent = find_demo(&app, app.i18n.t(TextKey::DemoCube));
 
         app.drop_model_into_hierarchy(std::path::Path::new("assets/models/tri.gltf"), Some(parent));
-        let entity = *app.world.entities().last().expect("entidad nueva");
-        assert_eq!(app.world.parent_of(entity), Some(parent));
-        assert!(app.world.children(parent).contains(&entity));
+        let root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.parent_of(*entity) == Some(parent))
+            .expect("raíz del modelo");
+        assert_eq!(app.world.name_of(root).as_deref(), Some("tri"));
+        assert!(app.world.children(parent).contains(&root));
+        let pieces = app.world.children(root);
+        assert_eq!(pieces.len(), 1, "la pieza cuelga de la raíz, no del padre");
+        assert_eq!(app.world.parent_of(pieces[0]), Some(root));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Guardar y recargar una escena con un modelo conserva la referencia
-    /// relativa (sin vértices incrustados) y resuelve la malla por ruta.
+    /// relativa por pieza (sin vértices incrustados) y resuelve la malla por
+    /// ruta.
     #[test]
     fn scene_with_a_model_roundtrips_by_relative_reference() {
         let dir = temp_project_dir("model_roundtrip");
@@ -18991,11 +19439,16 @@ mod tests {
         let saved = dir.join("scenes/modelo.zen");
         app.save_scene_to(&saved).expect("guardar");
 
-        // El JSON guarda la ruta relativa como texto, sin datos del modelo.
+        // El JSON guarda las referencias relativas como texto, sin datos del
+        // modelo: la raíz sin malla y la pieza con `<ruta>#<pieza>`.
         let text = std::fs::read_to_string(&saved).expect("leer");
         assert!(
-            text.contains(r#""mesh": "assets/models/tri.gltf""#),
+            text.contains(r#""mesh": "assets/models/tri.gltf#0""#),
             "{text}"
+        );
+        assert!(
+            !text.contains(r#""mesh": "assets/models/tri.gltf""#),
+            "el modelo ya no se guarda como entidad plana: {text}"
         );
 
         let before = app.world.entities().len();
@@ -19006,13 +19459,377 @@ mod tests {
             .entities()
             .into_iter()
             .find(|entity| app.world.name_of(*entity).as_deref() == Some("tri"))
-            .expect("modelo recargado");
+            .expect("raíz recargada");
+        assert_eq!(app.world.mesh_source_of(loaded), None);
+        assert!(app.world.mesh_renderer_of(loaded).is_none());
+        let pieces = app.world.children(loaded);
+        assert_eq!(pieces.len(), 1);
         assert_eq!(
-            app.world.mesh_source_of(loaded),
-            Some(gn_scene::MeshSource::Model("assets/models/tri.gltf".into()))
+            app.world.mesh_source_of(pieces[0]),
+            Some(gn_scene::MeshSource::ModelPiece {
+                path: "assets/models/tri.gltf".into(),
+                piece: 0,
+            })
         );
-        assert!(app.world.mesh_renderer_of(loaded).is_some());
-        assert_eq!(app.model_cache.len(), 1, "la caché por ruta se mantiene");
+        assert!(app.world.mesh_renderer_of(pieces[0]).is_some());
+        assert_eq!(app.model_cache.len(), 1, "la caché por pieza se mantiene");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Soltar un glTF con varios nodos/materiales crea una raíz con solo
+    /// Transform y una hija por pieza con su transform local, su malla local,
+    /// su material PBR y su textura embebida concreta. Cada hija emite su
+    /// DrawItem con la matriz de mundo de la pieza.
+    #[test]
+    fn dropping_multinode_model_creates_piece_hierarchy_with_materials_textures_and_draw_items() {
+        let dir = temp_project_dir("drop_multinode");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/car_scene.gltf"), MULTI_NODE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        let before = app.world.entities().len();
+
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/car_scene.gltf"), None);
+
+        assert_eq!(app.world.entities().len(), before + 4, "raíz + 3 piezas");
+        let root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("car_scene"))
+            .expect("raíz car_scene");
+        assert_eq!(
+            app.world.transform_of(root),
+            Some(gn_scene::Transform::default()),
+            "la raíz solo tiene Transform en el origen"
+        );
+        assert!(app.world.mesh_renderer_of(root).is_none());
+        assert_eq!(app.world.mesh_source_of(root), None);
+        assert_eq!(app.world.texture_source_of(root), None);
+        assert_eq!(app.selection.selected(), Some(root));
+
+        let children = app.world.children(root);
+        assert_eq!(children.len(), 3);
+        let names_owned: Vec<String> = children
+            .iter()
+            .filter_map(|entity| app.world.name_of(*entity))
+            .collect();
+        assert_eq!(
+            app.world.name_of(root).as_deref(),
+            Some("car_scene"),
+            "la raíz conserva el nombre del archivo"
+        );
+        assert_eq!(names_owned, vec!["glass", "body", "rubber"]);
+        let glass = children[0];
+        let body = children[1];
+        let rubber = children[2];
+
+        // Cada hija lleva su pieza local y emite su propio DrawItem con su
+        // matriz global (la del modelo ya acumulada a través de la raíz glTF).
+        for (index, child) in children.iter().enumerate() {
+            assert_eq!(
+                app.world.mesh_source_of(*child),
+                Some(gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car_scene.gltf".into(),
+                    piece: index,
+                })
+            );
+            let renderer = app.world.mesh_renderer_of(*child).expect("malla de pieza");
+            let global = app
+                .world
+                .global_transform_of(*child)
+                .expect("matriz global de la pieza");
+            assert!(
+                app.draw_items.iter().any(|item| item.mesh == renderer.mesh
+                    && item.material == renderer.material
+                    && item.model == global),
+                "cada pieza emite su DrawItem con su transformación de mundo, malla y material"
+            );
+        }
+        assert_eq!(
+            app.world.texture_source_of(glass),
+            Some(gn_scene::TextureSource::ModelImage {
+                path: "assets/models/car_scene.gltf".into(),
+                image: 0,
+            }),
+            "glass apunta a la primera imagen embebida"
+        );
+        assert_eq!(
+            app.world.texture_source_of(body),
+            Some(gn_scene::TextureSource::ModelImage {
+                path: "assets/models/car_scene.gltf".into(),
+                image: 1,
+            }),
+            "body apunta a la segunda imagen embebida"
+        );
+        assert_eq!(
+            app.world.texture_source_of(rubber),
+            Some(gn_scene::TextureSource::Unassigned),
+            "rubber no tiene textura base, solo color PBR"
+        );
+
+        let transform_of = |entity| app.world.transform_of(entity).expect("transform");
+        let glass_local = transform_of(glass);
+        assert!(
+            (glass_local.translation - gn_math::Vec3::new(10.0, 1.0, 0.0)).length() < 1e-4,
+            "{glass_local:?}"
+        );
+        assert!((glass_local.scale - gn_math::Vec3::splat(2.0)).length() < 1e-4);
+        let glass_global = app.world.global_transform_of(glass).expect("global glass");
+        let moved = glass_global.transform_point3(gn_math::Vec3::X);
+        assert!(
+            (moved - gn_math::Vec3::new(12.0, 1.0, 0.0)).length() < 1e-4,
+            "la escala 2 de glass se propaga en mundo: {moved:?}"
+        );
+        let body_local = transform_of(body);
+        assert!((body_local.translation - gn_math::Vec3::new(13.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((body_local.scale - gn_math::Vec3::ONE).length() < 1e-4);
+        let rubber_local = transform_of(rubber);
+        assert!((rubber_local.translation - gn_math::Vec3::new(8.0, 0.0, 0.0)).length() < 1e-4);
+
+        let glass_material = app.world.mesh_renderer_of(glass).expect("glass").material;
+        let body_material = app.world.mesh_renderer_of(body).expect("body").material;
+        let rubber_material = app.world.mesh_renderer_of(rubber).expect("rubber").material;
+        let default_material = app
+            .renderer
+            .as_ref()
+            .expect("contexto gráfico")
+            .default_material();
+        assert_ne!(glass_material, default_material);
+        assert_ne!(body_material, default_material);
+        assert_ne!(rubber_material, default_material);
+        assert_ne!(
+            glass_material, body_material,
+            "cada material del glTF es un material propio"
+        );
+        assert_ne!(body_material, rubber_material);
+        assert_ne!(glass_material, rubber_material);
+        assert_eq!(
+            app.piece_material_cache.len(),
+            3,
+            "un material PBR por pieza"
+        );
+        assert_eq!(app.model_data_cache.len(), 1, "el glTF se parsea una vez");
+        assert_eq!(app.model_cache.len(), 3, "una malla local por pieza");
+        assert!(
+            app.texture_cache.is_empty(),
+            "las texturas originales viven en el material PBR de la pieza"
+        );
+
+        // Deshacer y rehacer la instanciación completa en un solo paso.
+        app.history
+            .undo(&mut app.world, &mut app.registry)
+            .expect("deshacer drop");
+        assert_eq!(app.world.entities().len(), before);
+        assert!(!app.world.contains(root));
+        app.history
+            .redo(&mut app.world, &mut app.registry)
+            .expect("rehacer drop");
+        assert_eq!(app.world.entities().len(), before + 4);
+        let restored = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("car_scene"))
+            .expect("raíz recreada");
+        assert_eq!(app.world.children(restored).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Guardar y recargar la jerarquía de varias piezas conserva nombres,
+    /// transforms, referencias `#N` (malla y textura) y reutiliza los
+    /// materiales PBR de cada pieza en la caché.
+    #[test]
+    fn multinode_model_scene_roundtrips_pieces_materials_and_transforms() {
+        let dir = temp_project_dir("multinode_roundtrip");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/car_scene.gltf"), MULTI_NODE_GLTF).expect("modelo");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/car_scene.gltf"), None);
+        let root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("car_scene"))
+            .expect("raíz");
+        let children = app.world.children(root);
+        let saved_transforms: Vec<gn_scene::Transform> = children
+            .iter()
+            .map(|child| app.world.transform_of(*child).expect("transform"))
+            .collect();
+        let saved_materials: Vec<Handle<MaterialTag>> = children
+            .iter()
+            .map(|child| app.world.mesh_renderer_of(*child).expect("malla").material)
+            .collect();
+        let saved_textures: Vec<Option<gn_scene::TextureSource>> = children
+            .iter()
+            .map(|child| app.world.texture_source_of(*child))
+            .collect();
+
+        let saved = dir.join("scenes/modelo.zen");
+        app.save_scene_to(&saved).expect("guardar");
+        let text = std::fs::read_to_string(&saved).expect("leer");
+        assert!(
+            text.contains(r#""mesh": "assets/models/car_scene.gltf#0""#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""mesh": "assets/models/car_scene.gltf#2""#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""texture": "assets/models/car_scene.gltf#0""#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""texture": "assets/models/car_scene.gltf#1""#),
+            "{text}"
+        );
+
+        let before = app.world.entities().len();
+        app.load_scene_from(&saved).expect("recargar");
+        assert_eq!(app.world.entities().len(), before);
+        let loaded = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("car_scene"))
+            .expect("raíz recargada");
+        assert!(app.world.mesh_renderer_of(loaded).is_none());
+        let loaded_children = app.world.children(loaded);
+        assert_eq!(loaded_children.len(), 3);
+        let loaded_names: Vec<String> = loaded_children
+            .iter()
+            .filter_map(|child| app.world.name_of(*child))
+            .collect();
+        assert_eq!(loaded_names, vec!["glass", "body", "rubber"]);
+        for (index, child) in loaded_children.iter().enumerate() {
+            assert_eq!(
+                app.world.mesh_source_of(*child),
+                Some(gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car_scene.gltf".into(),
+                    piece: index,
+                })
+            );
+            assert_eq!(app.world.texture_source_of(*child), saved_textures[index]);
+            let transform = app.world.transform_of(*child).expect("transform recargado");
+            assert!(
+                (transform.translation - saved_transforms[index].translation).length() < 1e-4
+                    && (transform.scale - saved_transforms[index].scale).length() < 1e-4,
+                "transform de la pieza {index}"
+            );
+            assert_eq!(
+                app.world.mesh_renderer_of(*child).expect("malla").material,
+                saved_materials[index],
+                "la pieza recargada conserva su material PBR de la caché"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cambiar la textura de una pieza a otra imagen y volver a su imagen
+    /// embebida original restaura el material PBR de la pieza; dejarla sin
+    /// asignar también lo conserva.
+    #[test]
+    fn piece_texture_changes_restore_the_piece_material() {
+        let dir = temp_project_dir("piece_texture_reset");
+        crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
+        std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
+        std::fs::create_dir_all(dir.join("assets/textures")).expect("carpeta");
+        std::fs::write(dir.join("assets/models/car_scene.gltf"), MULTI_NODE_GLTF).expect("modelo");
+        std::fs::write(dir.join("assets/textures/madera.png"), MINI_PNG).expect("imagen");
+        let mut app = EditorApp::new(I18n::spanish(), None).expect("editor sin ventana");
+        app.open_project_from(&dir).expect("abrir proyecto");
+        app.drop_model_into_hierarchy(std::path::Path::new("assets/models/car_scene.gltf"), None);
+        let root = app
+            .world
+            .entities()
+            .into_iter()
+            .find(|entity| app.world.name_of(*entity).as_deref() == Some("car_scene"))
+            .expect("raíz");
+        let glass = app.world.children(root)[0];
+        let original_material = app
+            .world
+            .mesh_renderer_of(glass)
+            .expect("malla de glass")
+            .material;
+        let original_texture = gn_scene::TextureSource::ModelImage {
+            path: "assets/models/car_scene.gltf".into(),
+            image: 0,
+        };
+        assert_eq!(
+            app.world.texture_source_of(glass),
+            Some(original_texture.clone())
+        );
+
+        // Otra imagen embebida del modelo: sustituye el material por uno con
+        // esa textura y lo cachea.
+        let other_embedded = gn_scene::TextureSource::ModelImage {
+            path: "assets/models/car_scene.gltf".into(),
+            image: 1,
+        };
+        assert!(
+            app.apply_texture_source_change(glass, other_embedded.clone())
+                .expect("asignar otra imagen embebida")
+        );
+        assert_eq!(app.world.texture_source_of(glass), Some(other_embedded));
+        let other_material = app
+            .world
+            .mesh_renderer_of(glass)
+            .expect("malla de glass")
+            .material;
+        assert_ne!(other_material, original_material);
+        assert_eq!(app.texture_cache.len(), 1);
+
+        // Imagen del proyecto.
+        let image_source = gn_scene::TextureSource::Image("assets/textures/madera.png".into());
+        assert!(
+            app.apply_texture_source_change(glass, image_source.clone())
+                .expect("asignar imagen")
+        );
+        assert_eq!(app.world.texture_source_of(glass), Some(image_source));
+        assert_ne!(
+            app.world
+                .mesh_renderer_of(glass)
+                .expect("malla de glass")
+                .material,
+            other_material
+        );
+        assert_eq!(app.texture_cache.len(), 2);
+
+        // Volver a su imagen original restaura el material PBR de la pieza.
+        assert!(
+            app.apply_texture_source_change(glass, original_texture.clone())
+                .expect("restaurar imagen original")
+        );
+        assert_eq!(app.world.texture_source_of(glass), Some(original_texture));
+        assert_eq!(
+            app.world
+                .mesh_renderer_of(glass)
+                .expect("malla de glass")
+                .material,
+            original_material
+        );
+
+        // «Sin asignar» conserva el material PBR de la pieza.
+        assert!(
+            app.apply_texture_source_change(glass, gn_scene::TextureSource::Unassigned)
+                .expect("quitar textura")
+        );
+        assert_eq!(
+            app.world.texture_source_of(glass),
+            Some(gn_scene::TextureSource::Unassigned)
+        );
+        assert_eq!(
+            app.world
+                .mesh_renderer_of(glass)
+                .expect("malla de glass")
+                .material,
+            original_material
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -29103,9 +29920,10 @@ end
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Un modelo sin textura embebida deja el aviso i18n y no cambia nada.
+    /// Una imagen embebida ausente en el modelo deja el aviso en la UI y no
+    /// cambia la textura ni el material; tampoco registra historial.
     #[test]
-    fn assigning_a_model_without_texture_shows_a_notice_and_changes_nothing() {
+    fn assigning_a_missing_model_image_shows_a_notice_and_changes_nothing() {
         let dir = temp_project_dir("texture_model_none");
         crate::project::Project::create(&dir, "Demo").expect("crear proyecto");
         std::fs::create_dir_all(dir.join("assets/models")).expect("carpeta");
@@ -29116,11 +29934,18 @@ end
         app.apply_component_change(cube, crate::inspector::ComponentKind::Texture, true)
             .expect("añadir Texture");
         let before = app.world.texture_source_of(cube);
+        let before_material = app
+            .world
+            .mesh_renderer_of(cube)
+            .map(|mesh| mesh.material.clone());
 
         assert!(
             !app.apply_texture_source_change(
                 cube,
-                gn_scene::TextureSource::Model("assets/models/tri.gltf".into())
+                gn_scene::TextureSource::ModelImage {
+                    path: "assets/models/tri.gltf".into(),
+                    image: 0,
+                }
             )
             .expect("no rompe")
         );
@@ -29129,11 +29954,13 @@ end
             before,
             "la fuente no cambia"
         );
-        let notice = app.texture_notice.clone().expect("hay aviso en la UI");
-        assert!(
-            notice.contains("El modelo no tiene textura embebida"),
-            "{notice}"
+        assert_eq!(
+            app.world.mesh_renderer_of(cube).map(|mesh| mesh.material),
+            before_material,
+            "el material no cambia"
         );
+        let notice = app.texture_notice.clone().expect("hay aviso en la UI");
+        assert!(notice.contains("textura 0 ausente en"), "{notice}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

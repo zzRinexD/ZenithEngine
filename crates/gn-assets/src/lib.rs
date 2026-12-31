@@ -83,6 +83,38 @@ pub struct NodeData {
     pub primitives: Vec<usize>,
 }
 
+/// Pieza dibujable extraída de un nodo con geometría: una primitiva con su
+/// nombre, su transform (local respecto al padre glTF y acumulado respecto a
+/// la raíz del modelo) y su material/textura embebida.
+///
+/// La geometría de `ModelData::primitives` está en espacio local del nodo:
+/// para dibujar la pieza en una escena se usa su transform, nunca dos veces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPiece {
+    /// Nodo glTF de origen (índice en `ModelData::nodes`).
+    pub node: usize,
+    /// Primitiva que dibuja (índice en `ModelData::primitives`).
+    pub primitive: usize,
+    /// Nombre de la pieza: el del nodo o `<stem>_sub_<n>` si falta.
+    pub name: String,
+    /// TRS local del nodo respecto a su padre glTF.
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    /// TRS acumulado desde la raíz del modelo (para colgar la pieza de la
+    /// raíz de la escena como hija directa).
+    pub world_translation: [f32; 3],
+    pub world_rotation: [f32; 4],
+    pub world_scale: [f32; 3],
+    /// Matriz global acumulada (columnas de 4x4): exacta aunque haya
+    /// cizalladura.
+    pub world_matrix: [f32; 16],
+    /// Material de la primitiva (índice a `ModelData::materials`), si tiene.
+    pub material: Option<usize>,
+    /// Imagen base color embebida del material (índice a `ModelData::images`).
+    pub texture: Option<usize>,
+}
+
 /// Modelo cargado.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelData {
@@ -91,12 +123,36 @@ pub struct ModelData {
     pub materials: Vec<MaterialData>,
     pub images: Vec<ImageData>,
     pub nodes: Vec<NodeData>,
+    /// Piezas dibujables (una por primitiva de nodo), en orden de documento.
+    pub pieces: Vec<ModelPiece>,
     /// AABB en espacio de mundo (min, max).
     pub aabb: (Vec3, Vec3),
     /// Tiempo (ms) de conversión/decodificación de imágenes a RGBA8.
     pub image_decode_ms: f32,
     /// Nº de imágenes decodificadas (solo base color referenciadas).
     pub images_decoded: usize,
+}
+
+impl ModelData {
+    /// Matriz global acumulada del nodo de una primitiva (identidad si la
+    /// primitiva no pertenece a ninguna pieza).
+    pub fn primitive_world_matrix(&self, primitive: usize) -> Mat4 {
+        self.pieces
+            .iter()
+            .find(|piece| piece.primitive == primitive)
+            .map(|piece| Mat4::from_cols_array(&piece.world_matrix))
+            .unwrap_or(Mat4::IDENTITY)
+    }
+
+    /// Material de una pieza, si su primitiva referencia uno válido.
+    pub fn piece_material(&self, piece: &ModelPiece) -> Option<&MaterialData> {
+        piece.material.and_then(|index| self.materials.get(index))
+    }
+
+    /// Imagen base color embebida de una pieza, si su material tiene una.
+    pub fn piece_texture(&self, piece: &ModelPiece) -> Option<&ImageData> {
+        piece.texture.and_then(|index| self.images.get(index))
+    }
 }
 
 /// Errores de carga.
@@ -237,7 +293,7 @@ fn resolve_uri(uri: &str, base: Option<&Path>) -> Result<Vec<u8>, AssetError> {
 pub fn load_gltf(path: &Path) -> Result<ModelData, AssetError> {
     let bytes = std::fs::read(path)
         .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
-    load_gltf_inner(&bytes, None, path.parent())
+    load_gltf_inner(&bytes, None, path.parent(), file_stem(path))
 }
 
 /// Decodifica un archivo de imagen (PNG/JPEG/WebP/TGA) a RGBA8: el
@@ -259,7 +315,7 @@ pub fn load_image_from_bytes(raw: &[u8]) -> Result<ImageData, AssetError> {
 pub fn load_gltf_cached(path: &Path, cache: &mut ImageCache) -> Result<ModelData, AssetError> {
     let bytes = std::fs::read(path)
         .map_err(|e| AssetError::Io(format!("no se pudo leer {}: {e}", path.display())))?;
-    load_gltf_inner(&bytes, Some(cache), path.parent())
+    load_gltf_inner(&bytes, Some(cache), path.parent(), file_stem(path))
 }
 
 /// Igual que `load_gltf_cached`, pero a partir de bytes ya leídos en memoria
@@ -270,13 +326,31 @@ pub fn load_gltf_from_bytes(
     cache: &mut ImageCache,
     base_dir: Option<&Path>,
 ) -> Result<ModelData, AssetError> {
-    load_gltf_inner(bytes, Some(cache), base_dir)
+    load_gltf_inner(bytes, Some(cache), base_dir, "")
+}
+
+/// Igual que `load_gltf_from_bytes`, pero con el nombre del archivo (sin
+/// extensión) para nombrar las piezas de nodos sin nombre (`<stem>_sub_<n>`).
+pub fn load_gltf_from_bytes_named(
+    bytes: &[u8],
+    cache: &mut ImageCache,
+    base_dir: Option<&Path>,
+    file_stem: &str,
+) -> Result<ModelData, AssetError> {
+    load_gltf_inner(bytes, Some(cache), base_dir, file_stem)
+}
+
+fn file_stem(path: &Path) -> &str {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
 }
 
 fn load_gltf_inner(
     bytes: &[u8],
     mut cache: Option<&mut ImageCache>,
     base_dir: Option<&Path>,
+    fallback_stem: &str,
 ) -> Result<ModelData, AssetError> {
     // GLB (magic "glTF") vs JSON.
     let (json, bin): (Vec<u8>, Option<Vec<u8>>) = if bytes.len() >= 4 && &bytes[0..4] == b"glTF" {
@@ -397,7 +471,16 @@ fn load_gltf_inner(
     let mut mesh_of: Vec<Option<gltf::Mesh>> = vec![None; node_count];
     for node in document.nodes() {
         let idx = node.index();
-        names[idx] = node.name().unwrap_or("").to_string();
+        let name = node.name().unwrap_or("").to_string();
+        names[idx] = if name.is_empty() {
+            if fallback_stem.is_empty() {
+                format!("sub_{idx}")
+            } else {
+                format!("{fallback_stem}_sub_{idx}")
+            }
+        } else {
+            name
+        };
         let m = node.transform().matrix();
         local[idx] = Mat4::from_cols_array_2d(&m);
         mesh_of[idx] = node.mesh();
@@ -423,8 +506,11 @@ fn load_gltf_inner(
         }
     }
 
-    // Primitivas (solo triángulos) + primitivas por nodo.
+    // Primitivas (solo triángulos) + primitivas por nodo. La geometría se
+    // conserva en espacio local del nodo: la transform (local o acumulada)
+    // viaja aparte en `NodeData`/`ModelPiece`, nunca horneada dos veces.
     let mut primitives: Vec<PrimitiveData> = Vec::new();
+    let mut primitive_materials: Vec<Option<usize>> = Vec::new();
     let mut node_prims: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut skipped_modes = 0usize;
     let mut warned_vertex_color = false;
@@ -485,40 +571,18 @@ fn load_gltf_inner(
                 let _ = bad;
                 return Err(AssetError::IndexOutOfRange);
             }
-            let material = primitive.material().index().unwrap_or(0);
-            if let Some(m) = primitive.material().index() {
+            let material_index = primitive.material().index();
+            if let Some(m) = material_index {
                 used_materials.insert(m);
             }
+            let material = material_index.unwrap_or(0);
             let tangents = if tangents_raw.len() == positions.len() {
                 tangents_raw
             } else {
                 vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]
             };
-            let world = global[node_idx];
-            let normal_mat = world.inverse().transpose();
-            let positions: Vec<[f32; 3]> = positions
-                .iter()
-                .map(|p| world.transform_point3(Vec3::from(*p)).to_array())
-                .collect();
-            let normals: Vec<[f32; 3]> = normals
-                .iter()
-                .map(|n| {
-                    normal_mat
-                        .transform_vector3(Vec3::from(*n))
-                        .normalize_or_zero()
-                        .to_array()
-                })
-                .collect();
-            let tangents: Vec<[f32; 4]> = tangents
-                .iter()
-                .map(|t| {
-                    let v = normal_mat
-                        .transform_vector3(Vec3::new(t[0], t[1], t[2]))
-                        .normalize_or_zero();
-                    [v.x, v.y, v.z, t[3]]
-                })
-                .collect();
             node_prims[node_idx].push(primitives.len());
+            primitive_materials.push(material_index);
             primitives.push(PrimitiveData {
                 positions,
                 normals,
@@ -615,10 +679,38 @@ fn load_gltf_inner(
         for &p in &node_prims[i] {
             let prim = &primitives[p];
             for &pos in &prim.positions {
-                let world = Vec3::from(pos);
+                let world = global[i].transform_point3(Vec3::from(pos));
                 min = min.min(world);
                 max = max.max(world);
             }
+        }
+    }
+
+    // Piezas dibujables: una por primitiva de nodo, con su nombre, TRS local
+    // y acumulado, matriz global exacta, material e imagen base color.
+    let mut pieces: Vec<ModelPiece> = Vec::new();
+    for i in 0..node_count {
+        let (local_scale, local_rotation, local_translation) =
+            local[i].to_scale_rotation_translation();
+        let (world_scale, world_rotation, world_translation) =
+            global[i].to_scale_rotation_translation();
+        for &p in &node_prims[i] {
+            let material = primitive_materials.get(p).copied().flatten();
+            let texture = material.and_then(|m| materials.get(m)?.base_color_texture);
+            pieces.push(ModelPiece {
+                node: i,
+                primitive: p,
+                name: names[i].clone(),
+                translation: local_translation.to_array(),
+                rotation: local_rotation.to_array(),
+                scale: local_scale.to_array(),
+                world_translation: world_translation.to_array(),
+                world_rotation: world_rotation.to_array(),
+                world_scale: world_scale.to_array(),
+                world_matrix: global[i].to_cols_array(),
+                material,
+                texture,
+            });
         }
     }
 
@@ -678,6 +770,7 @@ fn load_gltf_inner(
                 primitives: node_prims[i].clone(),
             })
             .collect(),
+        pieces,
         aabb: (min, max),
         image_decode_ms,
         images_decoded,
@@ -1607,14 +1700,16 @@ mod cache_tests {
     }
 
     #[test]
-    fn hierarchical_primitives_are_baked_to_world() {
-        // Nodo raíz con escala 2; la primitiva debe salir con posiciones escaladas.
+    fn hierarchical_primitives_keep_local_geometry_with_world_piece() {
+        // Nodo raíz con escala 2: la geometría queda en espacio local del nodo
+        // (sin hornear) y la pieza lleva la matriz/TRS global; el AABB sí es
+        // de mundo.
         let gltf = r#"{"asset":{"version":"2.0"},
             "buffers":[{"uri":"DATA","byteLength":36}],
             "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],
             "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
             "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
-            "nodes":[{"mesh":0,"scale":[2,2,2]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+            "nodes":[{"name":"tri","mesh":0,"scale":[2,2,2]}],"scenes":[{"nodes":[0]}],"scene":0}"#;
         let mut bin = Vec::new();
         for p in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
             for v in p {
@@ -1622,14 +1717,118 @@ mod cache_tests {
             }
         }
         let gltf = gltf.replace("DATA", &data_uri(&bin));
-        let path = temp_file("bake", gltf.as_bytes());
+        let path = temp_file("localgeo", gltf.as_bytes());
         let model = load_gltf(&path).unwrap();
         assert_eq!(model.primitives.len(), 1);
-        for p in &model.primitives[0].positions {
-            // cada componente debe estar escalada por 2
-            assert!((p[0].abs() - 2.0).abs() < 1e-3 || p[0].abs() < 1e-3);
+        // Las posiciones locales no se escalan (no se hornean dos veces).
+        for (i, p) in model.primitives[0].positions.iter().enumerate() {
+            let expected = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]][i];
+            assert!(
+                (Vec3::from(*p) - Vec3::from(expected)).length() < 1e-4,
+                "posición local alterada: {p:?}"
+            );
         }
+        assert_eq!(model.pieces.len(), 1);
+        let piece = &model.pieces[0];
+        assert_eq!(piece.name, "tri");
+        assert_eq!(piece.primitive, 0);
+        assert_eq!(piece.world_scale, [2.0, 2.0, 2.0]);
+        let world = Mat4::from_cols_array(&piece.world_matrix);
+        let transformed = world.transform_point3(Vec3::new(1.0, 0.0, 0.0));
+        assert!(
+            (transformed - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4,
+            "mundo={transformed:?}"
+        );
+        // El AABB sigue en mundo.
+        assert!((model.aabb.1.x - 2.0).abs() < 1e-4, "aabb={:?}", model.aabb);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn multi_node_gltf_splits_names_transforms_materials_and_textures() {
+        // Raíz en (10,0,0) con dos hijas: "glass" (escala 2, traslación local
+        // (0,1,0), material 0 BLEND con imagen roja) y un nodo sin nombre
+        // (traslación local (3,0,0), material 1 con imagen azul).
+        use std::io::Cursor;
+        let mk_png = |rgb: [u8; 3]| -> String {
+            let img =
+                image::RgbaImage::from_pixel(1, 1, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            let mut b = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut b, image::ImageFormat::Png)
+                .unwrap();
+            data_uri(&b.into_inner())
+        };
+        let img0 = mk_png([255, 0, 0]);
+        let img1 = mk_png([0, 0, 255]);
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let buf = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"{buf}","byteLength":36}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"{img0}"}},{{"uri":"{img1}"}}],
+            "textures":[{{"source":0}},{{"source":1}}],
+            "materials":[
+              {{"alphaMode":"BLEND","pbrMetallicRoughness":{{"baseColorFactor":[0.3,0.3,0.3,0.35],"baseColorTexture":{{"index":0}}}}}},
+              {{"pbrMetallicRoughness":{{"baseColorFactor":[0.0,0.5,1.0,1.0],"baseColorTexture":{{"index":1}}}}}}
+            ],
+            "meshes":[
+              {{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}},
+              {{"primitives":[{{"attributes":{{"POSITION":0}},"material":1}}]}}
+            ],
+            "nodes":[
+              {{"name":"root","translation":[10,0,0],"children":[1,2]}},
+              {{"name":"glass","mesh":0,"translation":[0,1,0],"scale":[2,2,2]}},
+              {{"mesh":1,"translation":[3,0,0]}}
+            ],
+            "scenes":[{{"nodes":[0]}}],"scene":0}}"#
+        );
+        let mut cache = ImageCache::new(2);
+        let model =
+            load_gltf_from_bytes_named(gltf.as_bytes(), &mut cache, None, "car_scene").unwrap();
+        assert_eq!(model.images.len(), 2);
+        assert_eq!(model.materials.len(), 2);
+        assert_eq!(model.materials[0].alpha_mode, MaterialAlphaMode::Blend);
+        assert_eq!(model.materials[1].alpha_mode, MaterialAlphaMode::Opaque);
+        assert_eq!(model.materials[0].alpha_cutoff, 0.5);
+        assert_eq!(model.pieces.len(), 2, "una pieza por nodo con geometría");
+
+        let glass = &model.pieces[0];
+        assert_eq!(glass.name, "glass");
+        assert_eq!(glass.translation, [0.0, 1.0, 0.0]);
+        assert_eq!(glass.scale, [2.0, 2.0, 2.0]);
+        assert_eq!(glass.world_translation, [10.0, 1.0, 0.0]);
+        assert_eq!(glass.world_scale, [2.0, 2.0, 2.0]);
+        assert_eq!(glass.material, Some(0));
+        assert_eq!(glass.texture, Some(0));
+        assert_eq!(
+            model.piece_texture(glass).unwrap().pixels[0..4],
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            model.piece_material(glass).unwrap().base_color_factor[3],
+            0.35
+        );
+
+        let unnamed = &model.pieces[1];
+        assert_eq!(unnamed.name, "car_scene_sub_2");
+        assert_eq!(unnamed.translation, [3.0, 0.0, 0.0]);
+        assert_eq!(unnamed.world_translation, [13.0, 0.0, 0.0]);
+        assert_eq!(unnamed.material, Some(1));
+        assert_eq!(unnamed.texture, Some(1));
+        assert_eq!(
+            model.piece_texture(unnamed).unwrap().pixels[0..4],
+            [0, 0, 255, 255]
+        );
+        let world = Mat4::from_cols_array(&unnamed.world_matrix);
+        assert!((world.transform_point3(Vec3::ZERO) - Vec3::new(13.0, 0.0, 0.0)).length() < 1e-4);
     }
 
     #[test]
