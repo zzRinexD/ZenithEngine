@@ -1388,7 +1388,24 @@ impl World {
         self.inner
             .insert_one(handle, component)
             .map_err(|_| SceneError::MissingEntity)?;
-        if is_spatial_2d::<T>() {
+        // Invariante (D55/D149 revisado en #4.1): un `Transform` siempre
+        // va acompañado de su `GlobalTransform` derivado y la propagación
+        // jerárquica (TRS) se recalcula en el acto, así que insertar un
+        // `Transform` genérico (p. ej. al añadir el componente desde el
+        // Inspector o al restaurar una escena) no deja la entidad sin
+        // matriz global ni a sus hijos sin propagar.
+        if TypeId::of::<T>() == TypeId::of::<Transform>() {
+            if !self
+                .inner
+                .satisfies::<&GlobalTransform>(handle)
+                .unwrap_or(false)
+            {
+                let _ = self
+                    .inner
+                    .insert_one(handle, GlobalTransform(Mat4::IDENTITY));
+            }
+            self.propagate();
+        } else if is_spatial_2d::<T>() {
             self.normalize_2d(handle);
             self.propagate_2d();
         }
@@ -2800,6 +2817,109 @@ mod tests {
             "hijo creado antes que el padre debe propagar, salió {position:?}"
         );
     }
+}
+
+#[test]
+fn padre_trasladado_desplaza_al_hijo_en_bloque() {
+    let mut world = World::new();
+    let parent = world.spawn();
+    let child = world.spawn();
+    world.set_parent(child, parent).unwrap();
+    world
+        .insert(
+            parent,
+            Transform {
+                translation: Vec3::new(10.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(
+            child,
+            Transform {
+                translation: Vec3::new(0.0, 5.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.propagate();
+    let position = world.global_of(child).unwrap().transform_point3(Vec3::ZERO);
+    assert!(
+        (position - Vec3::new(10.0, 5.0, 0.0)).length() < 1e-4,
+        "padre (10,0,0) + hijo (0,5,0) -> (10,5,0), salio {position:?}"
+    );
+}
+
+#[test]
+fn padre_rotado_90_grados_en_y_orbita_al_hijo() {
+    let mut world = World::new();
+    let parent = world.spawn();
+    let child = world.spawn();
+    world.set_parent(child, parent).unwrap();
+    world
+        .insert(
+            parent,
+            Transform {
+                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(
+            child,
+            Transform {
+                translation: Vec3::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.propagate();
+    let position = world.global_of(child).unwrap().transform_point3(Vec3::ZERO);
+    assert!(
+        (position - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4,
+        "padre rotado 90Y con hijo (1,0,0) -> (0,0,-1), salio {position:?}"
+    );
+}
+
+#[test]
+fn padre_escalado_2_duplica_posicion_y_escala_del_hijo() {
+    let mut world = World::new();
+    let parent = world.spawn();
+    let child = world.spawn();
+    world.set_parent(child, parent).unwrap();
+    world
+        .insert(
+            parent,
+            Transform {
+                scale: Vec3::splat(2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(
+            child,
+            Transform {
+                translation: Vec3::new(1.0, 2.0, 3.0),
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.propagate();
+    let global = world.global_of(child).unwrap();
+    let position = global.transform_point3(Vec3::ZERO);
+    let scale = global.to_scale_rotation_translation().0;
+    assert!(
+        (position - Vec3::new(2.0, 4.0, 6.0)).length() < 1e-4,
+        "padre escala 2 duplica la posicion local: {position:?}"
+    );
+    assert!(
+        (scale - Vec3::splat(2.0)).length() < 1e-4,
+        "padre escala 2 duplica la escala del hijo: {scale:?}"
+    );
 }
 
 #[cfg(test)]
