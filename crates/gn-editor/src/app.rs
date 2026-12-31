@@ -15263,7 +15263,7 @@ impl EditorApp {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, 0.4);
         // Sin Play no hay UI: limpia la del frame anterior.
         renderer.set_ui_items(&[]);
         renderer.set_ui3d_vertices(Vec::new());
@@ -15444,7 +15444,7 @@ impl EditorApp {
                 renderer.upload_ui_texture(&key, *width, *height, pixels);
             }
         }
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, 0.4);
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);
@@ -15568,7 +15568,7 @@ impl EditorApp {
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);
-        renderer.set_lights(&lights, if self.show_lighting { 0.15 } else { 0.0 });
+        renderer.set_lights(&lights, if self.show_lighting { 0.4 } else { 0.0 });
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
         let area = game_area_rect(
@@ -20819,7 +20819,7 @@ mod tests {
             EditorApp::new(I18n::spanish(), None).expect("no se pudo crear el editor sin ventana");
         let renderer = app.renderer.as_mut().expect("renderer creado");
         let lights = lights_for_renderer(&app.world);
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, 0.4);
         let image = renderer
             .render_offscreen(64, 64, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
@@ -20949,7 +20949,7 @@ mod tests {
 
         let renderer = app.renderer.as_mut().expect("renderer creado");
         let lights = lights_for_renderer(&app.world);
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, 0.4);
         let plain = renderer
             .render_offscreen(320, 240, &app.camera, &app.draw_items)
             .expect("render offscreen de la escena demo");
@@ -23565,7 +23565,7 @@ end
     ) -> gn_rhi::CapturedImage {
         let renderer = app.renderer.as_mut().expect("renderer creado");
         let lights = lights_for_renderer(&app.world);
-        renderer.set_lights(&lights, 0.15);
+        renderer.set_lights(&lights, 0.4);
         renderer
             .render_offscreen_with_outline(width, height, &app.camera, &app.draw_items, None)
             .expect("render por la ruta del Viewport")
@@ -29235,7 +29235,7 @@ end
         let outline_pixels = |app: &mut EditorApp| -> usize {
             let renderer = app.renderer.as_mut().expect("renderer creado");
             let lights = lights_for_renderer(&app.world);
-            renderer.set_lights(&lights, 0.15);
+            renderer.set_lights(&lights, 0.4);
             let items = crate::selection::pick_items(&app.world);
             let Some(spec) = crate::outline::outline_spec(&app.world, app.selection, &items) else {
                 return 0;

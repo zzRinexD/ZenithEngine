@@ -159,7 +159,7 @@ fn light_from_flags(
         direction: [d.0, d.1, d.2],
         color: [1.0, 1.0, 1.0],
         intensity: intensity.unwrap_or(0.85),
-        ambient: ambient.unwrap_or(0.15),
+        ambient: ambient.unwrap_or(0.4),
         enabled: !no_light,
     }
 }
@@ -1966,7 +1966,7 @@ mod light_config_tests {
         let d = light_from_flags(None, None, None, false);
         assert_eq!(d.direction, [0.4, -1.0, 0.3]);
         assert_eq!(d.intensity, 0.85);
-        assert_eq!(d.ambient, 0.15);
+        assert_eq!(d.ambient, 0.4);
         assert!(d.enabled);
         let l = light_from_flags(Some((1.0, 2.0, 3.0)), Some(0.5), Some(0.2), false);
         assert_eq!(l.direction, [1.0, 2.0, 3.0]);

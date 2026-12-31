@@ -1511,7 +1511,7 @@ impl Renderer {
                 casts_shadow: true,
                 ..LightData::default()
             }],
-            ambient: 0.15,
+            ambient: 0.4,
             lights_overflow_warned: false,
             shadow_overflow_warned: false,
             shadow_passes: std::cell::Cell::new(0),
