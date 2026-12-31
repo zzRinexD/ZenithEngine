@@ -5516,6 +5516,11 @@ pub struct EditorApp {
     /// Mostrar la iluminación completa del mundo (luces direccionales y
     /// sombras) en el Viewport (D140).
     show_lighting: bool,
+    /// Intensidad ambiental en vivo (0.0..=2.0, por defecto 0.4).
+    ambient_intensity: f32,
+    /// Exposición en vivo (0.25..=4.0, por defecto 1.0), multiplica el
+    /// color antes de ACES. No se persiste todavía.
+    exposure: f32,
     /// Mostrar la rejilla del mundo (D140).
     show_grid: bool,
     viewport_aspect_ratio: gn_project::ViewportAspectRatio,
@@ -8298,6 +8303,8 @@ impl EditorApp {
             show_play_ui: true,
             show_logical_entities: true,
             show_lighting: true,
+            ambient_intensity: 0.4,
+            exposure: 1.0,
             show_grid: true,
             viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
             console: crate::console::ConsoleState::default(),
@@ -10051,6 +10058,10 @@ impl EditorApp {
                 self.show_play_ui = project.manifest().show_play_ui;
                 self.show_logical_entities = project.manifest().show_logical_entities;
                 self.show_lighting = project.manifest().show_lighting;
+                // Ambiente y exposición son controles en vivo no persistidos
+                // todavía: se mantienen en sus valores por defecto al cargar.
+                self.ambient_intensity = 0.4;
+                self.exposure = 1.0;
                 self.show_grid = project.manifest().show_grid;
                 self.viewport_aspect_ratio = project.manifest().viewport_aspect_ratio;
                 self.nav.camera_speed = project.manifest().camera_speed;
@@ -10166,6 +10177,9 @@ impl EditorApp {
         self.show_play_ui = project.manifest().show_play_ui;
         self.show_logical_entities = project.manifest().show_logical_entities;
         self.show_lighting = project.manifest().show_lighting;
+        // Ambiente y exposición son controles en vivo no persistidos todavía.
+        self.ambient_intensity = 0.4;
+        self.exposure = 1.0;
         self.show_grid = project.manifest().show_grid;
         info!(
             "proyecto: abierto «{}» en {}",
@@ -15568,7 +15582,15 @@ impl EditorApp {
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);
-        renderer.set_lights(&lights, if self.show_lighting { 0.4 } else { 0.0 });
+        renderer.set_lights(
+            &lights,
+            if self.show_lighting {
+                self.ambient_intensity
+            } else {
+                0.0
+            },
+        );
+        renderer.set_exposure(self.exposure);
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
         let area = game_area_rect(
@@ -15713,6 +15735,10 @@ impl EditorApp {
                 let mut show_play_ui = self.show_play_ui;
                 let mut show_logical = self.show_logical_entities;
                 let mut show_lighting = self.show_lighting;
+                let mut ambient_intensity = self.ambient_intensity;
+                let mut exposure = self.exposure;
+                let mut ambient_changed = false;
+                let mut exposure_changed = false;
                 let mut show_grid = self.show_grid;
                 let mut camera_speed = self.nav.camera_speed;
                 let mut camera_speed_changed = false;
@@ -15773,6 +15799,24 @@ impl EditorApp {
                             i18n.t(TextKey::PbrRendering),
                         )
                         .clicked();
+                        ui.horizontal(|ui| {
+                            ui.label("Intensidad ambiental");
+                            if ui
+                                .add(egui::Slider::new(&mut ambient_intensity, 0.0..=2.0))
+                                .changed()
+                            {
+                                ambient_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Exposición");
+                            if ui
+                                .add(egui::Slider::new(&mut exposure, 0.25..=4.0))
+                                .changed()
+                            {
+                                exposure_changed = true;
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.label(i18n.t(TextKey::CameraSpeed));
                             let frame = egui::Frame::group(ui.style());
@@ -15873,6 +15917,16 @@ impl EditorApp {
                         renderer.set_pbr_enabled(pbr_enabled);
                     }
                     self.viewport_dirty = true;
+                }
+                if ambient_changed {
+                    self.ambient_intensity = ambient_intensity;
+                    self.viewport_dirty = true;
+                    ui.ctx().request_repaint();
+                }
+                if exposure_changed {
+                    self.exposure = exposure;
+                    self.viewport_dirty = true;
+                    ui.ctx().request_repaint();
                 }
                 if camera_speed_changed {
                     self.nav.camera_speed = camera_speed.clamp(0.1, 10000.0);

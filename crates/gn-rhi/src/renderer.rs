@@ -475,6 +475,8 @@ pub struct Renderer {
     lights: Vec<LightData>,
     /// Ambiente escalar, sumado una sola vez (no por luz).
     ambient: f32,
+    /// Exposición aplicada al color antes de ACES (por defecto 1.0).
+    exposure: f32,
     /// Aviso de exceso de luces ya emitido para esta racha (el
     /// llamante renueva la lista cada frame: sin esta guarda el log
     /// se llenaría de avisos repetidos).
@@ -1512,6 +1514,7 @@ impl Renderer {
                 ..LightData::default()
             }],
             ambient: 0.4,
+            exposure: 1.0,
             lights_overflow_warned: false,
             shadow_overflow_warned: false,
             shadow_passes: std::cell::Cell::new(0),
@@ -1663,6 +1666,11 @@ impl Renderer {
         self.lights = prepared;
         self.ambient = ambient;
         warned
+    }
+
+    /// Ajusta la exposición aplicada al color antes de ACES (por defecto 1.0).
+    pub fn set_exposure(&mut self, exposure: f32) {
+        self.exposure = exposure;
     }
 
     /// Una sola luz (compatibilidad con el camino anterior a 4e):
@@ -2864,8 +2872,8 @@ impl Renderer {
                 if self.lights.is_empty() { 0.0 } else { 1.0 },
                 shadow_count,
             ],
-            ambient_sky: [0.86, 0.92, 1.0, 0.0], // cielo azul suave (lineal)
-            ambient_ground: [0.32, 0.30, 0.27, 0.0], // suelo cálido (lineal)
+            ambient_sky: [0.86, 0.92, 1.0, self.exposure], // cielo azul suave (lineal); w = exposición
+            ambient_ground: [0.32, 0.30, 0.27, 0.0],       // suelo cálido (lineal)
             light_view_projs,
             // Por slot: x=clip por mundo (0 apaga el muestreo de ese
             // slot), y=bias base, z=bias de pendiente, w=texel en mundo.

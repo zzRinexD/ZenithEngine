@@ -447,7 +447,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let spec_occlusion = 1.0 - roughness * roughness;
     let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
     let color = Lo + ambient_diffuse + ambient_specular + emissive;
-    let toned = aces_tonemap(color);
+    let toned = aces_tonemap(color * camera.ambient_sky.w);
     return vec4f(toned, base.a);
 }
 
