@@ -684,14 +684,15 @@ fn apply_specular_aa(roughness: f32, world_normal: vec3f) -> f32 {
     return sqrt(squared_roughness);
 }
 
-// Inversa exacta de la codificación sRGB (IEC 61966-2-1) que Vulkan aplica al
-// escribir en el objetivo _SRGB de Zenith. Sirve de compensación de salida:
-// el hardware re-codifica y el byte resultante es el lineal recortado de
-// Prowl. No se usa el polinomio gammaToLinearSpace de ProwlCG.glsl:23-26
-// (chilliant) porque como precompensación deja hasta 5/255 de error en
-// sombras (p. ej. 0.046 lineal acaba en byte 7 en vez de 12).
+// Inversa exacta de la codificación sRGB (IEC 61966-2-1): c/12.92 en el tramo
+// lineal y ((c+0.055)/1.055)^2.4 en el potencial. Es la decodificación que
+// compensa la codificación que Vulkan aplica al escribir en el objetivo
+// _SRGB de Zenith: el hardware re-codifica y el byte resultante es el lineal
+// recortado de Prowl. No se usa el polinomio gammaToLinearSpace de
+// ProwlCG.glsl:23-26 (chilliant) porque como precompensación deja hasta
+// 5/255 de error en sombras (p. ej. 0.046 lineal acaba en byte 7 en vez de 12).
 fn srgb_to_linear(c: vec3f) -> vec3f {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055;
+    let lo = c / 12.92;
+    let hi = pow((c + vec3f(0.055)) / 1.055, vec3f(2.4));
     return select(hi, lo, c <= vec3f(0.04045));
 }
