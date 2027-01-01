@@ -477,6 +477,8 @@ pub struct Renderer {
     ambient: f32,
     /// Exposición aplicada al color antes de ACES (por defecto 1.0).
     exposure: f32,
+    /// Perfil de iluminación: 0 = Zenith, 1 = Prowl.
+    lighting_profile: u32,
     /// Aviso de exceso de luces ya emitido para esta racha (el
     /// llamante renueva la lista cada frame: sin esta guarda el log
     /// se llenaría de avisos repetidos).
@@ -1515,6 +1517,7 @@ impl Renderer {
             }],
             ambient: 0.4,
             exposure: 1.0,
+            lighting_profile: 0,
             lights_overflow_warned: false,
             shadow_overflow_warned: false,
             shadow_passes: std::cell::Cell::new(0),
@@ -1671,6 +1674,10 @@ impl Renderer {
     /// Ajusta la exposición aplicada al color antes de ACES (por defecto 1.0).
     pub fn set_exposure(&mut self, exposure: f32) {
         self.exposure = exposure;
+    }
+
+    pub fn set_lighting_profile(&mut self, profile: u32) {
+        self.lighting_profile = profile;
     }
 
     /// Una sola luz (compatibilidad con el camino anterior a 4e):
@@ -2872,8 +2879,10 @@ impl Renderer {
                 if self.lights.is_empty() { 0.0 } else { 1.0 },
                 shadow_count,
             ],
-            ambient_sky: [0.86, 0.92, 1.0, self.exposure], // cielo azul suave (lineal); w = exposición
-            ambient_ground: [0.32, 0.30, 0.27, 0.0],       // suelo cálido (lineal)
+            // Cielo azul suave (lineal); w = exposición.
+            ambient_sky: [0.86, 0.92, 1.0, self.exposure],
+            // Suelo cálido (lineal); w = perfil de iluminación (0 = Zenith, 1 = Prowl).
+            ambient_ground: [0.32, 0.30, 0.27, self.lighting_profile as f32],
             light_view_projs,
             // Por slot: x=clip por mundo (0 apaga el muestreo de ese
             // slot), y=bias base, z=bias de pendiente, w=texel en mundo.

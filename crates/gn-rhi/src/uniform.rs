@@ -64,9 +64,10 @@ pub struct CameraUniform {
     /// con sombra asignadas (informativo; el shader decide por slot).
     pub ambient_intensity: [f32; 4],
     /// Color lineal del hemisferio cielo (xyz) para el ambiente hemisférico;
-    /// w reservado.
+    /// w = exposición del perfil Zenith (5.0b).
     pub ambient_sky: [f32; 4],
-    /// Color lineal del hemisferio suelo (xyz); w reservado.
+    /// Color lineal del hemisferio suelo (xyz); w = perfil de iluminación
+    /// (0 = Zenith, 1 = Prowl).
     pub ambient_ground: [f32; 4],
     /// Vista-proyección ortográfica de cada luz con sombra, por slot
     /// (D75/D105); identidad en los slots sin uso.

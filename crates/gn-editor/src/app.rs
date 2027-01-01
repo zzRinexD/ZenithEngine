@@ -5521,6 +5521,8 @@ pub struct EditorApp {
     /// Exposición en vivo (0.25..=4.0, por defecto 1.0), multiplica el
     /// color antes de ACES. No se persiste todavía.
     exposure: f32,
+    /// Perfil de iluminación: 0 = Zenith (actual), 1 = Prowl (portado).
+    lighting_profile: u32,
     /// Mostrar la rejilla del mundo (D140).
     show_grid: bool,
     viewport_aspect_ratio: gn_project::ViewportAspectRatio,
@@ -8305,6 +8307,7 @@ impl EditorApp {
             show_lighting: true,
             ambient_intensity: 0.4,
             exposure: 1.0,
+            lighting_profile: 0,
             show_grid: true,
             viewport_aspect_ratio: gn_project::ViewportAspectRatio::default(),
             console: crate::console::ConsoleState::default(),
@@ -10062,6 +10065,7 @@ impl EditorApp {
                 // todavía: se mantienen en sus valores por defecto al cargar.
                 self.ambient_intensity = 0.4;
                 self.exposure = 1.0;
+                self.lighting_profile = 0;
                 self.show_grid = project.manifest().show_grid;
                 self.viewport_aspect_ratio = project.manifest().viewport_aspect_ratio;
                 self.nav.camera_speed = project.manifest().camera_speed;
@@ -10180,6 +10184,7 @@ impl EditorApp {
         // Ambiente y exposición son controles en vivo no persistidos todavía.
         self.ambient_intensity = 0.4;
         self.exposure = 1.0;
+        self.lighting_profile = 0;
         self.show_grid = project.manifest().show_grid;
         info!(
             "proyecto: abierto «{}» en {}",
@@ -15591,6 +15596,7 @@ impl EditorApp {
             },
         );
         renderer.set_exposure(self.exposure);
+        renderer.set_lighting_profile(self.lighting_profile);
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
         let area = game_area_rect(
@@ -15817,6 +15823,34 @@ impl EditorApp {
                                 exposure_changed = true;
                             }
                         });
+                        ui.label("Perfil de iluminación");
+                        let mut profile_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            for (val, label) in [(0u32, "Zenith"), (1u32, "Prowl")] {
+                                if ui
+                                    .selectable_label(self.lighting_profile == val, label)
+                                    .clicked()
+                                    && self.lighting_profile != val
+                                {
+                                    self.lighting_profile = val;
+                                    // Valores por defecto del perfil.
+                                    if val == 0 {
+                                        self.ambient_intensity = 0.4;
+                                        self.exposure = 1.0;
+                                    } else {
+                                        self.ambient_intensity = 1.0;
+                                        self.exposure = 1.0;
+                                    }
+                                    ambient_intensity = self.ambient_intensity;
+                                    exposure = self.exposure;
+                                    profile_changed = true;
+                                }
+                            }
+                        });
+                        if profile_changed {
+                            self.viewport_dirty = true;
+                            ui.ctx().request_repaint();
+                        }
                         ui.horizontal(|ui| {
                             ui.label(i18n.t(TextKey::CameraSpeed));
                             let frame = egui::Frame::group(ui.style());
