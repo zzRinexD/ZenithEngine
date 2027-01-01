@@ -1,7 +1,9 @@
-//! Regresión de #6.1: el perfil Prowl escribe en el objetivo _SRGB de Zenith
-//! los mismos bytes que Prowl en su objetivo RGBA8 UNORM (el lineal recortado
-//! `clamp(color)`), sin doble codificación sRGB que lavaba la imagen y hacía
-//! saltar el tono de los píxeles saturados.
+//! Regresión de #6.1 y #6.2: la cadena Prowl calcula en lineal (albedo
+//! decodificado a lineal) y el visor final codifica a sRGB (Tonemapper.shader:
+//! 303 en Prowl; en Zenith lo hace el objetivo _SRGB al escribir). La rama
+//! Prowl devuelve el lineal recortado `clamp(color)` y el hardware aplica una
+//! sola codificación sRGB. Pre-decodificar la salida (#5e17474) anulaba esa
+//! codificación y dejaba la imagen casi negra.
 use std::sync::Arc;
 
 use gn_core::Camera;
@@ -15,6 +17,16 @@ fn lcg(state: &mut u32) -> u32 {
 
 fn noise(state: &mut u32) -> f32 {
     ((lcg(state) >> 24) as f32) / 255.0
+}
+
+/// Codificación sRGB (IEC 61966-2-1) que aplica el objetivo _SRGB de Zenith al
+/// escribir el lineal que devuelve la rama Prowl.
+fn srgb_encode(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
@@ -54,12 +66,12 @@ fn make_renderer(width: u32, height: u32) -> (Arc<Context>, Renderer) {
     (context, renderer)
 }
 
-/// La salida del perfil Prowl debe guardar `round(255 * clamp(lineal))`, igual
-/// que el objetivo RGBA8 UNORM de Prowl; antes de #6.1 se aplicaba dos veces
-/// la codificación sRGB (bytes 168-222 para colores 32-128) y la imagen salía
-/// lavada y pálida.
+/// La rama Prowl devuelve el lineal recortado y el objetivo _SRGB de Zenith lo
+/// codifica una sola vez: el byte esperado es `round(255 * E(emisivo))`.
+/// Antes de #6.1 se codificaba dos veces (bytes 168-222 para 32-128) y tras
+/// #5e17474 se pre-decodificaba (byte 64 para 64), dejando la imagen casi negra.
 #[test]
-fn prowl_output_encoding_matches_prowl_unorm() {
+fn prowl_output_encoding_has_single_srgb_encode() {
     gn_log::init();
     gn_log::reset_validation_errors();
     let width = 64;
@@ -100,20 +112,21 @@ fn prowl_output_encoding_matches_prowl_unorm() {
             .render_offscreen(width, height, &camera, &[item])
             .expect("render Prowl");
         let center = pixel(&image.rgba, width, width / 2, height / 2);
+        let expected = (srgb_encode(f32::from(value) / 255.0) * 255.0).round() as u8;
         near(
             center,
-            [value, value, value],
-            1,
+            [expected, expected, expected],
+            2,
             &format!("emisivo {value} en el perfil Prowl"),
         );
     }
-    gn_log::assert_clean("test prowl_output_encoding_matches_prowl_unorm");
+    gn_log::assert_clean("test prowl_output_encoding_has_single_srgb_encode");
 }
 
-/// Superficie texturizada con detalle (albedo, y con/sin normal y MR): el
-/// perfil Prowl debe dar los bytes lineales recortados de Prowl y no la
-/// versión lavada de la doble codificación sRGB. Los valores esperados son
-/// los del render corregido de esta escena determinista.
+/// Superficie texturizada con detalle (albedo, y con/sin normal y MR): la
+/// rama Prowl devuelve el lineal recortado y el objetivo _SRGB lo codifica una
+/// sola vez. Los valores esperados son `E(clamp(lineal))` de esta escena
+/// determinista (los bytes lineales previos eran [99,179,115], etc.).
 #[test]
 fn prowl_textured_surface_with_optional_normal_and_mr() {
     gn_log::init();
@@ -175,10 +188,10 @@ fn prowl_textured_surface_with_optional_normal_and_mr() {
         ),
     ];
     let expected: [[u8; 3]; 4] = [
-        [99, 179, 115],
-        [120, 214, 136],
-        [84, 150, 100],
-        [113, 196, 130],
+        [167, 218, 179],
+        [182, 236, 193],
+        [155, 202, 168],
+        [178, 227, 189],
     ];
     for (i, (label, normal_arg, mr_arg)) in cases.into_iter().enumerate() {
         let material = renderer

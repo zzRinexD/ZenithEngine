@@ -11,11 +11,10 @@
 // El perfil Prowl sustituye la rama PBR por la cadena completa del viewport
 // por defecto del editor de Prowl: Sol ×8, BRDF GGX/Smith/Fresnel/Disney
 // (con la división entre π), ambiente uniforme (0.43, 0.55, 0.65), fog
-// exponencial al cuadrado, sin tonemapper (recorte a [0,1]) y salida con la
-// inversa exacta de sRGB para que el byte del objetivo _SRGB sea el lineal
-// recortado que Prowl escribe en su objetivo RGBA8 UNORM. La rama sin PBR
-// (Lambert) y la rama Zenith no cambian: Prowl no tiene camino de
-// iluminación no-PBR.
+// exponencial al cuadrado, sin tonemapper en el shader (recorte a [0,1]) y
+// salida lineal: el objetivo _SRGB de Zenith aplica la codificación sRGB al
+// escribir, una sola vez. La rama sin PBR (Lambert) y la rama Zenith no
+// cambian: Prowl no tiene camino de iluminación no-PBR.
 //
 // ---------------------------------------------------------------------------
 // Perfil «Prowl»: código portado de Prowl Engine (MIT License)
@@ -53,8 +52,8 @@
 // gammaToLinearSpace, aproximación sRGB de chilliant,
 // http://chilliant.blogspot.com.au/2012/08/srgb-approximations-for-hlsl.html?m=1)
 // se cita como referencia del espacio de color, pero no se porta como código:
-// el albedo lo decodifica el formato _SRGB de Vulkan y la salida usa la
-// inversa exacta de sRGB (srgb_to_linear).
+// el albedo lo decodifica el formato _SRGB de Vulkan y la salida la codifica
+// el propio objetivo _SRGB al escribir.
 // ---------------------------------------------------------------------------
 
 struct VertexInput {
@@ -526,17 +525,18 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             -fog_coord * fog_coord * prowl_fog_density * prowl_fog_density,
         );
         let fogged = mix(vec3f(0.5, 0.5, 0.5), color, clamp(prowl_fog, 0.0, 1.0));
-        // El editor de Prowl no tiene tonemapper en la cámara por defecto: el
-        // blit final recorta a [0,1]. La exposición del slider multiplica antes.
-        // Prowl escribe ese lineal recortado en un objetivo RGBA8 UNORM
-        // (Color4b; GraphicsTexture.cs:241) y lo muestra sin codificar; Zenith
-        // dibuja en un objetivo _SRGB, donde el hardware aplica srgb_encode, y
-        // egui-wgpu conserva los bytes al mostrarlos (textura Rgba8Unorm y
-        // gamma tal cual). Se escribe la inversa exacta de sRGB para que el
-        // byte guardado sea clamp(color * exposición, 0, 1), como en Prowl.
+        // El color calculado es lineal (albedo ya decodificado a lineal). Prowl
+        // renderiza la cámara del editor con HDR (SceneViewPanel.cs:513;
+        // EditorCamera.cs:269) en un objetivo Short4 (DefaultRenderPipeline.cs:
+        // 166, 259-261), lo pasa a su objetivo LDR Color4b (EditorCamera.cs:118-
+        // 120; DefaultRenderPipeline.cs:415) y la presentación final codifica a
+        // sRGB (la pantalla; y el Tonemapper de Prowl terminó en
+        // linearToGammaSpace, Tonemapper.shader:303). Zenith dibuja en un
+        // objetivo _SRGB, que ya aplica esa codificación al escribir: se
+        // devuelve el lineal recortado, sin conversiones previas.
         let exposed = fogged * camera.ambient_sky.w;
         let clamped = clamp(exposed, vec3f(0.0), vec3f(1.0));
-        return vec4f(srgb_to_linear(clamped), base.a);
+        return vec4f(clamped, base.a);
     }
     var Lo = vec3f(0.0);
     for (var li = 0; li < light_count; li = li + 1) {
@@ -682,17 +682,4 @@ fn apply_specular_aa(roughness: f32, world_normal: vec3f) -> f32 {
     let kernel_roughness_sq = min(2.0 * variance, 0.1);
     let squared_roughness = clamp(roughness * roughness + kernel_roughness_sq, 0.0, 1.0);
     return sqrt(squared_roughness);
-}
-
-// Inversa exacta de la codificación sRGB (IEC 61966-2-1): c/12.92 en el tramo
-// lineal y ((c+0.055)/1.055)^2.4 en el potencial. Es la decodificación que
-// compensa la codificación que Vulkan aplica al escribir en el objetivo
-// _SRGB de Zenith: el hardware re-codifica y el byte resultante es el lineal
-// recortado de Prowl. No se usa el polinomio gammaToLinearSpace de
-// ProwlCG.glsl:23-26 (chilliant) porque como precompensación deja hasta
-// 5/255 de error en sombras (p. ej. 0.046 lineal acaba en byte 7 en vez de 12).
-fn srgb_to_linear(c: vec3f) -> vec3f {
-    let lo = c / 12.92;
-    let hi = pow((c + vec3f(0.055)) / 1.055, vec3f(2.4));
-    return select(hi, lo, c <= vec3f(0.04045));
 }
