@@ -7,17 +7,8 @@
 // origen arriba-izquierda (D37). El pase principal es reverse-Z; los
 // mapas de sombras usan profundidad normal, son independientes.
 //
-// Perfil de iluminación (ambient_ground.w): 0 = Zenith (actual), 1 = Prowl.
-// El perfil Prowl sustituye la rama PBR por la cadena completa del viewport
-// por defecto del editor de Prowl: Sol ×8, BRDF GGX/Smith/Fresnel/Disney
-// (con la división entre π), ambiente uniforme (0.43, 0.55, 0.65), fog
-// exponencial al cuadrado, sin tonemapper en el shader (recorte a [0,1]) y
-// salida lineal: el objetivo _SRGB de Zenith aplica la codificación sRGB al
-// escribir, una sola vez. La rama sin PBR (Lambert) y la rama Zenith no
-// cambian: Prowl no tiene camino de iluminación no-PBR.
-//
 // ---------------------------------------------------------------------------
-// Perfil «Prowl»: código portado de Prowl Engine (MIT License)
+// Código derivado de Prowl Engine (MIT License)
 //   https://github.com/ProwlEngine/Prowl
 //
 // MIT License
@@ -42,18 +33,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// Origen concreto: Prowl.Runtime/Assets/Defaults/PBR.glsl (DistributionGGX,
-// GeometrySmith, FresnelSchlick, FresnelSchlickRoughness, DisneyDiffuse,
-// ApplySpecularAA), Lighting.glsl:627-719 y 758-769 (luz direccional, ambiente
-// y fog) y StandardSurface.glsl:87-135 (albedo, ambiente difuso/especular y
-// emisión). Créditos de terceros que figuran en esos archivos: Disney Diffuse
-// de Brent Burley (2012) y Specular AA de Kaplanyan & Hill ("Filtering
-// Distributions of Normals"). ProwlCG.glsl:17-26 (linearToGammaSpace y
-// gammaToLinearSpace, aproximación sRGB de chilliant,
-// http://chilliant.blogspot.com.au/2012/08/srgb-approximations-for-hlsl.html?m=1)
-// se cita como referencia del espacio de color, pero no se porta como código:
-// el albedo lo decodifica el formato _SRGB de Vulkan y la salida la codifica
-// el propio objetivo _SRGB al escribir.
+// Origen del trasplante #1 (ambiente PBR): Prowl.Runtime/Assets/Defaults/
+// Lighting.glsl:710-719 (CalculateAmbient) y StandardSurface.glsl:115-133
+// (ambiente difuso/especular aproximado).
 // ---------------------------------------------------------------------------
 
 struct VertexInput {
@@ -89,8 +71,7 @@ struct Camera {
     ambient_intensity: vec4f,
     // Ambiente hemisférico (trasplante #1, de Prowl): colores lineales de
     // cielo y suelo. La fuerza sigue en ambient_intensity.x.
-    // ambient_sky.w = exposición; ambient_ground.w = perfil de iluminación
-    // (0 = Zenith, 1 = Prowl): se reutiliza w para no cambiar el layout.
+    // w reservado.
     ambient_sky: vec4f,
     ambient_ground: vec4f,
     // Una matriz de luz por slot de sombra (4e revisión).
@@ -425,119 +406,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let emissive = textureSample(emissive_tex, samp, uv).rgb;
     let ao_sample = textureSample(ao_tex, samp, uv);
     let ao = mix(1.0, ao_sample.r, push.occlusion_strength);
-    // Prowl ApplySpecularAA (PBR.glsl:111-119), llamado siempre para que
-    // dpdx/dpdy queden en flujo de control uniforme; solo se usa en Prowl.
-    let prowl_roughness = apply_specular_aa(mr.g, N);
-    // Perfil Prowl: cadena completa del viewport por defecto del editor de
-    // Prowl (ver licencia y procedencia en la cabecera). Se aplica al
-    // material y la escena de Zenith; la rama Zenith de abajo queda intacta.
-    // Nota de espacio de color del albedo: Prowl muestrea RGBA8 UNORM
-    // (GraphicsTexture.cs:241) y decodifica con gammaToLinearSpace
-    // (StandardSurface.glsl:88-89); en Zenith el albedo se muestrea de un
-    // formato _SRGB y Vulkan ya hace esa decodificación (evita doble
-    // decodificación; la diferencia con el polinomio de Prowl es ≤0.5 %,
-    // p. ej. 0.5 sRGB → 0.2140 exacto frente a 0.2150 polinómico). El tint
-    // (push.color) en Prowl se mezcla en gamma y en Zenith en lineal; con el
-    // valor blanco por defecto no hay diferencia.
-    if (camera.ambient_ground.w > 0.5) {
-        var total_light = vec3f(0.0);
-        for (var li = 0; li < light_count; li = li + 1) {
-            let kind = i32(camera.lights_pos[li].w);
-            let axis = normalize(camera.lights_dir[li].xyz);
-            var l = -axis;
-            var attenuation = 1.0;
-            if (kind != 0) {
-                var to_light = camera.lights_pos[li].xyz - input.world_pos;
-                if (kind == 3) {
-                    let area_axis = axis;
-                    let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(area_axis.y) > 0.999);
-                    let right = normalize(cross(up_ref, area_axis));
-                    let up = cross(area_axis, right);
-                    let half_size = max(camera.lights_params[li].w, 0.0) * 0.5;
-                    let rel = input.world_pos - camera.lights_pos[li].xyz;
-                    let closest = camera.lights_pos[li].xyz
-                        + right * clamp(dot(rel, right), -half_size, half_size)
-                        + up * clamp(dot(rel, up), -half_size, half_size);
-                    to_light = closest - input.world_pos;
-                }
-                let dist = length(to_light);
-                l = to_light / max(dist, 1e-4);
-                let range = max(camera.lights_params[li].x, 1e-4);
-                let ratio = clamp(dist / range, 0.0, 1.0);
-                let window = 1.0 - ratio * ratio;
-                attenuation = window * window / (dist * dist + 1.0);
-                if (kind == 2) {
-                    let cos_angle = dot(-l, axis);
-                    let inner = camera.lights_params[li].y;
-                    let outer = camera.lights_params[li].z;
-                    let t = clamp((cos_angle - outer) / max(inner - outer, 1e-4), 0.0, 1.0);
-                    attenuation *= t * t * (3.0 - 2.0 * t);
-                }
-            }
-            let ndotl = max(dot(N, l), 0.0);
-            var shadow = 1.0;
-            let slot = i32(camera.lights_dir[li].w);
-            if (slot >= 0 && ndotl > 0.0 && camera.shadow_params[slot].x != 0.0) {
-                let params = camera.shadow_params[slot];
-                let m = camera.light_view_projs[slot];
-                if (slot == 0) { shadow = shadow_factor(shadow_map0, m, params, input.world_pos, N, ndotl); }
-                else if (slot == 1) { shadow = shadow_factor(shadow_map1, m, params, input.world_pos, N, ndotl); }
-                else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, N, ndotl); }
-                else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, N, ndotl); }
-            }
-            if (ndotl > 0.0) {
-                let H = normalize(V + l);
-                let NdotV = abs(dot(N, V));
-                let LdotH = max(dot(l, H), 0.0);
-                let F0 = mix(vec3f(0.04), albedo, metallic);
-                let ndf = prowl_distribution_ggx(N, H, prowl_roughness);
-                let g = prowl_geometry_smith(N, V, l, prowl_roughness);
-                let f = prowl_fresnel_schlick(LdotH, F0);
-                let kd = (vec3f(1.0) - f) * (1.0 - metallic);
-                let specular = (ndf * g * f) / (4.0 * NdotV * ndotl + 0.0001);
-                let diffuse_term = prowl_disney_diffuse(NdotV, ndotl, LdotH, prowl_roughness);
-                // Sol ×8 de Prowl (Lighting.glsl:641), con la intensidad de la
-                // luz de la escena de Zenith; shadow=1 iluminado, como Prowl
-                // (shadowFactor = 1 - shadow, Lighting.glsl:649).
-                let radiance = camera.lights_color[li].rgb * camera.lights_color[li].w * 8.0 * attenuation * shadow;
-                total_light += (kd * albedo * diffuse_term + specular) * radiance * ndotl * ao;
-            }
-        }
-        // Ambiente uniforme de Prowl (Scene.cs:138-164; Lighting.glsl:710-719;
-        // StandardSurface.glsl:115-133): color (0.43, 0.55, 0.65) * fuerza
-        // del slider * ao; difuso y especular aproximado por Fresnel.
-        let ambient_light = vec3f(0.43, 0.55, 0.65) * camera.ambient_intensity.x * ao;
-        let diffuse_color = albedo * (1.0 - metallic);
-        let ambient_diffuse = ambient_light * diffuse_color;
-        let F0_env = mix(vec3f(0.04), albedo, metallic);
-        let NdotV_env = max(dot(N, V), 0.0);
-        let F_env = prowl_fresnel_schlick_roughness(NdotV_env, F0_env, mr.g);
-        let spec_occlusion = 1.0 - mr.g * mr.g;
-        let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
-        let color = total_light + ambient_diffuse + ambient_specular + emissive;
-        // Fog por defecto de la escena de Prowl (Scene.cs:114-136;
-        // DefaultRenderPipeline.cs:440-458; Lighting.glsl:758-769): modo
-        // ExponentialSquared, color (0.5, 0.5, 0.5) y densidad 0.01. Se
-        // aplica antes de la exposición, que es un ajuste de cámara.
-        let fog_coord = length(input.world_pos - camera.camera_pos.xyz);
-        let prowl_fog_density = 0.01 / 1.2011224;
-        let prowl_fog = exp2(
-            -fog_coord * fog_coord * prowl_fog_density * prowl_fog_density,
-        );
-        let fogged = mix(vec3f(0.5, 0.5, 0.5), color, clamp(prowl_fog, 0.0, 1.0));
-        // El color calculado es lineal (albedo ya decodificado a lineal). Prowl
-        // renderiza la cámara del editor con HDR (SceneViewPanel.cs:513;
-        // EditorCamera.cs:269) en un objetivo Short4 (DefaultRenderPipeline.cs:
-        // 166, 259-261), lo pasa a su objetivo LDR Color4b (EditorCamera.cs:118-
-        // 120; DefaultRenderPipeline.cs:415) y la presentación final codifica a
-        // sRGB (la pantalla; y el Tonemapper de Prowl terminó en
-        // linearToGammaSpace, Tonemapper.shader:303). Zenith dibuja en un
-        // objetivo _SRGB, que ya aplica esa codificación al escribir: se
-        // devuelve el lineal recortado, sin conversiones previas.
-        let exposed = fogged * camera.ambient_sky.w;
-        let clamped = clamp(exposed, vec3f(0.0), vec3f(1.0));
-        return vec4f(clamped, base.a);
-    }
     var Lo = vec3f(0.0);
     for (var li = 0; li < light_count; li = li + 1) {
         let kind = i32(camera.lights_pos[li].w);
@@ -611,75 +479,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let spec_occlusion = 1.0 - roughness * roughness;
     let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
     let color = Lo + ambient_diffuse + ambient_specular + emissive;
-    let toned = aces_tonemap(color * camera.ambient_sky.w);
+    let toned = aces_tonemap(color);
     return vec4f(toned, base.a);
 }
 
 fn aces_tonemap(x: vec3f) -> vec3f {
     let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
     return clamp((x*(a*x+b))/(x*(c*x+d)+e), vec3f(0.0), vec3f(1.0));
-}
-
-
-// ---------------------------------------------------------------------------
-// Funciones del perfil Prowl (MIT; ver cabecera). Porte de
-// Prowl.Runtime/Assets/Defaults/PBR.glsl y ProwlCG.glsl.
-// ---------------------------------------------------------------------------
-
-// PBR.glsl:15-25 DistributionGGX. Prowl usa a2 = roughness² directamente
-// (no roughness⁴); se conserva tal cual. El max del denominador solo evita
-// 0/0 cuando la rugosidad del material es 0.
-fn prowl_distribution_ggx(n: vec3f, h: vec3f, roughness: f32) -> f32 {
-    let a2 = roughness * roughness;
-    let ndoth = max(dot(n, h), 0.0);
-    let ndoth2 = ndoth * ndoth;
-    let denom = ndoth2 * (a2 - 1.0) + 1.0;
-    return a2 / (3.14159265359 * max(denom * denom, 1e-8));
-}
-
-// PBR.glsl:29-35 GeometrySchlickGGX (k = (roughness + 1)² / 8).
-fn prowl_geometry_schlick_ggx(ndotv: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) / 8.0;
-    return ndotv / (ndotv * (1.0 - k) + k);
-}
-
-// PBR.glsl:39-47 GeometrySmith: abs(NdotV) para normales de espalda.
-fn prowl_geometry_smith(n: vec3f, v: vec3f, l: vec3f, roughness: f32) -> f32 {
-    let ndotv = abs(dot(n, v));
-    let ndotl = max(dot(n, l), 0.0);
-    let ggx2 = prowl_geometry_schlick_ggx(ndotv, roughness);
-    let ggx1 = prowl_geometry_schlick_ggx(ndotl, roughness);
-    return ggx1 * ggx2;
-}
-
-// PBR.glsl:50-53 FresnelSchlick (variante rápida con exp2(-9.28 * cos)).
-fn prowl_fresnel_schlick(cos_theta: f32, f0: vec3f) -> vec3f {
-    return f0 + (vec3f(1.0) - f0) * exp2(-9.28 * cos_theta);
-}
-
-// PBR.glsl:56-60 FresnelSchlickRoughness (Lazarov, especular indirecto).
-fn prowl_fresnel_schlick_roughness(cos_theta: f32, f0: vec3f, roughness: f32) -> vec3f {
-    let f90 = max(vec3f(1.0 - roughness), f0);
-    return f0 + (f90 - f0) * exp2(-9.28 * cos_theta);
-}
-
-// PBR.glsl:68-74 DisneyDiffuse (Burley 2012). Incluye la división entre PI
-// del BRDF difuso.
-fn prowl_disney_diffuse(ndotv: f32, ndotl: f32, ldoth: f32, perceptual_roughness: f32) -> f32 {
-    let fd90 = 0.5 + 2.0 * ldoth * ldoth * perceptual_roughness;
-    let light_scatter = 1.0 + (fd90 - 1.0) * exp2(-8.35 * ndotl);
-    let view_scatter = 1.0 + (fd90 - 1.0) * exp2(-8.35 * ndotv);
-    return light_scatter * view_scatter / 3.14159265359;
-}
-
-// PBR.glsl:111-119 ApplySpecularAA (Kaplanyan & Hill, "Filtering
-// Distributions of Normals"): sube la rugosidad donde la normal varía rápido.
-fn apply_specular_aa(roughness: f32, world_normal: vec3f) -> f32 {
-    let ddx_n = dpdx(world_normal);
-    let ddy_n = dpdy(world_normal);
-    let variance = 0.5 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
-    let kernel_roughness_sq = min(2.0 * variance, 0.1);
-    let squared_roughness = clamp(roughness * roughness + kernel_roughness_sq, 0.0, 1.0);
-    return sqrt(squared_roughness);
 }
