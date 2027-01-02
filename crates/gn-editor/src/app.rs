@@ -11621,6 +11621,7 @@ impl EditorApp {
                     gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
                 },
                 material.alpha_cutoff,
+                material.normal_scale,
             )
             .map_err(|error| error.to_string())
     }

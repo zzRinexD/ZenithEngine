@@ -1098,6 +1098,7 @@ impl DemoApp {
                 0.0,
                 gn_rhi::AlphaMode::Opaque,
                 0.5,
+                1.0,
             ) {
                 Ok(handle) => materials.push(handle),
                 Err(err) => {

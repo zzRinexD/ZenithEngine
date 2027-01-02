@@ -34,7 +34,8 @@ pub struct PushConstants {
     pub alpha_cutoff: f32,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
-    pub _padding: f32,
+    /// Escala del mapa de normales (glTF normalTexture.scale).
+    pub normal_scale: f32,
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.

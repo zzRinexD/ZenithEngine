@@ -142,7 +142,7 @@ struct Push {
     alpha_cutoff: f32,
     metallic_factor: f32,
     roughness_factor: f32,
-    _pad2: f32,
+    normal_scale: f32,
 }
 
 var<immediate> push: Push;
@@ -391,7 +391,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // solo; el fallback dieléctrico [0,204,0,255] queda para materiales no glTF.
     let metallic = clamp(mr.b * push.metallic_factor, 0.0, 1.0);
     let roughness = clamp(max(mr.g * push.roughness_factor, 0.04), 0.0, 1.0);
-    let n_sample = textureSample(normal_tex, samp, uv).rgb * 2.0 - 1.0;
+    var n_sample = textureSample(normal_tex, samp, uv).rgb * 2.0 - 1.0;
+    n_sample.x = n_sample.x * push.normal_scale;
+    n_sample.y = n_sample.y * push.normal_scale;
+    n_sample = normalize(n_sample);
     let N0 = normalize(input.normal);
     let dp1 = dpdx(input.world_pos);
     let dp2 = dpdy(input.world_pos);

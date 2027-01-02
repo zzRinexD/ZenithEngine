@@ -478,6 +478,7 @@ impl RuntimeApp {
                                 gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
                             },
                             data.alpha_cutoff,
+                            data.normal_scale,
                         ) {
                             Ok(handle) => {
                                 pbr_material_cache.insert(pbr.cache_key.clone(), handle.clone());
