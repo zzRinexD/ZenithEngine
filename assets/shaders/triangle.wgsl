@@ -82,6 +82,8 @@ struct Camera {
     shadow_params: array<vec4f, 4>,
     // x=radio PCF (0..3), y=1/2048 (texel en uv), z=texel en mundo, w=reservado.
     shadow_pcf: vec4f,
+    // Exposición de la cámara (multiplicador lineal antes del tonemap).
+    exposure: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -106,8 +108,7 @@ struct Camera {
 // Ajuste global de iluminación, común a gn-editor, gn-runtime y gn-app:
 // escala de la luz directa y exposición antes del tonemapper. El tono final
 // lo fija Khronos PBR Neutral para no quemar brillos ni lavar colores.
-const SUN_RADIANCE_SCALE: f32 = 1.3;
-const EXPOSURE: f32 = 1.05;
+// tonemap en pase de post (tonemap.wgsl); este shader devuelve lineal.
 
 // Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
 // se multiplica por la huella r*spread en texels, sin rotación por píxel.
@@ -349,7 +350,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 let range = max(camera.lights_params[li].x, 1e-4);
                 let ratio = clamp(dist / range, 0.0, 1.0);
                 let window = 1.0 - ratio * ratio;
-                attenuation = window * window / (dist * dist + 1.0);
+                attenuation = window * window / (dist * dist + 1e-4);
                 if (kind == 2) {
                     let cos_angle = dot(-l, axis);
                     let inner = camera.lights_params[li].y;
@@ -369,7 +370,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl); }
                 else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl); }
             }
-            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * SUN_RADIANCE_SCALE * ndotl * shadow * attenuation;
+            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * ndotl * shadow * attenuation;
         }
         let lit = base.rgb * radiance;
         let result = mix(base.rgb, lit, enabled);
@@ -440,7 +441,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
             let range = max(camera.lights_params[li].x, 1e-4);
             let ratio = clamp(dist / range, 0.0, 1.0);
             let window = 1.0 - ratio * ratio;
-            attenuation = window * window / (dist * dist + 1.0);
+            attenuation = window * window / (dist * dist + 1e-4);
             if (kind == 2) {
                 let cos_angle = dot(-l, axis);
                 let inner = camera.lights_params[li].y;
@@ -471,7 +472,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
         let ks = F;
         let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
-        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * SUN_RADIANCE_SCALE * attenuation * shadow;
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * attenuation * shadow;
         Lo += (kd * albedo + spec) * radiance_light * ndotl;
     }
     // Ambiente (trasplante #1, de Prowl StandardSurface.glsl:115-133):
@@ -488,24 +489,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let spec_occlusion = 1.0 - roughness * roughness;
     let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
     let color = Lo + ambient_diffuse + ambient_specular + emissive;
-    let toned = khronos_pbr_neutral(color * EXPOSURE);
-    return vec4f(toned, base.a);
+    return vec4f(color, base.a);
 }
 
-// Khronos PBR Neutral (Khronos Group, © 2024 The Khronos Group Inc.,
-// licencia Apache-2.0; https://github.com/KhronosGroup/ToneMapping):
-// trasplante WGSL de PBR_Neutral/pbrNeutral.glsl. Comprime solo los máximos y
-// preserva mejor el color y los tonos oscuros que ACES.
-fn khronos_pbr_neutral(x: vec3f) -> vec3f {
-    let start_compression = 0.8 - 0.04;
-    let desaturation = 0.15;
-    let mx = max(max(x.r, x.g), x.b);
-    if (mx <= start_compression) {
-        return x;
-    }
-    let d = 1.0 - start_compression;
-    let new_x = 1.0 - d * d / (mx + 0.04 - start_compression + d);
-    let scale = (1.0 - desaturation * (new_x - start_compression) / (1.0 - start_compression))
-        * new_x / max(mx, 1e-6);
-    return x * scale;
-}
+// Tonemap se aplica en el pase de post (tonemap.wgsl).

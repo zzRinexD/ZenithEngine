@@ -16,10 +16,10 @@ use crate::{
     Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_LIGHTS, MAX_SHADOW_LIGHTS,
     PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
-    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, Ui3dItem, Ui3dPipeline,
-    Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format, clip_per_world,
-    clip_per_world_depth, composite_pipeline::CompositePush, create_cubemap, create_depth,
-    create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture,
+    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, TonemapPipeline, Ui3dItem,
+    Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
+    clip_per_world, clip_per_world_depth, composite_pipeline::CompositePush, create_cubemap,
+    create_depth, create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture,
     create_texture_compressed, cube_indices, cube_vertices, destroy_depth, destroy_texture,
     grid_and_gizmo_vertices, light_view_proj_area, light_view_proj_spot, line_vertices_bytes,
     mip_level_count, perspective_clip_scale, procedural_pixels, texel_world_size,
@@ -382,6 +382,15 @@ pub struct Renderer {
     /// pool de materiales de la escena.
     composite_pool: vk::DescriptorPool,
     composite_target: Option<OffscreenTarget>,
+    /// Destinos HDR por frame en vuelo (RGBA16F) para la escena lineal.
+    scene_hdr_targets: Vec<Option<OffscreenTarget>>,
+    /// Pipeline de tonemap (Khronos PBR Neutral) fullscreen.
+    tonemap_pipeline: TonemapPipeline,
+    tonemap_pool: vk::DescriptorPool,
+    tonemap_sets: Vec<vk::DescriptorSet>,
+    tonemap_sampler: vk::Sampler,
+    /// Exposición de la cámara (multiplicador lineal antes del tonemap).
+    exposure: f32,
     format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
@@ -777,13 +786,16 @@ impl Renderer {
         };
         let depth_format = choose_depth_format(&ctx)?;
         let mut allocator = GpuAllocator::new(&ctx)?;
-        let pipeline = CubePipeline::new(&ctx, format, depth_format, flip_winding)?;
+        // La escena se renderiza a un destino HDR (RGBA16F); los pipelines de
+        // escena usan ese formato. La salida final sRGB se obtiene por tonemap.
+        const SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+        let pipeline = CubePipeline::new(&ctx, SCENE_FORMAT, depth_format, flip_winding)?;
         let grid_pipeline =
-            GridPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
+            GridPipeline::new(&ctx, SCENE_FORMAT, depth_format, pipeline.descriptor_layout)?;
         let background_pipeline =
-            BackgroundPipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
+            BackgroundPipeline::new(&ctx, SCENE_FORMAT, depth_format, pipeline.descriptor_layout)?;
         let line_pipeline =
-            LinePipeline::new(&ctx, format, depth_format, pipeline.descriptor_layout)?;
+            LinePipeline::new(&ctx, SCENE_FORMAT, depth_format, pipeline.descriptor_layout)?;
         let picking_pipeline = PickingPipeline::new(
             &ctx,
             PICKING_FORMAT,
@@ -801,8 +813,9 @@ impl Renderer {
             false,
         )?;
         let composite_pipeline = CompositePipeline::new(&ctx, format)?;
+        let tonemap_pipeline = TonemapPipeline::new(&ctx, format)?;
         let ui_pipeline = UiPipeline::new(&ctx, format, depth_format)?;
-        let ui3d_pipeline = Ui3dPipeline::new(&ctx, format, depth_format)?;
+        let ui3d_pipeline = Ui3dPipeline::new(&ctx, SCENE_FORMAT, depth_format)?;
         // Pool compartido por los dos sets de UI (D134): el 2D usa atlas
         // (imagen + sampler); el 3D usa el mismo atlas y un UBO con view_proj.
         let ui_pool_sizes = [
@@ -935,6 +948,37 @@ impl Renderer {
             .set_layouts(&composite_layouts);
         // SAFETY: pool y layout vivos; se pide un set.
         let composite_set = unsafe { ctx.device.allocate_descriptor_sets(&composite_allocate)?[0] };
+
+        // Set de tonemap (D fase 1): imagen HDR + sampler.
+        let tonemap_pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+        ];
+        let tonemap_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(FRAMES_IN_FLIGHT as u32)
+            .pool_sizes(&tonemap_pool_sizes)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+        let tonemap_pool = unsafe {
+            ctx.device
+                .create_descriptor_pool(&tonemap_pool_info, None)?
+        };
+        let tonemap_layouts = [tonemap_pipeline.set_layout; FRAMES_IN_FLIGHT];
+        let tonemap_allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(tonemap_pool)
+            .set_layouts(&tonemap_layouts);
+        let tonemap_sets = unsafe { ctx.device.allocate_descriptor_sets(&tonemap_allocate)? };
+        let tonemap_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let tonemap_sampler = unsafe { ctx.device.create_sampler(&tonemap_sampler_info, None)? };
 
         let mut uniform_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for _ in 0..FRAMES_IN_FLIGHT {
@@ -1457,6 +1501,12 @@ impl Renderer {
             composite_set,
             composite_pool,
             composite_target: None,
+            scene_hdr_targets: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
+            tonemap_pipeline,
+            tonemap_pool,
+            tonemap_sets,
+            tonemap_sampler,
+            exposure: 1.0,
             descriptor_pool,
             descriptor_sets,
             uniform_buffers,
@@ -1872,6 +1922,14 @@ impl Renderer {
 
     pub fn pbr_enabled(&self) -> bool {
         self.pbr_enabled
+    }
+
+    pub fn set_exposure(&mut self, exposure: f32) {
+        self.exposure = exposure;
+    }
+
+    pub fn exposure(&self) -> f32 {
+        self.exposure
     }
 
     /// Asocia materiales PBR a una malla ya subida (D155).
@@ -2680,9 +2738,10 @@ impl Renderer {
         }
 
         if new.format != self.format {
-            // SAFETY: sin trabajo en vuelo; pipeline viejo fuera de uso.
-            unsafe { self.pipeline.destroy(&self.ctx.device) };
-            self.pipeline = CubePipeline::new(&self.ctx, new.format, self.depth_format, false)?;
+            // El pipeline de escena es HDR fijo; solo se recrea el tonemap
+            // (salida final sRGB) si cambia el formato del swapchain.
+            self.tonemap_pipeline.destroy(&self.ctx);
+            self.tonemap_pipeline = TonemapPipeline::new(&self.ctx, new.format)?;
         }
         self.format = new.format;
         self.extent = new.extent;
@@ -2911,6 +2970,7 @@ impl Renderer {
                 texel_world_slot0,
                 self.shadow_spread,
             ],
+            exposure: [self.exposure, 0.0, 0.0, 0.0],
         };
         (uniform, shadow_plans, shadows_on)
     }
@@ -2983,6 +3043,7 @@ impl Renderer {
             bytemuck::bytes_of(&uniform),
         )?;
         self.write_ui3d_view_proj(&uniform.view_proj)?;
+        self.ensure_scene_hdr_target(frame, self.extent.width, self.extent.height)?;
 
         let device = &self.ctx.device;
         let row_pitch = align_up(self.extent.width * 4, 256);
@@ -3045,19 +3106,49 @@ impl Renderer {
             self.old_retired = true;
         }
 
+        // Actualizar el set de tonemap tras esperar el fence del frame.
+        let tonemap_view = self.scene_hdr_targets[frame]
+            .as_ref()
+            .expect("scene hdr")
+            .view;
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(tonemap_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(self.tonemap_sampler);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tonemap_sets[frame])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tonemap_sets[frame])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+
         unsafe {
             device.reset_fences(slice::from_ref(&self.fences[frame]))?;
             device.reset_command_buffer(
                 self.command_buffers[frame],
                 vk::CommandBufferResetFlags::RELEASE_RESOURCES,
             )?;
+            let scene_hdr = self.scene_hdr_targets[frame].as_ref().expect("scene hdr");
+            let scene_image = scene_hdr.image;
+            let scene_view = scene_hdr.view;
+            let final_image = self.bundle().images[image_index as usize];
+            let final_view = self.bundle().views[image_index as usize];
             self.record(
                 frame,
-                self.bundle().images[image_index as usize],
-                self.bundle().views[image_index as usize],
+                scene_image,
+                scene_view,
+                final_image,
+                final_view,
+                vk::ImageLayout::UNDEFINED,
                 &self.depths[frame],
                 self.extent,
-                vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::PRESENT_SRC_KHR,
                 readback.as_ref(),
                 shadow_readback.as_ref(),
@@ -3317,6 +3408,7 @@ impl Renderer {
             bytemuck::bytes_of(&uniform),
         )?;
         self.write_ui3d_view_proj(&uniform.view_proj)?;
+        self.ensure_scene_hdr_target(frame, width, height)?;
 
         let device = &self.ctx.device;
         let row_pitch = align_up(width * 4, 256);
@@ -3327,8 +3419,29 @@ impl Renderer {
 
         // SAFETY: fence propio del frame, ya esperado en el ciclo anterior;
         // destino offscreen vivo del tamaño asegurado.
+        let tonemap_view = self.scene_hdr_targets[frame]
+            .as_ref()
+            .expect("scene hdr")
+            .view;
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(tonemap_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let sampler_info = vk::DescriptorImageInfo::default().sampler(self.tonemap_sampler);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tonemap_sets[frame])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&image_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.tonemap_sets[frame])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(slice::from_ref(&sampler_info)),
+        ];
         unsafe {
             device.wait_for_fences(slice::from_ref(&self.fences[frame]), true, u64::MAX)?;
+            device.update_descriptor_sets(&writes, &[]);
             device.reset_fences(slice::from_ref(&self.fences[frame]))?;
             device.reset_command_buffer(
                 self.command_buffers[frame],
@@ -3338,13 +3451,18 @@ impl Renderer {
                 .offscreen
                 .as_ref()
                 .expect("destino offscreen asegurado arriba");
+            let scene_hdr = self.scene_hdr_targets[frame].as_ref().expect("scene hdr");
+            let scene_image = scene_hdr.image;
+            let scene_view = scene_hdr.view;
             self.record(
                 frame,
+                scene_image,
+                scene_view,
                 target.image,
                 target.view,
+                vk::ImageLayout::UNDEFINED,
                 &self.offscreen_depths[frame],
                 target_extent,
-                vk::ImageLayout::UNDEFINED,
                 if outline.is_some() {
                     // La escena se muestrea en el pass de composición.
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -3384,7 +3502,7 @@ impl Renderer {
         }
 
         if let Some(spec) = outline {
-            self.update_composite_descriptors();
+            self.update_composite_descriptors(frame);
 
             // Silueta perpetua (D94): solo la entidad seleccionada, sin
             // test de profundidad, hacia SHADER_READ_ONLY (sin readback).
@@ -4043,10 +4161,48 @@ impl Renderer {
         Ok(())
     }
 
+    /// Destino HDR por frame (RGBA16F) para la escena lineal.
+    fn ensure_scene_hdr_target(&mut self, frame: usize, width: u32, height: u32) -> Result<()> {
+        let extent = vk::Extent2D { width, height };
+        let hdr_format = vk::Format::R16G16B16A16_SFLOAT;
+        if self.scene_hdr_targets[frame]
+            .as_ref()
+            .is_some_and(|t| t.extent == extent && t.format == hdr_format)
+        {
+            return Ok(());
+        }
+        unsafe { self.ctx.device.device_wait_idle()? };
+        if let Some(target) = self.scene_hdr_targets[frame].take() {
+            unsafe {
+                self.ctx.device.destroy_image_view(target.view, None);
+                self.ctx.device.destroy_image(target.image, None);
+            }
+            self.allocator.free_image(target.allocation)?;
+        }
+        // Crear imagen HDR.
+        let features = unsafe {
+            self.ctx
+                .instance
+                .get_physical_device_format_properties(self.ctx.physical_device, hdr_format)
+                .optimal_tiling_features
+        };
+        let needed = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if !features.contains(needed) {
+            return Err(RhiError::MissingRequirement(format!(
+                "R16G16B16A16_SFLOAT no soporta {needed:?} (tiene {features:?})"
+            )));
+        }
+        let target = self.make_color_target(hdr_format, extent)?;
+        self.scene_hdr_targets[frame] = Some(target);
+        Ok(())
+    }
+
     /// Apunta el set de composición a la escena y la silueta actuales (en
     /// `SHADER_READ_ONLY_OPTIMAL`, el layout en que quedan tras sus pases).
     /// Se llama antes de grabar, con la GPU esperando en el fence del slot.
-    fn update_composite_descriptors(&self) {
+    fn update_composite_descriptors(&self, _frame: usize) {
         let scene = self
             .offscreen
             .as_ref()
@@ -4409,11 +4565,13 @@ impl Renderer {
     unsafe fn record(
         &self,
         frame: usize,
-        image: vk::Image,
-        view: vk::ImageView,
+        scene_image: vk::Image,
+        scene_view: vk::ImageView,
+        final_image: vk::Image,
+        final_view: vk::ImageView,
+        final_old_layout: vk::ImageLayout,
         depth: &DepthImage,
         extent: vk::Extent2D,
-        color_old_layout: vk::ImageLayout,
         final_layout: vk::ImageLayout,
         readback: Option<&GpuBuffer>,
         shadow_readback: Option<&GpuBuffer>,
@@ -4472,11 +4630,11 @@ impl Renderer {
                 .src_access_mask(vk::AccessFlags2::NONE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .old_layout(color_old_layout)
+                .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
+                .image(scene_image)
                 .subresource_range(color_range);
             let depth_barrier = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
@@ -4507,7 +4665,7 @@ impl Renderer {
                 },
             };
             let color_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(view)
+                .image_view(scene_view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -4724,11 +4882,111 @@ impl Renderer {
             // UI diegética 3D (D134, 5c.4b): dentro del pase 3D, con test de
             // profundidad contra la geometría ya dibujada (los muros la ocluyen).
             self.draw_ui3d(command_buffer, frame);
-            // La UI incidental va la última, encima del 3D y de los helpers.
+
+            device.cmd_end_rendering(command_buffer);
+
+            // La escena queda en SHADER_READ_ONLY para el tonemap.
+            let to_readonly = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(scene_image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_readonly)),
+            );
+
+            // Pase de tonemap + UI 2D sobre el destino final (sRGB).
+            let final_color_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .src_access_mask(vk::AccessFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(final_old_layout)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(final_image)
+                .subresource_range(color_range);
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(slice::from_ref(&final_color_barrier)),
+            );
+
+            let color_clear = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            };
+            let color_attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(final_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(color_clear);
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(slice::from_ref(&color_attachment));
+            device.cmd_begin_rendering(command_buffer, &rendering);
+
+            let viewport = vk::Viewport::default()
+                .x(0.0)
+                .y(0.0)
+                .width(extent.width as f32)
+                .height(extent.height as f32)
+                .min_depth(0.0)
+                .max_depth(1.0);
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(command_buffer, 0, slice::from_ref(&viewport));
+            device.cmd_set_scissor(command_buffer, 0, slice::from_ref(&scissor));
+
+            // Tonemap fullscreen.
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.tonemap_pipeline.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.tonemap_pipeline.layout,
+                0,
+                slice::from_ref(&self.tonemap_sets[frame]),
+                &[],
+            );
+            let exposure = self.exposure;
+            let push = [exposure, 0.0f32, 0.0, 0.0];
+            let push_bytes: &[u8] =
+                unsafe { slice::from_raw_parts(push.as_ptr() as *const u8, 16) };
+            device.cmd_push_constants(
+                command_buffer,
+                self.tonemap_pipeline.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                push_bytes,
+            );
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+
+            // UI 2D encima.
             self.draw_ui(command_buffer, frame);
 
             device.cmd_end_rendering(command_buffer);
 
+            // Readback desde el destino final (sRGB, 4 bytes/px).
             let (source_stage, source_access, source_layout) = if let Some(buffer) = readback {
                 let to_transfer = vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -4739,7 +4997,7 @@ impl Renderer {
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
+                    .image(final_image)
                     .subresource_range(color_range);
                 device.cmd_pipeline_barrier2(
                     command_buffer,
@@ -4762,7 +5020,7 @@ impl Renderer {
                     .image_extent(extent.into());
                 device.cmd_copy_image_to_buffer(
                     command_buffer,
-                    image,
+                    final_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     buffer.buffer,
                     slice::from_ref(&copy),
@@ -4789,7 +5047,7 @@ impl Renderer {
                 .new_layout(final_layout)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
+                .image(final_image)
                 .subresource_range(color_range);
             device.cmd_pipeline_barrier2(
                 command_buffer,
@@ -5517,6 +5775,13 @@ impl Drop for Renderer {
                     .free_image(target.allocation)
                     .expect("no se pudo liberar la imagen offscreen");
             }
+            for target in self.scene_hdr_targets.drain(..).flatten() {
+                device.destroy_image_view(target.view, None);
+                device.destroy_image(target.image, None);
+                self.allocator
+                    .free_image(target.allocation)
+                    .expect("no se pudo liberar la imagen HDR");
+            }
             for depth in self.picking_depths.drain(..) {
                 destroy_depth(&self.ctx, &mut self.allocator, depth)
                     .expect("no se pudo liberar el depth de picking");
@@ -5575,6 +5840,13 @@ impl Drop for Renderer {
             self.picking_pipeline.destroy(device);
             self.picking_pipeline_flat.destroy(device);
             self.composite_pipeline.destroy(device);
+            self.tonemap_pipeline.destroy(&self.ctx);
+            unsafe {
+                self.ctx
+                    .device
+                    .destroy_descriptor_pool(self.tonemap_pool, None);
+                self.ctx.device.destroy_sampler(self.tonemap_sampler, None);
+            }
             self.shadow_pipeline.destroy(device);
             for mesh in leftover_meshes {
                 self.allocator

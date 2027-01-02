@@ -86,6 +86,7 @@ pub struct Args {
     pub cam_pitch: Option<f32>,
     /// Escena de demostración (p. ej. `hierarchy`).
     pub scene: Option<String>,
+    pub exposure: Option<f32>,
     /// Carga un modelo `.glb`/`.gltf` y lo muestra.
     pub model: Option<std::path::PathBuf>,
     /// Arranca el juego exportado de esta carpeta (o .zenproj).
@@ -359,6 +360,14 @@ pub fn parse() -> Args {
                     v.to_string_lossy()
                         .parse()
                         .unwrap_or_else(|_| die("--ambient inválido")),
+                );
+            }
+            "--exposure" => {
+                let v = iter.next().unwrap_or_else(|| die("--exposure necesita f"));
+                args.exposure = Some(
+                    v.to_string_lossy()
+                        .parse()
+                        .unwrap_or_else(|_| die("--exposure inválido")),
                 );
             }
             "--no-light" => args.no_light = true,

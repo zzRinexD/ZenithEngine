@@ -14,6 +14,7 @@ mod picking_pipeline;
 mod renderer;
 mod shadow;
 mod texture;
+mod tonemap_pipeline;
 pub mod ui2d;
 mod ui3d_pipeline;
 mod ui_pipeline;
@@ -54,6 +55,7 @@ pub use texture::{
     create_texture_compressed, destroy_texture, mip_dimensions, mip_level_count, procedural_pixels,
     sampler_lod_range, supports_linear_blit,
 };
+pub use tonemap_pipeline::TonemapPipeline;
 pub use ui_pipeline::UiPipeline;
 pub use ui2d::{
     UI_ATLAS_SIZE, UI_VERTICES_PER_QUAD, UiAtlas, UiItem, UiTextAlignment, UiVertex, rotate_point,

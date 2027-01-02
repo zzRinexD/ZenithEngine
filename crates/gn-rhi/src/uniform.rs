@@ -37,7 +37,7 @@ pub struct GpuLight {
 /// ambient_ground@752, light_view_projs@768 (4 mat4, una por luz con
 /// sombra), shadow_params@1024 (4 vec4: clip por mundo o escala negativa de
 /// perspectiva, bias base, bias de pendiente y texel en mundo, por slot),
-/// shadow_pcf@1088, size 1104.
+/// shadow_pcf@1088, exposure@1104, size 1120.
 /// (4e: el UBO era de 352 B con una sola luz y una sola matriz;
 /// ver D105.)
 #[repr(C)]
@@ -78,6 +78,9 @@ pub struct CameraUniform {
     /// x=radio PCF (0..3), y=1/4096 (texel en uv), z=tamaño del texel en
     /// mundo, w=reservado (D76).
     pub shadow_pcf: [f32; 4],
+    /// Exposición de la cámara (multiplicador lineal aplicado antes del
+    /// tonemap en el pase de post). x=exposure, resto reservado.
+    pub exposure: [f32; 4],
 }
 
 impl CameraUniform {
@@ -96,6 +99,7 @@ impl CameraUniform {
     pub const OFFSET_LIGHT_VIEW_PROJ: usize = offset_of!(Self, light_view_projs);
     pub const OFFSET_SHADOW_PARAMS: usize = offset_of!(Self, shadow_params);
     pub const OFFSET_SHADOW_PCF: usize = offset_of!(Self, shadow_pcf);
+    pub const OFFSET_EXPOSURE: usize = offset_of!(Self, exposure);
 }
 
 /// Uniform de material para el bind group PBR (D155).
@@ -122,7 +126,7 @@ mod tests {
     fn std140_layout_matches_shader() {
         // 4e (D105) + tipos de luz: los arrays desplazan lo que va detrás;
         // el orden y el tamaño son el contrato con triangle.wgsl.
-        assert_eq!(CameraUniform::SIZE, 1104);
+        assert_eq!(CameraUniform::SIZE, 1120);
         assert_eq!(CameraUniform::OFFSET_VIEW, 0);
         assert_eq!(CameraUniform::OFFSET_PROJ, 64);
         assert_eq!(CameraUniform::OFFSET_VIEW_PROJ, 128);
@@ -137,6 +141,7 @@ mod tests {
         assert_eq!(CameraUniform::OFFSET_LIGHT_VIEW_PROJ, 768);
         assert_eq!(CameraUniform::OFFSET_SHADOW_PARAMS, 1024);
         assert_eq!(CameraUniform::OFFSET_SHADOW_PCF, 1088);
+        assert_eq!(CameraUniform::OFFSET_EXPOSURE, 1104);
         for offset in [
             CameraUniform::OFFSET_VIEW,
             CameraUniform::OFFSET_PROJ,
@@ -152,6 +157,7 @@ mod tests {
             CameraUniform::OFFSET_LIGHT_VIEW_PROJ,
             CameraUniform::OFFSET_SHADOW_PARAMS,
             CameraUniform::OFFSET_SHADOW_PCF,
+            CameraUniform::OFFSET_EXPOSURE,
         ] {
             assert_eq!(offset % 16, 0);
         }

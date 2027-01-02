@@ -116,6 +116,7 @@ struct DemoApp {
     /// Luces extra de `--extra-light` (4e), tras la principal.
     extra_lights: Vec<cli::ExtraLightArg>,
     ambient: f32,
+    exposure: f32,
     light_enabled: bool,
     light_world: gn_scene::World,
     light_entity: Option<gn_scene::Entity>,
@@ -466,6 +467,7 @@ impl App for DemoApp {
         let cpu_start = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lights(&lights, self.ambient);
+            renderer.set_exposure(self.exposure);
             renderer.set_ui_items(&ui_items);
             let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
             renderer.set_ui3d_vertices(ui3d_vertices);
@@ -1833,6 +1835,7 @@ fn main() {
         light_intensity: light_config.intensity,
         extra_lights: args.extra_lights,
         ambient: light_config.ambient,
+        exposure: args.exposure.unwrap_or(1.0),
         light_enabled: light_config.enabled,
         light_world: gn_scene::World::new(),
         light_entity: None,
