@@ -1099,6 +1099,7 @@ impl DemoApp {
                 gn_rhi::AlphaMode::Opaque,
                 0.5,
                 1.0,
+                spec.double_sided,
             ) {
                 Ok(handle) => materials.push(handle),
                 Err(err) => {

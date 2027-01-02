@@ -51,6 +51,7 @@ pub struct MaterialData {
     pub emissive_factor: [f32; 3],
     pub alpha_mode: MaterialAlphaMode,
     pub alpha_cutoff: f32,
+    pub double_sided: bool,
 }
 
 /// Primitiva de dibujo: posiciones, normales, uv0, índices u32 y material.
@@ -422,7 +423,8 @@ fn load_gltf_inner(
             gltf::material::AlphaMode::Blend => MaterialAlphaMode::Blend,
         };
         let alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
-        if material.double_sided() {
+        let double_sided = material.double_sided();
+        if double_sided {
             warned_double = true;
         }
         let mut base_color_factor = pbr.base_color_factor();
@@ -460,6 +462,7 @@ fn load_gltf_inner(
             emissive_factor,
             alpha_mode,
             alpha_cutoff,
+            double_sided,
         });
     }
 

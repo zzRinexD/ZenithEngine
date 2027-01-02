@@ -11622,6 +11622,7 @@ impl EditorApp {
                 },
                 material.alpha_cutoff,
                 material.normal_scale,
+                material.double_sided,
             )
             .map_err(|error| error.to_string())
     }

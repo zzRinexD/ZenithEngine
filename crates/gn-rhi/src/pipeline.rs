@@ -298,6 +298,8 @@ pub struct CubePipeline {
     /// Variante para materiales `AlphaMode::Blend`: depth test sin escritura,
     /// sin culling y mezcla alfa estándar.
     pub transparent_pipeline: vk::Pipeline,
+    /// Variante para materiales `doubleSided`: opaco con culling desactivado.
+    pub double_sided_pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) descriptor_layout: vk::DescriptorSetLayout,
     pub(crate) material_layout: vk::DescriptorSetLayout,
@@ -611,13 +613,38 @@ impl CubePipeline {
             .render_pass(vk::RenderPass::null())
             .push_next(&mut rendering_transparent);
 
+        // Variante double-sided: mismo pipeline opaco pero sin culling.
+        let rasterization_double = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(front_face)
+            .line_width(1.0);
+        let mut rendering_double = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(slice::from_ref(&color_format));
+        if depth_format != vk::Format::UNDEFINED {
+            rendering_double = rendering_double.depth_attachment_format(depth_format);
+        }
+        let create_info_double = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .rasterization_state(&rasterization_double)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .viewport_state(&viewport_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null())
+            .push_next(&mut rendering_double);
+
         // SAFETY: punteros a variables locales vivas; dynamic rendering.
-        let create_infos = [create_info, create_info_transparent];
+        let create_infos = [create_info, create_info_transparent, create_info_double];
         let pipelines = unsafe {
             device.create_graphics_pipelines(vk::PipelineCache::null(), &create_infos, None)
         };
-        let [pipeline, transparent_pipeline] = match pipelines {
-            Ok(pipelines) if pipelines.len() == 2 => [pipelines[0], pipelines[1]],
+        let [pipeline, transparent_pipeline, double_sided_pipeline] = match pipelines {
+            Ok(pipelines) if pipelines.len() == 3 => [pipelines[0], pipelines[1], pipelines[2]],
             Ok(pipelines) => {
                 // SAFETY: pipelines recién creados por este dispositivo.
                 unsafe {
@@ -653,6 +680,7 @@ impl CubePipeline {
         Ok(Self {
             pipeline,
             transparent_pipeline,
+            double_sided_pipeline,
             layout,
             descriptor_layout,
             material_layout,
@@ -667,6 +695,7 @@ impl CubePipeline {
     pub unsafe fn destroy(&self, device: &ash::Device) {
         unsafe {
             device.destroy_pipeline(self.transparent_pipeline, None);
+            device.destroy_pipeline(self.double_sided_pipeline, None);
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.material_layout, None);

@@ -216,6 +216,7 @@ struct MaterialKey {
     metallic_factor_bits: u32,
     roughness_factor_bits: u32,
     normal_scale_bits: u32,
+    double_sided: bool,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -350,6 +351,8 @@ pub struct GpuMaterial {
     occlusion_strength: f32,
     /// Escala del mapa de normales (glTF normalTexture.scale).
     normal_scale: f32,
+    /// glTF doubleSided: usa la variante de pipeline sin culling.
+    double_sided: bool,
     /// Factor metálico glTF aplicado al canal B de MR.
     #[allow(dead_code)]
     metallic_factor: f32,
@@ -1457,6 +1460,7 @@ impl Renderer {
                     metallic_factor_bits: 1.0f32.to_bits(),
                     roughness_factor_bits: 1.0f32.to_bits(),
                     normal_scale_bits: 1.0f32.to_bits(),
+                    double_sided: false,
                 },
                 GpuMaterial {
                     set: material_set,
@@ -1473,6 +1477,7 @@ impl Renderer {
                     emissive_texture: black_texture.clone(),
                     occlusion_strength: 1.0,
                     normal_scale: 1.0,
+                    double_sided: false,
                     metallic_factor: 1.0,
                     roughness_factor: 1.0,
                     ao_texture: white_linear_texture.clone(),
@@ -2218,6 +2223,7 @@ impl Renderer {
             metallic_factor_bits: 1.0f32.to_bits(),
             roughness_factor_bits: 1.0f32.to_bits(),
             normal_scale_bits: 1.0f32.to_bits(),
+            double_sided: false,
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2342,6 +2348,7 @@ impl Renderer {
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
                     normal_scale: 1.0,
+                    double_sided: false,
                     metallic_factor: 1.0,
                     roughness_factor: 1.0,
                     ao_texture: self.white_linear_texture.clone(),
@@ -2374,6 +2381,7 @@ impl Renderer {
         alpha_mode: AlphaMode,
         alpha_cutoff: f32,
         normal_scale: f32,
+        double_sided: bool,
     ) -> Result<MaterialHandle> {
         // Albedo es color: sRGB. Normal, MR, emisiva y oclusión son datos
         // (vectores/coeficientes), así que siempre van en UNORM lineal; si se
@@ -2484,6 +2492,7 @@ impl Renderer {
                     metallic_factor_bits: metallic_factor.to_bits(),
                     roughness_factor_bits: roughness_factor.to_bits(),
                     normal_scale_bits: normal_scale.to_bits(),
+                    double_sided,
                 },
                 GpuMaterial {
                     set,
@@ -2500,6 +2509,7 @@ impl Renderer {
                     emissive_texture: emissive_handle,
                     occlusion_strength,
                     normal_scale,
+                    double_sided,
                     metallic_factor,
                     roughness_factor,
                     ao_texture: occlusion_handle,
@@ -2541,6 +2551,7 @@ impl Renderer {
             metallic_factor_bits: 1.0f32.to_bits(),
             roughness_factor_bits: 1.0f32.to_bits(),
             normal_scale_bits: 1.0f32.to_bits(),
+            double_sided: false,
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2660,6 +2671,7 @@ impl Renderer {
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
                     normal_scale: 1.0,
+                    double_sided: false,
                     metallic_factor: 1.0,
                     roughness_factor: 1.0,
                     ao_texture: self.white_linear_texture.clone(),
@@ -4809,6 +4821,17 @@ impl Renderer {
                 let Some(material) = self.materials.get_by_key(&pending.material) else {
                     return Ok(());
                 };
+                let pipeline = match material.alpha_mode {
+                    AlphaMode::Blend => self.pipeline.transparent_pipeline,
+                    AlphaMode::Opaque | AlphaMode::Mask => {
+                        if material.double_sided {
+                            self.pipeline.double_sided_pipeline
+                        } else {
+                            self.pipeline.pipeline
+                        }
+                    }
+                };
+                device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 let push = PushConstants {
                     model: item.model,
                     color: material.color,

@@ -91,6 +91,7 @@ fn render_pbr(
             AlphaMode::Opaque,
             0.5,
             1.0,
+            false,
         )
         .expect("material PBR");
     render_image(material, &mut renderer, mesh)
