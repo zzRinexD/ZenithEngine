@@ -104,10 +104,10 @@ struct Camera {
 @group(2) @binding(3) var ibl_sampler: sampler;
 
 // Ajuste global de iluminación, común a gn-editor, gn-runtime y gn-app:
-// escala de la luz directa (antes 2.0) y exposición antes de ACES. El tono
-// final lo fija ACES para no quemar brillos.
-const SUN_RADIANCE_SCALE: f32 = 1.5;
-const EXPOSURE: f32 = 1.1;
+// escala de la luz directa y exposición antes del tonemapper. El tono final
+// lo fija Khronos PBR Neutral para no quemar brillos ni lavar colores.
+const SUN_RADIANCE_SCALE: f32 = 1.3;
+const EXPOSURE: f32 = 1.05;
 
 // Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
 // se multiplica por la huella r*spread en texels, sin rotación por píxel.
@@ -485,11 +485,23 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let spec_occlusion = 1.0 - roughness * roughness;
     let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
     let color = Lo + ambient_diffuse + ambient_specular + emissive;
-    let toned = aces_tonemap(color * EXPOSURE);
+    let toned = khronos_pbr_neutral(color * EXPOSURE);
     return vec4f(toned, base.a);
 }
 
-fn aces_tonemap(x: vec3f) -> vec3f {
-    let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
-    return clamp((x*(a*x+b))/(x*(c*x+d)+e), vec3f(0.0), vec3f(1.0));
+// Khronos PBR Neutral (Khronos Group, implementación de referencia de
+// tonemapping, licencia MIT): comprime solo los máximos y preserva mejor el
+// color y los tonos oscuros que ACES.
+fn khronos_pbr_neutral(x: vec3f) -> vec3f {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let mx = max(max(x.r, x.g), x.b);
+    if (mx <= start_compression) {
+        return x;
+    }
+    let d = 1.0 - start_compression;
+    let new_x = 1.0 - d * d / (mx + 0.04 - start_compression + d);
+    let scale = (1.0 - desaturation * (new_x - start_compression) / (1.0 - start_compression))
+        * new_x / max(mx, 1e-6);
+    return x * scale;
 }

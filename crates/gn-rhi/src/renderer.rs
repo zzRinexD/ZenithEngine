@@ -283,7 +283,7 @@ pub struct PickItem {
 const PICKING_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 /// Intensidad ambiental por defecto (común a editor, runtime y gn-app).
-pub const DEFAULT_AMBIENT: f32 = 0.55;
+pub const DEFAULT_AMBIENT: f32 = 0.70;
 
 /// Contorno de selección para `render_offscreen_with_outline` (D87): los
 /// ítems de picking, el color que identifica a la entidad seleccionada y
