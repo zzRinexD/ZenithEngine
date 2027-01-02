@@ -4,3 +4,8 @@ logs/
 /out*.png
 *.spv
 assets_local/
+
+# Artefactos de empaquetado y scripts auxiliares de la raíz (no versionar)
+/dist_win64/
+/*.zip
+/*.py
