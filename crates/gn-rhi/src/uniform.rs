@@ -111,16 +111,34 @@ pub struct MaterialUniform {
     pub roughness_factor: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
-    pub emissive_factor: [f32; 3],
-    pub pbr_enabled: u32,
+    /// xyz = factor de emisión glTF × intensidad; w = pbr_enabled (no se lee).
+    pub emissive_factor: [f32; 4],
+    /// xyz = factor especular (F0); w = modo: 0 metallic/roughness, 1 spec/gloss.
+    pub specular_factor: [f32; 4],
+    pub glossiness_factor: f32,
+    pub padding: [f32; 3],
 }
 
 impl MaterialUniform {
     pub const SIZE: usize = std::mem::size_of::<Self>();
+    pub const OFFSET_EMISSIVE_FACTOR: usize = offset_of!(Self, emissive_factor);
+    pub const OFFSET_SPECULAR_FACTOR: usize = offset_of!(Self, specular_factor);
+    pub const OFFSET_GLOSSINESS_FACTOR: usize = offset_of!(Self, glossiness_factor);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_uniform_std140_layout_matches_shader() {
+        // 80 B: tres vec4 (base, emissive, specular) + cinco f32 y relleno de 3.
+        // El shader declara specular_factor y glossiness_factor tras emissive.
+        assert_eq!(MaterialUniform::SIZE, 80);
+        assert_eq!(MaterialUniform::OFFSET_EMISSIVE_FACTOR, 32);
+        assert_eq!(MaterialUniform::OFFSET_SPECULAR_FACTOR, 48);
+        assert_eq!(MaterialUniform::OFFSET_GLOSSINESS_FACTOR, 64);
+        assert_eq!(std::mem::offset_of!(MaterialUniform, padding), 68);
+    }
 
     #[test]
     fn std140_layout_matches_shader() {

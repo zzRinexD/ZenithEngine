@@ -107,11 +107,15 @@ struct MaterialUniform {
     roughness_factor: f32,
     normal_scale: f32,
     occlusion_strength: f32,
-    // xyz = emissive factor (base factor * strength); w = pbr_enabled.
+    // xyz = emissive factor (base factor * strength); w = pbr_enabled (no se lee).
     emissive_factor: vec4f,
+    // xyz = specular factor (F0); w = 0 metallic/roughness, 1 spec/gloss.
+    specular_factor: vec4f,
+    glossiness_factor: f32,
 }
 
 @group(1) @binding(6) var<uniform> material_params: MaterialUniform;
+@group(1) @binding(7) var specular_tex: texture_2d<f32>;
 @group(2) @binding(0) var irradiance_tex: texture_2d<f32>;
 @group(2) @binding(1) var prefiltered_tex: texture_2d<f32>;
 @group(2) @binding(2) var brdf_lut_tex: texture_2d<f32>;
@@ -401,8 +405,23 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // Factores glTF: valor final = factor × canal (G rugosidad, B metálico).
     // Sin textura MR, el material PBR sube una MR blanca 1x1 y el factor manda
     // solo; el fallback dieléctrico [0,204,0,255] queda para materiales no glTF.
-    let metallic = clamp(mr.b * push.metallic_factor, 0.0, 1.0);
-    let roughness = clamp(max(mr.g * push.roughness_factor, 0.04), 0.0, 1.0);
+    // Modo spec/gloss (KHR_materials_pbrSpecularGlossiness): una textura
+    // RGBA con el color especular en RGB y la glossiness en A (sRGB), F0 =
+    // specular y rugosidad = 1 - glossiness. El mapa MR se ignora. En el
+    // otro modo las texturas son blancas y no se usan.
+    let spec_gloss = material_params.specular_factor.w > 0.5;
+    let specular_sample = textureSample(specular_tex, samp, uv);
+    let metallic = select(
+        clamp(mr.b * push.metallic_factor, 0.0, 1.0),
+        0.0,
+        spec_gloss,
+    );
+    let gloss = clamp(material_params.glossiness_factor * specular_sample.a, 0.0, 1.0);
+    let roughness = select(
+        clamp(max(mr.g * push.roughness_factor, 0.04), 0.0, 1.0),
+        clamp(1.0 - gloss, 0.04, 1.0),
+        spec_gloss,
+    );
     var n_sample = textureSample(normal_tex, samp, uv).rgb * 2.0 - 1.0;
     n_sample.x = n_sample.x * push.normal_scale;
     n_sample.y = n_sample.y * push.normal_scale;
@@ -487,7 +506,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let NdotH = max(dot(N, H), 0.0);
         let VdotH = max(dot(V, H), 0.0);
         let NdotV = max(dot(N, V), 0.0);
-        let F0 = mix(vec3f(0.04), albedo, metallic);
+        let f0_roughness = mix(vec3f(0.04), albedo, metallic);
+        let f0_spec_gloss = material_params.specular_factor.rgb * specular_sample.rgb;
+        let F0 = select(f0_roughness, f0_spec_gloss, spec_gloss);
         let D = d_ggx(NdotH, roughness);
         let F = f_schlick(VdotH, F0);
         let G = g_smith(ndotl, NdotV, roughness);

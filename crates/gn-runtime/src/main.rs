@@ -482,6 +482,10 @@ impl RuntimeApp {
                             data.double_sided,
                             data.emissive_factor,
                             data.emissive_strength,
+                            data.specular_factor,
+                            data.glossiness_factor,
+                            image(data.specular_glossiness_texture),
+                            data.spec_gloss,
                         ) {
                             Ok(handle) => {
                                 pbr_material_cache.insert(pbr.cache_key.clone(), handle.clone());

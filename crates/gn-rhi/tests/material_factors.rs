@@ -94,6 +94,10 @@ fn render_pbr(
             false,
             [0.0, 0.0, 0.0],
             1.0,
+            [0.04; 3],
+            1.0,
+            None,
+            false,
         )
         .expect("material PBR");
     render_image(material, &mut renderer, &mesh)
@@ -151,6 +155,10 @@ fn upload_pbr_emissive(
             false,
             emissive_factor,
             emissive_strength,
+            [0.04; 3],
+            1.0,
+            None,
+            false,
         )
         .expect("material PBR con emisivo")
 }
@@ -317,4 +325,132 @@ fn gltf_metallic_and_roughness_factors_apply_with_and_without_mr_texture() {
     gn_log::assert_clean(
         "test gltf_metallic_and_roughness_factors_apply_with_and_without_mr_texture",
     );
+}
+
+const WHITE_1X1: [u8; 4] = [255, 255, 255, 255];
+const HALF_1X1: [u8; 4] = [128, 128, 128, 255];
+
+fn upload_pbr_spec_gloss(
+    renderer: &mut Renderer,
+    color: [f32; 4],
+    specular_factor: [f32; 3],
+    glossiness_factor: f32,
+    specular_glossiness_texture: Option<(&[u8], u32, u32)>,
+) -> gn_rhi::MaterialHandle {
+    renderer
+        .upload_material_pbr(
+            color,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1.0,
+            0.0,
+            1.0 - glossiness_factor,
+            TextureWrapMode::Repeat,
+            [1.0, 1.0],
+            [0.0, 0.0],
+            0.0,
+            AlphaMode::Opaque,
+            0.5,
+            1.0,
+            false,
+            [0.0, 0.0, 0.0],
+            1.0,
+            specular_factor,
+            glossiness_factor,
+            specular_glossiness_texture,
+            true,
+        )
+        .expect("material spec/gloss")
+}
+
+fn render_spec_gloss(
+    color: [f32; 4],
+    specular_factor: [f32; 3],
+    glossiness_factor: f32,
+) -> CapturedImage {
+    let context = Arc::new(Context::new_headless().expect("contexto"));
+    let mut renderer =
+        Renderer::new_headless(context.clone(), 64, 64, false, true, true).expect("renderer");
+    let mesh = quad(&mut renderer);
+    let material = upload_pbr_spec_gloss(
+        &mut renderer,
+        color,
+        specular_factor,
+        glossiness_factor,
+        None,
+    );
+    render_image(material, &mut renderer, &mesh)
+}
+
+#[test]
+fn spec_gloss_f0_matches_dielectric_and_changes_reflection() {
+    gn_log::init();
+    gn_log::reset_validation_errors();
+    let color = [0.5, 0.5, 0.5, 1.0];
+    // F0 = 0.04 con glossiness 0.5 debe coincidir con metallic/roughness
+    // dieléctrico metallic 0 / roughness 0.5: la conversión no degrada y la
+    // física dieléctrica es la misma.
+    let spec_dielectric = render_spec_gloss(color, [0.04; 3], 0.5);
+    let mr_dielectric = render_pbr(None, 0.0, 0.5, color);
+    assert_eq!(
+        max_diff(&spec_dielectric, &mr_dielectric),
+        0,
+        "spec/gloss con F0 0.04 debe igualar al dieléctrico metallic/roughness"
+    );
+
+    // F0 1.0 cambia fuertemente el reflejo del mismo material.
+    let spec_mirror = render_spec_gloss(color, [1.0; 3], 0.5);
+    assert!(
+        max_diff(&spec_dielectric, &spec_mirror) > 10,
+        "F0 debe escalar el término especular (diff={})",
+        max_diff(&spec_dielectric, &spec_mirror)
+    );
+    gn_log::assert_clean("test spec_gloss_f0_matches_dielectric_and_changes_reflection");
+}
+
+#[test]
+fn spec_gloss_textures_separate_cache_key() {
+    gn_log::init();
+    gn_log::reset_validation_errors();
+    let context = Arc::new(Context::new_headless().expect("contexto"));
+    let mut renderer =
+        Renderer::new_headless(context.clone(), 64, 64, false, true, true).expect("renderer");
+    let mesh = quad(&mut renderer);
+    let white = upload_pbr_spec_gloss(
+        &mut renderer,
+        [0.5, 0.5, 0.5, 1.0],
+        [0.5; 3],
+        1.0,
+        Some((&WHITE_1X1, 1, 1)),
+    );
+    let half = upload_pbr_spec_gloss(
+        &mut renderer,
+        [0.5, 0.5, 0.5, 1.0],
+        [0.5; 3],
+        1.0,
+        Some((&HALF_1X1, 1, 1)),
+    );
+    let img_white = render_image(white, &mut renderer, &mesh);
+    let img_half = render_image(half, &mut renderer, &mesh);
+    assert!(
+        max_diff(&img_white, &img_half) > 5,
+        "la textura de glossiness debe cambiar el material (diff={})",
+        max_diff(&img_white, &img_half)
+    );
+    let white_again = upload_pbr_spec_gloss(
+        &mut renderer,
+        [0.5, 0.5, 0.5, 1.0],
+        [0.5; 3],
+        1.0,
+        Some((&WHITE_1X1, 1, 1)),
+    );
+    assert_eq!(
+        max_diff(&img_white, &render_image(white_again, &mut renderer, &mesh)),
+        0,
+        "misma entrada debe reutilizar la caché"
+    );
+    gn_log::assert_clean("test spec_gloss_textures_separate_cache_key");
 }

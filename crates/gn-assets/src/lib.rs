@@ -50,6 +50,15 @@ pub struct MaterialData {
     pub emissive_texture: Option<usize>,
     pub emissive_factor: [f32; 3],
     pub emissive_strength: f32,
+    /// Modo spec/gloss (KHR_materials_pbrSpecularGlossiness). En ese modo
+    /// `metallic_factor` es 0 y `roughness_factor` es 1 - glossiness, y el
+    /// shader usa `specular_factor` como F0: no hay degradación a
+    /// metálico/rugosidad (D160).
+    pub spec_gloss: bool,
+    pub specular_factor: [f32; 3],
+    pub glossiness_factor: f32,
+    /// Textura specularGlossiness (RGBA: especular en RGB, glossiness en A).
+    pub specular_glossiness_texture: Option<usize>,
     pub alpha_mode: MaterialAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -406,7 +415,7 @@ fn load_gltf_inner(
         let mut base_color_texture = pbr
             .base_color_texture()
             .map(|info| info.texture().source().index());
-        let metallic_roughness_texture = pbr
+        let mut metallic_roughness_texture = pbr
             .metallic_roughness_texture()
             .map(|info| info.texture().source().index());
         let normal_texture = material
@@ -438,18 +447,30 @@ fn load_gltf_inner(
             .unwrap_or(1.0);
         let emissive_factor = material.emissive_factor();
         let emissive_strength = material.emissive_strength().unwrap_or(1.0);
-        if let Some(sg) = material.pbr_specular_glossiness() {
-            base_color_factor = sg.diffuse_factor();
-            if let Some(info) = sg.diffuse_texture() {
-                let ti = info.texture().index();
-                if let Some(tex) = document.textures().nth(ti) {
-                    base_color_texture = Some(tex.source().index());
+        // KHR_materials_pbrSpecularGlossiness se conserva fielmente (D160):
+        // el difuso reemplaza el albedo, F0 = specular y rugosidad =
+        // 1 - glossiness; el mapa metallic/roughness deja de aplicarse. El
+        // shader usa specular_factor/glossiness_factor en vez de degradar a
+        // metálico/rugosidad.
+        let (spec_gloss, specular_factor, glossiness_factor, specular_glossiness_texture) =
+            if let Some(sg) = material.pbr_specular_glossiness() {
+                base_color_factor = sg.diffuse_factor();
+                metallic_factor = 0.0;
+                roughness_factor = 1.0 - sg.glossiness_factor();
+                if let Some(info) = sg.diffuse_texture() {
+                    base_color_texture = Some(info.texture().source().index());
                 }
-            }
-            roughness_factor = 1.0 - sg.glossiness_factor();
-            let sf = sg.specular_factor();
-            metallic_factor = (sf[0] + sf[1] + sf[2]) / 3.0;
-        }
+                metallic_roughness_texture = None;
+                (
+                    true,
+                    sg.specular_factor(),
+                    sg.glossiness_factor(),
+                    sg.specular_glossiness_texture()
+                        .map(|info| info.texture().source().index()),
+                )
+            } else {
+                (false, [0.04; 3], 1.0, None)
+            };
         materials.push(MaterialData {
             base_color_factor,
             base_color_texture,
@@ -463,6 +484,10 @@ fn load_gltf_inner(
             emissive_texture,
             emissive_factor,
             emissive_strength,
+            spec_gloss,
+            specular_factor,
+            glossiness_factor,
+            specular_glossiness_texture,
             alpha_mode,
             alpha_cutoff,
             double_sided,
@@ -1859,6 +1884,132 @@ mod cache_tests {
         let path = temp_file("khr", gltf.as_bytes());
         let model = load_gltf(&path).unwrap();
         assert_eq!(model.primitives.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn khr_specular_glossiness_keeps_faithful_factors() {
+        // Mínimo glTF con spec/gloss y factores: el difuso reemplaza el albedo,
+        // metálico es 0 y rugosidad = 1 - glossiness, conservando F0 y
+        // glossiness sin degradar (D160).
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let uri = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "extensionsRequired":["KHR_materials_pbrSpecularGlossiness"],
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "materials":[{{"name":"spec_gloss",
+                "extensions":{{"KHR_materials_pbrSpecularGlossiness":{{
+                    "diffuseFactor":[0.8,0.2,0.1,1.0],
+                    "specularFactor":[0.9,0.8,0.7],
+                    "glossinessFactor":0.75
+                }}}},
+                "pbrMetallicRoughness":{{
+                    "baseColorFactor":[1,1,1,1],
+                    "metallicFactor":0.9,
+                    "roughnessFactor":0.1
+                }}
+            }}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let path = temp_file("sgfaithful", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        let material = &model.materials[0];
+        assert_eq!(
+            material.base_color_factor,
+            [0.8, 0.2, 0.1, 1.0],
+            "el difuso reemplaza el albedo"
+        );
+        assert_eq!(material.metallic_factor, 0.0, "spec/gloss no es metálico");
+        assert!(
+            (material.roughness_factor - 0.25).abs() < 1e-6,
+            "rugosidad = 1 - glossiness"
+        );
+        assert!(material.spec_gloss, "debe marcarse el modo spec/gloss");
+        assert_eq!(material.specular_factor, [0.9, 0.8, 0.7]);
+        assert!((material.glossiness_factor - 0.75).abs() < 1e-6);
+        assert_eq!(material.specular_glossiness_texture, None);
+        assert_eq!(
+            material.metallic_roughness_texture, None,
+            "el mapa MR no se usa en spec/gloss"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn khr_specular_glossiness_textures_override_pbr() {
+        // Difuso/especular/glossiness con texturas y pbrMetallicRoughness con
+        // texturas propias: la extensión reemplaza albedo y el mapa MR (D160).
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        use base64::Engine;
+        let png_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(PNG_1X1)
+        );
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let uri = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "extensionsRequired":["KHR_materials_pbrSpecularGlossiness"],
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"{png_uri}"}},{{"uri":"{png_uri}"}},{{"uri":"{png_uri}"}}],
+            "textures":[{{"source":0}},{{"source":1}},{{"source":2}}],
+            "materials":[{{"name":"spec_gloss_texturas",
+                "extensions":{{"KHR_materials_pbrSpecularGlossiness":{{
+                    "diffuseFactor":[0.8,0.2,0.1,1.0],
+                    "diffuseTexture":{{"index":0}},
+                    "specularFactor":[0.9,0.8,0.7],
+                    "specularGlossinessTexture":{{"index":1}},
+                    "glossinessFactor":0.75
+                }}}},
+                "pbrMetallicRoughness":{{
+                    "baseColorFactor":[1,1,1,1],
+                    "baseColorTexture":{{"index":2}},
+                    "metallicFactor":0.9,
+                    "roughnessFactor":0.1,
+                    "metallicRoughnessTexture":{{"index":2}}
+                }}
+            }}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let path = temp_file("sgtextures", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        let material = &model.materials[0];
+        assert_eq!(material.base_color_factor, [0.8, 0.2, 0.1, 1.0]);
+        assert_eq!(
+            material.base_color_texture,
+            Some(0),
+            "difuso reemplaza el albedo"
+        );
+        assert_eq!(material.metallic_roughness_texture, None);
+        assert_eq!(material.specular_glossiness_texture, Some(1));
+        assert_eq!(material.specular_factor, [0.9, 0.8, 0.7]);
+        assert!((material.glossiness_factor - 0.75).abs() < 1e-6);
+        assert!(material.spec_gloss);
         let _ = fs::remove_file(&path);
     }
 

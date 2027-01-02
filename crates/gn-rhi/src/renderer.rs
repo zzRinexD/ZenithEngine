@@ -224,6 +224,12 @@ struct MaterialKey {
     emissive_factor_bits: [u32; 3],
     /// Bits de la intensidad de emisión glTF (KHR_materials_emissive_strength).
     emissive_strength_bits: u32,
+    /// Modo spec/gloss (KHR_materials_pbrSpecularGlossiness) y sus factores.
+    spec_gloss: bool,
+    specular_factor_bits: [u32; 3],
+    glossiness_factor_bits: u32,
+    /// Textura specularGlossiness (sRGB: RGB especular, A glossiness).
+    specular_glossiness_texture: TextureKey,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -1375,6 +1381,11 @@ impl Renderer {
         let ao_info = vk::DescriptorImageInfo::default()
             .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // El material por defecto usa una spec/gloss neutra (blanca) y modo
+        // metallic/roughness; la textura se comparte con el fallback AO.
+        let specular_info = vk::DescriptorImageInfo::default()
+            .image_view(white_linear_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
         let default_material_params = MaterialUniform {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
@@ -1382,8 +1393,10 @@ impl Renderer {
             roughness_factor: 1.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
-            emissive_factor: [0.0, 0.0, 0.0],
-            pbr_enabled: 1,
+            emissive_factor: [0.0, 0.0, 0.0, 1.0],
+            specular_factor: [0.04, 0.04, 0.04, 0.0],
+            glossiness_factor: 1.0,
+            padding: [0.0; 3],
         };
         let mut default_material_ubo = allocator.create_buffer(
             MaterialUniform::SIZE as u64,
@@ -1448,6 +1461,13 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(slice::from_ref(&default_material_ubo_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(7)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&specular_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { ctx.device.update_descriptor_sets(&material_writes, &[]) };
@@ -1506,6 +1526,10 @@ impl Renderer {
                     emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
                     emissive_factor_bits: [0u32; 3],
                     emissive_strength_bits: 0,
+                    spec_gloss: false,
+                    specular_factor_bits: [0.04f32.to_bits(); 3],
+                    glossiness_factor_bits: 1.0f32.to_bits(),
+                    specular_glossiness_texture: linear_texture_key(&[255, 255, 255, 255]),
                 },
                 GpuMaterial {
                     set: material_set,
@@ -2274,6 +2298,10 @@ impl Renderer {
             emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
             emissive_factor_bits: [0u32; 3],
             emissive_strength_bits: 0,
+            spec_gloss: false,
+            specular_factor_bits: [0.04f32.to_bits(); 3],
+            glossiness_factor_bits: 1.0f32.to_bits(),
+            specular_glossiness_texture: linear_texture_key(&[255, 255, 255, 255]),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2386,6 +2414,13 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(slice::from_ref(&default_material_ubo_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ao_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -2445,6 +2480,12 @@ impl Renderer {
         double_sided: bool,
         emissive_factor: [f32; 3],
         emissive_strength: f32,
+        // Modo spec/gloss (KHR_materials_pbrSpecularGlossiness): factor
+        // especular (F0), intensidad de glossiness y su textura RGBA opcional.
+        specular_factor: [f32; 3],
+        glossiness_factor: f32,
+        specular_glossiness_texture: Option<(&[u8], u32, u32)>,
+        spec_gloss: bool,
     ) -> Result<MaterialHandle> {
         // Albedo es color: sRGB. Normal, MR, emisiva y oclusión son datos
         // (vectores/coeficientes), así que siempre van en UNORM lineal; si se
@@ -2468,6 +2509,12 @@ impl Renderer {
             Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
             None => self.black_texture.clone(),
         };
+        // SpecularGlossiness es color (sRGB): RGB especular y A glossiness.
+        // Sin textura, blanca 1x1 deja los factores escalares neutros.
+        let specular_handle = match specular_glossiness_texture {
+            Some((rgba, w, h)) => self.upload_texture(rgba, w, h)?,
+            None => self.white_linear_texture.clone(),
+        };
         let occlusion_handle = match occlusion {
             Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
             None => self.white_linear_texture.clone(),
@@ -2476,6 +2523,7 @@ impl Renderer {
         let normal_view = self.textures.get(&normal_handle).expect("normal").view;
         let mr_view = self.textures.get(&mr_handle).expect("mr").view;
         let emissive_view = self.textures.get(&emissive_handle).expect("emissive").view;
+        let specular_view = self.textures.get(&specular_handle).expect("specular").view;
         let ao_view = self.textures.get(&occlusion_handle).expect("ao").view;
         let set_layouts = [self.pipeline.material_layout];
         let allocate = vk::DescriptorSetAllocateInfo::default()
@@ -2502,6 +2550,9 @@ impl Renderer {
         let ao_info = vk::DescriptorImageInfo::default()
             .image_view(ao_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let specular_info = vk::DescriptorImageInfo::default()
+            .image_view(specular_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let material_params = MaterialUniform {
             base_color_factor: color,
             metallic_factor,
@@ -2512,8 +2563,16 @@ impl Renderer {
                 emissive_factor[0] * emissive_strength,
                 emissive_factor[1] * emissive_strength,
                 emissive_factor[2] * emissive_strength,
+                1.0,
             ],
-            pbr_enabled: 1,
+            specular_factor: [
+                specular_factor[0],
+                specular_factor[1],
+                specular_factor[2],
+                if spec_gloss { 1.0 } else { 0.0 },
+            ],
+            glossiness_factor,
+            padding: [0.0; 3],
         };
         let mut material_ubo = self.allocator.create_buffer(
             MaterialUniform::SIZE as u64,
@@ -2569,6 +2628,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(slice::from_ref(&material_ubo_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&specular_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2592,6 +2657,13 @@ impl Renderer {
                     },
                     emissive_factor_bits: emissive_factor.map(f32::to_bits),
                     emissive_strength_bits: emissive_strength.to_bits(),
+                    spec_gloss,
+                    specular_factor_bits: specular_factor.map(f32::to_bits),
+                    glossiness_factor_bits: glossiness_factor.to_bits(),
+                    specular_glossiness_texture: match specular_glossiness_texture {
+                        Some((rgba, _, _)) => texture_key(rgba),
+                        None => linear_texture_key(&[255, 255, 255, 255]),
+                    },
                 },
                 GpuMaterial {
                     set,
@@ -2655,6 +2727,10 @@ impl Renderer {
             emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
             emissive_factor_bits: [0u32; 3],
             emissive_strength_bits: 0,
+            spec_gloss: false,
+            specular_factor_bits: [0.04f32.to_bits(); 3],
+            glossiness_factor_bits: 1.0f32.to_bits(),
+            specular_glossiness_texture: linear_texture_key(&[255, 255, 255, 255]),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2763,6 +2839,13 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(slice::from_ref(&default_material_ubo_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(7)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(slice::from_ref(&ao_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self

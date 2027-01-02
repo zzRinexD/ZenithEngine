@@ -1065,7 +1065,7 @@ impl DemoApp {
         let emissive_pixels = pbr_scene::emissive_pixels();
         let mut materials = Vec::new();
         for spec in pbr_scene::material_specs() {
-            let (color, metallic, roughness) = spec.upload_parameters();
+            let params = spec.upload_parameters();
             let normal = spec.normal_map.then_some((
                 normal_pixels.as_slice(),
                 pbr_scene::NORMAL_MAP_SIZE,
@@ -1083,15 +1083,15 @@ impl DemoApp {
                 );
             }
             match renderer.upload_material_pbr(
-                color,
+                params.color,
                 None,
                 normal,
                 None,
                 emissive,
                 None,
                 1.0,
-                metallic,
-                roughness,
+                params.metallic,
+                params.roughness,
                 gn_rhi::TextureWrapMode::Repeat,
                 [1.0, 1.0],
                 [0.0, 0.0],
@@ -1106,6 +1106,10 @@ impl DemoApp {
                     [0.0, 0.0, 0.0]
                 },
                 1.0,
+                params.specular_factor,
+                params.glossiness_factor,
+                None,
+                params.spec_gloss,
             ) {
                 Ok(handle) => materials.push(handle),
                 Err(err) => {

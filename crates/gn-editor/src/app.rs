@@ -11625,6 +11625,10 @@ impl EditorApp {
                 material.double_sided,
                 material.emissive_factor,
                 material.emissive_strength,
+                material.specular_factor,
+                material.glossiness_factor,
+                image(material.specular_glossiness_texture),
+                material.spec_gloss,
             )
             .map_err(|error| error.to_string())
     }

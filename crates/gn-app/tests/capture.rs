@@ -2127,30 +2127,64 @@ fn pbr_reference_scene_measures_required_materials() {
     );
 
     // Esfera spec/gloss a la izquierda (x=-4.45): tono cálido difuso.
+    // Con la conversión fiel (D160) la esfera es dieléctrica con F0 cálido y
+    // rugosidad 0.15; su brillo absoluto ya no es el del metálico degradado
+    // (antes >120), así que se comprueba el matiz y un mínimo razonable.
     let spec_gloss = sample(Vec3::new(-4.45, 0.55, 0.25));
     assert!(
-        spec_gloss[0] > spec_gloss[1] && spec_gloss[1] > spec_gloss[2] && spec_gloss[0] > 120,
+        spec_gloss[0] > spec_gloss[1] + 20
+            && spec_gloss[1] > spec_gloss[2] + 10
+            && spec_gloss[0] > 80,
         "esfera spec/gloss debe verse cálida: {spec_gloss:?}"
     );
 
-    // Barrido metálico (x=-3.25, -1.95, -0.65): grises neutros distinguibles.
-    let metals = [
-        sample(Vec3::new(-3.25, 0.55, 0.25)),
-        sample(Vec3::new(-1.95, 0.55, 0.25)),
-        sample(Vec3::new(-0.65, 0.55, 0.25)),
-    ];
-    for (index, color) in metals.iter().enumerate() {
-        let max = *color.iter().max().unwrap_or(&0);
-        let min = *color.iter().min().unwrap_or(&0);
-        let luma = 0.2126 * color[0] as f32 + 0.7152 * color[1] as f32 + 0.0722 * color[2] as f32;
+    // Barrido metálico (x=-3.25, -1.95, -0.65): las tres esferas deben ser
+    // distinguibles y no llevar el tono cálido de la esfera spec/gloss. El
+    // entorno es azul, así que las reflexiones metálicas pueden ser frías; el
+    // color base neutro y los factores metálicos se verifican en la prueba
+    // unidad de `material_specs`.
+    let metal_means: Vec<[f32; 3]> = [-3.25f32, -1.95, -0.65]
+        .iter()
+        .map(|&x| {
+            let (cx, cy) = pbr_pixel(Vec3::new(x, 0.55, 0.25));
+            let mut sum = [0.0f32; 3];
+            let mut count = 0usize;
+            for dy in -15..=15 {
+                for dx in -15..=15 {
+                    let c = pixel(
+                        &shot,
+                        (cx as i32 + dx).clamp(0, 899) as u32,
+                        (cy as i32 + dy).clamp(0, 599) as u32,
+                    );
+                    for channel in 0..3 {
+                        sum[channel] += c[channel] as f32;
+                    }
+                    count += 1;
+                }
+            }
+            [
+                sum[0] / count as f32,
+                sum[1] / count as f32,
+                sum[2] / count as f32,
+            ]
+        })
+        .collect();
+    let luma = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    for (index, mean) in metal_means.iter().enumerate() {
         assert!(
-            max - min < 30,
-            "esfera metálica {index} debe ser gris neutra: {color:?}"
+            mean[0] <= mean[1] + 10.0 && mean[1] <= mean[2] + 10.0,
+            "esfera metálica {index} no debe tener tono cálido: {mean:?}"
         );
-        assert!(
-            (80.0..=230.0).contains(&luma),
-            "esfera metálica {index} con luminancia inesperada {luma:.1}: {color:?}"
-        );
+    }
+    for i in 0..metal_means.len() {
+        for j in (i + 1)..metal_means.len() {
+            assert!(
+                (luma(&metal_means[i]) - luma(&metal_means[j])).abs() > 10.0,
+                "esferas metálicas {i} y {j} deben ser distinguibles: {:?} vs {:?}",
+                metal_means[i],
+                metal_means[j]
+            );
+        }
     }
 
     // Panel con normal map: relieve visible (desviación de luminancia en la

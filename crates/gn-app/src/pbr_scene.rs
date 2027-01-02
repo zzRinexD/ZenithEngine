@@ -83,33 +83,47 @@ pub struct PbrMaterialSpec {
     /// captura A/B mostrará el cambio.
     pub double_sided: bool,
     /// Si está presente, el material se describe en spec/gloss y se sube con
-    /// la conversión degradada actual (ver [`spec_gloss_fallback`]).
+    /// factores especular/glossiness fieles (D160), sin degradar a
+    /// metálico/rugosidad.
     pub spec_gloss: Option<SpecGlossSpec>,
 }
 
-impl PbrMaterialSpec {
-    /// Parámetros efectivos de subida (color, metálico, rugosidad). Para
-    /// spec/gloss aplica la conversión degradada que hoy usa `gn-assets`.
-    pub fn upload_parameters(&self) -> ([f32; 4], f32, f32) {
-        match self.spec_gloss {
-            Some(sg) => spec_gloss_fallback(sg),
-            None => (self.base_color, self.metallic, self.roughness),
-        }
-    }
+/// Parámetros que se suben al renderer para un material de la escena.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UploadParams {
+    pub color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    /// F0 del material (0.04 para dieléctricos en modo metallic/roughness).
+    pub specular_factor: [f32; 3],
+    pub glossiness_factor: f32,
+    /// true para KHR_materials_pbrSpecularGlossiness.
+    pub spec_gloss: bool,
 }
 
-/// Conversión degradada actual de spec/gloss a metallic/roughness, espejo de
-/// `gn-assets/src/lib.rs` (diffuse → base color, media del especular →
-/// metálico, 1 - glossiness → rugosidad). La fase 2 la sustituirá por una
-/// conversión fiel; esta función es la línea base A para el A/B.
-pub fn spec_gloss_fallback(sg: SpecGlossSpec) -> ([f32; 4], f32, f32) {
-    let metallic = ((sg.specular[0] + sg.specular[1] + sg.specular[2]) / 3.0).clamp(0.0, 1.0);
-    let roughness = (1.0 - sg.glossiness).clamp(0.0, 1.0);
-    (
-        [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2], 1.0],
-        metallic,
-        roughness,
-    )
+impl PbrMaterialSpec {
+    /// Parámetros efectivos de subida. En spec/gloss se conservan difuso,
+    /// especular y glossiness sin degradar a metálico/rugosidad (D160).
+    pub fn upload_parameters(&self) -> UploadParams {
+        match self.spec_gloss {
+            Some(sg) => UploadParams {
+                color: [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2], 1.0],
+                metallic: 0.0,
+                roughness: (1.0 - sg.glossiness).clamp(0.0, 1.0),
+                specular_factor: sg.specular,
+                glossiness_factor: sg.glossiness,
+                spec_gloss: true,
+            },
+            None => UploadParams {
+                color: self.base_color,
+                metallic: self.metallic,
+                roughness: self.roughness,
+                specular_factor: [0.04; 3],
+                glossiness_factor: 1.0,
+                spec_gloss: false,
+            },
+        }
+    }
 }
 
 /// Descripción de un objeto de la escena de referencia.
@@ -163,9 +177,10 @@ pub fn material_specs() -> Vec<PbrMaterialSpec> {
                 specular: [1.0, 0.86, 0.57],
                 glossiness: 0.85,
             }),
-            // Valores efectivos de la conversión degradada actual; el test
-            // comprueba que coinciden con `upload_parameters()`.
-            ..plain("spec_gloss", [0.75, 0.25, 0.10, 1.0], 0.81, 0.15)
+            // Valores coherentes con la conversión fiel: difuso, metálico 0
+            // (F0 especular) y rugosidad 1 - glossiness. El test comprueba
+            // que `upload_parameters()` coincide.
+            ..plain("spec_gloss", [0.75, 0.25, 0.10, 1.0], 0.0, 0.15)
         },
     ]
 }
@@ -464,14 +479,16 @@ mod tests {
         let sg = spec_gloss.spec_gloss.expect("material spec/gloss");
         assert!(!spec_gloss.double_sided);
         assert!(sg.glossiness > 0.8 && sg.specular[0] > 0.9);
-        let (color, metallic, roughness) = spec_gloss.upload_parameters();
-        assert_eq!(color, [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2], 1.0]);
-        assert!((metallic - spec_gloss.metallic).abs() < 1e-5);
-        assert!((roughness - spec_gloss.roughness).abs() < 1e-5);
-        // La conversión degradada actual sale de la media del especular y de
-        // 1 - glossiness (espejo de gn-assets).
-        assert!((metallic - 0.81).abs() < 1e-3, "metálico={metallic}");
-        assert!((roughness - 0.15).abs() < 1e-3, "rugosidad={roughness}");
+        let params = spec_gloss.upload_parameters();
+        assert_eq!(
+            params.color,
+            [sg.diffuse[0], sg.diffuse[1], sg.diffuse[2], 1.0]
+        );
+        assert_eq!(params.metallic, 0.0, "spec/gloss no es metálico");
+        assert!((params.roughness - (1.0 - sg.glossiness)).abs() < 1e-6);
+        assert_eq!(params.specular_factor, sg.specular);
+        assert_eq!(params.glossiness_factor, sg.glossiness);
+        assert!(params.spec_gloss);
     }
 
     #[test]
