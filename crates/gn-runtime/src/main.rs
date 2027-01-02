@@ -425,6 +425,7 @@ impl RuntimeApp {
         let default_material = renderer.default_material();
         let mut mesh_cache: HashMap<String, Handle<MeshTag>> = HashMap::new();
         let mut material_cache: HashMap<String, MaterialHandle> = HashMap::new();
+        let mut pbr_material_cache: HashMap<String, MaterialHandle> = HashMap::new();
         let mut collision_meshes = HashMap::new();
         for (entity, entry) in prepared {
             if let Some(collision) = entry.collision {
@@ -447,7 +448,49 @@ impl RuntimeApp {
                 }
             };
             let mapping = entry.texture_mapping;
-            let material = if let Some(compressed) = entry.compressed {
+            let material = if let Some(pbr) = entry.pbr_material.as_ref() {
+                match pbr_material_cache.get(&pbr.cache_key) {
+                    Some(handle) => handle.clone(),
+                    None => {
+                        let image = |index: Option<usize>| {
+                            index
+                                .and_then(|index| pbr.model.images.get(index))
+                                .map(|image| (image.pixels.as_slice(), image.width, image.height))
+                        };
+                        let data = &pbr.material;
+                        match renderer.upload_material_pbr(
+                            data.base_color_factor,
+                            image(data.base_color_texture),
+                            image(data.normal_texture),
+                            image(data.metallic_roughness_texture),
+                            image(data.emissive_texture),
+                            image(data.occlusion_texture),
+                            data.occlusion_strength,
+                            data.metallic_factor,
+                            data.roughness_factor,
+                            gn_rhi::TextureWrapMode::Repeat,
+                            [1.0, 1.0],
+                            [0.0, 0.0],
+                            0.0,
+                            match data.alpha_mode {
+                                gn_assets::MaterialAlphaMode::Opaque => gn_rhi::AlphaMode::Opaque,
+                                gn_assets::MaterialAlphaMode::Mask => gn_rhi::AlphaMode::Mask,
+                                gn_assets::MaterialAlphaMode::Blend => gn_rhi::AlphaMode::Blend,
+                            },
+                            data.alpha_cutoff,
+                        ) {
+                            Ok(handle) => {
+                                pbr_material_cache.insert(pbr.cache_key.clone(), handle.clone());
+                                handle
+                            }
+                            Err(err) => {
+                                warn!("runtime: no se pudo subir el material PBR: {err}");
+                                default_material.clone()
+                            }
+                        }
+                    }
+                }
+            } else if let Some(compressed) = entry.compressed {
                 match renderer.upload_material_compressed(
                     [1.0, 1.0, 1.0, 1.0],
                     &compressed,

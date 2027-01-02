@@ -32,7 +32,9 @@ pub struct PushConstants {
     /// 0 = opaco, 1 = máscara (`discard` bajo `alpha_cutoff`), 2 = mezcla.
     pub alpha_mode: u32,
     pub alpha_cutoff: f32,
-    pub _padding: [f32; 3],
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub _padding: f32,
 }
 
 /// Un cubo de 24 vértices (4 por cara) y 36 índices.
@@ -688,7 +690,9 @@ mod plane_tests {
         assert_eq!(std::mem::offset_of!(PushConstants, occlusion_strength), 104);
         assert_eq!(std::mem::offset_of!(PushConstants, alpha_mode), 108);
         assert_eq!(std::mem::offset_of!(PushConstants, alpha_cutoff), 112);
-        assert_eq!(std::mem::offset_of!(PushConstants, _padding), 116);
+        assert_eq!(std::mem::offset_of!(PushConstants, metallic_factor), 116);
+        assert_eq!(std::mem::offset_of!(PushConstants, roughness_factor), 120);
+        assert_eq!(std::mem::offset_of!(PushConstants, _padding), 124);
     }
 
     fn cross_y(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {

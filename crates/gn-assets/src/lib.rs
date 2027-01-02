@@ -1889,4 +1889,67 @@ mod cache_tests {
         );
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn gltf_metallic_roughness_factors_with_and_without_texture() {
+        // PNG 1x1 válido para que la textura MR se decodifique y remapee.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        use base64::Engine;
+        let png_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(PNG_1X1)
+        );
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let uri = data_uri(&bin);
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"uri":"{uri}","byteLength":{}}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}],
+            "images":[{{"uri":"{png_uri}"}}],
+            "textures":[{{"source":0}}],
+            "materials":[
+              {{"name":"sin_factores","pbrMetallicRoughness":{{}}}},
+              {{"name":"con_textura_mr","pbrMetallicRoughness":{{"metallicFactor":0.25,"roughnessFactor":0.6,"metallicRoughnessTexture":{{"index":0}}}}}},
+              {{"name":"sin_textura_mr","pbrMetallicRoughness":{{"metallicFactor":0.0,"roughnessFactor":0.849}}}}
+            ],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":1}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let path = temp_file("mrfactors", gltf.as_bytes());
+        let model = load_gltf(&path).unwrap();
+        assert_eq!(model.materials.len(), 3);
+
+        let defaults = &model.materials[0];
+        assert_eq!(defaults.metallic_factor, 1.0, "glTF sin factor usa 1.0");
+        assert_eq!(defaults.roughness_factor, 1.0, "glTF sin factor usa 1.0");
+        assert_eq!(defaults.metallic_roughness_texture, None);
+
+        let with_mr = &model.materials[1];
+        assert!((with_mr.metallic_factor - 0.25).abs() < 1e-6);
+        assert!((with_mr.roughness_factor - 0.6).abs() < 1e-6);
+        assert_eq!(
+            with_mr.metallic_roughness_texture,
+            Some(0),
+            "la textura MR debe quedar referenciada"
+        );
+
+        let without_mr = &model.materials[2];
+        assert_eq!(without_mr.metallic_factor, 0.0);
+        assert!((without_mr.roughness_factor - 0.849).abs() < 1e-6);
+        assert_eq!(without_mr.metallic_roughness_texture, None);
+        let _ = fs::remove_file(&path);
+    }
 }

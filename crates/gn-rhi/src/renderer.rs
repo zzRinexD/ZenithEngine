@@ -213,6 +213,8 @@ struct MaterialKey {
     wrap_mode: TextureWrapMode,
     alpha_mode: AlphaMode,
     alpha_cutoff_bits: u32,
+    metallic_factor_bits: u32,
+    roughness_factor_bits: u32,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -345,6 +347,12 @@ pub struct GpuMaterial {
     /// Fuerza de oclusión ambiente.
     #[allow(dead_code)]
     occlusion_strength: f32,
+    /// Factor metálico glTF aplicado al canal B de MR.
+    #[allow(dead_code)]
+    metallic_factor: f32,
+    /// Factor de rugosidad glTF aplicado al canal G de MR.
+    #[allow(dead_code)]
+    roughness_factor: f32,
     /// Textura de oclusión ambiente (handle fuerte).
     #[allow(dead_code)]
     ao_texture: Handle<Texture>,
@@ -1393,6 +1401,8 @@ impl Renderer {
                     wrap_mode: TextureWrapMode::Repeat,
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff_bits: 0.5f32.to_bits(),
+                    metallic_factor_bits: 1.0f32.to_bits(),
+                    roughness_factor_bits: 1.0f32.to_bits(),
                 },
                 GpuMaterial {
                     set: material_set,
@@ -1408,6 +1418,8 @@ impl Renderer {
                     mr_texture: default_mr_texture.clone(),
                     emissive_texture: black_texture.clone(),
                     occlusion_strength: 1.0,
+                    metallic_factor: 1.0,
+                    roughness_factor: 1.0,
                     ao_texture: white_linear_texture.clone(),
                 },
                 0,
@@ -2133,6 +2145,8 @@ impl Renderer {
             wrap_mode,
             alpha_mode,
             alpha_cutoff_bits: alpha_cutoff.to_bits(),
+            metallic_factor_bits: 1.0f32.to_bits(),
+            roughness_factor_bits: 1.0f32.to_bits(),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2256,6 +2270,8 @@ impl Renderer {
                     mr_texture: self.default_mr_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
+                    metallic_factor: 1.0,
+                    roughness_factor: 1.0,
                     ao_texture: self.white_linear_texture.clone(),
                 },
                 self.frame_counter,
@@ -2277,6 +2293,8 @@ impl Renderer {
         emissive: Option<(&[u8], u32, u32)>,
         occlusion: Option<(&[u8], u32, u32)>,
         occlusion_strength: f32,
+        metallic_factor: f32,
+        roughness_factor: f32,
         wrap_mode: TextureWrapMode,
         uv_tiling: [f32; 2],
         uv_offset: [f32; 2],
@@ -2295,9 +2313,12 @@ impl Renderer {
             Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
             None => self.normal_texture.clone(),
         };
+        // Sin textura MR, el material PBR (glTF) usa factor solo: la textura
+        // blanca 1x1 neutraliza rugosidad/metálico y evita que el fallback
+        // dieléctrico [0,204,0,255] anule los factores (D8).
         let mr_handle = match metallic_roughness {
             Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
-            None => self.default_mr_texture.clone(),
+            None => self.white_linear_texture.clone(),
         };
         let emissive_handle = match emissive {
             Some((rgba, w, h)) => self.upload_texture_linear(rgba, w, h)?,
@@ -2387,6 +2408,8 @@ impl Renderer {
                     wrap_mode,
                     alpha_mode,
                     alpha_cutoff_bits: alpha_cutoff.to_bits(),
+                    metallic_factor_bits: metallic_factor.to_bits(),
+                    roughness_factor_bits: roughness_factor.to_bits(),
                 },
                 GpuMaterial {
                     set,
@@ -2402,6 +2425,8 @@ impl Renderer {
                     mr_texture: mr_handle,
                     emissive_texture: emissive_handle,
                     occlusion_strength,
+                    metallic_factor,
+                    roughness_factor,
                     ao_texture: occlusion_handle,
                 },
                 self.frame_counter,
@@ -2438,6 +2463,8 @@ impl Renderer {
             wrap_mode,
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff_bits: 0.5f32.to_bits(),
+            metallic_factor_bits: 1.0f32.to_bits(),
+            roughness_factor_bits: 1.0f32.to_bits(),
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2556,6 +2583,8 @@ impl Renderer {
                     mr_texture: self.default_mr_texture.clone(),
                     emissive_texture: self.black_texture.clone(),
                     occlusion_strength: 1.0,
+                    metallic_factor: 1.0,
+                    roughness_factor: 1.0,
                     ao_texture: self.white_linear_texture.clone(),
                 },
                 self.frame_counter,
@@ -3876,7 +3905,9 @@ impl Renderer {
                     occlusion_strength: 0.0,
                     alpha_mode: 0,
                     alpha_cutoff: 0.5,
-                    _padding: [0.0; 3],
+                    metallic_factor: 0.0,
+                    roughness_factor: 0.0,
+                    _padding: 0.0,
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4157,7 +4188,9 @@ impl Renderer {
                     occlusion_strength: 0.0,
                     alpha_mode: 0,
                     alpha_cutoff: 0.5,
-                    _padding: [0.0; 3],
+                    metallic_factor: 0.0,
+                    roughness_factor: 0.0,
+                    _padding: 0.0,
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,
@@ -4613,7 +4646,9 @@ impl Renderer {
                     occlusion_strength: material.occlusion_strength,
                     alpha_mode: material.alpha_mode as u32,
                     alpha_cutoff: material.alpha_cutoff,
-                    _padding: [0.0; 3],
+                    metallic_factor: material.metallic_factor,
+                    roughness_factor: material.roughness_factor,
+                    _padding: 0.0,
                 };
                 let bytes: &[u8] = slice::from_raw_parts(
                     &push as *const PushConstants as *const u8,

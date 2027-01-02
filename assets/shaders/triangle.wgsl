@@ -139,8 +139,8 @@ struct Push {
     occlusion_strength: f32,
     alpha_mode: u32,
     alpha_cutoff: f32,
-    _pad0: f32,
-    _pad1: f32,
+    metallic_factor: f32,
+    roughness_factor: f32,
     _pad2: f32,
 }
 
@@ -379,8 +379,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // PBR Cook-Torrance GGX.
     let albedo = base.rgb;
     let mr = textureSample(mr_tex, samp, uv);
-    let metallic = mr.b;
-    let roughness = max(mr.g, 0.04);
+    // Factores glTF: valor final = factor × canal (G rugosidad, B metálico).
+    // Sin textura MR, el material PBR sube una MR blanca 1x1 y el factor manda
+    // solo; el fallback dieléctrico [0,204,0,255] queda para materiales no glTF.
+    let metallic = clamp(mr.b * push.metallic_factor, 0.0, 1.0);
+    let roughness = clamp(max(mr.g * push.roughness_factor, 0.04), 0.0, 1.0);
     let n_sample = textureSample(normal_tex, samp, uv).rgb * 2.0 - 1.0;
     let N0 = normalize(input.normal);
     let dp1 = dpdx(input.world_pos);

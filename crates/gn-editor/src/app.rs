@@ -11609,6 +11609,8 @@ impl EditorApp {
                 emissive,
                 occlusion,
                 material.occlusion_strength,
+                material.metallic_factor,
+                material.roughness_factor,
                 gn_rhi::TextureWrapMode::Repeat,
                 [1.0, 1.0],
                 [0.0, 0.0],

@@ -231,6 +231,22 @@ pub struct PreparedMaterial {
     pub height: u32,
 }
 
+/// Material PBR de una pieza glTF resuelto en CPU, con su modelo compartido
+/// para poder subir las texturas (albedo, normal, MR, emisiva, oclusión) tal
+/// como hace el editor. No expone tipos del crate `gltf`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedPbrMaterial {
+    /// Modelo cargado (compartido entre piezas con `Rc`).
+    pub model: std::rc::Rc<gn_assets::ModelData>,
+    /// Datos del material de la pieza (factores y referencias de textura).
+    pub material: gn_assets::MaterialData,
+    /// Imagen base color de la pieza, para comprobar si el TextureSource la
+    /// conserva (material PBR) o la sustituye por una textura simple.
+    pub base_color_image: Option<usize>,
+    /// Clave de caché del material (`ruta#pieza`).
+    pub cache_key: String,
+}
+
 /// Recursos CPU resueltos de una entidad: malla visual (todas las
 /// primitivas del modelo unidas), textura del componente Texture y malla de
 /// colisión si el Collider es de forma Malla.
@@ -242,6 +258,8 @@ pub struct PreparedEntity {
     /// Clave de caché del material (fuente de textura).
     pub material_key: Option<String>,
     pub material: Option<PreparedMaterial>,
+    /// Material PBR completo de la pieza glTF, si corresponde.
+    pub pbr_material: Option<PreparedPbrMaterial>,
     pub collision: Option<gn_physics::CollisionMesh>,
     /// Mapeo UV y modo de repetición de la textura.
     pub texture_mapping: gn_scene::TextureMapping,
@@ -274,22 +292,24 @@ pub fn prepare_assets(
                     }
                 }
                 gn_scene::MeshSource::ModelPiece { path, piece } => {
+                    // El modelo se necesita también para resolver el material
+                    // PBR de la pieza aunque la malla ya esté en caché.
+                    if !model_data_cache.contains_key(path) {
+                        let model = std::rc::Rc::new(load_model_data_runtime(
+                            path,
+                            asset_source,
+                            image_cache,
+                        )?);
+                        model_data_cache.insert(path.clone(), model);
+                    }
+                    let model = model_data_cache
+                        .get(path)
+                        .cloned()
+                        .ok_or_else(|| format!("modelo {path} no cacheado"))?;
                     let key = format!("{path}#{piece}");
                     if let Some(cached) = model_cache.get(&key) {
                         cached.clone()
                     } else {
-                        if !model_data_cache.contains_key(path) {
-                            let model = std::rc::Rc::new(load_model_data_runtime(
-                                path,
-                                asset_source,
-                                image_cache,
-                            )?);
-                            model_data_cache.insert(path.clone(), model);
-                        }
-                        let model = model_data_cache
-                            .get(path)
-                            .cloned()
-                            .ok_or_else(|| format!("modelo {path} no cacheado"))?;
                         let mesh = model_piece_mesh(&model, path, *piece)?;
                         model_cache.insert(key, mesh.clone());
                         mesh
@@ -434,9 +454,44 @@ pub fn prepare_assets(
                 }
             }
         }
+        // Material PBR de la pieza glTF: se conserva si el TextureSource es
+        // su imagen base original (o no hay textura) con mapeo por defecto;
+        // cualquier otra textura lo sustituye, igual que el editor.
+        if let Some(gn_scene::MeshSource::ModelPiece { path, piece }) = world.mesh_source_of(entity)
+            && let Some(model) = model_data_cache.get(&path).cloned()
+            && let Some(piece_data) = model.pieces.get(piece)
+            && let Some(material) = model.piece_material(piece_data)
+        {
+            let texture = world.texture_source_of(entity);
+            let mapping = world.texture_mapping_of(entity).unwrap_or_default();
+            let keeps_piece_material = match texture {
+                None | Some(gn_scene::TextureSource::Unassigned) => true,
+                Some(gn_scene::TextureSource::ModelImage {
+                    path: tex_path,
+                    image,
+                }) => {
+                    tex_path == path
+                        && Some(image) == piece_data.texture
+                        && model.piece_texture(piece_data).is_some()
+                        && mapping == gn_scene::TextureMapping::default()
+                }
+                Some(_) => false,
+            };
+            if keeps_piece_material {
+                let material = material.clone();
+                let base_color_image = piece_data.texture;
+                entry.pbr_material = Some(PreparedPbrMaterial {
+                    model,
+                    material,
+                    base_color_image,
+                    cache_key: format!("{path}#{piece}"),
+                });
+            }
+        }
         if entry.mesh.is_some()
             || entry.material.is_some()
             || entry.compressed.is_some()
+            || entry.pbr_material.is_some()
             || entry.collision.is_some()
         {
             prepared.insert(entity, entry);
@@ -2781,8 +2836,11 @@ mod tests {
                   "pbrMetallicRoughness": { "baseColorFactor": [0.3, 0.3, 0.3, 0.35],
                     "baseColorTexture": { "index": 0 } } },
                 { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.4, 0.0, 1.0],
-                    "baseColorTexture": { "index": 1 } } },
-                { "pbrMetallicRoughness": { "baseColorFactor": [0.05, 0.05, 0.05, 1.0] } }
+                    "baseColorTexture": { "index": 1 },
+                    "metallicFactor": 0.25, "roughnessFactor": 0.6,
+                    "metallicRoughnessTexture": { "index": 1 } } },
+                { "pbrMetallicRoughness": { "baseColorFactor": [0.05, 0.05, 0.05, 1.0],
+                    "metallicFactor": 0.0, "roughnessFactor": 0.8492759 } }
             ],
             "meshes": [
                 { "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] },
@@ -2850,10 +2908,29 @@ mod tests {
                 },
             )
             .unwrap();
+        let overridden = world.spawn();
+        world
+            .insert(
+                overridden,
+                gn_scene::MeshSource::ModelPiece {
+                    path: "assets/models/car.gltf".into(),
+                    piece: 1,
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                overridden,
+                gn_scene::TextureSource::ModelImage {
+                    path: "assets/models/car.gltf".into(),
+                    image: 0,
+                },
+            )
+            .unwrap();
         let project = load_project(&dir).expect("proyecto");
         let mut image_cache = gn_assets::ImageCache::new(2);
         let prepared = prepare_assets(&project.asset_source, &world, &mut image_cache).unwrap();
-        assert_eq!(prepared.len(), 3);
+        assert_eq!(prepared.len(), 4);
         let glass_entry = prepared.get(&glass).expect("glass preparado");
         let glass_mesh = glass_entry.mesh.as_ref().expect("malla de glass");
         assert_eq!(
@@ -2872,6 +2949,14 @@ mod tests {
         );
         let glass_material = glass_entry.material.as_ref().expect("imagen 0");
         assert_eq!((glass_material.width, glass_material.height), (1, 1));
+        let glass_pbr = glass_entry
+            .pbr_material
+            .as_ref()
+            .expect("material PBR de glass");
+        assert_eq!(glass_pbr.material.metallic_factor, 1.0);
+        assert_eq!(glass_pbr.material.roughness_factor, 1.0);
+        assert_eq!(glass_pbr.material.metallic_roughness_texture, None);
+        assert_eq!(glass_pbr.base_color_image, Some(0));
 
         let body_entry = prepared.get(&body).expect("body preparado");
         assert_eq!(
@@ -2883,6 +2968,18 @@ mod tests {
             Some("model:assets/models/car.gltf:1")
         );
         assert!(body_entry.material.is_some());
+        let body_pbr = body_entry
+            .pbr_material
+            .as_ref()
+            .expect("material PBR de body");
+        assert!((body_pbr.material.metallic_factor - 0.25).abs() < 1e-6);
+        assert!((body_pbr.material.roughness_factor - 0.6).abs() < 1e-6);
+        assert_eq!(
+            body_pbr.material.metallic_roughness_texture,
+            Some(1),
+            "body conserva la textura MR remapeada"
+        );
+        assert_eq!(body_pbr.base_color_image, Some(1));
 
         let rubber_entry = prepared.get(&rubber).expect("rubber preparado");
         assert_eq!(
@@ -2891,6 +2988,30 @@ mod tests {
         );
         assert_eq!(rubber_entry.material_key, None, "rubber no tiene textura");
         assert!(rubber_entry.material.is_none());
+        let rubber_pbr = rubber_entry
+            .pbr_material
+            .as_ref()
+            .expect("material PBR de rubber");
+        assert_eq!(rubber_pbr.material.metallic_factor, 0.0);
+        assert!((rubber_pbr.material.roughness_factor - 0.8492759).abs() < 1e-6);
+        assert_eq!(
+            rubber_pbr.material.metallic_roughness_texture, None,
+            "rubber no tiene textura MR: factor solo"
+        );
+        assert_eq!(rubber_pbr.base_color_image, None);
+
+        let overridden_entry = prepared
+            .get(&overridden)
+            .expect("pieza con textura sustituida");
+        assert!(
+            overridden_entry.pbr_material.is_none(),
+            "una textura distinta a la imagen base sustituye al material PBR"
+        );
+        assert_eq!(
+            overridden_entry.material_key.as_deref(),
+            Some("model:assets/models/car.gltf:0")
+        );
+        assert!(overridden_entry.material.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
