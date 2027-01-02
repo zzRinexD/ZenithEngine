@@ -813,7 +813,7 @@ impl App for RuntimeApp {
                 renderer.upload_ui_texture(&key, *width, *height, pixels);
             }
         }
-        renderer.set_lights(&lights, 0.4);
+        renderer.set_lights(&lights, gn_rhi::DEFAULT_AMBIENT);
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);

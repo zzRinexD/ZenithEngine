@@ -15568,7 +15568,14 @@ impl EditorApp {
         renderer.set_ui_items(&ui_items);
         let ui3d_vertices = renderer.build_ui3d_vertices(&ui3d_items);
         renderer.set_ui3d_vertices(ui3d_vertices);
-        renderer.set_lights(&lights, if self.show_lighting { 0.4 } else { 0.0 });
+        renderer.set_lights(
+            &lights,
+            if self.show_lighting {
+                gn_rhi::DEFAULT_AMBIENT
+            } else {
+                0.0
+            },
+        );
         renderer.set_shadows_enabled(self.show_lighting);
         renderer.set_no_grid(!self.show_grid);
         let area = game_area_rect(

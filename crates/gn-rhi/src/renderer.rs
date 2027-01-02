@@ -282,6 +282,9 @@ pub struct PickItem {
 /// la conversión sRGB del framebuffer principal.
 const PICKING_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// Intensidad ambiental por defecto (común a editor, runtime y gn-app).
+pub const DEFAULT_AMBIENT: f32 = 0.55;
+
 /// Contorno de selección para `render_offscreen_with_outline` (D87): los
 /// ítems de picking, el color que identifica a la entidad seleccionada y
 /// el grosor del anillo en píxeles del render.
@@ -1511,7 +1514,7 @@ impl Renderer {
                 casts_shadow: true,
                 ..LightData::default()
             }],
-            ambient: 0.4,
+            ambient: DEFAULT_AMBIENT,
             lights_overflow_warned: false,
             shadow_overflow_warned: false,
             shadow_passes: std::cell::Cell::new(0),

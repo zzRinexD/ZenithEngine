@@ -103,6 +103,12 @@ struct Camera {
 @group(2) @binding(2) var brdf_lut_tex: texture_2d<f32>;
 @group(2) @binding(3) var ibl_sampler: sampler;
 
+// Ajuste global de iluminación, común a gn-editor, gn-runtime y gn-app:
+// escala de la luz directa (antes 2.0) y exposición antes de ACES. El tono
+// final lo fija ACES para no quemar brillos.
+const SUN_RADIANCE_SCALE: f32 = 1.5;
+const EXPOSURE: f32 = 1.1;
+
 // Disco Vogel fijo de 32 taps para el PCF con radio >= 1 (4c.5): cada offset
 // se multiplica por la huella r*spread en texels, sin rotación por píxel.
 const PCF_DISK_OFFSETS: array<vec2f, 32> = array<vec2f, 32>(
@@ -363,7 +369,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
                 else if (slot == 2) { shadow = shadow_factor(shadow_map2, m, params, input.world_pos, n, ndotl); }
                 else { shadow = shadow_factor(shadow_map3, m, params, input.world_pos, n, ndotl); }
             }
-            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * ndotl * shadow * attenuation;
+            radiance += camera.lights_color[li].rgb * camera.lights_color[li].w * SUN_RADIANCE_SCALE * ndotl * shadow * attenuation;
         }
         let lit = base.rgb * radiance;
         let result = mix(base.rgb, lit, enabled);
@@ -462,7 +468,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
         let spec = D * F * G / max(4.0 * ndotl * NdotV, 0.001);
         let ks = F;
         let kd = (vec3f(1.0) - ks) * (1.0 - metallic);
-        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * 2.0 * attenuation * shadow;
+        let radiance_light = camera.lights_color[li].rgb * camera.lights_color[li].w * SUN_RADIANCE_SCALE * attenuation * shadow;
         Lo += (kd * albedo + spec) * radiance_light * ndotl;
     }
     // Ambiente (trasplante #1, de Prowl StandardSurface.glsl:115-133):
@@ -479,7 +485,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     let spec_occlusion = 1.0 - roughness * roughness;
     let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
     let color = Lo + ambient_diffuse + ambient_specular + emissive;
-    let toned = aces_tonemap(color);
+    let toned = aces_tonemap(color * EXPOSURE);
     return vec4f(toned, base.a);
 }
 
