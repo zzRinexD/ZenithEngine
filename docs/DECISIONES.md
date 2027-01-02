@@ -1152,3 +1152,9 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 
 ## D155 - PBR multi-material por sub-malla (2A/2B)
 - SubMesh por material en gn-assets y gn-rhi; upload de texturas PBR (albedo/normal/mr/emissive); interruptor PBR en vivo en Viewport.
+
+## D156 (fase 0b: escena de referencia PBR A/B, 2027-01-02): implementado
+
+- **Escena `--scene pbr` en `gn-app`** (`pbr_scene.rs`): pista determinista con suelo, panel vertical con mapa de normales procedural (UV 3x1), siete esferas (metálica 0.1/0.5/0.9, dieléctrico liso/rugoso, emisiva y spec/gloss), cinta abierta double-sided y cámara fija propia. Se sube todo con `upload_material_pbr` (normal RGBA8 lineal, emisiva procedural, factores metálico/rugosidad), sin rejilla ni gizmo; la luz por defecto de la escena es frontal-superior y los flags `--light-dir`/`--no-light`/`--ambient` siguen mandando.
+- **Línea base A para lo no soportado**: el pipeline PBR usa `CULL_MODE=BACK`, así que la cara trasera de la cinta queda transparente; `gn-assets` degrada spec/gloss con `roughness = 1 - glossiness` y `metallic = media(specular)`, conversión replicada en `pbr_scene::spec_gloss_fallback`. La fase 2 reemplazará ambas con soporte double-sided y conversión fiel; la captura A/B mostrará el salto.
+- **Captura y test**: golden `crates/gn-app/tests/golden/pbr_reference_900x600.png`, test de regresión `pbr_reference_scene_matches_golden` y test e2e de medición de píxeles `pbr_reference_scene_measures_required_materials` (colores de dieléctricos y emisivo, barrido metálico, relieve del normal map y presencia de la cinta). La clave de caché de `upload_material_pbr` no incluye normal/emissive/MR, por eso cada material de la escena usa color o factores distintos.

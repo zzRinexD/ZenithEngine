@@ -2,6 +2,7 @@
 
 mod cli;
 mod game;
+mod pbr_scene;
 
 use std::{
     fs::File,
@@ -78,6 +79,9 @@ struct DemoApp {
     scene_mode: bool,
     /// Escena `--scene shadows`: plano + dos cubos, construida en `on_start`.
     shadows_scene: bool,
+    /// Escena `--scene pbr` (fase 0b): referencia gráfica A/B, construida en
+    /// `on_start` con `upload_material_pbr`.
+    pbr_scene: bool,
     pending_model: Option<std::path::PathBuf>,
     /// Juego standalone en marcha (runtime sin editor).
     game: Option<game::GameSession>,
@@ -260,6 +264,9 @@ impl App for DemoApp {
         self.cube_mesh = self.renderer.as_ref().map(|renderer| renderer.cube_mesh());
         if self.shadows_scene {
             self.setup_shadows_scene();
+        }
+        if self.pbr_scene {
+            self.setup_pbr_scene();
         }
         self.context = Some(context);
         assert_clean("creación del contexto de Vulkan");
@@ -1008,6 +1015,110 @@ impl DemoApp {
         self.scene_redraw_pending = true;
     }
 
+    /// Escena `--scene pbr` (fase 0b): sube las mallas, las texturas
+    /// procedurales y los materiales de la escena de referencia con
+    /// `upload_material_pbr`, y arma el mundo con `pbr_scene::build_reference_world`.
+    fn setup_pbr_scene(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let upload_mesh = |renderer: &mut Renderer,
+                           data: &pbr_scene::MeshData|
+         -> Option<Handle<Mesh>> {
+            match renderer.upload_mesh(&data.positions, &data.normals, &data.uvs, &data.indices) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    error!("pbr_scene: no se pudo subir la malla: {err}");
+                    None
+                }
+            }
+        };
+        let Some(floor_data) = pbr_scene::floor_mesh() else {
+            error!("pbr_scene: malla del suelo inválida");
+            return;
+        };
+        let Some(panel_data) = pbr_scene::panel_mesh() else {
+            error!("pbr_scene: malla del panel inválida");
+            return;
+        };
+        let Some(sphere_data) = pbr_scene::sphere_mesh_data() else {
+            error!("pbr_scene: malla de la esfera inválida");
+            return;
+        };
+        let ribbon_data = pbr_scene::ribbon_mesh();
+        let Some(floor) = upload_mesh(renderer, &floor_data) else {
+            return;
+        };
+        let Some(panel) = upload_mesh(renderer, &panel_data) else {
+            return;
+        };
+        let Some(sphere) = upload_mesh(renderer, &sphere_data) else {
+            return;
+        };
+        let Some(ribbon) = upload_mesh(renderer, &ribbon_data) else {
+            return;
+        };
+
+        let normal_pixels = pbr_scene::normal_map_pixels();
+        let emissive_pixels = pbr_scene::emissive_pixels();
+        let mut materials = Vec::new();
+        for spec in pbr_scene::material_specs() {
+            let (color, metallic, roughness) = spec.upload_parameters();
+            let normal = spec.normal_map.then_some((
+                normal_pixels.as_slice(),
+                pbr_scene::NORMAL_MAP_SIZE,
+                pbr_scene::NORMAL_MAP_SIZE,
+            ));
+            let emissive = spec.emissive.then_some((
+                emissive_pixels.as_slice(),
+                pbr_scene::EMISSIVE_TEXTURE_SIZE,
+                pbr_scene::EMISSIVE_TEXTURE_SIZE,
+            ));
+            if spec.double_sided {
+                info!(
+                    "pbr_scene: material «{}» es double-sided (pendiente de soporte en el pipeline; se sube con culling BACK)",
+                    spec.name
+                );
+            }
+            match renderer.upload_material_pbr(
+                color,
+                None,
+                normal,
+                None,
+                emissive,
+                None,
+                1.0,
+                metallic,
+                roughness,
+                gn_rhi::TextureWrapMode::Repeat,
+                [1.0, 1.0],
+                [0.0, 0.0],
+                0.0,
+                gn_rhi::AlphaMode::Opaque,
+                0.5,
+            ) {
+                Ok(handle) => materials.push(handle),
+                Err(err) => {
+                    error!(
+                        "pbr_scene: no se pudo subir el material «{}»: {err}",
+                        spec.name
+                    );
+                    return;
+                }
+            }
+        }
+        let world = pbr_scene::build_reference_world(&floor, &panel, &sphere, &ribbon, &materials);
+        info!(
+            "pbr_scene: escena de referencia lista (objetos={}, materiales={})",
+            world.instances().len(),
+            materials.len()
+        );
+        self.material_handles = materials;
+        self.scene = Some(world);
+        self.scene_mode = true;
+        self.scene_redraw_pending = true;
+    }
+
     /// Suelta escena, mallas, materiales y texturas (el `ModelData` CPU sigue
     /// cacheado para la siguiente recarga).
     fn unload_model(&mut self) {
@@ -1606,8 +1717,12 @@ fn main() {
     // Cámara inicial por defecto: (0,2,6), yaw 0 (mira -Z), pitch -0.3.
     // `--scene shadows` usa una vista elevada que ve el plano 10x10 completo.
     let shadows_scene = args.scene.as_deref() == Some("shadows");
+    let pbr_scene_mode = args.scene.as_deref() == Some("pbr");
     let mut camera = if shadows_scene {
         let (position, yaw, pitch) = shadows_camera();
+        Camera::new(position, yaw, pitch)
+    } else if pbr_scene_mode {
+        let (position, yaw, pitch) = pbr_scene::reference_camera();
         Camera::new(position, yaw, pitch)
     } else {
         Camera::new(Vec3::new(0.0, 2.0, 6.0), 0.0, -0.3)
@@ -1640,9 +1755,10 @@ fn main() {
     let fixed_camera = args.screenshot.is_some() || args.face_on.is_some();
 
     // Escena de demostración (3a). `--scene hierarchy` crea la jerarquía;
-    // `--scene shadows` se construye en `on_start` con los handles reales.
+    // `--scene shadows` y `--scene pbr` se construyen en `on_start` con los
+    // handles reales.
     let scene_mode = args.scene.is_some();
-    let (scene, scene_parent) = if scene_mode && !shadows_scene {
+    let (scene, scene_parent) = if scene_mode && !shadows_scene && !pbr_scene_mode {
         let (world, parent) = build_hierarchy_scene();
         (Some(world), Some(parent))
     } else {
@@ -1650,7 +1766,8 @@ fn main() {
     };
 
     let light_config = light_from_flags(
-        args.light_dir,
+        args.light_dir
+            .or_else(|| pbr_scene_mode.then_some(pbr_scene::REFERENCE_LIGHT_DIR)),
         args.light_intensity,
         args.ambient,
         args.no_light,
@@ -1663,16 +1780,19 @@ fn main() {
         flip_winding: args.flip_winding,
         two_cubes: args.two_cubes,
         reverse_order: args.reverse_order,
-        no_helpers: args.no_helpers,
+        // La escena de referencia PBR va sin rejilla ni gizmo para que la
+        // captura A/B no tenga ayudas del visor encima del suelo.
+        no_helpers: args.no_helpers || pbr_scene_mode,
         // La rejilla del visor se apaga en `--scene shadows`: z-fighting con el
         // plano en y=0. El gizmo de ejes se mantiene.
-        no_grid: args.no_grid || shadows_scene,
+        no_grid: args.no_grid || shadows_scene || pbr_scene_mode,
         no_vsync: args.no_vsync,
         shadows_enabled: !args.no_shadows,
         shadow_pcf: args.shadow_pcf.unwrap_or(2),
         shadow_spread: args.shadow_spread.unwrap_or(2.0),
         orbit: args.orbit
             || (!shadows_scene
+                && !pbr_scene_mode
                 && args.no_helpers
                 && args.cam_pos.is_none()
                 && args.face_on.is_none()),
@@ -1682,6 +1802,7 @@ fn main() {
         scene_parent,
         scene_mode,
         shadows_scene,
+        pbr_scene: pbr_scene_mode,
         pending_model: args.model.clone(),
         game: None,
         pending_game: game_project,
@@ -1707,10 +1828,7 @@ fn main() {
             dt_sum: 0.0,
             prev: Vec3::ZERO,
         }),
-        light_dir: {
-            let d = args.light_dir.unwrap_or((0.4, -1.0, 0.3));
-            [d.0, d.1, d.2]
-        },
+        light_dir: light_config.direction,
         light_color: [1.0, 1.0, 1.0],
         light_intensity: light_config.intensity,
         extra_lights: args.extra_lights,

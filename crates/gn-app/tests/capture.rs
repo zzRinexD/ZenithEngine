@@ -2064,6 +2064,132 @@ fn shadows_scene_matches_golden() {
     );
 }
 
+/// Proyecta un punto del mundo al píxel de la escena `--scene pbr` (cámara y
+/// proyección fijas de `pbr_scene::reference_camera`, captura 900x600).
+fn pbr_pixel(point: Vec3) -> (u32, u32) {
+    let position = Vec3::new(0.0, 2.0, 5.8);
+    let target = Vec3::new(0.0, 0.9, 0.0);
+    let dir = (target - position).normalize();
+    let camera = gn_core::Camera::new(position, dir.x.atan2(-dir.z), dir.y.asin());
+    let proj = gn_core::reverse_z_perspective(1.2, 1.5, 0.1);
+    let clip = proj * camera.view() * Vec4::new(point.x, point.y, point.z, 1.0);
+    let ndc = clip.truncate() / clip.w;
+    let x = ((ndc.x * 0.5 + 0.5) * 900.0).round().clamp(0.0, 899.0) as u32;
+    let y = ((0.5 - ndc.y * 0.5) * 600.0).round().clamp(0.0, 599.0) as u32;
+    (x, y)
+}
+
+/// Fase 0b: la escena de referencia PBR (`--scene pbr`) reproduce su golden
+/// A/B. Es la captura base contra la que se compara cada fase posterior; se
+/// regenera solo tras revisar el diff visual.
+#[test]
+fn pbr_reference_scene_matches_golden() {
+    let shot = capture_plain("pbr_reference", &["--scene", "pbr"]);
+    assert_eq!((shot.width, shot.height), (900, 600));
+    let golden = decode(&golden("pbr_reference_900x600.png"));
+    let diff = max_channel_diff(&shot, &golden);
+    eprintln!("pbr_reference: max_channel_diff={diff}");
+    assert!(diff <= 3, "pbr reference golden: {diff} (tol 3)");
+}
+
+/// Fase 0b: medición de píxeles de la escena de referencia (end-to-end): las
+/// esferas dieléctrica lisa/rugosa, la emisiva, la spec/gloss, el panel con
+/// relieve de normales y la cinta double-sided están presentes con su color
+/// esperado.
+#[test]
+fn pbr_reference_scene_measures_required_materials() {
+    let shot = capture_plain("pbr_measure", &["--scene", "pbr"]);
+    let sample = |point: Vec3| -> [u8; 3] {
+        let (x, y) = pbr_pixel(point);
+        pixel(&shot, x, y)
+    };
+
+    // Dieléctrico liso (rojo) en x=0.65 y rugoso (azul) en x=1.95.
+    let smooth = sample(Vec3::new(0.65, 0.55, 0.25));
+    assert!(
+        smooth[0] > smooth[1] + 80 && smooth[0] > smooth[2] + 80,
+        "dieléctrico liso debe verse rojo: {smooth:?}"
+    );
+    let rough = sample(Vec3::new(1.95, 0.55, 0.25));
+    assert!(
+        rough[2] > rough[0] + 80 && rough[2] > rough[1] + 40,
+        "dieléctrico rugoso debe verse azul: {rough:?}"
+    );
+
+    // Material emisivo en x=3.25: naranja cálido y brillante.
+    let emissive = sample(Vec3::new(3.25, 0.55, 0.25));
+    assert!(
+        emissive[0] > 200
+            && emissive[1] > 150
+            && emissive[2] < 160
+            && emissive[0] > emissive[2] + 60,
+        "esfera emisiva debe verse naranja brillante: {emissive:?}"
+    );
+
+    // Esfera spec/gloss a la izquierda (x=-4.45): tono cálido difuso.
+    let spec_gloss = sample(Vec3::new(-4.45, 0.55, 0.25));
+    assert!(
+        spec_gloss[0] > spec_gloss[1] && spec_gloss[1] > spec_gloss[2] && spec_gloss[0] > 120,
+        "esfera spec/gloss debe verse cálida: {spec_gloss:?}"
+    );
+
+    // Barrido metálico (x=-3.25, -1.95, -0.65): grises neutros distinguibles.
+    let metals = [
+        sample(Vec3::new(-3.25, 0.55, 0.25)),
+        sample(Vec3::new(-1.95, 0.55, 0.25)),
+        sample(Vec3::new(-0.65, 0.55, 0.25)),
+    ];
+    for (index, color) in metals.iter().enumerate() {
+        let max = *color.iter().max().unwrap_or(&0);
+        let min = *color.iter().min().unwrap_or(&0);
+        let luma = 0.2126 * color[0] as f32 + 0.7152 * color[1] as f32 + 0.0722 * color[2] as f32;
+        assert!(
+            max - min < 30,
+            "esfera metálica {index} debe ser gris neutra: {color:?}"
+        );
+        assert!(
+            (80.0..=230.0).contains(&luma),
+            "esfera metálica {index} con luminancia inesperada {luma:.1}: {color:?}"
+        );
+    }
+
+    // Panel con normal map: relieve visible (desviación de luminancia en la
+    // banda superior del panel, por encima de las esferas).
+    let mut lumas = Vec::new();
+    for y in (205..275).step_by(2) {
+        for x in (215..685).step_by(2) {
+            let c = pixel(&shot, x, y);
+            lumas.push(0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32);
+        }
+    }
+    let mean = lumas.iter().sum::<f32>() / lumas.len() as f32;
+    let variance = lumas.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / lumas.len() as f32;
+    let std = variance.sqrt();
+    eprintln!("panel normal map: mean={mean:.1} std={std:.2}");
+    assert!(
+        std > 15.0,
+        "el panel con mapa de normales debe mostrar relieve (std={std:.2})"
+    );
+
+    // Objeto double-sided: la cinta verde-azulada a la derecha (x≈4.45) está
+    // presente en la captura (hoy solo sus bordes frontales; la cara trasera
+    // llega con la fase 2).
+    let (cx, cy) = pbr_pixel(Vec3::new(4.45, 0.7, 0.25));
+    let mut teal_pixels = 0usize;
+    for y in cy.saturating_sub(80)..=(cy + 80).min(shot.height - 1) {
+        for x in cx.saturating_sub(70)..=(cx + 70).min(shot.width - 1) {
+            let c = pixel(&shot, x, y);
+            if c[1] as i32 > c[0] as i32 + 40 && c[2] as i32 > c[0] as i32 + 30 {
+                teal_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        teal_pixels > 30,
+        "la cinta double-sided debe aportar píxeles verde-azulados (encontrados {teal_pixels})"
+    );
+}
+
 /// 4c.2 (D75): con `--no-shadows` la imagen es idéntica a los 6 goldens: la
 /// ruta sin sombra no cambió.
 #[test]

@@ -140,7 +140,7 @@ Opciones:
   --cam-yaw <rad>              Yaw inicial.
   --cam-pitch <rad>            Pitch inicial.
   --extra-light <dir;int;color;sombra>  Luz direccional extra repetible (4e): dir=x,y,z no nulo; int=intensidad; color=r,g,b; sombra=0|1. Ej.: --extra-light -0.8,-0.5,-0.6;0.7;1,0.85,0.7;0
-  --scene <nombre>             Escena de demostración (hierarchy|shadows).
+  --scene <nombre>             Escena de demostración (hierarchy|shadows|pbr).
   --model <ruta>               Carga un modelo .glb/.gltf.
   --game <ruta>                Juega un proyecto exportado (carpeta o .zenproj).
   --validate                   Con --game: valida el paquete sin abrir ventana.
