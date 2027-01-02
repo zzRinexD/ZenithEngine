@@ -492,9 +492,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     return vec4f(toned, base.a);
 }
 
-// Khronos PBR Neutral (Khronos Group, implementación de referencia de
-// tonemapping, licencia MIT): comprime solo los máximos y preserva mejor el
-// color y los tonos oscuros que ACES.
+// Khronos PBR Neutral (Khronos Group, © 2024 The Khronos Group Inc.,
+// licencia Apache-2.0; https://github.com/KhronosGroup/ToneMapping):
+// trasplante WGSL de PBR_Neutral/pbrNeutral.glsl. Comprime solo los máximos y
+// preserva mejor el color y los tonos oscuros que ACES.
 fn khronos_pbr_neutral(x: vec3f) -> vec3f {
     let start_compression = 0.8 - 0.04;
     let desaturation = 0.15;
