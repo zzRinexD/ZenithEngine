@@ -100,8 +100,8 @@ struct Camera {
 @group(1) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(4) var samp: sampler;
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;
-@group(2) @binding(0) var irradiance_tex: texture_cube<f32>;
-@group(2) @binding(1) var prefiltered_tex: texture_cube<f32>;
+@group(2) @binding(0) var irradiance_tex: texture_2d<f32>;
+@group(2) @binding(1) var prefiltered_tex: texture_2d<f32>;
 @group(2) @binding(2) var brdf_lut_tex: texture_2d<f32>;
 @group(2) @binding(3) var ibl_sampler: sampler;
 
@@ -290,6 +290,12 @@ fn fresnel_schlick_roughness(cos_theta: f32, F0: vec3f, roughness: f32) -> vec3f
 }
 
 // Prowl Lighting.glsl:710-719 — ambiente hemisférico en lineal.
+fn equirect_uv(dir: vec3f) -> vec2f {
+    let u = atan2(dir.z, dir.x) / 6.28318530718 + 0.5;
+    let v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    return vec2f(u, v);
+}
+
 fn ambient_hemisphere(n: vec3f, sky: vec3f, ground: vec3f) -> vec3f {
     let up_dot = dot(n, vec3f(0.0, 1.0, 0.0));
     return mix(ground, sky, up_dot * 0.5 + 0.5);
@@ -479,16 +485,36 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // hemisférico según la normal + especular aproximado con Fresnel
     // dependiente de la rugosidad. Sustituye al IBL de marcador (cubemap
     // 1x1 + BRDF LUT falsa) hasta que existan irradiancia/prefiltrado reales.
-    let ambient_light = ambient_hemisphere(N, camera.ambient_sky.rgb, camera.ambient_ground.rgb)
-        * camera.ambient_intensity.x * ao;
-    let diffuse_color = albedo * (1.0 - metallic);
-    let ambient_diffuse = ambient_light * diffuse_color;
-    let F0_env = mix(vec3f(0.04), albedo, metallic);
-    let NdotV_env = max(dot(N, V), 0.0);
-    let F_env = fresnel_schlick_roughness(NdotV_env, F0_env, roughness);
+    // IBL split-sum (fase 3): irradiancia difusa + prefiltrado por rugosidad
+    // (mips del entorno) + BRDF LUT integrada. El ambiente escala todo el IBL.
+    let ibl_strength = camera.ambient_intensity.x;
+    let irradiance = textureSampleLevel(
+        irradiance_tex,
+        ibl_sampler,
+        equirect_uv(N),
+        0.0,
+    ).rgb;
+    let R = reflect(-V, N);
+    let prefiltered = textureSampleLevel(
+        prefiltered_tex,
+        ibl_sampler,
+        equirect_uv(R),
+        roughness * 8.0,
+    ).rgb;
+    let NdotV_ibl = max(dot(N, V), 0.0);
+    let brdf = textureSampleLevel(
+        brdf_lut_tex,
+        ibl_sampler,
+        vec2f(NdotV_ibl, roughness),
+        0.0,
+    ).rg;
+    let F0_ibl = mix(vec3f(0.04), albedo, metallic);
+    let kS = F0_ibl * brdf.x + vec3f(brdf.y);
+    let kD = (vec3f(1.0) - kS) * (1.0 - metallic);
+    let diffuse_ibl = kD * albedo * irradiance * ao;
     let spec_occlusion = 1.0 - roughness * roughness;
-    let ambient_specular = ambient_light * F_env * mix(spec_occlusion, 1.0, 0.25);
-    let color = Lo + ambient_diffuse + ambient_specular + emissive;
+    let specular_ibl = prefiltered * kS * mix(spec_occlusion, 1.0, 0.25) * ao;
+    let color = Lo + (diffuse_ibl + specular_ibl) * ibl_strength + emissive;
     return vec4f(color, base.a);
 }
 

@@ -426,6 +426,7 @@ pub struct Renderer {
     ibl_sampler: vk::Sampler,
     brdf_lut: Handle<Texture>,
     fallback_cubemap: Handle<Texture>,
+    irradiance_texture: Handle<Texture>,
     /// Claves ya avisadas: un aviso por handle inválido y tipo.
     warned_invalid: HashSet<(&'static str, u32, u32)>,
     /// Frame lógico monotóno para la destrucción diferida (nunca `frame_index`).
@@ -1208,41 +1209,45 @@ impl Renderer {
             .max_anisotropy(1.0)
             .mip_lod_bias(0.0)
             .min_lod(0.0)
-            .max_lod(0.0);
+            .max_lod(100.0);
         let ibl_sampler = unsafe { ctx.device.create_sampler(&ibl_sampler_info, None)? };
         assert!(ibl_sampler != vk::Sampler::null());
 
-        // Fallback cubemap 1x1 por cara (gris/azul suave).
-        let face_color = [180u8, 190, 210, 255];
-        let faces = [&face_color[..]; 6];
+        // Entorno IBL real (fase 3a): cielo equirectangular + irradiancia +
+        // BRDF LUT split-sum, generados en CPU una sola vez.
+        let sky_pixels = crate::ibl::sky_equirect(256, 128);
         let fallback_cubemap = textures.insert(
             TextureKey {
-                hash: content_hash(&face_color),
+                hash: content_hash(&sky_pixels),
                 srgb: false,
             },
-            create_cubemap(
+            create_texture(
                 &ctx,
                 &mut allocator,
-                1,
-                1,
-                faces,
+                256,
+                128,
+                &sky_pixels,
                 vk::Format::R8G8B8A8_UNORM,
             )?,
             0,
         );
-
-        // BRDF LUT procedural 128x128.
-        let mut brdf_pixels = Vec::with_capacity(128 * 128 * 4);
-        for y in 0..128u32 {
-            for x in 0..128u32 {
-                let u = x as f32 / 127.0;
-                let v = y as f32 / 127.0;
-                brdf_pixels.push((u * 255.0) as u8);
-                brdf_pixels.push((v * 255.0) as u8);
-                brdf_pixels.push(0);
-                brdf_pixels.push(255);
-            }
-        }
+        let irradiance_pixels = crate::ibl::irradiance_equirect(64, 32);
+        let irradiance_texture = textures.insert(
+            TextureKey {
+                hash: content_hash(&irradiance_pixels),
+                srgb: false,
+            },
+            create_texture(
+                &ctx,
+                &mut allocator,
+                64,
+                32,
+                &irradiance_pixels,
+                vk::Format::R8G8B8A8_UNORM,
+            )?,
+            0,
+        );
+        let brdf_pixels = crate::ibl::brdf_lut(128, 128);
         let brdf_lut = textures.insert(
             TextureKey {
                 hash: content_hash(&brdf_pixels),
@@ -1263,9 +1268,10 @@ impl Renderer {
             .get(&fallback_cubemap)
             .expect("fallback cubemap")
             .view;
+        let irradiance_view = textures.get(&irradiance_texture).expect("irradiance").view;
         let brdf_view = textures.get(&brdf_lut).expect("brdf lut").view;
         let ibl_image_info = vk::DescriptorImageInfo::default()
-            .image_view(fallback_view)
+            .image_view(irradiance_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let ibl_prefilter_info = vk::DescriptorImageInfo::default()
             .image_view(fallback_view)
@@ -1526,6 +1532,7 @@ impl Renderer {
             ibl_sampler,
             brdf_lut,
             fallback_cubemap,
+            irradiance_texture,
             warned_invalid: HashSet::new(),
             frame_counter: 0,
             sampler,

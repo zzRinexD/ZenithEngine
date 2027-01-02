@@ -9,6 +9,7 @@ mod context;
 mod depth;
 mod error;
 mod grid_pipeline;
+mod ibl;
 mod line_pipeline;
 mod picking_pipeline;
 mod renderer;

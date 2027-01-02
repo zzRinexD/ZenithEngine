@@ -41,18 +41,20 @@ fn fs_main(input: VSOut) -> @location(0) vec4f {
             + up * (input.ndc.y / camera.proj[1][1])
     );
 
-    // Atmósfera de la paleta exacta: cenit #4E79AB, horizonte #9AA0A2 y
-    // hemisferio inferior #848E91. La paleta se da en sRGB y el destino
-    // es _SRGB, así que se convierte a lineal antes de escribir.
-    let sky_zenith = srgb_hex(0x4E, 0x79, 0xAB);
-    let horizon_color = srgb_hex(0x9A, 0xA0, 0xA2);
-    let ground = srgb_hex(0x84, 0x8E, 0x91);
-    // Gradiente atmosférico del cielo y transición estrecha en el
-    // horizonte: una línea fina, no una banda ancha.
-    let sky = mix(horizon_color, sky_zenith, smoothstep(0.0, 0.8, direction.y));
-    let line = mix(horizon_color, sky, smoothstep(0.0, 0.06, direction.y));
-    let horizon = smoothstep(-0.04, 0.04, direction.y);
-    return vec4f(mix(ground, line, horizon), 1.0);
+    // Mismo cielo procedural que el entorno IBL (ibl.rs): lineal, destino HDR.
+    let horizon_color = vec3f(0.62, 0.74, 0.92);
+    let zenith = vec3f(0.16, 0.36, 0.78);
+    let ground = vec3f(0.14, 0.12, 0.10);
+    let y = clamp(direction.y, -1.0, 1.0);
+    var col = horizon_color;
+    if (y >= 0.0) {
+        let t = pow(y, 0.55);
+        col = mix(horizon_color, zenith, t);
+    } else {
+        let t = pow(-y, 0.6);
+        col = mix(horizon_color, ground, t);
+    }
+    return vec4f(col, 1.0);
 }
 
 // sRGB (0..1) a lineal: el color visible pedido es el hex.

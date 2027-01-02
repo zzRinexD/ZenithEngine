@@ -1166,3 +1166,10 @@ Modos de mapeo Repeat/Clamp y transformacion UV en texturas (wrap_mode, uv_tilin
 - **Tonemap en post**: se eliminó `khronos_pbr_neutral` y `EXPOSURE`/`SUN_RADIANCE_SCALE` de `triangle.wgsl`; el shader devuelve color lineal. La exposición es un uniforme de cámara (`CameraUniform.exposure`, offset 1104, tamaño 1120) y se aplica en el tonemap.
 - **Unidades de luz**: atenuación punto/foco/área usa `1/(d^2+1e-4)` (epsilon en vez de `+1`); se eliminó la escala global `SUN_RADIANCE_SCALE`. Flag CLI `--exposure` (default 1.0).
 - **UI y picking**: se mantienen en su formato actual (UI 2D sRGB encima del tonemap; picking UNORM).
+
+
+## D158 (fase 3: IBL real, 2027-01-02): implementado (3a/3b/3c inicial)
+
+- **Entorno procedural**: `crates/gn-rhi/src/ibl.rs` genera un cielo equirectangular, una irradiancia difusa (integración hemisférica) y una BRDF LUT split-sum real; se suben como texturas 2D UNORM.
+- **Split-sum**: `triangle.wgsl` usa irradiancia + prefiltrado (mips del entorno según rugosidad) + BRDF LUT; se reemplaza el ambiente hemisférico falso. El fondo dibuja el mismo cielo procedural.
+- **Pendiente**: prefiltrado real por rugosidad con convolución GGX (hoy se apoya en los mips) y sampler cubemap HDR.
