@@ -66,8 +66,11 @@ cargo desde `VsDevCmd.bat -arch=x64`. No hay binarios de terceros en el repo. Ex
   intencionado por ahora; anotarlo, **no cambiarlo**.
 - `main` sigue a `origin/main`. Los 19 tags publicados (0a, 0b-1, 0b-2, 0b-3,
   0c, 2a–2f, 3a, 3b, 3b.1, 3b.2, 3c.0, 3c.1, 3c.2, 3c.3) están en remoto.
-- **NO ejecutar `git push` ni `git push --tags`.** El usuario los sube después
-  de aprobar cada hito. El agente solo hace `commit` y `tag` en local.
+- **No ejecutar `git push` ni `git push --tags` por iniciativa propia.** El
+  usuario los sube después de aprobar cada hito; por defecto el agente solo hace
+  `commit` y `tag` en local. **Excepción**: si el usuario pide explícitamente
+  hacer push, el agente puede ejecutarlo (`git push origin main` y/o los tags
+  indicados; nunca `--force`).
 - **Prohibido reescribir historial ya subido**: nada de `rebase`,
   `reset --hard`, `commit --amend` sobre commits publicados, `push --force` ni
   `filter-branch`.
