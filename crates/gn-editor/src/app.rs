@@ -11623,6 +11623,8 @@ impl EditorApp {
                 material.alpha_cutoff,
                 material.normal_scale,
                 material.double_sided,
+                material.emissive_factor,
+                material.emissive_strength,
             )
             .map_err(|error| error.to_string())
     }

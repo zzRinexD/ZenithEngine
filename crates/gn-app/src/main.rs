@@ -1100,6 +1100,12 @@ impl DemoApp {
                 0.5,
                 1.0,
                 spec.double_sided,
+                if emissive.is_some() {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0]
+                },
+                1.0,
             ) {
                 Ok(handle) => materials.push(handle),
                 Err(err) => {

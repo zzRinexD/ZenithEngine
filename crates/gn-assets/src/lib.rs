@@ -49,6 +49,7 @@ pub struct MaterialData {
     pub occlusion_strength: f32,
     pub emissive_texture: Option<usize>,
     pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
     pub alpha_mode: MaterialAlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
@@ -436,6 +437,7 @@ fn load_gltf_inner(
             .map(|i| i.strength())
             .unwrap_or(1.0);
         let emissive_factor = material.emissive_factor();
+        let emissive_strength = material.emissive_strength().unwrap_or(1.0);
         if let Some(sg) = material.pbr_specular_glossiness() {
             base_color_factor = sg.diffuse_factor();
             if let Some(info) = sg.diffuse_texture() {
@@ -460,6 +462,7 @@ fn load_gltf_inner(
             occlusion_strength,
             emissive_texture,
             emissive_factor,
+            emissive_strength,
             alpha_mode,
             alpha_cutoff,
             double_sided,

@@ -100,6 +100,18 @@ struct Camera {
 @group(1) @binding(3) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(4) var samp: sampler;
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;
+
+struct MaterialUniform {
+    base_color_factor: vec4f,
+    metallic_factor: f32,
+    roughness_factor: f32,
+    normal_scale: f32,
+    occlusion_strength: f32,
+    // xyz = emissive factor (base factor * strength); w = pbr_enabled.
+    emissive_factor: vec4f,
+}
+
+@group(1) @binding(6) var<uniform> material_params: MaterialUniform;
 @group(2) @binding(0) var irradiance_tex: texture_2d<f32>;
 @group(2) @binding(1) var prefiltered_tex: texture_2d<f32>;
 @group(2) @binding(2) var brdf_lut_tex: texture_2d<f32>;
@@ -422,7 +434,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     }
     let V = normalize(camera.camera_pos.xyz - input.world_pos);
     let light_count = i32(camera.ambient_intensity.y);
-    let emissive = textureSample(emissive_tex, samp, uv).rgb;
+    let emissive = textureSample(emissive_tex, samp, uv).rgb
+        * material_params.emissive_factor.rgb;
     let ao_sample = textureSample(ao_tex, samp, uv);
     let ao = mix(1.0, ao_sample.r, push.occlusion_strength);
     var Lo = vec3f(0.0);

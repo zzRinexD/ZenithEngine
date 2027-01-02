@@ -28,11 +28,11 @@ fn quad(renderer: &mut Renderer) -> gn_core::Handle<gn_rhi::Mesh> {
 fn render_image(
     material: gn_rhi::MaterialHandle,
     renderer: &mut Renderer,
-    mesh: gn_core::Handle<gn_rhi::Mesh>,
+    mesh: &gn_core::Handle<gn_rhi::Mesh>,
 ) -> CapturedImage {
     let camera = Camera::new(Vec3::new(0.0, 0.0, 3.0), 0.0, 0.0);
     let items = vec![DrawItem {
-        mesh,
+        mesh: mesh.clone(),
         material,
         model: Mat4::IDENTITY,
     }];
@@ -92,9 +92,11 @@ fn render_pbr(
             0.5,
             1.0,
             false,
+            [0.0, 0.0, 0.0],
+            1.0,
         )
         .expect("material PBR");
-    render_image(material, &mut renderer, mesh)
+    render_image(material, &mut renderer, &mesh)
 }
 
 fn render_simple(color: [f32; 4]) -> CapturedImage {
@@ -112,7 +114,152 @@ fn render_simple(color: [f32; 4]) -> CapturedImage {
             0.0,
         )
         .expect("material simple");
-    render_image(material, &mut renderer, mesh)
+    render_image(material, &mut renderer, &mesh)
+}
+
+const ORANGE_1x1: [u8; 4] = [255, 140, 20, 255];
+
+fn orange_emissive() -> (&'static [u8], u32, u32) {
+    (&ORANGE_1x1, 1, 1)
+}
+
+fn upload_pbr_emissive(
+    renderer: &mut Renderer,
+    color: [f32; 4],
+    emissive: Option<(&'static [u8], u32, u32)>,
+    emissive_factor: [f32; 3],
+    emissive_strength: f32,
+) -> gn_rhi::MaterialHandle {
+    renderer
+        .upload_material_pbr(
+            color,
+            None,
+            None,
+            None,
+            emissive,
+            None,
+            1.0,
+            0.0,
+            1.0,
+            TextureWrapMode::Repeat,
+            [1.0, 1.0],
+            [0.0, 0.0],
+            0.0,
+            AlphaMode::Opaque,
+            0.5,
+            1.0,
+            false,
+            emissive_factor,
+            emissive_strength,
+        )
+        .expect("material PBR con emisivo")
+}
+
+fn render_emissive(
+    color: [f32; 4],
+    emissive: Option<(&'static [u8], u32, u32)>,
+    emissive_factor: [f32; 3],
+    emissive_strength: f32,
+) -> CapturedImage {
+    let context = Arc::new(Context::new_headless().expect("contexto"));
+    let mut renderer =
+        Renderer::new_headless(context.clone(), 64, 64, false, true, true).expect("renderer");
+    let mesh = quad(&mut renderer);
+    let material = upload_pbr_emissive(
+        &mut renderer,
+        color,
+        emissive,
+        emissive_factor,
+        emissive_strength,
+    );
+    render_image(material, &mut renderer, &mesh)
+}
+
+#[test]
+fn emissive_factor_and_strength_apply() {
+    gn_log::init();
+    gn_log::reset_validation_errors();
+    let color = [0.2, 0.2, 0.2, 1.0];
+    let base = render_emissive(color, None, [1.0, 1.0, 1.0], 1.0);
+    let full = render_emissive(color, Some(orange_emissive()), [1.0, 1.0, 1.0], 1.0);
+    let half = render_emissive(color, Some(orange_emissive()), [0.5, 0.5, 0.5], 1.0);
+    let off = render_emissive(color, Some(orange_emissive()), [1.0, 1.0, 1.0], 0.0);
+
+    assert!(
+        max_diff(&base, &full) > 20,
+        "el emisivo debe cambiar la imagen (diff={})",
+        max_diff(&base, &full)
+    );
+    assert!(
+        max_diff(&full, &half) > 5,
+        "el factor de emisión debe escalar la contribución (diff={})",
+        max_diff(&full, &half)
+    );
+    assert!(
+        max_diff(&full, &off) > 20,
+        "la intensidad de emisión a cero debe apagarla (diff={})",
+        max_diff(&full, &off)
+    );
+    assert!(
+        full.center[0] as i32 - full.center[2] as i32
+            > base.center[0] as i32 - base.center[2] as i32 + 20,
+        "el emisivo naranja debe aumentar R respecto a B: base={:?} full={:?}",
+        base.center,
+        full.center
+    );
+    gn_log::assert_clean("test emissive_factor_and_strength_apply");
+}
+
+#[test]
+fn emissive_separates_material_cache_key() {
+    gn_log::init();
+    gn_log::reset_validation_errors();
+    let context = Arc::new(Context::new_headless().expect("contexto"));
+    let mut renderer =
+        Renderer::new_headless(context.clone(), 64, 64, false, true, true).expect("renderer");
+    let mesh = quad(&mut renderer);
+    let color = [0.3, 0.3, 0.3, 1.0];
+    let no_emissive = upload_pbr_emissive(&mut renderer, color, None, [1.0, 1.0, 1.0], 1.0);
+    let with_emissive = upload_pbr_emissive(
+        &mut renderer,
+        color,
+        Some(orange_emissive()),
+        [1.0, 1.0, 1.0],
+        1.0,
+    );
+    let img_no = render_image(no_emissive, &mut renderer, &mesh);
+    let img_yes = render_image(with_emissive, &mut renderer, &mesh);
+    assert!(
+        max_diff(&img_no, &img_yes) > 20,
+        "dos materiales con la misma albedo pero distinto emisivo no deben compartir caché (diff={})",
+        max_diff(&img_no, &img_yes)
+    );
+    // Reutilizar las mismas entradas debe acertar la caché y dar la misma imagen.
+    let with_emissive_again = upload_pbr_emissive(
+        &mut renderer,
+        color,
+        Some(orange_emissive()),
+        [1.0, 1.0, 1.0],
+        1.0,
+    );
+    let no_emissive_again = upload_pbr_emissive(&mut renderer, color, None, [1.0, 1.0, 1.0], 1.0);
+    assert_eq!(
+        max_diff(
+            &img_yes,
+            &render_image(with_emissive_again, &mut renderer, &mesh)
+        ),
+        0,
+        "el material con emisivo debe reutilizar su entrada de caché"
+    );
+    assert_eq!(
+        max_diff(
+            &img_no,
+            &render_image(no_emissive_again, &mut renderer, &mesh)
+        ),
+        0,
+        "el material sin emisivo debe reutilizar su entrada de caché"
+    );
+    gn_log::assert_clean("test emissive_separates_material_cache_key");
 }
 
 #[test]

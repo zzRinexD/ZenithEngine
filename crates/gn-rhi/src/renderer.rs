@@ -15,15 +15,15 @@ use gpu_allocator::{MemoryLocation, vulkan::Allocation};
 use crate::{
     Aabb, BackgroundPipeline, CameraUniform, CompositePipeline, Context, CubePipeline, DepthImage,
     GpuAllocator, GpuBuffer, GridPipeline, LinePipeline, LineVertex, MAX_LIGHTS, MAX_SHADOW_LIGHTS,
-    PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE, SHADOW_BIAS_SLOPE,
-    SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture, TonemapPipeline, Ui3dItem,
-    Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex, choose_depth_format,
-    clip_per_world, clip_per_world_depth, composite_pipeline::CompositePush, create_cubemap,
-    create_depth, create_depth_with_usage, create_sampler, create_shadow_sampler, create_texture,
-    create_texture_compressed, cube_indices, cube_vertices, destroy_depth, destroy_texture,
-    grid_and_gizmo_vertices, light_view_proj_area, light_view_proj_spot, line_vertices_bytes,
-    mip_level_count, perspective_clip_scale, procedural_pixels, texel_world_size,
-    ui_vertices_bytes,
+    MaterialUniform, PickingPipeline, PushConstants, Result, RhiError, SHADOW_BIAS_BASE,
+    SHADOW_BIAS_SLOPE, SHADOW_MAP_SIZE, ShadowDump, ShadowPipeline, ShadowPush, Texture,
+    TonemapPipeline, Ui3dItem, Ui3dPipeline, Ui3dVertex, UiAtlas, UiItem, UiPipeline, Vertex,
+    choose_depth_format, clip_per_world, clip_per_world_depth, composite_pipeline::CompositePush,
+    create_cubemap, create_depth, create_depth_with_usage, create_sampler, create_shadow_sampler,
+    create_texture, create_texture_compressed, cube_indices, cube_vertices, destroy_depth,
+    destroy_texture, grid_and_gizmo_vertices, light_view_proj_area, light_view_proj_spot,
+    line_vertices_bytes, mip_level_count, perspective_clip_scale, procedural_pixels,
+    texel_world_size, ui_vertices_bytes,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -217,6 +217,13 @@ struct MaterialKey {
     roughness_factor_bits: u32,
     normal_scale_bits: u32,
     double_sided: bool,
+    /// Textura emissiva (lineal): separa materiales con la misma albedo y
+    /// emisión distinta en la caché (D155).
+    emissive_texture: TextureKey,
+    /// Bits del factor de emisión glTF (base, sin aplicar strength).
+    emissive_factor_bits: [u32; 3],
+    /// Bits de la intensidad de emisión glTF (KHR_materials_emissive_strength).
+    emissive_strength_bits: u32,
 }
 
 fn cube_mesh_key() -> MeshKey {
@@ -325,6 +332,10 @@ pub struct GpuMesh {
 /// mantiene viva la imagen/vista mientras el material exista).
 pub struct GpuMaterial {
     set: vk::DescriptorSet,
+    /// UBO propio del material. Se conserva vivo para que el descriptor set no
+    /// referencie memoria liberada; el binding ya apunta al buffer.
+    #[allow(dead_code)]
+    material_ubo: Option<GpuBuffer>,
     color: [f32; 4],
     wrap_mode: TextureWrapMode,
     uv_tiling: [f32; 2],
@@ -426,6 +437,8 @@ pub struct Renderer {
     black_texture: Handle<Texture>,
     /// MR por defecto dieléctrico (UNORM): G=0.8 rugosidad, B=0 metallic.
     default_mr_texture: Handle<Texture>,
+    /// UBO por defecto para materiales sin parámetros propios (binding 6).
+    default_material_ubo: Option<GpuBuffer>,
     /// Infraestructura IBL (B.1).
     ibl_layout: vk::DescriptorSetLayout,
     ibl_set: vk::DescriptorSet,
@@ -885,7 +898,7 @@ impl Renderer {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+                .descriptor_count(FRAMES_IN_FLIGHT as u32 + MAX_MATERIALS),
             // Una imagen de sombras por slot y frame en vuelo (4e revisión).
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
@@ -1363,6 +1376,28 @@ impl Renderer {
             .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let sampler_info = vk::DescriptorImageInfo::default().sampler(sampler);
+        let default_material_params = MaterialUniform {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            pbr_enabled: 1,
+        };
+        let mut default_material_ubo = allocator.create_buffer(
+            MaterialUniform::SIZE as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        allocator.write_bytes(
+            &mut default_material_ubo,
+            bytemuck::bytes_of(&default_material_params),
+        )?;
+        let default_material_ubo_info = vk::DescriptorBufferInfo::default()
+            .buffer(default_material_ubo.buffer)
+            .offset(0)
+            .range(MaterialUniform::SIZE as u64);
         let material_writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(material_set)
@@ -1406,6 +1441,13 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&ao_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(material_set)
+                .dst_binding(6)
+                .dst_array_element(0)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(slice::from_ref(&default_material_ubo_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { ctx.device.update_descriptor_sets(&material_writes, &[]) };
@@ -1461,9 +1503,13 @@ impl Renderer {
                     roughness_factor_bits: 1.0f32.to_bits(),
                     normal_scale_bits: 1.0f32.to_bits(),
                     double_sided: false,
+                    emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
+                    emissive_factor_bits: [0u32; 3],
+                    emissive_strength_bits: 0,
                 },
                 GpuMaterial {
                     set: material_set,
+                    material_ubo: None,
                     color: [1.0, 1.0, 1.0, 1.0],
                     wrap_mode: TextureWrapMode::Repeat,
                     uv_tiling: [1.0, 1.0],
@@ -1537,6 +1583,7 @@ impl Renderer {
             normal_texture,
             black_texture,
             default_mr_texture,
+            default_material_ubo: Some(default_material_ubo),
             ibl_layout: ibl_layout_handle,
             ibl_set,
             ibl_sampler,
@@ -2224,6 +2271,9 @@ impl Renderer {
             roughness_factor_bits: 1.0f32.to_bits(),
             normal_scale_bits: 1.0f32.to_bits(),
             double_sided: false,
+            emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
+            emissive_factor_bits: [0u32; 3],
+            emissive_strength_bits: 0,
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2289,6 +2339,10 @@ impl Renderer {
         let ao_info = vk::DescriptorImageInfo::default()
             .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let default_material_ubo_info = vk::DescriptorBufferInfo::default()
+            .buffer(self.default_material_ubo_buffer())
+            .offset(0)
+            .range(MaterialUniform::SIZE as u64);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2326,6 +2380,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&ao_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(slice::from_ref(&default_material_ubo_info)),
         ];
         // SAFETY: set, imagen y sampler vivos; actualización síncrona.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -2335,6 +2395,7 @@ impl Renderer {
                 key,
                 GpuMaterial {
                     set,
+                    material_ubo: None,
                     color,
                     wrap_mode,
                     uv_tiling,
@@ -2382,6 +2443,8 @@ impl Renderer {
         alpha_cutoff: f32,
         normal_scale: f32,
         double_sided: bool,
+        emissive_factor: [f32; 3],
+        emissive_strength: f32,
     ) -> Result<MaterialHandle> {
         // Albedo es color: sRGB. Normal, MR, emisiva y oclusión son datos
         // (vectores/coeficientes), así que siempre van en UNORM lineal; si se
@@ -2439,6 +2502,30 @@ impl Renderer {
         let ao_info = vk::DescriptorImageInfo::default()
             .image_view(ao_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let material_params = MaterialUniform {
+            base_color_factor: color,
+            metallic_factor,
+            roughness_factor,
+            normal_scale,
+            occlusion_strength,
+            emissive_factor: [
+                emissive_factor[0] * emissive_strength,
+                emissive_factor[1] * emissive_strength,
+                emissive_factor[2] * emissive_strength,
+            ],
+            pbr_enabled: 1,
+        };
+        let mut material_ubo = self.allocator.create_buffer(
+            MaterialUniform::SIZE as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        self.allocator
+            .write_bytes(&mut material_ubo, bytemuck::bytes_of(&material_params))?;
+        let material_ubo_info = vk::DescriptorBufferInfo::default()
+            .buffer(material_ubo.buffer)
+            .offset(0)
+            .range(MaterialUniform::SIZE as u64);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2476,6 +2563,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&ao_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(slice::from_ref(&material_ubo_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2493,9 +2586,16 @@ impl Renderer {
                     roughness_factor_bits: roughness_factor.to_bits(),
                     normal_scale_bits: normal_scale.to_bits(),
                     double_sided,
+                    emissive_texture: match emissive {
+                        Some((rgba, _, _)) => linear_texture_key(rgba),
+                        None => linear_texture_key(&[0, 0, 0, 255]),
+                    },
+                    emissive_factor_bits: emissive_factor.map(f32::to_bits),
+                    emissive_strength_bits: emissive_strength.to_bits(),
                 },
                 GpuMaterial {
                     set,
+                    material_ubo: Some(material_ubo),
                     color,
                     wrap_mode,
                     uv_tiling,
@@ -2552,6 +2652,9 @@ impl Renderer {
             roughness_factor_bits: 1.0f32.to_bits(),
             normal_scale_bits: 1.0f32.to_bits(),
             double_sided: false,
+            emissive_texture: linear_texture_key(&[0, 0, 0, 255]),
+            emissive_factor_bits: [0u32; 3],
+            emissive_strength_bits: 0,
         };
         if let Some(handle) = self.materials.hit(&key) {
             if let Some(mat) = self.materials.get_mut(&handle) {
@@ -2613,6 +2716,10 @@ impl Renderer {
         let ao_info = vk::DescriptorImageInfo::default()
             .image_view(white_linear_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let default_material_ubo_info = vk::DescriptorBufferInfo::default()
+            .buffer(self.default_material_ubo_buffer())
+            .offset(0)
+            .range(MaterialUniform::SIZE as u64);
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -2650,6 +2757,12 @@ impl Renderer {
                 .descriptor_count(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(slice::from_ref(&ao_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(6)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(slice::from_ref(&default_material_ubo_info)),
         ];
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
         let handle = self
@@ -2658,6 +2771,7 @@ impl Renderer {
                 key,
                 GpuMaterial {
                     set,
+                    material_ubo: None,
                     color,
                     wrap_mode,
                     uv_tiling,
@@ -2681,6 +2795,16 @@ impl Renderer {
             .cast::<Material>();
         self.log_resource_stats("carga", 0, 0, 0);
         Ok(handle)
+    }
+
+    /// Handle del UBO por defecto del material. Siempre está inicializado
+    /// después de `new_inner`; el `expect` cubre un error de programación,
+    /// no un fallo de runtime.
+    fn default_material_ubo_buffer(&self) -> vk::Buffer {
+        self.default_material_ubo
+            .as_ref()
+            .expect("UBO por defecto del material no inicializado")
+            .buffer
     }
 
     pub fn extent(&self) -> vk::Extent2D {
@@ -5787,6 +5911,14 @@ impl Drop for Renderer {
                     .free_descriptor_sets(self.descriptor_pool, &material_sets)
                     .expect("no se pudieron liberar los descriptor sets de materiales");
             }
+            // Los UBO propios de cada material se liberan después de sus sets.
+            for material in leftover_materials {
+                if let Some(buffer) = material.material_ubo {
+                    self.allocator
+                        .destroy_buffer(buffer)
+                        .expect("no se pudo liberar el UBO del material");
+                }
+            }
             // SAFETY: set vivo, pool propio vivo, sin submits en vuelo.
             device
                 .free_descriptor_sets(self.composite_pool, &[self.composite_set])
@@ -5847,6 +5979,11 @@ impl Drop for Renderer {
                 self.allocator
                     .destroy_buffer(buffer)
                     .expect("no se pudo liberar el UBO");
+            }
+            if let Some(buffer) = self.default_material_ubo.take() {
+                self.allocator
+                    .destroy_buffer(buffer)
+                    .expect("no se pudo liberar el UBO por defecto del material");
             }
             if let Some(buffer) = self.line_vertex_buffer.take() {
                 self.allocator

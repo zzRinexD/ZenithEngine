@@ -480,6 +480,8 @@ impl RuntimeApp {
                             data.alpha_cutoff,
                             data.normal_scale,
                             data.double_sided,
+                            data.emissive_factor,
+                            data.emissive_strength,
                         ) {
                             Ok(handle) => {
                                 pbr_material_cache.insert(pbr.cache_key.clone(), handle.clone());
